@@ -5,16 +5,18 @@ package core
 import (
 	"context"
 	"crypto/rand"
-	"encoding/hex"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/lagrangian-dev/lagrangian/internal/components"
@@ -30,18 +32,22 @@ var (
 	ErrNotSetup   = errors.New("instance is not initialized")
 )
 
-const apiTokenSecretRef = "server.api_token"
+const (
+	apiTokenSecretRef = "server.api_token"
+	tokenCacheTTL     = 2 * time.Second
+)
 
 type Service struct {
-	mu          sync.RWMutex
-	layout      paths.Layout
-	configPath  string
-	cfg         config.Config
-	initialized bool
-	store       *storage.Store
-	secretStore secrets.Store
-	registry    *components.Registry
-	cachedToken string
+	mu            sync.RWMutex
+	layout        paths.Layout
+	configPath    string
+	cfg           config.Config
+	initialized   bool
+	store         *storage.Store
+	secretStore   secrets.Store
+	registry      *components.Registry
+	cachedToken   string
+	tokenLoadedAt time.Time
 }
 
 func NewService(layout paths.Layout, configPath string, secretStore secrets.Store) (*Service, error) {
@@ -95,6 +101,7 @@ func (s *Service) openStorageLocked() error {
 
 func (s *Service) loadAPITokenLocked() {
 	s.cachedToken = ""
+	s.tokenLoadedAt = time.Now()
 	if !s.cfg.Server.AuthEnabled || s.cfg.Server.APITokenRef == "" || s.secretStore == nil {
 		return
 	}
@@ -174,6 +181,8 @@ func (s *Service) InitSetup(input SetupInitInput) (SetupInitResult, error) {
 		if tok == "" {
 			tok = randomToken()
 			generatedToken = tok
+		} else if err := ValidateAPIToken(tok); err != nil {
+			return SetupInitResult{}, err
 		}
 		if s.secretStore == nil {
 			return SetupInitResult{}, errors.New("secret store is not available")
@@ -183,9 +192,11 @@ func (s *Service) InitSetup(input SetupInitInput) (SetupInitResult, error) {
 		}
 		cfg.Server.APITokenRef = apiTokenSecretRef
 		s.cachedToken = tok
+		s.tokenLoadedAt = time.Now()
 	} else {
 		cfg.Server.APITokenRef = ""
 		s.cachedToken = ""
+		s.tokenLoadedAt = time.Now()
 	}
 
 	if err := config.Save(s.configPath, cfg, s.layout); err != nil {
@@ -328,20 +339,150 @@ func (s *Service) saveConfigLocked(next config.Config) (config.Config, error) {
 	return s.cfg, nil
 }
 
-func (s *Service) VerifyToken(candidate string) bool {
+// ValidateAPIToken enforces the token strength policy: at least 10 characters,
+// no whitespace, and containing uppercase, lowercase, digit, and special symbol.
+func ValidateAPIToken(token string) error {
+	if token == "" {
+		return fmt.Errorf("%w: 访问令牌不能为空", ErrValidation)
+	}
+	var hasUpper, hasLower, hasDigit, hasSpecial bool
+	runeCount := 0
+	for _, r := range token {
+		runeCount++
+		if unicode.IsSpace(r) {
+			return fmt.Errorf("%w: 访问令牌不能包含空白字符", ErrValidation)
+		}
+		switch {
+		case unicode.IsUpper(r):
+			hasUpper = true
+		case unicode.IsLower(r):
+			hasLower = true
+		case unicode.IsDigit(r):
+			hasDigit = true
+		case unicode.IsPunct(r) || unicode.IsSymbol(r):
+			hasSpecial = true
+		}
+	}
+	var missing []string
+	if runeCount < 10 {
+		missing = append(missing, "至少 10 位长度")
+	}
+	if !hasUpper {
+		missing = append(missing, "大写字母")
+	}
+	if !hasLower {
+		missing = append(missing, "小写字母")
+	}
+	if !hasDigit {
+		missing = append(missing, "数字")
+	}
+	if !hasSpecial {
+		missing = append(missing, "特殊符号")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%w: 访问令牌不符合强度要求（缺少：%s）", ErrValidation, strings.Join(missing, "、"))
+	}
+	return nil
+}
+
+// GetAPIToken reads the current active API token from the platform secret store.
+func (s *Service) GetAPIToken() (token string, authEnabled bool, err error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if !s.initialized {
+		return "", false, ErrNotSetup
+	}
+	if !s.cfg.Server.AuthEnabled {
+		return "", false, nil
+	}
+	if s.secretStore == nil {
+		return "", true, errors.New("secret store is not available")
+	}
+	ref := s.cfg.Server.APITokenRef
+	if ref == "" {
+		ref = apiTokenSecretRef
+	}
+	tok, err := s.secretStore.Get(ref)
+	if err != nil {
+		return "", true, err
+	}
+	return tok, true, nil
+}
+
+// SetAPIToken updates the API token in the platform secret store (either a
+// validated custom token or a newly generated strong token) and ensures
+// auth_enabled and api_token_ref are persisted in config.yaml.
+func (s *Service) SetAPIToken(newToken string, generate bool) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.initialized {
+		return "", ErrNotSetup
+	}
+	if s.secretStore == nil {
+		return "", errors.New("secret store is not available")
+	}
+
+	tok := newToken
+	if generate {
+		tok = randomToken()
+	} else {
+		if err := ValidateAPIToken(tok); err != nil {
+			return "", err
+		}
+	}
+
+	ref := s.cfg.Server.APITokenRef
+	if ref == "" {
+		ref = apiTokenSecretRef
+	}
+	if err := s.secretStore.Set(ref, tok); err != nil {
+		return "", fmt.Errorf("persist api token: %w", err)
+	}
+
+	if !s.cfg.Server.AuthEnabled || s.cfg.Server.APITokenRef != ref {
+		next := s.cfg
+		next.Server.AuthEnabled = true
+		next.Server.APITokenRef = ref
+		if err := config.Save(s.configPath, next, s.layout); err != nil {
+			return "", fmt.Errorf("save config: %w", err)
+		}
+		s.cfg = next
+	}
+	s.cachedToken = tok
+	s.tokenLoadedAt = time.Now()
+	return tok, nil
+}
+
+func (s *Service) VerifyToken(candidate string) bool {
+	s.mu.RLock()
+	if !s.initialized || !s.cfg.Server.AuthEnabled {
+		s.mu.RUnlock()
+		return true
+	}
+	cached := s.cachedToken
+	fresh := time.Since(s.tokenLoadedAt) <= tokenCacheTTL
+	s.mu.RUnlock()
+
+	if fresh && cached != "" && subtle.ConstantTimeCompare([]byte(candidate), []byte(cached)) == 1 {
+		return true
+	}
+
+	// Reload from secret store when cache TTL expired or token mismatched so
+	// CLI `token set` updates take effect without restarting the running server.
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if !s.initialized || !s.cfg.Server.AuthEnabled {
 		return true
 	}
+	s.loadAPITokenLocked()
 	if s.cachedToken == "" {
 		return false
 	}
-	return candidate == s.cachedToken
+	return subtle.ConstantTimeCompare([]byte(candidate), []byte(s.cachedToken)) == 1
 }
 
 func (s *Service) ComponentStatuses(ctx context.Context) []components.Status {
-	return s.livePhase2Statuses(ctx)
+	return s.liveComponentStatuses(ctx)
 }
 
 func (s *Service) ListWorkstations(ctx context.Context) ([]domain.WorkstationNode, error) {
@@ -544,14 +685,19 @@ func (s *Service) GetTaskDetail(ctx context.Context, id string) (domain.TaskDeta
 	if err != nil {
 		return domain.TaskDetail{}, err
 	}
+	agentThreads, err := store.ListTaskAgentThreads(ctx, id)
+	if err != nil {
+		return domain.TaskDetail{}, err
+	}
 
 	return domain.TaskDetail{
-		Task:        task,
-		Progress:    progress,
-		Attachments: attachments,
-		Repos:       repos,
-		Commits:     commits,
-		RemoteLinks: remoteLinks,
+		Task:         task,
+		Progress:     progress,
+		Attachments:  attachments,
+		Repos:        repos,
+		Commits:      commits,
+		RemoteLinks:  remoteLinks,
+		AgentThreads: agentThreads,
 	}, nil
 }
 
@@ -937,7 +1083,7 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 	if err != nil {
 		return domain.OrbitSnapshot{}, err
 	}
-	workstations, err := store.ListWorkstations(ctx)
+	workstations, err := store.ListWorkstationSummaries(ctx, WorkstationOnlineThreshold)
 	if err != nil {
 		return domain.OrbitSnapshot{}, err
 	}
@@ -945,7 +1091,7 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 	if err != nil {
 		return domain.OrbitSnapshot{}, err
 	}
-	compStatuses := s.livePhase2Statuses(ctx)
+	compStatuses := s.liveComponentStatuses(ctx)
 
 	statusColor := map[string]string{}
 	statusLabel := map[string]string{}
@@ -1050,7 +1196,31 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		})
 	}
 
-	// Ring 3: Pluggable Components
+	// Ring 3: Connected Workstation Nodes + Pluggable Components
+	for _, ws := range workstations {
+		color := "#64748b"
+		status := "offline"
+		if ws.Online {
+			color = "#38bdf8"
+			status = "online"
+		}
+		nodes = append(nodes, domain.OrbitNode{
+			ID:       "workstation:" + ws.ID,
+			Ring:     3,
+			Kind:     "component",
+			Label:    ws.Name,
+			Subtitle: fmt.Sprintf("%s/%s · %d 条对话索引", ws.OS, ws.Arch, ws.ThreadCount),
+			Status:   status,
+			Color:    color,
+			Meta: map[string]string{
+				"kind":           "workstation",
+				"workstation_id": ws.ID,
+				"os":             ws.OS,
+				"arch":           ws.Arch,
+				"agent_version":  ws.AgentVersion,
+			},
+		})
+	}
 	for _, c := range compStatuses {
 		if c.Enabled {
 			stats.EnabledComponents++
@@ -1129,7 +1299,37 @@ func shortSHA(sha string) string {
 }
 
 func randomToken() string {
-	b := make([]byte, 24)
-	_, _ = rand.Read(b)
-	return "lg_" + hex.EncodeToString(b)
+	const (
+		uppers   = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+		lowers   = "abcdefghijkmnopqrstuvwxyz"
+		digits   = "23456789"
+		specials = "!@#$%^&*-_=+"
+		all      = uppers + lowers + digits + specials
+	)
+	pick := func(charset string) byte {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(charset))))
+		if err != nil {
+			return charset[0]
+		}
+		return charset[n.Int64()]
+	}
+	// Guarantee at least one char from each required class plus 24 mixed chars.
+	buf := make([]byte, 28)
+	buf[0] = pick(uppers)
+	buf[1] = pick(lowers)
+	buf[2] = pick(digits)
+	buf[3] = pick(specials)
+	for i := 4; i < len(buf); i++ {
+		buf[i] = pick(all)
+	}
+	// Fisher-Yates shuffle with crypto/rand
+	for i := len(buf) - 1; i > 0; i-- {
+		jBig, err := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
+		if err != nil {
+			continue
+		}
+		j := int(jBig.Int64())
+		buf[i], buf[j] = buf[j], buf[i]
+	}
+	return "lg_" + string(buf)
 }

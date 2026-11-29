@@ -132,26 +132,43 @@ func (s *Store) migrate(ctx context.Context) error {
 // --- Workstation Nodes ---
 
 func (s *Store) UpsertWorkstation(ctx context.Context, node domain.WorkstationNode) error {
+	mode := strings.TrimSpace(node.Mode)
+	if mode == "" {
+		if node.AgentVersion == "local-direct" || strings.HasPrefix(node.ID, "local:") {
+			mode = "local_direct"
+		} else {
+			mode = "remote_push"
+		}
+	}
+	hbStr := ""
+	if !node.LastHeartbeatAt.IsZero() {
+		hbStr = node.LastHeartbeatAt.UTC().Format(time.RFC3339Nano)
+	}
+	createdAt := node.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO workstation_nodes (id, name, os, arch, agent_version, last_heartbeat_at, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO workstation_nodes (id, name, mode, os, arch, agent_version, last_heartbeat_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
-			name = excluded.name,
-			os = excluded.os,
-			arch = excluded.arch,
-			agent_version = excluded.agent_version,
-			last_heartbeat_at = excluded.last_heartbeat_at
-	`, node.ID, node.Name, node.OS, node.Arch, node.AgentVersion,
-		node.LastHeartbeatAt.UTC().Format(time.RFC3339Nano),
-		node.CreatedAt.UTC().Format(time.RFC3339Nano))
+			name = CASE WHEN excluded.name != '' THEN excluded.name ELSE workstation_nodes.name END,
+			mode = CASE WHEN excluded.mode != '' THEN excluded.mode ELSE workstation_nodes.mode END,
+			os = CASE WHEN excluded.os != '' AND excluded.os != 'unknown' THEN excluded.os ELSE workstation_nodes.os END,
+			arch = CASE WHEN excluded.arch != '' AND excluded.arch != 'unknown' THEN excluded.arch ELSE workstation_nodes.arch END,
+			agent_version = CASE WHEN excluded.agent_version != '' THEN excluded.agent_version ELSE workstation_nodes.agent_version END,
+			last_heartbeat_at = CASE WHEN excluded.last_heartbeat_at != '' THEN excluded.last_heartbeat_at ELSE workstation_nodes.last_heartbeat_at END
+	`, node.ID, node.Name, mode, node.OS, node.Arch, node.AgentVersion,
+		hbStr,
+		createdAt.UTC().Format(time.RFC3339Nano))
 	return err
 }
 
 func (s *Store) ListWorkstations(ctx context.Context) ([]domain.WorkstationNode, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, os, arch, agent_version, last_heartbeat_at, created_at
+		SELECT id, name, mode, os, arch, agent_version, last_heartbeat_at, created_at
 		FROM workstation_nodes
-		ORDER BY last_heartbeat_at DESC
+		ORDER BY CASE WHEN last_heartbeat_at = '' THEN 1 ELSE 0 END, last_heartbeat_at DESC, created_at DESC
 	`)
 	if err != nil {
 		return nil, err
@@ -162,7 +179,7 @@ func (s *Store) ListWorkstations(ctx context.Context) ([]domain.WorkstationNode,
 	for rows.Next() {
 		var n domain.WorkstationNode
 		var hbRaw, createdRaw string
-		if err := rows.Scan(&n.ID, &n.Name, &n.OS, &n.Arch, &n.AgentVersion, &hbRaw, &createdRaw); err != nil {
+		if err := rows.Scan(&n.ID, &n.Name, &n.Mode, &n.OS, &n.Arch, &n.AgentVersion, &hbRaw, &createdRaw); err != nil {
 			return nil, err
 		}
 		n.LastHeartbeatAt = parseTime(hbRaw)

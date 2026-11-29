@@ -105,8 +105,12 @@ func (r *Registry) SyncFromConfig(cfg config.Config) {
 	mcpState := HealthDisabled
 	mcpDetail := "未启用 MCP 网关"
 	if cfg.Components.MCP.Enabled {
-		mcpState = HealthPlanned
-		mcpDetail = "MCP 配置已启用 (" + cfg.Components.MCP.Transport + ")，将在 Phase 3 激活"
+		mcpState = HealthReady
+		perm := "只读模式"
+		if cfg.Components.MCP.AllowWrite {
+			perm = "读写模式"
+		}
+		mcpDetail = fmt.Sprintf("MCP 网关已启用 (%s · %s)", cfg.Components.MCP.Transport, perm)
 	}
 	list = append(list, Status{
 		ID:        "mcp:gateway",

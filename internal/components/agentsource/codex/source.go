@@ -1,0 +1,673 @@
+// Package codex implements the components.AgentSource adapter for OpenAI Codex
+// local rollout transcripts and history files across macOS, Linux, and Windows.
+package codex
+
+import (
+	"bufio"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/lagrangian-dev/lagrangian/internal/components"
+	"github.com/lagrangian-dev/lagrangian/internal/components/agentsource"
+	"github.com/lagrangian-dev/lagrangian/internal/domain"
+	_ "modernc.org/sqlite"
+)
+
+type Source struct {
+	id            string
+	name          string
+	baseDir       string
+	redactSecrets bool
+}
+
+func New(id, name, baseDir string, redactSecrets bool) *Source {
+	if strings.TrimSpace(id) == "" {
+		id = "agent_source:codex"
+	}
+	if strings.TrimSpace(name) == "" {
+		name = "Codex 对话源"
+	}
+	dir := agentsource.ExpandPath(baseDir)
+	if dir == "" {
+		dir = agentsource.DefaultCodexDir()
+	}
+	return &Source{
+		id:            id,
+		name:          name,
+		baseDir:       dir,
+		redactSecrets: redactSecrets,
+	}
+}
+
+func (s *Source) ID() string             { return s.id }
+func (s *Source) Kind() components.Kind  { return components.KindAgentSource }
+func (s *Source) Driver() string         { return "codex" }
+func (s *Source) Name() string           { return s.name }
+func (s *Source) BaseDir() string        { return s.baseDir }
+
+func (s *Source) Health(_ context.Context) components.Status {
+	now := time.Now().UTC()
+	if s.baseDir == "" {
+		return components.Status{
+			ID:        s.id,
+			Kind:      components.KindAgentSource,
+			Driver:    "codex",
+			Name:      s.name,
+			Enabled:   true,
+			State:     components.HealthDegraded,
+			Detail:    "未配置 Codex 目录路径",
+			CheckedAt: now,
+		}
+	}
+	if _, err := os.Stat(s.baseDir); err != nil {
+		return components.Status{
+			ID:        s.id,
+			Kind:      components.KindAgentSource,
+			Driver:    "codex",
+			Name:      s.name,
+			Enabled:   true,
+			State:     components.HealthDegraded,
+			Detail:    fmt.Sprintf("目录不可访问: %s", s.baseDir),
+			CheckedAt: now,
+		}
+	}
+	return components.Status{
+		ID:        s.id,
+		Kind:      components.KindAgentSource,
+		Driver:    "codex",
+		Name:      s.name,
+		Enabled:   true,
+		State:     components.HealthReady,
+		Detail:    s.baseDir,
+		CheckedAt: now,
+	}
+}
+
+func (s *Source) ListThreads(ctx context.Context) ([]components.AgentThreadMeta, error) {
+	threads, err := ScanThreads(ctx, agentsource.ScanOptions{
+		BaseDir:       s.baseDir,
+		MaxThreads:    80,
+		RedactSecrets: s.redactSecrets,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]components.AgentThreadMeta, 0, len(threads))
+	for _, t := range threads {
+		out = append(out, components.AgentThreadMeta{
+			ID:        t.ExternalID,
+			Source:    t.Source,
+			Title:     t.Title,
+			Workspace: t.Workspace,
+			UpdatedAt: t.UpdatedAt,
+		})
+	}
+	return out, nil
+}
+
+// ScanThreads walks Codex rollout JSONL files under <baseDir>/sessions (or baseDir directly)
+// and returns privacy-redacted thread metadata plus structured evidence items.
+func ScanThreads(ctx context.Context, opts agentsource.ScanOptions) ([]domain.PushedAgentThread, error) {
+	baseDir := agentsource.ExpandPath(opts.BaseDir)
+	if baseDir == "" {
+		baseDir = agentsource.DefaultCodexDir()
+	}
+	if baseDir == "" {
+		return []domain.PushedAgentThread{}, nil
+	}
+	if _, err := os.Stat(baseDir); err != nil {
+		return nil, fmt.Errorf("codex dir %s: %w", baseDir, err)
+	}
+
+	sessionsDir := filepath.Join(baseDir, "sessions")
+	searchRoot := sessionsDir
+	if _, err := os.Stat(sessionsDir); err != nil {
+		searchRoot = baseDir
+	}
+
+	type fileEntry struct {
+		path    string
+		modTime time.Time
+	}
+	var candidates []fileEntry
+	_ = filepath.WalkDir(searchRoot, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		name := strings.ToLower(d.Name())
+		if !strings.HasSuffix(name, ".jsonl") || name == "history.jsonl" {
+			return nil
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return nil
+		}
+		candidates = append(candidates, fileEntry{path: path, modTime: info.ModTime().UTC()})
+		return nil
+	})
+
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].modTime.After(candidates[j].modTime)
+	})
+	maxThreads := opts.EffectiveMaxThreads()
+	if len(candidates) > maxThreads {
+		candidates = candidates[:maxThreads]
+	}
+
+	titleIndex := loadCodexTitleIndex(baseDir)
+
+	threads := make([]domain.PushedAgentThread, 0, len(candidates))
+	for _, c := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		t, ok := parseRolloutFile(c.path, c.modTime, opts.RedactSecrets, titleIndex)
+		if ok {
+			threads = append(threads, t)
+		}
+	}
+
+	// Fallback: if no session rollout files exist, try parsing history.jsonl
+	if len(threads) == 0 {
+		historyPath := filepath.Join(baseDir, "history.jsonl")
+		if _, err := os.Stat(historyPath); err == nil {
+			threads = append(threads, parseHistoryFile(historyPath, maxThreads, opts.RedactSecrets, titleIndex)...)
+		}
+	}
+
+	sort.Slice(threads, func(i, j int) bool {
+		return threads[i].UpdatedAt.After(threads[j].UpdatedAt)
+	})
+	return threads, nil
+}
+
+func parseRolloutFile(path string, fallbackMod time.Time, redact bool, titleIndex map[string]string) (domain.PushedAgentThread, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return domain.PushedAgentThread{}, false
+	}
+	defer f.Close()
+
+	var (
+		externalID    = strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+		workspace     string
+		firstUserMsg  string
+		lastUserMsg   string
+		lastAssistMsg string
+		startedAt     time.Time
+		updatedAt     time.Time
+		pendingTools  []string
+		messages      []domain.PushedAgentMessage
+		evidence      []domain.PushedEvidenceItem
+	)
+
+	appendMsg := func(role, rawText string, occ time.Time) {
+		text := strings.TrimSpace(rawText)
+		if text == "" {
+			return
+		}
+		if redact {
+			text = agentsource.Redact(text)
+		}
+		// Deduplicate back-to-back event_msg + response_item with identical role & text.
+		if n := len(messages); n > 0 && messages[n-1].Role == role && messages[n-1].Content == text {
+			if role == "assistant" && len(pendingTools) > 0 && messages[n-1].ToolSummary == "" {
+				messages[n-1].ToolSummary = strings.Join(dedupTools(pendingTools), ", ")
+				pendingTools = nil
+			}
+			return
+		}
+		toolSummary := ""
+		if role == "assistant" && len(pendingTools) > 0 {
+			toolSummary = strings.Join(dedupTools(pendingTools), ", ")
+			pendingTools = nil
+		}
+		messages = append(messages, domain.PushedAgentMessage{
+			Seq:         len(messages) + 1,
+			Role:        role,
+			Content:     text,
+			ToolSummary: toolSummary,
+			OccurredAt:  nonZeroTime(occ, fallbackMod),
+		})
+	}
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			continue
+		}
+
+		ts := parseAnyTime(rec["timestamp"])
+		if !ts.IsZero() {
+			if startedAt.IsZero() || ts.Before(startedAt) {
+				startedAt = ts
+			}
+			if ts.After(updatedAt) {
+				updatedAt = ts
+			}
+		}
+
+		recType := strVal(rec["type"])
+		payload, _ := rec["payload"].(map[string]any)
+
+		switch recType {
+		case "session_meta":
+			if payload != nil {
+				if id := strVal(payload["id"]); id != "" {
+					externalID = id
+				}
+				if cwd := strVal(payload["cwd"]); cwd != "" {
+					workspace = cwd
+				}
+				if pts := parseAnyTime(payload["timestamp"]); !pts.IsZero() {
+					if startedAt.IsZero() || pts.Before(startedAt) {
+						startedAt = pts
+					}
+				}
+			}
+		case "event_msg":
+			if payload != nil {
+				ptype := strVal(payload["type"])
+				msg := strVal(payload["message"])
+				if msg == "" {
+					msg = strVal(payload["text"])
+				}
+				if ptype == "user_message" && msg != "" {
+					if !isCodexSystemPreamble(msg) {
+						if firstUserMsg == "" {
+							firstUserMsg = msg
+						}
+						lastUserMsg = msg
+						appendMsg("user", msg, ts)
+						if len(evidence) < 8 {
+							evidence = append(evidence, domain.PushedEvidenceItem{
+								Kind:       "summary",
+								Title:      "用户诉求",
+								Snippet:    agentsource.SanitizeSnippet(msg, 240, redact),
+								OccurredAt: nonZeroTime(ts, fallbackMod),
+							})
+						}
+					}
+				} else if (ptype == "agent_message" || ptype == "assistant_message") && msg != "" {
+					if strings.EqualFold(strVal(payload["phase"]), "commentary") {
+						continue
+					}
+					lastAssistMsg = msg
+					appendMsg("assistant", msg, ts)
+				}
+			}
+		case "response_item":
+			if payload != nil {
+				itemType := strVal(payload["type"])
+				role := strVal(payload["role"])
+				if itemType == "function_call" || itemType == "custom_tool_call" {
+					toolName := strVal(payload["name"])
+					argsText := strVal(payload["arguments"])
+					if argsText == "" {
+						argsText = strVal(payload["input"])
+					}
+					if toolName != "" {
+						pendingTools = append(pendingTools, toolName)
+					}
+					if toolName != "" && len(evidence) < 8 {
+						kind := "command"
+						if strings.Contains(strings.ToLower(toolName), "patch") || strings.Contains(strings.ToLower(toolName), "write") || strings.Contains(strings.ToLower(toolName), "edit") {
+							kind = "file_change"
+						}
+						evidence = append(evidence, domain.PushedEvidenceItem{
+							Kind:       kind,
+							Title:      "工具调用: " + toolName,
+							Snippet:    agentsource.SanitizeSnippet(argsText, 220, redact),
+							OccurredAt: nonZeroTime(ts, fallbackMod),
+						})
+					}
+					continue
+				}
+				text := extractContentText(payload["content"])
+				if text == "" {
+					text = strVal(payload["text"])
+				}
+				if role == "user" && text != "" {
+					if isCodexSystemPreamble(text) {
+						continue
+					}
+					if firstUserMsg == "" {
+						firstUserMsg = text
+					}
+					lastUserMsg = text
+					appendMsg("user", text, ts)
+				} else if role == "assistant" && text != "" {
+					if strings.EqualFold(strVal(payload["phase"]), "commentary") {
+						continue
+					}
+					lastAssistMsg = text
+					appendMsg("assistant", text, ts)
+				}
+			}
+		default:
+			// Generic simplified JSONL format support
+			if cwd := strVal(rec["cwd"]); cwd != "" && workspace == "" {
+				workspace = cwd
+			}
+			if sid := strVal(rec["session_id"]); sid != "" {
+				externalID = sid
+			}
+			role := strings.ToLower(strVal(rec["role"]))
+			content := extractContentText(rec["content"])
+			if content == "" {
+				content = strVal(rec["message"])
+			}
+			if role == "user" && content != "" {
+				if !isCodexSystemPreamble(content) {
+					if firstUserMsg == "" {
+						firstUserMsg = content
+					}
+					lastUserMsg = content
+					appendMsg("user", content, ts)
+				}
+			} else if (role == "assistant" || role == "agent") && content != "" {
+				lastAssistMsg = content
+				appendMsg("assistant", content, ts)
+			}
+		}
+	}
+
+	if len(messages) == 0 && firstUserMsg == "" && lastAssistMsg == "" && workspace == "" {
+		return domain.PushedAgentThread{}, false
+	}
+	if startedAt.IsZero() {
+		startedAt = fallbackMod
+	}
+	if updatedAt.IsZero() {
+		updatedAt = fallbackMod
+	}
+
+	titleRaw := strings.TrimSpace(titleIndex[externalID])
+	if titleRaw == "" {
+		titleRaw = agentsource.FirstLine(firstUserMsg)
+	}
+	if titleRaw == "" {
+		titleRaw = "Codex 会话 " + externalID
+	}
+	title := agentsource.SanitizeSnippet(titleRaw, 100, redact)
+
+	var summaryParts []string
+	if firstUserMsg != "" {
+		summaryParts = append(summaryParts, "诉求: "+agentsource.SanitizeSnippet(firstUserMsg, 180, redact))
+	}
+	if lastAssistMsg != "" {
+		summaryParts = append(summaryParts, "结论: "+agentsource.SanitizeSnippet(lastAssistMsg, 180, redact))
+	} else if lastUserMsg != "" && lastUserMsg != firstUserMsg {
+		summaryParts = append(summaryParts, "最新跟进: "+agentsource.SanitizeSnippet(lastUserMsg, 180, redact))
+	}
+	summary := strings.Join(summaryParts, "\n")
+
+	if lastAssistMsg != "" && len(evidence) < 8 {
+		evidence = append(evidence, domain.PushedEvidenceItem{
+			Kind:       "decision",
+			Title:      "最新响应摘要",
+			Snippet:    agentsource.SanitizeSnippet(lastAssistMsg, 260, redact),
+			OccurredAt: updatedAt,
+		})
+	}
+	if len(evidence) == 0 && summary != "" {
+		evidence = append(evidence, domain.PushedEvidenceItem{
+			Kind:       "summary",
+			Title:      "会话摘要",
+			Snippet:    summary,
+			OccurredAt: updatedAt,
+		})
+	}
+
+	return domain.PushedAgentThread{
+		Source:       "codex",
+		ExternalID:   externalID,
+		Title:        title,
+		Workspace:    agentsource.SanitizeSnippet(workspace, 240, redact),
+		Summary:      summary,
+		MessageCount: len(messages),
+		Redacted:     redact,
+		StartedAt:    startedAt,
+		UpdatedAt:    updatedAt,
+		Messages:     messages,
+		Evidence:     evidence,
+	}, true
+}
+
+func dedupTools(in []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+func parseHistoryFile(path string, maxThreads int, redact bool, titleIndex map[string]string) []domain.PushedAgentThread {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	grouped := map[string]*domain.PushedAgentThread{}
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			continue
+		}
+		sid := strVal(rec["session_id"])
+		text := strVal(rec["text"])
+		if sid == "" || text == "" {
+			continue
+		}
+		ts := parseAnyTime(rec["ts"])
+		if ts.IsZero() {
+			ts = time.Now().UTC()
+		}
+		t, exists := grouped[sid]
+		if !exists {
+			titleRaw := strings.TrimSpace(titleIndex[sid])
+			if titleRaw == "" {
+				titleRaw = agentsource.FirstLine(text)
+			}
+			t = &domain.PushedAgentThread{
+				Source:     "codex",
+				ExternalID: sid,
+				Title:      agentsource.SanitizeSnippet(titleRaw, 100, redact),
+				Summary:    agentsource.SanitizeSnippet(text, 240, redact),
+				Redacted:   redact,
+				StartedAt:  ts,
+				UpdatedAt:  ts,
+			}
+			grouped[sid] = t
+		}
+		t.MessageCount++
+		if ts.Before(t.StartedAt) {
+			t.StartedAt = ts
+		}
+		if ts.After(t.UpdatedAt) {
+			t.UpdatedAt = ts
+		}
+		if len(t.Evidence) < 5 {
+			t.Evidence = append(t.Evidence, domain.PushedEvidenceItem{
+				Kind:       "summary",
+				Title:      "历史输入",
+				Snippet:    agentsource.SanitizeSnippet(text, 220, redact),
+				OccurredAt: ts,
+			})
+		}
+	}
+
+	out := make([]domain.PushedAgentThread, 0, len(grouped))
+	for _, t := range grouped {
+		out = append(out, *t)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
+	if len(out) > maxThreads {
+		out = out[:maxThreads]
+	}
+	return out
+}
+
+func extractContentText(v any) string {
+	switch val := v.(type) {
+	case string:
+		return strings.TrimSpace(val)
+	case []any:
+		var parts []string
+		for _, item := range val {
+			if m, ok := item.(map[string]any); ok {
+				if txt := strVal(m["text"]); txt != "" {
+					parts = append(parts, txt)
+				}
+			}
+		}
+		return strings.TrimSpace(strings.Join(parts, "\n"))
+	default:
+		return ""
+	}
+}
+
+func strVal(v any) string {
+	if s, ok := v.(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return ""
+}
+
+func parseAnyTime(v any) time.Time {
+	switch val := v.(type) {
+	case string:
+		s := strings.TrimSpace(val)
+		if s == "" {
+			return time.Time{}
+		}
+		for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05"} {
+			if t, err := time.Parse(layout, s); err == nil {
+				return t.UTC()
+			}
+		}
+	case float64:
+		if val > 1e12 {
+			return time.UnixMilli(int64(val)).UTC()
+		}
+		if val > 1e9 {
+			return time.Unix(int64(val), 0).UTC()
+		}
+	}
+	return time.Time{}
+}
+
+func nonZeroTime(t, fallback time.Time) time.Time {
+	if !t.IsZero() {
+		return t
+	}
+	if !fallback.IsZero() {
+		return fallback
+	}
+	return time.Now().UTC()
+}
+
+// loadCodexTitleIndex builds a map of session_id -> title by reading:
+//  1. state_*.sqlite (threads.title) as baseline
+//  2. session_index.jsonl (thread_name) overriding with user's latest rename
+func loadCodexTitleIndex(baseDir string) map[string]string {
+	titles := map[string]string{}
+
+	// Baseline: newest state_*.sqlite threads.title (read-only)
+	if matches, err := filepath.Glob(filepath.Join(baseDir, "state_*.sqlite")); err == nil && len(matches) > 0 {
+		sort.Strings(matches)
+		dbPath := matches[len(matches)-1]
+		dsn := "file:" + filepath.ToSlash(dbPath) + "?mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(2000)"
+		if db, err := sql.Open("sqlite", dsn); err == nil {
+			rows, qErr := db.Query(`SELECT id, title FROM threads WHERE title != ''`)
+			if qErr == nil {
+				for rows.Next() {
+					var id, title string
+					if err := rows.Scan(&id, &title); err == nil {
+						id = strings.TrimSpace(id)
+						line := agentsource.FirstLine(title)
+						if id != "" && line != "" && !isCodexSystemPreamble(line) {
+							titles[id] = line
+						}
+					}
+				}
+				_ = rows.Close()
+			}
+			_ = db.Close()
+		}
+	}
+
+	// Authoritative user renames: append-only session_index.jsonl (later lines win)
+	indexPath := filepath.Join(baseDir, "session_index.jsonl")
+	if f, err := os.Open(indexPath); err == nil {
+		defer f.Close()
+		scanner := bufio.NewScanner(f)
+		scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" {
+				continue
+			}
+			var entry struct {
+				ID         string `json:"id"`
+				ThreadName string `json:"thread_name"`
+			}
+			if err := json.Unmarshal([]byte(line), &entry); err != nil {
+				continue
+			}
+			id := strings.TrimSpace(entry.ID)
+			name := strings.TrimSpace(entry.ThreadName)
+			if id != "" && name != "" {
+				titles[id] = name
+			}
+		}
+	}
+	return titles
+}
+
+func isCodexSystemPreamble(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	for _, prefix := range []string{
+		"# AGENTS.md instructions",
+		"<environment_context>",
+		"<permissions instructions>",
+		"<INSTRUCTIONS>",
+		"<collaboration_mode>",
+		"<skill>",
+	} {
+		if strings.HasPrefix(trimmed, prefix) {
+			return true
+		}
+	}
+	return false
+}

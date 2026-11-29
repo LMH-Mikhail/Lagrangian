@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
@@ -20,9 +21,17 @@ type KeychainStore struct {
 
 // Open selects the platform secret store. Setting LAGRANGIAN_SECRET_BACKEND=file
 // forces the AES-256-GCM encrypted file vault (useful in headless SSH/launchd daemons).
+// If an encrypted vault.json already exists in fallbackDir, the file store is
+// automatically selected so restarts and CLI commands never lose access to stored secrets.
 func Open(fallbackDir string) (Store, error) {
-	if os.Getenv("LAGRANGIAN_SECRET_BACKEND") == "file" {
+	backend := strings.ToLower(strings.TrimSpace(os.Getenv("LAGRANGIAN_SECRET_BACKEND")))
+	if backend == "file" {
 		return NewFileStore(fallbackDir)
+	}
+	if backend != "keychain" && fallbackDir != "" {
+		if _, err := os.Stat(filepath.Join(fallbackDir, "vault.json")); err == nil {
+			return NewFileStore(fallbackDir)
+		}
 	}
 	if _, err := exec.LookPath("security"); err != nil {
 		return NewFileStore(fallbackDir)

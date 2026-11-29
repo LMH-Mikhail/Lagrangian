@@ -1,0 +1,749 @@
+// Package mcp implements Lagrangian's universal Model Context Protocol (MCP)
+// gateway supporting both Streamable HTTP / SSE (for cross-host access) and
+// local stdio transport (direct or remote-bridged).
+package mcp
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/lagrangian-dev/lagrangian/internal/core"
+	"github.com/lagrangian-dev/lagrangian/internal/storage"
+)
+
+const (
+	ProtocolVersion = "2025-03-26"
+	ServerName      = "lagrangian-mcp"
+	ServerVersion   = "0.3.0"
+)
+
+type JSONRPCRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type JSONRPCResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Result  any             `json:"result,omitempty"`
+	Error   *JSONRPCError   `json:"error,omitempty"`
+}
+
+type JSONRPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type ToolSpec struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+	Write       bool           `json:"-"`
+}
+
+type ResourceSpec struct {
+	URI         string `json:"uri"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	MimeType    string `json:"mimeType"`
+}
+
+type ctxKey string
+
+const ctxKeyAllowWrite ctxKey = "mcp_allow_write"
+
+// WithAllowWrite attaches a per-request effective write permission to ctx,
+// allowing independent MCP client tokens to restrict write access below the
+// global components.mcp.allow_write setting.
+func WithAllowWrite(ctx context.Context, allowWrite bool) context.Context {
+	return context.WithValue(ctx, ctxKeyAllowWrite, allowWrite)
+}
+
+func allowWriteFromContext(ctx context.Context, defaultAllow bool) bool {
+	if ctx != nil {
+		if v, ok := ctx.Value(ctxKeyAllowWrite).(bool); ok {
+			return v
+		}
+	}
+	return defaultAllow
+}
+
+type Gateway struct {
+	svc *core.Service
+}
+
+func NewGateway(svc *core.Service) *Gateway {
+	return &Gateway{svc: svc}
+}
+
+func (g *Gateway) ToolCatalog(allowWrite bool) []ToolSpec {
+	all := []ToolSpec{
+		{
+			Name:        "lagrangian_orbit_snapshot",
+			Description: "获取 Lagrangian 当前轨道总览（任务统计、关联仓库、在线工作节点与组件状态）",
+			InputSchema: objSchema(nil, nil),
+		},
+		{
+			Name:        "lagrangian_list_tasks",
+			Description: "查询任务台账列表，支持按状态、关键词与归档标记过滤",
+			InputSchema: objSchema(map[string]any{
+				"status":           propStr("任务状态 key（如 in_progress、blocked），留空返回全部"),
+				"q":                propStr("标题/描述关键词"),
+				"include_archived": propBool("是否包含已归档任务"),
+			}, nil),
+		},
+		{
+			Name:        "lagrangian_get_task",
+			Description: "获取指定任务的完整详情（进展、附件、仓库分支、提交、外部工单与关联的 Agent 对话）",
+			InputSchema: objSchema(map[string]any{
+				"task_id": propStr("任务 ID"),
+			}, []string{"task_id"}),
+		},
+		{
+			Name:        "lagrangian_list_knowledge_bases",
+			Description: "列出已挂载的通用知识库（本地目录与远端 Git 仓库）及其同步状态",
+			InputSchema: objSchema(nil, nil),
+		},
+		{
+			Name:        "lagrangian_search_knowledge",
+			Description: "跨知识库执行 FTS5 全文检索（支持中英文）",
+			InputSchema: objSchema(map[string]any{
+				"query":   propStr("检索关键词"),
+				"base_id": propStr("可选：限定单个知识库 ID"),
+				"limit":   propInt("最大返回条数（默认 20）"),
+			}, []string{"query"}),
+		},
+		{
+			Name:        "lagrangian_read_knowledge_doc",
+			Description: "读取指定知识库内某篇 Markdown 文档的完整内容",
+			InputSchema: objSchema(map[string]any{
+				"base_id": propStr("知识库 ID"),
+				"path":    propStr("文档相对路径，例如 00-索引/概览.md"),
+			}, []string{"base_id", "path"}),
+		},
+		{
+			Name:        "lagrangian_list_agent_threads",
+			Description: "列出从各工作节点同步的 Codex / Antigravity 对话索引与摘要（支持按节点、来源与关键词过滤）",
+			InputSchema: objSchema(map[string]any{
+				"workstation_id": propStr("可选：按工作节点 ID 过滤"),
+				"source":         propStr("可选：codex 或 antigravity"),
+				"q":              propStr("可选：按标题、工作目录或摘要搜索"),
+				"limit":          propInt("最大返回条数（默认 30）"),
+			}, nil),
+		},
+		{
+			Name:        "lagrangian_create_task",
+			Description: "创建一条新任务（需启用 MCP 写权限 allow_write）",
+			Write:       true,
+			InputSchema: objSchema(map[string]any{
+				"title":       propStr("任务标题"),
+				"description": propStr("任务描述"),
+				"status":      propStr("任务状态 key，留空取默认首状态"),
+				"priority":    propStr("优先级：low | medium | high | urgent"),
+				"next_action": propStr("下一步动作"),
+				"blocker":     propStr("当前阻塞原因"),
+			}, []string{"title"}),
+		},
+		{
+			Name:        "lagrangian_update_task",
+			Description: "更新任务状态、优先级、下一步动作或阻塞信息（需启用 MCP 写权限 allow_write）",
+			Write:       true,
+			InputSchema: objSchema(map[string]any{
+				"task_id":          propStr("任务 ID"),
+				"title":            propStr("新标题（可选）"),
+				"status":           propStr("新状态 key（可选）"),
+				"priority":         propStr("新优先级（可选）"),
+				"next_action":      propStr("下一步动作（可选）"),
+				"blocker":          propStr("阻塞原因（可选）"),
+				"resume_condition": propStr("恢复条件（可选）"),
+			}, []string{"task_id"}),
+		},
+		{
+			Name:        "lagrangian_add_progress",
+			Description: "为指定任务追加一条进展记录，来源自动标记为 mcp（需启用 MCP 写权限 allow_write）",
+			Write:       true,
+			InputSchema: objSchema(map[string]any{
+				"task_id":     propStr("任务 ID"),
+				"title":       propStr("进展标题"),
+				"body":        propStr("进展详细内容（支持 Markdown）"),
+				"occurred_on": propStr("发生日期 YYYY-MM-DD（可选，默认当天）"),
+			}, []string{"task_id", "title"}),
+		},
+		{
+			Name:        "lagrangian_save_knowledge_doc",
+			Description: "向可写知识库创建或更新一篇 Markdown 文档（远端 Git 知识库将自动安全提交推送；需启用 allow_write）",
+			Write:       true,
+			InputSchema: objSchema(map[string]any{
+				"base_id": propStr("知识库 ID"),
+				"path":    propStr("文档相对路径（必须以 .md 结尾）"),
+				"content": propStr("Markdown 全文内容"),
+			}, []string{"base_id", "path", "content"}),
+		},
+		{
+			Name:        "lagrangian_link_agent_thread",
+			Description: "将某条已同步的 Agent 对话索引绑定到指定任务（需启用 allow_write）",
+			Write:       true,
+			InputSchema: objSchema(map[string]any{
+				"task_id":   propStr("任务 ID"),
+				"thread_id": propStr("Agent 对话 ID"),
+			}, []string{"task_id", "thread_id"}),
+		},
+	}
+
+	out := make([]ToolSpec, 0, len(all))
+	for _, t := range all {
+		if t.Write && !allowWrite {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+// HandleRequest processes a single JSON-RPC 2.0 MCP message.
+// Returns (response, hasResponse). Notifications return hasResponse=false.
+func (g *Gateway) HandleRequest(ctx context.Context, req JSONRPCRequest) (JSONRPCResponse, bool) {
+	isNotification := len(bytes.TrimSpace(req.ID)) == 0 || string(bytes.TrimSpace(req.ID)) == "null"
+	if strings.HasPrefix(req.Method, "notifications/") {
+		return JSONRPCResponse{}, false
+	}
+
+	resp := JSONRPCResponse{
+		JSONRPC: "2.0",
+		ID:      req.ID,
+	}
+
+	cfg := g.svc.Config()
+	allowWrite := allowWriteFromContext(ctx, cfg.Components.MCP.AllowWrite)
+
+	switch req.Method {
+	case "initialize":
+		resp.Result = map[string]any{
+			"protocolVersion": ProtocolVersion,
+			"capabilities": map[string]any{
+				"tools":     map[string]any{"listChanged": false},
+				"resources": map[string]any{"subscribe": false, "listChanged": false},
+			},
+			"serverInfo": map[string]any{
+				"name":    ServerName,
+				"version": ServerVersion,
+			},
+			"instructions": "Lagrangian universal engineering workbench MCP gateway. Use tools to inspect tasks, knowledge bases, and synced agent threads.",
+		}
+	case "ping":
+		resp.Result = map[string]any{}
+	case "tools/list":
+		resp.Result = map[string]any{
+			"tools": g.ToolCatalog(allowWrite),
+		}
+	case "tools/call":
+		var params struct {
+			Name      string         `json:"name"`
+			Arguments map[string]any `json:"arguments"`
+		}
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			resp.Error = &JSONRPCError{Code: -32602, Message: "invalid tools/call params: " + err.Error()}
+			break
+		}
+		result, err := g.callTool(ctx, params.Name, params.Arguments, allowWrite)
+		if err != nil {
+			if errors.Is(err, errWriteDenied) {
+				resp.Error = &JSONRPCError{Code: -32003, Message: err.Error()}
+			} else if errors.Is(err, errUnknownTool) {
+				resp.Error = &JSONRPCError{Code: -32601, Message: err.Error()}
+			} else {
+				resp.Result = map[string]any{
+					"content": []map[string]any{{"type": "text", "text": err.Error()}},
+					"isError": true,
+				}
+			}
+			break
+		}
+		pretty, _ := json.MarshalIndent(result, "", "  ")
+		resp.Result = map[string]any{
+			"content": []map[string]any{{"type": "text", "text": string(pretty)}},
+			"isError": false,
+		}
+	case "resources/list":
+		resp.Result = map[string]any{
+			"resources": []ResourceSpec{
+				{
+					URI:         "lagrangian://orbit",
+					Name:        "Orbit Snapshot",
+					Description: "当前 Lagrangian 星轨总览（任务、仓库、工作节点、组件状态）",
+					MimeType:    "application/json",
+				},
+				{
+					URI:         "lagrangian://tasks",
+					Name:        "Active Tasks",
+					Description: "当前未归档任务台账列表",
+					MimeType:    "application/json",
+				},
+				{
+					URI:         "lagrangian://workstations",
+					Name:        "Connected Workstations",
+					Description: "已注册与在线工作节点列表",
+					MimeType:    "application/json",
+				},
+			},
+		}
+	case "resources/read":
+		var params struct {
+			URI string `json:"uri"`
+		}
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			resp.Error = &JSONRPCError{Code: -32602, Message: "invalid resources/read params"}
+			break
+		}
+		payload, err := g.readResource(ctx, params.URI)
+		if err != nil {
+			resp.Error = &JSONRPCError{Code: -32002, Message: err.Error()}
+			break
+		}
+		raw, _ := json.MarshalIndent(payload, "", "  ")
+		resp.Result = map[string]any{
+			"contents": []map[string]any{
+				{
+					"uri":      params.URI,
+					"mimeType": "application/json",
+					"text":     string(raw),
+				},
+			},
+		}
+	default:
+		resp.Error = &JSONRPCError{Code: -32601, Message: "method not found: " + req.Method}
+	}
+
+	if isNotification {
+		return JSONRPCResponse{}, false
+	}
+	return resp, true
+}
+
+var (
+	errWriteDenied = errors.New("MCP 写入权限未开启（请先在 Lagrangian 设置 -> 通用 MCP 网关中启用 allow_write）")
+	errUnknownTool = errors.New("unknown tool")
+)
+
+func (g *Gateway) callTool(ctx context.Context, name string, args map[string]any, allowWrite bool) (any, error) {
+	if args == nil {
+		args = map[string]any{}
+	}
+	switch name {
+	case "lagrangian_orbit_snapshot":
+		return g.svc.OrbitSnapshot(ctx)
+	case "lagrangian_list_tasks":
+		return g.svc.ListTasks(ctx, storage.TaskFilter{
+			Status:          argStr(args, "status"),
+			Search:          argStr(args, "q"),
+			IncludeArchived: argBool(args, "include_archived"),
+		})
+	case "lagrangian_get_task":
+		taskID := argStr(args, "task_id")
+		if taskID == "" {
+			return nil, errors.New("task_id 不能为空")
+		}
+		return g.svc.GetTaskDetail(ctx, taskID)
+	case "lagrangian_list_knowledge_bases":
+		return g.svc.ListKnowledgeBases(ctx)
+	case "lagrangian_search_knowledge":
+		q := argStr(args, "query")
+		if q == "" {
+			return nil, errors.New("query 不能为空")
+		}
+		return g.svc.SearchKnowledge(ctx, q, argStr(args, "base_id"), argInt(args, "limit", 20))
+	case "lagrangian_read_knowledge_doc":
+		baseID := argStr(args, "base_id")
+		relPath := argStr(args, "path")
+		if baseID == "" || relPath == "" {
+			return nil, errors.New("base_id 和 path 不能为空")
+		}
+		return g.svc.ReadKnowledgeDoc(ctx, baseID, relPath)
+	case "lagrangian_list_agent_threads":
+		return g.svc.ListAgentThreads(ctx, storage.AgentThreadFilter{
+			WorkstationID: argStr(args, "workstation_id"),
+			Source:        argStr(args, "source"),
+			Search:        argStr(args, "q"),
+			Limit:         argInt(args, "limit", 30),
+		})
+	case "lagrangian_create_task":
+		if !allowWrite {
+			return nil, errWriteDenied
+		}
+		return g.svc.CreateTask(ctx, core.CreateTaskInput{
+			Title:       argStr(args, "title"),
+			Description: argStr(args, "description"),
+			Status:      argStr(args, "status"),
+			Priority:    argStr(args, "priority"),
+			NextAction:  argStr(args, "next_action"),
+			Blocker:     argStr(args, "blocker"),
+		})
+	case "lagrangian_update_task":
+		if !allowWrite {
+			return nil, errWriteDenied
+		}
+		taskID := argStr(args, "task_id")
+		if taskID == "" {
+			return nil, errors.New("task_id 不能为空")
+		}
+		var in core.UpdateTaskInput
+		if v, ok := optStr(args, "title"); ok {
+			in.Title = &v
+		}
+		if v, ok := optStr(args, "status"); ok {
+			in.Status = &v
+		}
+		if v, ok := optStr(args, "priority"); ok {
+			in.Priority = &v
+		}
+		if v, ok := optStr(args, "next_action"); ok {
+			in.NextAction = &v
+		}
+		if v, ok := optStr(args, "blocker"); ok {
+			in.Blocker = &v
+		}
+		if v, ok := optStr(args, "resume_condition"); ok {
+			in.ResumeCondition = &v
+		}
+		return g.svc.UpdateTask(ctx, taskID, in)
+	case "lagrangian_add_progress":
+		if !allowWrite {
+			return nil, errWriteDenied
+		}
+		taskID := argStr(args, "task_id")
+		if taskID == "" {
+			return nil, errors.New("task_id 不能为空")
+		}
+		return g.svc.AddProgress(ctx, taskID, core.AddProgressInput{
+			Title:      argStr(args, "title"),
+			Body:       argStr(args, "body"),
+			OccurredOn: argStr(args, "occurred_on"),
+			Source:     "mcp",
+		})
+	case "lagrangian_save_knowledge_doc":
+		if !allowWrite {
+			return nil, errWriteDenied
+		}
+		baseID := argStr(args, "base_id")
+		relPath := argStr(args, "path")
+		content, _ := args["content"].(string)
+		if baseID == "" || relPath == "" {
+			return nil, errors.New("base_id 和 path 不能为空")
+		}
+		return g.svc.SaveKnowledgeDoc(ctx, baseID, relPath, content)
+	case "lagrangian_link_agent_thread":
+		if !allowWrite {
+			return nil, errWriteDenied
+		}
+		taskID := argStr(args, "task_id")
+		threadID := argStr(args, "thread_id")
+		if taskID == "" || threadID == "" {
+			return nil, errors.New("task_id 和 thread_id 不能为空")
+		}
+		if err := g.svc.LinkTaskAgentThread(ctx, taskID, threadID); err != nil {
+			return nil, err
+		}
+		return map[string]any{"linked": true, "task_id": taskID, "thread_id": threadID}, nil
+	default:
+		return nil, fmt.Errorf("%w: %s", errUnknownTool, name)
+	}
+}
+
+func (g *Gateway) readResource(ctx context.Context, uri string) (any, error) {
+	switch uri {
+	case "lagrangian://orbit":
+		return g.svc.OrbitSnapshot(ctx)
+	case "lagrangian://tasks":
+		return g.svc.ListTasks(ctx, storage.TaskFilter{IncludeArchived: false})
+	case "lagrangian://workstations":
+		return g.svc.ListWorkstationSummaries(ctx)
+	default:
+		return nil, fmt.Errorf("unknown resource uri: %s", uri)
+	}
+}
+
+// ServeHTTP handles MCP Streamable HTTP & SSE requests on /mcp and /api/v1/mcp.
+func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	cfg := g.svc.Config()
+	if !cfg.Components.MCP.Enabled {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]string{
+				"code":    "mcp_disabled",
+				"message": "MCP 网关未启用，请先在配置中开启 components.mcp.enabled",
+			},
+		})
+		return
+	}
+
+	if r.Method == http.MethodGet {
+		accept := strings.ToLower(r.Header.Get("Accept"))
+		if strings.Contains(accept, "text/event-stream") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Connection", "keep-alive")
+			flusher, ok := w.(http.Flusher)
+			_, _ = fmt.Fprintf(w, "event: endpoint\ndata: %s\n\n", r.URL.Path)
+			if ok {
+				flusher.Flush()
+			}
+			// Keep stream open until client disconnects or 30s heartbeat
+			ticker := time.NewTicker(15 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-ticker.C:
+					_, _ = fmt.Fprint(w, ": ping\n\n")
+					if ok {
+						flusher.Flush()
+					}
+				}
+			}
+		}
+		effectiveAllowWrite := allowWriteFromContext(r.Context(), cfg.Components.MCP.AllowWrite)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"server":           ServerName,
+			"version":          ServerVersion,
+			"protocol_version": ProtocolVersion,
+			"transport":        cfg.Components.MCP.Transport,
+			"allow_write":      effectiveAllowWrite,
+			"tools_count":      len(g.ToolCatalog(effectiveAllowWrite)),
+		})
+		return
+	}
+
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
+		writeRPCError(w, http.StatusBadRequest, -32700, "read body failed")
+		return
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		writeRPCError(w, http.StatusBadRequest, -32700, "empty json-rpc body")
+		return
+	}
+
+	var respPayload any
+	hasResp := false
+	if trimmed[0] == '[' {
+		var batch []JSONRPCRequest
+		if err := json.Unmarshal(trimmed, &batch); err != nil {
+			writeRPCError(w, http.StatusBadRequest, -32700, "invalid json-rpc batch: "+err.Error())
+			return
+		}
+		out := make([]JSONRPCResponse, 0, len(batch))
+		for _, item := range batch {
+			if res, ok := g.HandleRequest(r.Context(), item); ok {
+				out = append(out, res)
+			}
+		}
+		if len(out) > 0 {
+			respPayload = out
+			hasResp = true
+		}
+	} else {
+		var req JSONRPCRequest
+		if err := json.Unmarshal(trimmed, &req); err != nil {
+			writeRPCError(w, http.StatusBadRequest, -32700, "invalid json-rpc request: "+err.Error())
+			return
+		}
+		if res, ok := g.HandleRequest(r.Context(), req); ok {
+			respPayload = res
+			hasResp = true
+		}
+	}
+
+	if !hasResp {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+
+	accept := strings.ToLower(r.Header.Get("Accept"))
+	if strings.Contains(accept, "text/event-stream") && !strings.Contains(accept, "application/json") {
+		raw, _ := json.Marshal(respPayload)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", raw)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(respPayload)
+}
+
+// ServeStdio runs a newline-delimited JSON-RPC 2.0 MCP loop directly against
+// the embedded local core.Service.
+func (g *Gateway) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) error {
+	scanner := bufio.NewScanner(in)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	enc := json.NewEncoder(out)
+
+	for scanner.Scan() {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var req JSONRPCRequest
+		if err := json.Unmarshal(line, &req); err != nil {
+			_ = enc.Encode(JSONRPCResponse{
+				JSONRPC: "2.0",
+				Error:   &JSONRPCError{Code: -32700, Message: "parse error: " + err.Error()},
+			})
+			continue
+		}
+		if resp, ok := g.HandleRequest(ctx, req); ok {
+			if err := enc.Encode(resp); err != nil {
+				return err
+			}
+		}
+	}
+	return scanner.Err()
+}
+
+// ServeStdioProxy bridges local stdin/stdout JSON-RPC messages to a remote
+// Lagrangian server's Streamable HTTP /mcp endpoint using Bearer Token auth.
+func ServeStdioProxy(ctx context.Context, serverURL, token string, in io.Reader, out io.Writer) error {
+	endpoint := strings.TrimRight(strings.TrimSpace(serverURL), "/")
+	if !strings.HasSuffix(endpoint, "/mcp") {
+		endpoint += "/mcp"
+	}
+	client := &http.Client{Timeout: 45 * time.Second}
+	scanner := bufio.NewScanner(in)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+
+	for scanner.Scan() {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var reqMeta JSONRPCRequest
+		_ = json.Unmarshal(line, &reqMeta)
+
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(line))
+		if err != nil {
+			return err
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("Accept", "application/json")
+		if strings.TrimSpace(token) != "" {
+			httpReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
+		}
+		httpResp, err := client.Do(httpReq)
+		if err != nil {
+			if len(bytes.TrimSpace(reqMeta.ID)) > 0 {
+				_ = json.NewEncoder(out).Encode(JSONRPCResponse{
+					JSONRPC: "2.0",
+					ID:      reqMeta.ID,
+					Error:   &JSONRPCError{Code: -32000, Message: "remote mcp error: " + err.Error()},
+				})
+			}
+			continue
+		}
+		respBody, _ := io.ReadAll(io.LimitReader(httpResp.Body, 8<<20))
+		_ = httpResp.Body.Close()
+
+		if httpResp.StatusCode == http.StatusAccepted || len(bytes.TrimSpace(respBody)) == 0 {
+			continue
+		}
+		if httpResp.StatusCode >= 400 {
+			if len(bytes.TrimSpace(reqMeta.ID)) > 0 {
+				_ = json.NewEncoder(out).Encode(JSONRPCResponse{
+					JSONRPC: "2.0",
+					ID:      reqMeta.ID,
+					Error:   &JSONRPCError{Code: -32001, Message: fmt.Sprintf("HTTP %d: %s", httpResp.StatusCode, strings.TrimSpace(string(respBody)))},
+				})
+			}
+			continue
+		}
+		trimmed := bytes.TrimSpace(respBody)
+		if _, err := out.Write(append(trimmed, '\n')); err != nil {
+			return err
+		}
+	}
+	return scanner.Err()
+}
+
+func writeRPCError(w http.ResponseWriter, status, code int, msg string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(JSONRPCResponse{
+		JSONRPC: "2.0",
+		Error:   &JSONRPCError{Code: code, Message: msg},
+	})
+}
+
+func objSchema(props map[string]any, required []string) map[string]any {
+	if props == nil {
+		props = map[string]any{}
+	}
+	schema := map[string]any{
+		"type":       "object",
+		"properties": props,
+	}
+	if len(required) > 0 {
+		schema["required"] = required
+	}
+	return schema
+}
+
+func propStr(desc string) map[string]any  { return map[string]any{"type": "string", "description": desc} }
+func propBool(desc string) map[string]any { return map[string]any{"type": "boolean", "description": desc} }
+func propInt(desc string) map[string]any  { return map[string]any{"type": "integer", "description": desc} }
+
+func argStr(args map[string]any, key string) string {
+	if v, ok := args[key].(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+func optStr(args map[string]any, key string) (string, bool) {
+	raw, exists := args[key]
+	if !exists || raw == nil {
+		return "", false
+	}
+	if s, ok := raw.(string); ok {
+		return strings.TrimSpace(s), true
+	}
+	return "", false
+}
+
+func argBool(args map[string]any, key string) bool {
+	if v, ok := args[key].(bool); ok {
+		return v
+	}
+	return false
+}
+
+func argInt(args map[string]any, key string, fallback int) int {
+	if v, ok := args[key].(float64); ok && int(v) > 0 {
+		return int(v)
+	}
+	return fallback
+}

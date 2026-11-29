@@ -25,7 +25,9 @@ Lagrangian/
 ├── DESIGN.md                       # 完整架构图、ER 模型与分阶段总体设计方案
 ├── Makefile                        # 构建、测试、开发联调、Linux/macOS/Windows 交叉编译
 ├── cmd/
-│   └── lagrangian-server/          # 核心服务端入口（API + 内嵌 Vue 前端）
+│   ├── lagrangian-server/          # 核心服务端入口（API + /mcp 网关 + 内嵌 Vue 前端）
+│   ├── lagrangian-agent/           # 跨平台工作节点同步代理（macOS/Linux/Windows 零 CGO）
+│   └── lagrangian-mcp/             # 本地 stdio MCP 入口（支持本机直连与跨机远端桥接）
 ├── internal/
 │   ├── config/                     # config.yaml 加载、校验、默认值与保存
 │   ├── domain/                     # 纯领域模型（WorkstationNode, Task, Progress, Attachment, CommitLink, OrbitSnapshot）
@@ -116,6 +118,6 @@ make build-windows
 |---|---|---|---|
 | **Phase 1** | 工程骨架、Linux/macOS/Windows 路径与凭据抽象、Setup Wizard、组件注册表、核心任务台账（进展/附件/多分支/提交/Rebase 归并）、Vue 3 轨道总览与台账界面、Linux `systemd`/Dockerfile 模板 | 已完成 | [phase-1-core.md](docs/walkthroughs/phase-1-core.md) |
 | **Phase 2** | GitLab / Jira 可插拔组件（工单搁置/验收、远端分支与已删分支 MR 提交筛选、任务外链关联）、通用多知识库（本地目录可编辑 + 远端 Git `GIT_ASKPASS` 只读镜像 + SQLite FTS5 全文检索） | 已完成 | [phase-2-integrations-kb.md](docs/walkthroughs/phase-2-integrations-kb.md) |
-| **Phase 3** | 跨平台工作节点代理 `lagrangian-agent`（macOS/Windows/Linux）、通用跨主机 MCP 网关 | 计划中 | — |
+| **Phase 3** | 跨平台工作节点代理 `lagrangian-agent`（macOS/Windows/Linux）、多源 Agent 对话同步（Codex / Antigravity 脱敏索引与结构化证据）、通用跨主机 MCP 网关（Streamable HTTP/SSE + `lagrangian-mcp` stdio） | 已完成 | [phase-3-agent-mcp.md](docs/walkthroughs/phase-3-agent-mcp.md) |
 | **Phase 4** | 统一多 LLM 路由、可配置报告引擎、多企微机器人编排与 Outbox | 计划中 | — |
 | **Phase 5** | Wails 跨平台桌面轻壳（本机/远端常驻节点切换）与多平台发行包 | 计划中 | — |

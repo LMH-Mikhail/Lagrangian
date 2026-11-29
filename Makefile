@@ -1,5 +1,7 @@
 APP_NAME := lagrangian
 SERVER_BIN := bin/$(APP_NAME)-server
+AGENT_BIN := bin/$(APP_NAME)-agent
+MCP_BIN := bin/$(APP_NAME)-mcp
 FRONTEND_DIR := frontend
 EMBED_DIST := internal/transport/httpapi/webdist/dist
 
@@ -9,10 +11,10 @@ help:
 	@echo "Lagrangian Makefile targets:"
 	@echo "  make test              - Run Go -race tests and frontend typecheck/build"
 	@echo "  make build-frontend    - Build Vue 3 frontend and sync assets for Go embed"
-	@echo "  make build             - Build frontend + native lagrangian-server single binary"
-	@echo "  make build-linux-amd64 - Cross-compile Linux amd64 single binary (zero CGO)"
-	@echo "  make build-linux-arm64 - Cross-compile Linux arm64 single binary (zero CGO)"
-	@echo "  make build-windows     - Cross-compile Windows amd64 single binary (zero CGO)"
+	@echo "  make build             - Build frontend + native lagrangian-server / lagrangian-agent / lagrangian-mcp"
+	@echo "  make build-linux-amd64 - Cross-compile Linux amd64 binaries (zero CGO)"
+	@echo "  make build-linux-arm64 - Cross-compile Linux arm64 binaries (zero CGO)"
+	@echo "  make build-windows     - Cross-compile Windows amd64 binaries (zero CGO)"
 	@echo "  make dev-backend       - Run Go server locally in dev mode"
 	@echo "  make dev-frontend      - Run Vite dev server with API proxy"
 	@echo "  make clean             - Remove build artifacts"
@@ -28,18 +30,26 @@ build-frontend:
 build: build-frontend
 	mkdir -p bin
 	go build -o $(SERVER_BIN) ./cmd/lagrangian-server
+	go build -o $(AGENT_BIN) ./cmd/lagrangian-agent
+	go build -o $(MCP_BIN) ./cmd/lagrangian-mcp
 
 build-linux-amd64: build-frontend
 	mkdir -p dist
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o dist/$(APP_NAME)-server-linux-amd64 ./cmd/lagrangian-server
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o dist/$(APP_NAME)-agent-linux-amd64 ./cmd/lagrangian-agent
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o dist/$(APP_NAME)-mcp-linux-amd64 ./cmd/lagrangian-mcp
 
 build-linux-arm64: build-frontend
 	mkdir -p dist
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o dist/$(APP_NAME)-server-linux-arm64 ./cmd/lagrangian-server
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o dist/$(APP_NAME)-agent-linux-arm64 ./cmd/lagrangian-agent
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o dist/$(APP_NAME)-mcp-linux-arm64 ./cmd/lagrangian-mcp
 
 build-windows: build-frontend
 	mkdir -p dist
 	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o dist/$(APP_NAME)-server-windows-amd64.exe ./cmd/lagrangian-server
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o dist/$(APP_NAME)-agent-windows-amd64.exe ./cmd/lagrangian-agent
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o dist/$(APP_NAME)-mcp-windows-amd64.exe ./cmd/lagrangian-mcp
 
 dev-backend:
 	go run ./cmd/lagrangian-server --dev

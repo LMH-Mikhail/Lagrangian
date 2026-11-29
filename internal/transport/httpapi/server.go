@@ -20,22 +20,25 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/core"
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 	"github.com/lagrangian-dev/lagrangian/internal/transport/httpapi/webdist"
+	"github.com/lagrangian-dev/lagrangian/internal/transport/mcp"
 )
 
 const maxUploadBytes = 25 << 20 // 25 MiB per attachment
 
 type Server struct {
-	svc    *core.Service
-	mux    *http.ServeMux
-	assets fs.FS
+	svc        *core.Service
+	mux        *http.ServeMux
+	assets     fs.FS
+	mcpGateway *mcp.Gateway
 }
 
 func NewServer(svc *core.Service) *Server {
 	assets, _ := webdist.Assets()
 	s := &Server{
-		svc:    svc,
-		mux:    http.NewServeMux(),
-		assets: assets,
+		svc:        svc,
+		mux:        http.NewServeMux(),
+		assets:     assets,
+		mcpGateway: mcp.NewGateway(svc),
 	}
 	s.registerRoutes()
 	return s
@@ -81,6 +84,9 @@ func (s *Server) registerRoutes() {
 
 	// Phase 2: External integrations (GitLab/Jira) & generic multi-knowledge-base
 	s.registerPhase2Routes()
+
+	// Phase 3: Multi-Agent conversation sync, workstations & universal MCP gateway
+	s.registerPhase3Routes()
 
 	// SPA static frontend fallback
 	s.mux.HandleFunc("/", s.handleSPA)
@@ -176,7 +182,7 @@ func (s *Server) handleListComponents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListWorkstations(w http.ResponseWriter, r *http.Request) {
-	nodes, err := s.svc.ListWorkstations(r.Context())
+	nodes, err := s.svc.ListWorkstationSummaries(r.Context())
 	if err != nil {
 		handleServiceError(w, err)
 		return
@@ -432,7 +438,11 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 // --- JSON Helpers ---
 
 func decodeJSON(r *http.Request, dst any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 4<<20))
+	return decodeJSONLimit(r, dst, 4<<20)
+}
+
+func decodeJSONLimit(r *http.Request, dst any, maxBytes int64) error {
+	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, maxBytes))
 	if err := dec.Decode(dst); err != nil {
 		return fmt.Errorf("JSON 解析失败: %w", err)
 	}

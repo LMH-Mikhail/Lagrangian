@@ -10,6 +10,7 @@ import type {
   KnowledgeSearchHit,
 } from '../types/models'
 import { renderKnowledgeMarkdown, resolveWikiTarget } from '../utils/markdown'
+import { useAutoDismiss } from '../utils/autoDismiss'
 
 const emit = defineEmits<{
   (e: 'changed'): void
@@ -72,6 +73,8 @@ const syncing = ref(false)
 const saving = ref(false)
 const errMsg = ref('')
 const noticeMsg = ref('')
+useAutoDismiss(errMsg, 3000)
+useAutoDismiss(noticeMsg, 3000)
 
 const activeKB = computed(() =>
   bases.value.find((kb) => kb.id === selectedKBId.value) || null,

@@ -21,11 +21,68 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "init" {
-		runInitCommand(os.Args[2:])
-		return
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "init":
+			runInitCommand(os.Args[2:])
+			return
+		case "token":
+			runTokenCommand(os.Args[2:])
+			return
+		}
 	}
 	runServeCommand(os.Args[1:])
+}
+
+func runTokenCommand(args []string) {
+	if len(args) == 0 {
+		printTokenUsage()
+		os.Exit(2)
+	}
+	sub := args[0]
+	subArgs := args[1:]
+
+	switch sub {
+	case "show":
+		fs := flag.NewFlagSet("token show", flag.ExitOnError)
+		homeFlag := fs.String("home", "", "Override Lagrangian home directory (or set LAGRANGIAN_HOME)")
+		configFlag := fs.String("config", "", "Explicit path to config.yaml")
+		_ = fs.Parse(subArgs)
+
+		svc, cleanup := openService(*homeFlag, *configFlag)
+		defer cleanup()
+
+		if err := cli.RunTokenShow(svc, os.Stdout); err != nil {
+			log.Fatalf("读取访问令牌失败: %v", err)
+		}
+	case "set":
+		fs := flag.NewFlagSet("token set", flag.ExitOnError)
+		homeFlag := fs.String("home", "", "Override Lagrangian home directory (or set LAGRANGIAN_HOME)")
+		configFlag := fs.String("config", "", "Explicit path to config.yaml")
+		genFlag := fs.Bool("generate", false, "Auto-generate a random strong token")
+		_ = fs.Parse(subArgs)
+
+		argToken := ""
+		if fs.NArg() > 0 {
+			argToken = fs.Arg(0)
+		}
+
+		svc, cleanup := openService(*homeFlag, *configFlag)
+		defer cleanup()
+
+		if _, err := cli.RunTokenSet(svc, os.Stdin, os.Stdout, argToken, *genFlag); err != nil {
+			log.Fatalf("更新访问令牌失败: %v", err)
+		}
+	default:
+		printTokenUsage()
+		os.Exit(2)
+	}
+}
+
+func printTokenUsage() {
+	fmt.Fprintln(os.Stderr, "用法:")
+	fmt.Fprintln(os.Stderr, "  lagrangian-server token show [--home DIR] [--config FILE]")
+	fmt.Fprintln(os.Stderr, "  lagrangian-server token set  [--home DIR] [--config FILE] [--generate] [NEW_TOKEN]")
 }
 
 func runInitCommand(args []string) {

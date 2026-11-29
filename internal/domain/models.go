@@ -9,6 +9,7 @@ import "time"
 type WorkstationNode struct {
 	ID              string    `json:"id"`
 	Name            string    `json:"name"`
+	Mode            string    `json:"mode"` // "local_direct" | "remote_push"
 	OS              string    `json:"os"`   // "linux" | "darwin" | "windows"
 	Arch            string    `json:"arch"` // "amd64" | "arm64"
 	AgentVersion    string    `json:"agent_version"`
@@ -40,12 +41,13 @@ type Task struct {
 }
 
 type TaskDetail struct {
-	Task        Task            `json:"task"`
-	Progress    []ProgressEntry `json:"progress"`
-	Attachments []Attachment    `json:"attachments"`
-	Repos       []RepoBinding   `json:"repos"`
-	Commits     []CommitLink    `json:"commits"`
-	RemoteLinks []RemoteLink    `json:"remote_links"`
+	Task         Task            `json:"task"`
+	Progress     []ProgressEntry `json:"progress"`
+	Attachments  []Attachment    `json:"attachments"`
+	Repos        []RepoBinding   `json:"repos"`
+	Commits      []CommitLink    `json:"commits"`
+	RemoteLinks  []RemoteLink    `json:"remote_links"`
+	AgentThreads []AgentThread   `json:"agent_threads"`
 }
 
 type ProgressEntry struct {

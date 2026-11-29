@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { api, attachmentAccessURL } from '../api/client'
+import { useAutoDismiss } from '../utils/autoDismiss'
 import type {
   AppConfig,
   CommitCandidate,
@@ -28,6 +29,8 @@ const searchQuery = ref('')
 const includeArchived = ref(false)
 const errorMsg = ref('')
 const noticeMsg = ref('')
+useAutoDismiss(errorMsg, 3000)
+useAutoDismiss(noticeMsg, 3000)
 
 const showNewTask = ref(false)
 const newTask = reactive({
@@ -386,6 +389,18 @@ async function bindSelectedRemoteCommits() {
     emit('changed')
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '绑定远端提交失败'
+  }
+}
+
+async function unlinkAgentThread(threadId: string) {
+  if (!detail.value) return
+  errorMsg.value = ''
+  try {
+    await api.unlinkTaskAgentThread(detail.value.task.id, threadId)
+    await loadDetail(detail.value.task.id)
+    emit('changed')
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '解除 Agent 对话绑定失败'
   }
 }
 </script>
@@ -782,6 +797,27 @@ async function bindSelectedRemoteCommits() {
             <span class="badge">{{ c.repo_name }}</span>
             <span class="muted" style="font-size: 11px">{{ c.source }}</span>
             <button class="ghost danger" @click="unbindCommit(c.id)">解绑</button>
+          </div>
+        </div>
+
+        <div class="card stack">
+          <div class="row" style="justify-content: space-between">
+            <strong>关联 Agent 对话索引 ({{ detail.agent_threads?.length || 0 }})</strong>
+            <span class="muted" style="font-size: 12px">在「Agent 对话」视图可绑定更多 Codex / Antigravity 会话</span>
+          </div>
+          <div v-if="!detail.agent_threads || detail.agent_threads.length === 0" class="muted" style="font-size: 12px">
+            暂未关联 Agent 对话索引。
+          </div>
+          <div v-for="at in detail.agent_threads || []" :key="at.id" class="commit-row stack" style="gap: 4px">
+            <div class="row" style="justify-content: space-between; flex-wrap: wrap">
+              <div class="row" style="gap: 6px">
+                <span class="badge">{{ at.source }}</span>
+                <span class="badge">{{ at.workstation_name || at.workstation_id }}</span>
+                <strong>{{ at.title }}</strong>
+              </div>
+              <button class="ghost danger" @click="unlinkAgentThread(at.id)">解绑</button>
+            </div>
+            <div v-if="at.summary" class="muted" style="font-size: 12px; white-space: pre-wrap">{{ at.summary }}</div>
           </div>
         </div>
       </template>

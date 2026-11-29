@@ -3,12 +3,13 @@ import { onMounted, ref } from 'vue'
 import { APIError, api, saveToken } from './api/client'
 import type { AppConfig, OrbitSnapshot } from './types/models'
 import OrbitView from './views/OrbitView.vue'
+import AgentsView from './views/AgentsView.vue'
 import IntegrationsView from './views/IntegrationsView.vue'
 import KnowledgeView from './views/KnowledgeView.vue'
 import SettingsView from './views/SettingsView.vue'
 import TasksView from './views/TasksView.vue'
 
-type Tab = 'orbit' | 'tasks' | 'integrations' | 'knowledge' | 'settings'
+type Tab = 'orbit' | 'tasks' | 'integrations' | 'knowledge' | 'agents' | 'settings'
 
 const loading = ref(true)
 const appConfig = ref<AppConfig | null>(null)
@@ -126,6 +127,9 @@ function openTask(taskId: string) {
         <button :class="{ primary: activeTab === 'knowledge' }" @click="activeTab = 'knowledge'">
           知识库
         </button>
+        <button :class="{ primary: activeTab === 'agents' }" @click="activeTab = 'agents'">
+          Agent 对话
+        </button>
         <button :class="{ primary: activeTab === 'settings' }" @click="activeTab = 'settings'">
           配置与组件
         </button>
@@ -168,6 +172,13 @@ function openTask(taskId: string) {
       <KnowledgeView
         v-else-if="activeTab === 'knowledge'"
         @changed="refreshOrbit"
+        @open-settings="activeTab = 'settings'"
+      />
+
+      <AgentsView
+        v-else-if="activeTab === 'agents'"
+        @changed="refreshOrbit"
+        @open-task="openTask"
         @open-settings="activeTab = 'settings'"
       />
 

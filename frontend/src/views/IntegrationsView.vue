@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { api } from '../api/client'
+import { useAutoDismiss } from '../utils/autoDismiss'
 import type {
   GitLabMR,
   GitLabProject,
@@ -22,6 +23,8 @@ const tasks = ref<Task[]>([])
 const loading = ref(false)
 const errMsg = ref('')
 const noticeMsg = ref('')
+useAutoDismiss(errMsg, 3000)
+useAutoDismiss(noticeMsg, 3000)
 
 // Jira state
 const selectedJiraId = ref('')

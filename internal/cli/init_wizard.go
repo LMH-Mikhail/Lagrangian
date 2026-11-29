@@ -90,7 +90,7 @@ func RunInitWizard(svc *core.Service, in io.Reader, out io.Writer, force bool) (
 	}
 	apiToken := ""
 	if authEnabled {
-		apiToken, err = promptOptional(reader, out, "自定义访问令牌（直接回车自动生成高强度随机令牌）")
+		apiToken, err = promptOptional(reader, out, "自定义访问令牌（至少10位含大小写/数字/特殊符号，直接回车自动生成）")
 		if err != nil {
 			return core.SetupInitResult{}, err
 		}

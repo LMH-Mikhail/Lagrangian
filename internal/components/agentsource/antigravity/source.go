@@ -1,0 +1,559 @@
+// Package antigravity implements the components.AgentSource adapter for
+// Antigravity local conversation transcripts and artifact metadata across
+// macOS, Linux, and Windows.
+package antigravity
+
+import (
+	"bufio"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/lagrangian-dev/lagrangian/internal/components"
+	"github.com/lagrangian-dev/lagrangian/internal/components/agentsource"
+	"github.com/lagrangian-dev/lagrangian/internal/domain"
+	_ "modernc.org/sqlite"
+)
+
+type Source struct {
+	id            string
+	name          string
+	baseDir       string
+	redactSecrets bool
+}
+
+func New(id, name, baseDir string, redactSecrets bool) *Source {
+	if strings.TrimSpace(id) == "" {
+		id = "agent_source:antigravity"
+	}
+	if strings.TrimSpace(name) == "" {
+		name = "Antigravity 对话源"
+	}
+	dir := agentsource.ExpandPath(baseDir)
+	if dir == "" {
+		dir = agentsource.DefaultAntigravityDir()
+	}
+	return &Source{
+		id:            id,
+		name:          name,
+		baseDir:       dir,
+		redactSecrets: redactSecrets,
+	}
+}
+
+func (s *Source) ID() string            { return s.id }
+func (s *Source) Kind() components.Kind { return components.KindAgentSource }
+func (s *Source) Driver() string        { return "antigravity" }
+func (s *Source) Name() string          { return s.name }
+func (s *Source) BaseDir() string       { return s.baseDir }
+
+func (s *Source) Health(_ context.Context) components.Status {
+	now := time.Now().UTC()
+	if s.baseDir == "" {
+		return components.Status{
+			ID:        s.id,
+			Kind:      components.KindAgentSource,
+			Driver:    "antigravity",
+			Name:      s.name,
+			Enabled:   true,
+			State:     components.HealthDegraded,
+			Detail:    "未配置 Antigravity 目录路径",
+			CheckedAt: now,
+		}
+	}
+	if _, err := os.Stat(s.baseDir); err != nil {
+		return components.Status{
+			ID:        s.id,
+			Kind:      components.KindAgentSource,
+			Driver:    "antigravity",
+			Name:      s.name,
+			Enabled:   true,
+			State:     components.HealthDegraded,
+			Detail:    fmt.Sprintf("目录不可访问: %s", s.baseDir),
+			CheckedAt: now,
+		}
+	}
+	return components.Status{
+		ID:        s.id,
+		Kind:      components.KindAgentSource,
+		Driver:    "antigravity",
+		Name:      s.name,
+		Enabled:   true,
+		State:     components.HealthReady,
+		Detail:    s.baseDir,
+		CheckedAt: now,
+	}
+}
+
+func (s *Source) ListThreads(ctx context.Context) ([]components.AgentThreadMeta, error) {
+	threads, err := ScanThreads(ctx, agentsource.ScanOptions{
+		BaseDir:       s.baseDir,
+		MaxThreads:    80,
+		RedactSecrets: s.redactSecrets,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]components.AgentThreadMeta, 0, len(threads))
+	for _, t := range threads {
+		out = append(out, components.AgentThreadMeta{
+			ID:        t.ExternalID,
+			Source:    t.Source,
+			Title:     t.Title,
+			Workspace: t.Workspace,
+			UpdatedAt: t.UpdatedAt,
+		})
+	}
+	return out, nil
+}
+
+// ScanThreads reads Antigravity conversation directories under <baseDir>/brain/<conversation-id>
+// (or <baseDir>/<conversation-id>) and extracts redacted metadata + evidence items.
+func ScanThreads(ctx context.Context, opts agentsource.ScanOptions) ([]domain.PushedAgentThread, error) {
+	baseDir := agentsource.ExpandPath(opts.BaseDir)
+	if baseDir == "" {
+		baseDir = agentsource.DefaultAntigravityDir()
+	}
+	if baseDir == "" {
+		return []domain.PushedAgentThread{}, nil
+	}
+	if _, err := os.Stat(baseDir); err != nil {
+		return nil, fmt.Errorf("antigravity dir %s: %w", baseDir, err)
+	}
+
+	brainDir := filepath.Join(baseDir, "brain")
+	if info, err := os.Stat(brainDir); err != nil || !info.IsDir() {
+		brainDir = baseDir
+	}
+
+	entries, err := os.ReadDir(brainDir)
+	if err != nil {
+		return nil, fmt.Errorf("read antigravity brain dir: %w", err)
+	}
+
+	type convDir struct {
+		id      string
+		path    string
+		modTime time.Time
+	}
+	var dirs []convDir
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		full := filepath.Join(brainDir, e.Name())
+		mod := newestTime(full)
+		dirs = append(dirs, convDir{id: e.Name(), path: full, modTime: mod})
+	}
+
+	sort.Slice(dirs, func(i, j int) bool {
+		return dirs[i].modTime.After(dirs[j].modTime)
+	})
+	maxThreads := opts.EffectiveMaxThreads()
+	if len(dirs) > maxThreads {
+		dirs = dirs[:maxThreads]
+	}
+
+	metaIndex := loadAntigravityMetaIndex(baseDir)
+
+	threads := make([]domain.PushedAgentThread, 0, len(dirs))
+	for _, d := range dirs {
+		if ctx.Err() != nil {
+			break
+		}
+		t, ok := parseConversationDir(d.id, d.path, d.modTime, opts.RedactSecrets, metaIndex[d.id])
+		if ok {
+			threads = append(threads, t)
+		}
+	}
+	sort.Slice(threads, func(i, j int) bool {
+		return threads[i].UpdatedAt.After(threads[j].UpdatedAt)
+	})
+	return threads, nil
+}
+
+func newestTime(convPath string) time.Time {
+	transcriptPath := filepath.Join(convPath, ".system_generated", "logs", "transcript.jsonl")
+	if info, err := os.Stat(transcriptPath); err == nil {
+		return info.ModTime().UTC()
+	}
+	if info, err := os.Stat(convPath); err == nil {
+		return info.ModTime().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func parseConversationDir(convID, convPath string, fallbackMod time.Time, redact bool, meta conversationMeta) (domain.PushedAgentThread, bool) {
+	transcriptPath := filepath.Join(convPath, ".system_generated", "logs", "transcript.jsonl")
+	var (
+		firstUserMsg  string
+		lastAssistMsg string
+		workspace     = strings.TrimSpace(meta.workspace)
+		startedAt     time.Time
+		updatedAt     time.Time
+		pendingTools  []string
+		messages      []domain.PushedAgentMessage
+		evidence      []domain.PushedEvidenceItem
+	)
+
+	if f, err := os.Open(transcriptPath); err == nil {
+		defer f.Close()
+		scanner := bufio.NewScanner(f)
+		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" {
+				continue
+			}
+			var step map[string]any
+			if err := json.Unmarshal([]byte(line), &step); err != nil {
+				continue
+			}
+			ts := parseTimeValue(step["created_at"])
+			if !ts.IsZero() {
+				if startedAt.IsZero() || ts.Before(startedAt) {
+					startedAt = ts
+				}
+				if ts.After(updatedAt) {
+					updatedAt = ts
+				}
+			}
+
+			stepType := strings.ToUpper(strVal(step["type"]))
+			content := strVal(step["content"])
+			if ws := strVal(step["workspace"]); ws != "" && workspace == "" {
+				workspace = ws
+			}
+
+			if stepType == "USER_INPUT" {
+				cleaned := cleanAntigravityUserInput(content)
+				if cleaned != "" {
+					if firstUserMsg == "" {
+						firstUserMsg = cleaned
+					}
+					msgText := cleaned
+					if redact {
+						msgText = agentsource.Redact(msgText)
+					}
+					messages = append(messages, domain.PushedAgentMessage{
+						Seq:        len(messages) + 1,
+						Role:       "user",
+						Content:    msgText,
+						OccurredAt: nonZeroTime(ts, fallbackMod),
+					})
+					if len(evidence) < 6 {
+						evidence = append(evidence, domain.PushedEvidenceItem{
+							Kind:       "summary",
+							Title:      "用户指令",
+							Snippet:    agentsource.SanitizeSnippet(cleaned, 240, redact),
+							OccurredAt: nonZeroTime(ts, fallbackMod),
+						})
+					}
+				}
+			} else if stepType == "PLANNER_RESPONSE" {
+				var stepToolNames []string
+				if tcs, ok := step["tool_calls"].([]any); ok && len(tcs) > 0 {
+					for _, rawTC := range tcs {
+						if m, ok := rawTC.(map[string]any); ok {
+							if n := strVal(m["name"]); n != "" {
+								stepToolNames = append(stepToolNames, n)
+								pendingTools = append(pendingTools, n)
+							}
+							if args, ok := m["arguments"].(map[string]any); ok && workspace == "" {
+								if p := strVal(args["Path"]); p != "" {
+									workspace = filepath.Dir(p)
+								}
+							}
+						}
+					}
+					if len(stepToolNames) > 0 && len(evidence) < 7 {
+						evidence = append(evidence, domain.PushedEvidenceItem{
+							Kind:       "command",
+							Title:      "工具执行",
+							Snippet:    agentsource.SanitizeSnippet(strings.Join(stepToolNames, ", "), 180, redact),
+							OccurredAt: nonZeroTime(ts, fallbackMod),
+						})
+					}
+				}
+				if content != "" {
+					lastAssistMsg = content
+					msgText := content
+					if redact {
+						msgText = agentsource.Redact(msgText)
+					}
+					toolSummary := ""
+					if len(pendingTools) > 0 {
+						toolSummary = strings.Join(dedupStrings(pendingTools), ", ")
+						pendingTools = nil
+					}
+					messages = append(messages, domain.PushedAgentMessage{
+						Seq:         len(messages) + 1,
+						Role:        "assistant",
+						Content:     msgText,
+						ToolSummary: toolSummary,
+						OccurredAt:  nonZeroTime(ts, fallbackMod),
+					})
+				}
+			}
+		}
+	}
+
+	// Inspect top-level markdown artifacts as structured artifact evidence (index only, not raw dump)
+	if entries, err := os.ReadDir(convPath); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
+				continue
+			}
+			artPath := filepath.Join(convPath, e.Name())
+			raw, readErr := os.ReadFile(artPath)
+			if readErr != nil {
+				continue
+			}
+			info, _ := e.Info()
+			mod := fallbackMod
+			if info != nil {
+				mod = info.ModTime().UTC()
+				if mod.After(updatedAt) {
+					updatedAt = mod
+				}
+			}
+			heading := extractMarkdownHeading(string(raw))
+			if heading == "" {
+				heading = e.Name()
+			}
+			if len(evidence) < 8 {
+				evidence = append(evidence, domain.PushedEvidenceItem{
+					Kind:       "artifact",
+					Title:      "产物: " + e.Name(),
+					Snippet:    agentsource.SanitizeSnippet(heading, 200, redact),
+					OccurredAt: mod,
+				})
+			}
+		}
+	}
+
+	if len(messages) == 0 && len(evidence) == 0 {
+		return domain.PushedAgentThread{}, false
+	}
+	if startedAt.IsZero() {
+		startedAt = fallbackMod
+	}
+	if updatedAt.IsZero() {
+		updatedAt = fallbackMod
+	}
+
+	titleRaw := strings.TrimSpace(meta.title)
+	if titleRaw == "" {
+		titleRaw = agentsource.FirstLine(firstUserMsg)
+	}
+	if titleRaw == "" && len(evidence) > 0 {
+		titleRaw = evidence[0].Title
+	}
+	if titleRaw == "" {
+		titleRaw = "Antigravity 会话 " + convID
+	}
+	title := agentsource.SanitizeSnippet(titleRaw, 100, redact)
+
+	var summaryParts []string
+	if firstUserMsg != "" {
+		summaryParts = append(summaryParts, "诉求: "+agentsource.SanitizeSnippet(firstUserMsg, 180, redact))
+	}
+	if lastAssistMsg != "" {
+		summaryParts = append(summaryParts, "结论: "+agentsource.SanitizeSnippet(lastAssistMsg, 180, redact))
+	}
+	summary := strings.Join(summaryParts, "\n")
+
+	if lastAssistMsg != "" && len(evidence) < 8 {
+		evidence = append(evidence, domain.PushedEvidenceItem{
+			Kind:       "decision",
+			Title:      "最新响应摘要",
+			Snippet:    agentsource.SanitizeSnippet(lastAssistMsg, 260, redact),
+			OccurredAt: updatedAt,
+		})
+	}
+
+	return domain.PushedAgentThread{
+		Source:       "antigravity",
+		ExternalID:   convID,
+		Title:        title,
+		Workspace:    agentsource.SanitizeSnippet(workspace, 240, redact),
+		Summary:      summary,
+		MessageCount: len(messages),
+		Redacted:     redact,
+		StartedAt:    startedAt,
+		UpdatedAt:    updatedAt,
+		Messages:     messages,
+		Evidence:     evidence,
+	}, true
+}
+
+func dedupStrings(in []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+func extractMarkdownHeading(md string) string {
+	for _, line := range strings.Split(strings.ReplaceAll(md, "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		if strings.HasPrefix(t, "#") {
+			return strings.TrimSpace(strings.TrimLeft(t, "#"))
+		}
+		return t
+	}
+	return ""
+}
+
+func strVal(v any) string {
+	if s, ok := v.(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return ""
+}
+
+func parseTimeValue(v any) time.Time {
+	s := strVal(v)
+	if s == "" {
+		return time.Time{}
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC()
+		}
+	}
+	return time.Time{}
+}
+
+func nonZeroTime(t, fallback time.Time) time.Time {
+	if !t.IsZero() {
+		return t
+	}
+	if !fallback.IsZero() {
+		return fallback
+	}
+	return time.Now().UTC()
+}
+
+type conversationMeta struct {
+	title     string
+	workspace string
+}
+
+var (
+	rePbtxtTitle   = regexp.MustCompile(`title\s*:\s*"((?:\\.|[^"\\])*)"`)
+	reUserReqBlock = regexp.MustCompile(`(?s)<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>`)
+	reAddMetaBlock = regexp.MustCompile(`(?s)<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>`)
+	reUserSetBlock = regexp.MustCompile(`(?s)<USER_SETTINGS>.*?</USER_SETTINGS>`)
+)
+
+// loadAntigravityMetaIndex resolves renamed conversation titles and workspaces:
+//  1. conversation_summaries.db (title + workspace_uris) as baseline
+//  2. annotations/<conversation-id>.pbtxt (title:"...") overriding with user's latest rename
+func loadAntigravityMetaIndex(baseDir string) map[string]conversationMeta {
+	index := map[string]conversationMeta{}
+
+	dbPath := filepath.Join(baseDir, "conversation_summaries.db")
+	if _, err := os.Stat(dbPath); err == nil {
+		dsn := "file:" + filepath.ToSlash(dbPath) + "?mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(2000)"
+		if db, err := sql.Open("sqlite", dsn); err == nil {
+			rows, qErr := db.Query(`SELECT conversation_id, title, workspace_uris FROM conversation_summaries`)
+			if qErr == nil {
+				for rows.Next() {
+					var id, title, wsURIs string
+					if err := rows.Scan(&id, &title, &wsURIs); err == nil {
+						id = strings.TrimSpace(id)
+						if id == "" {
+							continue
+						}
+						index[id] = conversationMeta{
+							title:     strings.TrimSpace(title),
+							workspace: firstWorkspaceFromURIs(wsURIs),
+						}
+					}
+				}
+				_ = rows.Close()
+			}
+			_ = db.Close()
+		}
+	}
+
+	annDir := filepath.Join(baseDir, "annotations")
+	if entries, err := os.ReadDir(annDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".pbtxt") {
+				continue
+			}
+			id := strings.TrimSuffix(e.Name(), ".pbtxt")
+			raw, readErr := os.ReadFile(filepath.Join(annDir, e.Name()))
+			if readErr != nil {
+				continue
+			}
+			if title := parsePbtxtTitle(string(raw)); title != "" {
+				m := index[id]
+				m.title = title
+				index[id] = m
+			}
+		}
+	}
+
+	return index
+}
+
+func parsePbtxtTitle(raw string) string {
+	match := rePbtxtTitle.FindStringSubmatch(raw)
+	if len(match) < 2 {
+		return ""
+	}
+	// strconv.Unquote handles Go/C/protobuf escapes including \", \\, \n, \uXXXX and octal \349\241\271
+	if unquoted, err := strconv.Unquote(`"` + match[1] + `"`); err == nil {
+		return strings.TrimSpace(unquoted)
+	}
+	return strings.TrimSpace(match[1])
+}
+
+func firstWorkspaceFromURIs(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var uris []string
+	if err := json.Unmarshal([]byte(raw), &uris); err != nil || len(uris) == 0 {
+		return ""
+	}
+	u := strings.TrimSpace(uris[0])
+	u = strings.TrimPrefix(u, "file://")
+	return u
+}
+
+func cleanAntigravityUserInput(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if m := reUserReqBlock.FindStringSubmatch(s); len(m) >= 2 && strings.TrimSpace(m[1]) != "" {
+		return strings.TrimSpace(m[1])
+	}
+	s = reAddMetaBlock.ReplaceAllString(s, "")
+	s = reUserSetBlock.ReplaceAllString(s, "")
+	s = strings.ReplaceAll(s, "<USER_REQUEST>", "")
+	s = strings.ReplaceAll(s, "</USER_REQUEST>", "")
+	return strings.TrimSpace(s)
+}

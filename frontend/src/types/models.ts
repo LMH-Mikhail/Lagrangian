@@ -153,6 +153,7 @@ export interface TaskDetail {
   repos: RepoBinding[]
   commits: CommitLink[]
   remote_links: RemoteLink[]
+  agent_threads?: AgentThread[]
 }
 
 export interface IntegrationConnection {
@@ -344,4 +345,126 @@ export interface ReconcileResult {
     patch_id: string
   }>
   warnings: string[]
+}
+
+export interface WorkstationAgentSource {
+  id: string
+  workstation_id: string
+  driver: 'codex' | 'antigravity' | string
+  name: string
+  base_dir: string
+  enabled: boolean
+  redact_secrets: boolean
+  max_threads: number
+  thread_count?: number
+  created_at: string
+  updated_at: string
+}
+
+export interface WorkstationSummary {
+  id: string
+  name: string
+  mode: 'local_direct' | 'remote_push' | string
+  os: string
+  arch: string
+  agent_version: string
+  last_heartbeat_at: string
+  created_at: string
+  online: boolean
+  status: 'online' | 'offline' | 'pending' | string
+  thread_count: number
+  source_counts: Record<string, number>
+  sources: WorkstationAgentSource[]
+}
+
+export interface AgentThread {
+  id: string
+  workstation_id: string
+  workstation_name?: string
+  source: 'codex' | 'antigravity' | string
+  external_id: string
+  title: string
+  workspace: string
+  summary: string
+  message_count: number
+  evidence_count?: number
+  linked_task_count?: number
+  redacted: boolean
+  ignored?: boolean
+  started_at: string
+  updated_at: string
+  synced_at: string
+}
+
+export interface AgentMessage {
+  id: string
+  thread_id: string
+  seq: number
+  role: 'user' | 'assistant' | string
+  content: string
+  tool_summary?: string
+  occurred_at: string
+}
+
+export interface EvidenceItem {
+  id: string
+  thread_id: string
+  kind: 'summary' | 'decision' | 'command' | 'file_change' | 'artifact' | string
+  title: string
+  snippet: string
+  occurred_at: string
+  created_at: string
+}
+
+export interface AgentThreadDetail {
+  thread: AgentThread
+  messages?: AgentMessage[]
+  evidence: EvidenceItem[]
+  linked_task_ids: string[]
+}
+
+export interface WorkstationSyncResult {
+  workstation: {
+    id: string
+    name: string
+    os: string
+    arch: string
+    agent_version: string
+  }
+  threads_synced: number
+  evidence_synced: number
+  repos_processed: number
+  commits_synced?: number
+  commits_reconciled: number
+  synced_at: string
+  warnings?: string[]
+}
+
+export interface MCPToolSpec {
+  name: string
+  description: string
+  inputSchema: Record<string, unknown>
+}
+
+export interface MCPToolsResponse {
+  enabled: boolean
+  transport: string
+  allow_write: boolean
+  endpoint: string
+  tools: MCPToolSpec[]
+}
+
+export interface MCPClient {
+  id: string
+  name: string
+  token_prefix: string
+  allow_write: boolean
+  enabled: boolean
+  last_used_at?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface MCPClientCreated extends MCPClient {
+  token: string
 }
