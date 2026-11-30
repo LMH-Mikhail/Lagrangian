@@ -1,0 +1,346 @@
+package core
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/lagrangian-dev/lagrangian/internal/components"
+	"github.com/lagrangian-dev/lagrangian/internal/components/llm"
+	"github.com/lagrangian-dev/lagrangian/internal/domain"
+	"github.com/lagrangian-dev/lagrangian/internal/platform/secrets"
+)
+
+var DefaultLLMScenarios = []string{"report", "bot", "digest", "knowledge_qa"}
+
+type LLMProfileInput struct {
+	Name            string            `json:"name"`
+	Driver          string            `json:"driver"` // "openai_compat" | "ollama" | "cli_command"
+	BaseURL         string            `json:"base_url"`
+	Model           string            `json:"model"`
+	Secret          string            `json:"secret"`
+	CommandTemplate string            `json:"command_template"`
+	TimeoutSec      *int              `json:"timeout_sec"`
+	Temperature     *float64          `json:"temperature"`
+	MaxTokens       *int              `json:"max_tokens"`
+	SupportsTools   *bool             `json:"supports_tools"`
+	Enabled         *bool             `json:"enabled"`
+	Options         map[string]string `json:"options"`
+}
+
+func (s *Service) ListLLMProfiles(ctx context.Context) ([]domain.LLMProfile, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return nil, err
+	}
+	return store.ListLLMProfiles(ctx)
+}
+
+func (s *Service) CreateLLMProfile(ctx context.Context, in LLMProfileInput) (domain.LLMProfile, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return domain.LLMProfile{}, err
+	}
+	name := strings.TrimSpace(in.Name)
+	driver := strings.ToLower(strings.TrimSpace(in.Driver))
+	if name == "" {
+		return domain.LLMProfile{}, fmt.Errorf("%w: 模型配置名称不能为空", ErrValidation)
+	}
+	if driver != "openai_compat" && driver != "ollama" && driver != "cli_command" {
+		return domain.LLMProfile{}, fmt.Errorf("%w: 不支持的 LLM 驱动 %q", ErrValidation, in.Driver)
+	}
+	if driver == "cli_command" && strings.TrimSpace(in.CommandTemplate) == "" {
+		return domain.LLMProfile{}, fmt.Errorf("%w: cli_command 必须填写命令模板 command_template", ErrValidation)
+	}
+	if driver != "cli_command" && strings.TrimSpace(in.Model) == "" {
+		return domain.LLMProfile{}, fmt.Errorf("%w: 模型名称 model 不能为空", ErrValidation)
+	}
+
+	id := "llm-" + uuid.NewString()[:8]
+	secretRef := ""
+	if sec := strings.TrimSpace(in.Secret); sec != "" {
+		secretRef = "llm." + id + ".secret"
+		if err := s.secretStore.Set(secretRef, sec); err != nil {
+			return domain.LLMProfile{}, fmt.Errorf("保存 LLM 凭据失败: %w", err)
+		}
+	}
+
+	timeoutSec := 60
+	if in.TimeoutSec != nil && *in.TimeoutSec > 0 {
+		timeoutSec = *in.TimeoutSec
+	}
+	temp := 0.2
+	if in.Temperature != nil && *in.Temperature >= 0 {
+		temp = *in.Temperature
+	}
+	maxTokens := 2048
+	if in.MaxTokens != nil && *in.MaxTokens > 0 {
+		maxTokens = *in.MaxTokens
+	}
+	supportsTools := false
+	if in.SupportsTools != nil {
+		supportsTools = *in.SupportsTools
+	}
+	enabled := true
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	}
+	baseURL := strings.TrimSpace(in.BaseURL)
+	if driver == "ollama" && baseURL == "" {
+		baseURL = "http://127.0.0.1:11434"
+	}
+
+	return store.CreateLLMProfile(ctx, domain.LLMProfile{
+		ID:              id,
+		Name:            name,
+		Driver:          driver,
+		BaseURL:         baseURL,
+		Model:           strings.TrimSpace(in.Model),
+		SecretRef:       secretRef,
+		CommandTemplate: strings.TrimSpace(in.CommandTemplate),
+		TimeoutSec:      timeoutSec,
+		Temperature:     temp,
+		MaxTokens:       maxTokens,
+		SupportsTools:   supportsTools,
+		Enabled:         enabled,
+		Options:         in.Options,
+	})
+}
+
+func (s *Service) UpdateLLMProfile(ctx context.Context, id string, in LLMProfileInput) (domain.LLMProfile, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return domain.LLMProfile{}, err
+	}
+	return store.UpdateLLMProfile(ctx, strings.TrimSpace(id), func(p *domain.LLMProfile) error {
+		if n := strings.TrimSpace(in.Name); n != "" {
+			p.Name = n
+		}
+		if d := strings.ToLower(strings.TrimSpace(in.Driver)); d != "" {
+			if d != "openai_compat" && d != "ollama" && d != "cli_command" {
+				return fmt.Errorf("%w: 不支持的 LLM 驱动 %q", ErrValidation, d)
+			}
+			p.Driver = d
+		}
+		if b := strings.TrimSpace(in.BaseURL); b != "" {
+			p.BaseURL = b
+		}
+		if m := strings.TrimSpace(in.Model); m != "" {
+			p.Model = m
+		}
+		if tpl := strings.TrimSpace(in.CommandTemplate); tpl != "" {
+			p.CommandTemplate = tpl
+		}
+		if in.TimeoutSec != nil && *in.TimeoutSec > 0 {
+			p.TimeoutSec = *in.TimeoutSec
+		}
+		if in.Temperature != nil && *in.Temperature >= 0 {
+			p.Temperature = *in.Temperature
+		}
+		if in.MaxTokens != nil && *in.MaxTokens > 0 {
+			p.MaxTokens = *in.MaxTokens
+		}
+		if in.SupportsTools != nil {
+			p.SupportsTools = *in.SupportsTools
+		}
+		if in.Enabled != nil {
+			p.Enabled = *in.Enabled
+		}
+		if in.Options != nil {
+			p.Options = in.Options
+		}
+		if sec := strings.TrimSpace(in.Secret); sec != "" {
+			if p.SecretRef == "" {
+				p.SecretRef = "llm." + p.ID + ".secret"
+			}
+			if err := s.secretStore.Set(p.SecretRef, sec); err != nil {
+				return fmt.Errorf("更新 LLM 凭据失败: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Service) DeleteLLMProfile(ctx context.Context, id string) error {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return err
+	}
+	p, err := store.GetLLMProfile(ctx, strings.TrimSpace(id))
+	if err != nil {
+		return err
+	}
+	if err := store.DeleteLLMProfile(ctx, p.ID); err != nil {
+		return err
+	}
+	if p.SecretRef != "" {
+		_ = s.secretStore.Delete(p.SecretRef)
+	}
+	return nil
+}
+
+func (s *Service) TestLLMProfile(ctx context.Context, id, prompt string) (domain.LLMTestResult, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return domain.LLMTestResult{}, err
+	}
+	p, err := store.GetLLMProfile(ctx, strings.TrimSpace(id))
+	if err != nil {
+		return domain.LLMTestResult{}, err
+	}
+	if strings.TrimSpace(prompt) == "" {
+		prompt = "请仅回复 OK"
+	}
+	prov, err := s.buildLLMProvider(p)
+	if err != nil {
+		return domain.LLMTestResult{OK: false, Model: p.Model, Error: err.Error()}, nil
+	}
+	start := time.Now()
+	out, genErr := prov.Generate(ctx, prompt, components.GenerateOptions{
+		Model:       p.Model,
+		Temperature: 0.1,
+		MaxTokens:   128,
+	})
+	elapsed := time.Since(start).Milliseconds()
+	now := time.Now().UTC()
+	_, _ = store.UpdateLLMProfile(ctx, p.ID, func(cur *domain.LLMProfile) error {
+		cur.LastTestedAt = &now
+		if genErr != nil {
+			cur.LastError = genErr.Error()
+		} else {
+			cur.LastError = ""
+		}
+		return nil
+	})
+	if genErr != nil {
+		return domain.LLMTestResult{OK: false, Model: p.Model, LatencyMS: elapsed, Error: genErr.Error()}, nil
+	}
+	preview := out
+	if len([]rune(preview)) > 200 {
+		preview = string([]rune(preview)[:200]) + "…"
+	}
+	return domain.LLMTestResult{OK: true, Model: p.Model, LatencyMS: elapsed, Preview: preview}, nil
+}
+
+func (s *Service) ListLLMRoutes(ctx context.Context) ([]domain.LLMRoute, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return nil, err
+	}
+	saved, err := store.ListLLMRoutes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byScenario := map[string]domain.LLMRoute{}
+	for _, r := range saved {
+		byScenario[r.Scenario] = r
+	}
+	out := make([]domain.LLMRoute, 0, len(DefaultLLMScenarios))
+	for _, sc := range DefaultLLMScenarios {
+		if r, ok := byScenario[sc]; ok {
+			out = append(out, r)
+		} else {
+			out = append(out, domain.LLMRoute{Scenario: sc})
+		}
+	}
+	return out, nil
+}
+
+func (s *Service) UpdateLLMRoutes(ctx context.Context, routes []domain.LLMRoute) ([]domain.LLMRoute, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return nil, err
+	}
+	validScenario := map[string]bool{"report": true, "bot": true, "digest": true, "knowledge_qa": true}
+	clean := make([]domain.LLMRoute, 0, len(routes))
+	for _, r := range routes {
+		sc := strings.ToLower(strings.TrimSpace(r.Scenario))
+		if !validScenario[sc] {
+			return nil, fmt.Errorf("%w: 不支持的路由场景 %q", ErrValidation, r.Scenario)
+		}
+		clean = append(clean, domain.LLMRoute{
+			Scenario:          sc,
+			ProfileID:         strings.TrimSpace(r.ProfileID),
+			FallbackProfileID: strings.TrimSpace(r.FallbackProfileID),
+		})
+	}
+	if _, err := store.UpsertLLMRoutes(ctx, clean); err != nil {
+		return nil, err
+	}
+	return s.ListLLMRoutes(ctx)
+}
+
+// GenerateWithLLM resolves the effective LLMProfile (explicit -> scenario primary ->
+// scenario fallback) and invokes it. Returns (output, usedProfile, err).
+func (s *Service) GenerateWithLLM(ctx context.Context, scenario, explicitProfileID, prompt string, opts components.GenerateOptions) (string, domain.LLMProfile, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return "", domain.LLMProfile{}, err
+	}
+	candidates := make([]string, 0, 3)
+	if id := strings.TrimSpace(explicitProfileID); id != "" {
+		candidates = append(candidates, id)
+	}
+	if routes, err := store.ListLLMRoutes(ctx); err == nil {
+		for _, r := range routes {
+			if r.Scenario == scenario {
+				if r.ProfileID != "" && r.ProfileID != explicitProfileID {
+					candidates = append(candidates, r.ProfileID)
+				}
+				if r.FallbackProfileID != "" && r.FallbackProfileID != r.ProfileID && r.FallbackProfileID != explicitProfileID {
+					candidates = append(candidates, r.FallbackProfileID)
+				}
+				break
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return "", domain.LLMProfile{}, fmt.Errorf("%w: 场景 %q 尚未绑定可用模型", ErrValidation, scenario)
+	}
+
+	var lastErr error
+	for _, pid := range candidates {
+		p, err := store.GetLLMProfile(ctx, pid)
+		if err != nil || !p.Enabled {
+			continue
+		}
+		prov, err := s.buildLLMProvider(p)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		out, err := prov.Generate(ctx, prompt, opts)
+		if err == nil {
+			if p.LastError != "" {
+				_, _ = store.UpdateLLMProfile(ctx, p.ID, func(cur *domain.LLMProfile) error {
+					cur.LastError = ""
+					return nil
+				})
+			}
+			return out, p, nil
+		}
+		lastErr = err
+		_, _ = store.UpdateLLMProfile(ctx, p.ID, func(cur *domain.LLMProfile) error {
+			cur.LastError = err.Error()
+			return nil
+		})
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("场景 %q 绑定的模型均未启用或不存在", scenario)
+	}
+	return "", domain.LLMProfile{}, lastErr
+}
+
+func (s *Service) buildLLMProvider(p domain.LLMProfile) (components.LLMProvider, error) {
+	sec := ""
+	if p.SecretRef != "" && s.secretStore != nil {
+		v, err := s.secretStore.Get(p.SecretRef)
+		if err != nil && err != secrets.ErrNotFound {
+			return nil, fmt.Errorf("读取 LLM 凭据失败: %w", err)
+		}
+		sec = v
+	}
+	return llm.NewProvider(p, sec)
+}

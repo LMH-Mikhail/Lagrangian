@@ -1,0 +1,159 @@
+package domain
+
+import "time"
+
+// --- Unified Multi-LLM Router ---
+
+type LLMProfile struct {
+	ID              string            `json:"id"`
+	Name            string            `json:"name"`
+	Driver          string            `json:"driver"` // "openai_compat" | "ollama" | "cli_command"
+	BaseURL         string            `json:"base_url"`
+	Model           string            `json:"model"`
+	SecretRef       string            `json:"-"`
+	HasSecret       bool              `json:"has_secret"`
+	CommandTemplate string            `json:"command_template,omitempty"`
+	TimeoutSec      int               `json:"timeout_sec"`
+	Temperature     float64           `json:"temperature"`
+	MaxTokens       int               `json:"max_tokens"`
+	SupportsTools   bool              `json:"supports_tools"`
+	Enabled         bool              `json:"enabled"`
+	Options         map[string]string `json:"options,omitempty"`
+	LastError       string            `json:"last_error,omitempty"`
+	LastTestedAt    *time.Time        `json:"last_tested_at,omitempty"`
+	CreatedAt       time.Time         `json:"created_at"`
+	UpdatedAt       time.Time         `json:"updated_at"`
+}
+
+type LLMRoute struct {
+	Scenario          string    `json:"scenario"` // "report" | "bot" | "digest" | "knowledge_qa"
+	ProfileID         string    `json:"profile_id"`
+	FallbackProfileID string    `json:"fallback_profile_id"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+type LLMTestResult struct {
+	OK        bool   `json:"ok"`
+	Model     string `json:"model"`
+	LatencyMS int64  `json:"latency_ms"`
+	Preview   string `json:"preview,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+// --- Configurable Report Engine ---
+
+type ReportConfig struct {
+	ID           string    `json:"id"`
+	Name         string    `json:"name"`
+	PeriodType   string    `json:"period_type"` // "daily" | "weekly" | "custom"
+	Sources      []string  `json:"sources"`     // "tasks" | "commits" | "remote_links" | "agent_threads" | "knowledge"
+	Template     string    `json:"template"`
+	LLMProfileID string    `json:"llm_profile_id"`
+	VerifyFacts  bool      `json:"verify_facts"`
+	CronExpr     string    `json:"cron_expr"`
+	BotRole      string    `json:"bot_role"`
+	Enabled      bool      `json:"enabled"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+type ReportEvidenceSummary struct {
+	TasksCount        int      `json:"tasks_count"`
+	ProgressCount     int      `json:"progress_count"`
+	CommitsCount      int      `json:"commits_count"`
+	RemoteLinksCount  int      `json:"remote_links_count"`
+	AgentThreadsCount int      `json:"agent_threads_count"`
+	KnowledgeCount    int      `json:"knowledge_count"`
+	KnownTaskTitles   []string `json:"known_task_titles,omitempty"`
+	KnownCommitSHAs   []string `json:"known_commit_shas,omitempty"`
+	KnownRemoteKeys   []string `json:"known_remote_keys,omitempty"`
+}
+
+type FactCheckResult struct {
+	Enabled       bool     `json:"enabled"`
+	Passed        bool     `json:"passed"`
+	VerifiedItems int      `json:"verified_items"`
+	Warnings      []string `json:"warnings,omitempty"`
+}
+
+type ReportSnapshot struct {
+	ID           string                `json:"id"`
+	ConfigID     string                `json:"config_id"`
+	Title        string                `json:"title"`
+	PeriodStart  string                `json:"period_start"` // YYYY-MM-DD
+	PeriodEnd    string                `json:"period_end"`   // YYYY-MM-DD
+	Sources      []string              `json:"sources"`
+	Evidence     ReportEvidenceSummary `json:"evidence"`
+	RenderedMD   string                `json:"rendered_md"`
+	LLMProfileID string                `json:"llm_profile_id,omitempty"`
+	LLMModel     string                `json:"llm_model,omitempty"`
+	FactCheck    FactCheckResult       `json:"fact_check"`
+	Status       string                `json:"status"` // "completed" | "fallback"
+	CreatedAt    time.Time             `json:"created_at"`
+}
+
+// --- Multi-Bot Channel, Router & Outbox ---
+
+type BotInstance struct {
+	ID              string            `json:"id"`
+	Name            string            `json:"name"`
+	Driver          string            `json:"driver"` // "wecom_aibot" | "wecom_webhook" | "wecom_app" | "generic_webhook"
+	SecretRef       string            `json:"-"`
+	HasSecret       bool              `json:"has_secret"`
+	Roles           []string          `json:"roles"` // e.g. "inspection", "task_entry", "digest", "report"
+	Options         map[string]string `json:"options,omitempty"`
+	Enabled         bool              `json:"enabled"`
+	Status          string            `json:"status"` // "online" | "idle" | "degraded" | "disabled"
+	LastHeartbeatAt *time.Time        `json:"last_heartbeat_at,omitempty"`
+	LastError       string            `json:"last_error,omitempty"`
+	CreatedAt       time.Time         `json:"created_at"`
+	UpdatedAt       time.Time         `json:"updated_at"`
+}
+
+type BotRoute struct {
+	ID        string            `json:"id"`
+	BotID     string            `json:"bot_id"` // optional: empty routes to all enabled bots with matching Role
+	Name      string            `json:"name"`
+	Role      string            `json:"role"`
+	EventKind string            `json:"event_kind"` // "inspection" | "nightly_digest" | "report" | "task_alert" | "inbound_command"
+	CronExpr  string            `json:"cron_expr"`
+	Filter    map[string]string `json:"filter,omitempty"`
+	Enabled   bool              `json:"enabled"`
+	LastRunAt *time.Time        `json:"last_run_at,omitempty"`
+	CreatedAt time.Time         `json:"created_at"`
+	UpdatedAt time.Time         `json:"updated_at"`
+}
+
+type OutboxMessage struct {
+	ID          string     `json:"id"`
+	BotID       string     `json:"bot_id"`
+	BotName     string     `json:"bot_name,omitempty"`
+	Role        string     `json:"role"`
+	Target      string     `json:"target"`
+	Title       string     `json:"title"`
+	ContentMD   string     `json:"content_md"`
+	DedupeKey   string     `json:"dedupe_key,omitempty"`
+	Status      string     `json:"status"` // "pending" | "sent" | "failed" | "dead"
+	Attempts    int        `json:"attempts"`
+	MaxAttempts int        `json:"max_attempts"`
+	NextRetryAt *time.Time `json:"next_retry_at,omitempty"`
+	LastError   string     `json:"last_error,omitempty"`
+	SentAt      *time.Time `json:"sent_at,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
+}
+
+type BotInboundResult struct {
+	BotID   string `json:"bot_id"`
+	BotName string `json:"bot_name"`
+	Intent  string `json:"intent"`
+	ReplyMD string `json:"reply_md"`
+	Handled bool   `json:"handled"`
+}
+
+type OutboxFlushResult struct {
+	Processed int `json:"processed"`
+	Sent      int `json:"sent"`
+	Failed    int `json:"failed"`
+	Dead      int `json:"dead"`
+}

@@ -20,6 +20,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/lagrangian-dev/lagrangian/internal/components"
+	"github.com/lagrangian-dev/lagrangian/internal/components/bot"
 	"github.com/lagrangian-dev/lagrangian/internal/config"
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 	"github.com/lagrangian-dev/lagrangian/internal/platform/paths"
@@ -48,6 +49,9 @@ type Service struct {
 	registry      *components.Registry
 	cachedToken   string
 	tokenLoadedAt time.Time
+	botHub        *bot.AIBotHub
+	schedulerCtx  context.Context
+	cronExecuted  map[string]bool
 }
 
 func NewService(layout paths.Layout, configPath string, secretStore secrets.Store) (*Service, error) {

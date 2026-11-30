@@ -1,0 +1,626 @@
+package core
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/lagrangian-dev/lagrangian/internal/components"
+	"github.com/lagrangian-dev/lagrangian/internal/domain"
+	"github.com/lagrangian-dev/lagrangian/internal/storage"
+)
+
+const DefaultReportTemplate = `# {{title}}
+
+> 统计周期：{{period}}
+
+## 一、任务台账与工作进展
+{{tasks}}
+
+## 二、代码提交记录
+{{commits}}
+
+## 三、外部工单与 MR 动态
+{{remote_links}}
+
+## 四、Agent 对话证据线索
+{{agent_threads}}
+
+## 五、知识库文档更新
+{{knowledge}}
+`
+
+type ReportConfigInput struct {
+	Name         string   `json:"name"`
+	PeriodType   string   `json:"period_type"`
+	Sources      []string `json:"sources"`
+	Template     string   `json:"template"`
+	LLMProfileID string   `json:"llm_profile_id"`
+	VerifyFacts  *bool    `json:"verify_facts"`
+	CronExpr     string   `json:"cron_expr"`
+	BotRole      string   `json:"bot_role"`
+	Enabled      *bool    `json:"enabled"`
+}
+
+type GenerateReportInput struct {
+	ConfigID        string   `json:"config_id"`
+	Title           string   `json:"title"`
+	PeriodStart     string   `json:"period_start"` // YYYY-MM-DD
+	PeriodEnd       string   `json:"period_end"`   // YYYY-MM-DD
+	Sources         []string `json:"sources"`
+	Template        string   `json:"template"`
+	LLMProfileID    string   `json:"llm_profile_id"`
+	VerifyFacts     *bool    `json:"verify_facts"`
+	DispatchBotRole string   `json:"dispatch_bot_role"`
+}
+
+func (s *Service) ListReportConfigs(ctx context.Context) ([]domain.ReportConfig, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return nil, err
+	}
+	return store.ListReportConfigs(ctx)
+}
+
+func (s *Service) CreateReportConfig(ctx context.Context, in ReportConfigInput) (domain.ReportConfig, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return domain.ReportConfig{}, err
+	}
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		return domain.ReportConfig{}, fmt.Errorf("%w: 报告配置名称不能为空", ErrValidation)
+	}
+	periodType := normalizePeriodType(in.PeriodType)
+	sources := normalizeReportSources(in.Sources)
+	tpl := strings.TrimSpace(in.Template)
+	if tpl == "" {
+		tpl = DefaultReportTemplate
+	}
+	verifyFacts := true
+	if in.VerifyFacts != nil {
+		verifyFacts = *in.VerifyFacts
+	}
+	enabled := true
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	}
+	cronExpr := strings.TrimSpace(in.CronExpr)
+	if cronExpr != "" {
+		if err := ValidateCronExpr(cronExpr); err != nil {
+			return domain.ReportConfig{}, fmt.Errorf("%w: %v", ErrValidation, err)
+		}
+	}
+	return store.CreateReportConfig(ctx, domain.ReportConfig{
+		ID:           "rpt-" + uuid.NewString()[:8],
+		Name:         name,
+		PeriodType:   periodType,
+		Sources:      sources,
+		Template:     tpl,
+		LLMProfileID: strings.TrimSpace(in.LLMProfileID),
+		VerifyFacts:  verifyFacts,
+		CronExpr:     cronExpr,
+		BotRole:      strings.TrimSpace(in.BotRole),
+		Enabled:      enabled,
+	})
+}
+
+func (s *Service) UpdateReportConfig(ctx context.Context, id string, in ReportConfigInput) (domain.ReportConfig, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return domain.ReportConfig{}, err
+	}
+	return store.UpdateReportConfig(ctx, strings.TrimSpace(id), func(c *domain.ReportConfig) error {
+		if n := strings.TrimSpace(in.Name); n != "" {
+			c.Name = n
+		}
+		if strings.TrimSpace(in.PeriodType) != "" {
+			c.PeriodType = normalizePeriodType(in.PeriodType)
+		}
+		if len(in.Sources) > 0 {
+			c.Sources = normalizeReportSources(in.Sources)
+		}
+		if strings.TrimSpace(in.Template) != "" {
+			c.Template = in.Template
+		}
+		c.LLMProfileID = strings.TrimSpace(in.LLMProfileID)
+		if in.VerifyFacts != nil {
+			c.VerifyFacts = *in.VerifyFacts
+		}
+		cronExpr := strings.TrimSpace(in.CronExpr)
+		if cronExpr != "" {
+			if err := ValidateCronExpr(cronExpr); err != nil {
+				return fmt.Errorf("%w: %v", ErrValidation, err)
+			}
+		}
+		c.CronExpr = cronExpr
+		c.BotRole = strings.TrimSpace(in.BotRole)
+		if in.Enabled != nil {
+			c.Enabled = *in.Enabled
+		}
+		return nil
+	})
+}
+
+func (s *Service) DeleteReportConfig(ctx context.Context, id string) error {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return err
+	}
+	return store.DeleteReportConfig(ctx, strings.TrimSpace(id))
+}
+
+func (s *Service) ListReportSnapshots(ctx context.Context, configID string, limit int) ([]domain.ReportSnapshot, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return nil, err
+	}
+	return store.ListReportSnapshots(ctx, configID, limit)
+}
+
+func (s *Service) GetReportSnapshot(ctx context.Context, id string) (domain.ReportSnapshot, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return domain.ReportSnapshot{}, err
+	}
+	return store.GetReportSnapshot(ctx, strings.TrimSpace(id))
+}
+
+func (s *Service) DeleteReportSnapshot(ctx context.Context, id string) error {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return err
+	}
+	return store.DeleteReportSnapshot(ctx, strings.TrimSpace(id))
+}
+
+// GenerateReport collects evidence across configured data sources for the period,
+// renders via custom template + optional LLM Router synthesis, runs fact-checking
+// when enabled, persists a snapshot, and optionally dispatches to matching bots.
+func (s *Service) GenerateReport(ctx context.Context, in GenerateReportInput) (domain.ReportSnapshot, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return domain.ReportSnapshot{}, err
+	}
+
+	var cfg domain.ReportConfig
+	if cid := strings.TrimSpace(in.ConfigID); cid != "" {
+		cfg, err = store.GetReportConfig(ctx, cid)
+		if err != nil {
+			return domain.ReportSnapshot{}, err
+		}
+	}
+
+	periodType := cfg.PeriodType
+	if periodType == "" {
+		periodType = "daily"
+	}
+	startDate, endDate := resolveReportPeriod(periodType, in.PeriodStart, in.PeriodEnd)
+
+	sources := in.Sources
+	if len(sources) == 0 {
+		sources = cfg.Sources
+	}
+	sources = normalizeReportSources(sources)
+
+	tpl := strings.TrimSpace(in.Template)
+	if tpl == "" {
+		tpl = strings.TrimSpace(cfg.Template)
+	}
+	if tpl == "" {
+		tpl = DefaultReportTemplate
+	}
+
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		if cfg.Name != "" {
+			title = fmt.Sprintf("%s（%s ~ %s）", cfg.Name, startDate, endDate)
+		} else {
+			title = fmt.Sprintf("工程工作报告（%s ~ %s）", startDate, endDate)
+		}
+	}
+
+	verifyFacts := cfg.VerifyFacts
+	if in.VerifyFacts != nil {
+		verifyFacts = *in.VerifyFacts
+	}
+	llmProfileID := strings.TrimSpace(in.LLMProfileID)
+	if llmProfileID == "" {
+		llmProfileID = cfg.LLMProfileID
+	}
+
+	srcSet := map[string]bool{}
+	for _, sc := range sources {
+		srcSet[sc] = true
+	}
+
+	// Collect structured evidence bundle from real Lagrangian data
+	evidence := domain.ReportEvidenceSummary{}
+	sections := map[string]string{
+		"tasks":         "（本周期未启用或无任务进展记录）",
+		"commits":       "（本周期未启用或无 Git 提交记录）",
+		"remote_links":  "（本周期未启用或无工单/MR 关联记录）",
+		"agent_threads": "（本周期未启用或无 Agent 对话线索）",
+		"knowledge":     "（本周期未启用或无知识库更新）",
+	}
+
+	allTasks, _ := store.ListTasks(ctx, storage.TaskFilter{IncludeArchived: true})
+	var taskLines, commitLines, remoteLines []string
+	seenSHAs := map[string]bool{}
+	seenRemoteKeys := map[string]bool{}
+
+	for _, t := range allTasks {
+		detail, err := s.GetTaskDetail(ctx, t.ID)
+		if err != nil {
+			continue
+		}
+		if srcSet["tasks"] {
+			var inPeriodProg []domain.ProgressEntry
+			for _, p := range detail.Progress {
+				if dateInRange(p.OccurredOn, startDate, endDate) {
+					inPeriodProg = append(inPeriodProg, p)
+				}
+			}
+			taskUpdated := dateInRange(t.UpdatedAt.Format("2006-01-02"), startDate, endDate)
+			if len(inPeriodProg) > 0 || (taskUpdated && !t.Archived) {
+				evidence.TasksCount++
+				evidence.ProgressCount += len(inPeriodProg)
+				evidence.KnownTaskTitles = append(evidence.KnownTaskTitles, t.Title)
+				line := fmt.Sprintf("- **[%s] %s**（优先级：%s）", t.Status, t.Title, t.Priority)
+				if t.Blocker != "" {
+					line += fmt.Sprintf("\n  - 阻塞：%s", t.Blocker)
+				}
+				if t.NextAction != "" {
+					line += fmt.Sprintf("\n  - 下一步：%s", t.NextAction)
+				}
+				for _, p := range inPeriodProg {
+					body := strings.ReplaceAll(strings.TrimSpace(p.Body), "\n", " ")
+					if len([]rune(body)) > 160 {
+						body = string([]rune(body)[:160]) + "…"
+					}
+					line += fmt.Sprintf("\n  - [%s] %s：%s", p.OccurredOn, p.Title, body)
+				}
+				taskLines = append(taskLines, line)
+			}
+		}
+
+		if srcSet["commits"] {
+			for _, c := range detail.Commits {
+				cDate := extractDatePrefix(c.CommittedAt)
+				if cDate == "" {
+					cDate = c.CreatedAt.Format("2006-01-02")
+				}
+				if !dateInRange(cDate, startDate, endDate) || seenSHAs[c.SHA] {
+					continue
+				}
+				seenSHAs[c.SHA] = true
+				evidence.CommitsCount++
+				shortSHA := c.SHA
+				if len(shortSHA) > 8 {
+					shortSHA = shortSHA[:8]
+				}
+				evidence.KnownCommitSHAs = append(evidence.KnownCommitSHAs, shortSHA)
+				commitLines = append(commitLines, fmt.Sprintf("- `%s` [%s/%s] %s（作者：%s · 关联任务：%s）",
+					shortSHA, c.RepoName, c.BranchName, c.Title, c.Author, t.Title))
+			}
+		}
+
+		if srcSet["remote_links"] {
+			for _, rl := range detail.RemoteLinks {
+				if seenRemoteKeys[rl.RemoteKey] {
+					continue
+				}
+				seenRemoteKeys[rl.RemoteKey] = true
+				evidence.RemoteLinksCount++
+				evidence.KnownRemoteKeys = append(evidence.KnownRemoteKeys, rl.RemoteKey)
+				remoteLines = append(remoteLines, fmt.Sprintf("- [%s] `%s` %s（状态：%s · 关联任务：%s）",
+					rl.RemoteKind, rl.RemoteKey, rl.Title, rl.RemoteState, t.Title))
+			}
+		}
+	}
+
+	if srcSet["agent_threads"] {
+		threads, _ := store.ListAgentThreads(ctx, storage.AgentThreadFilter{Limit: 100})
+		var lines []string
+		for _, th := range threads {
+			uDate := th.UpdatedAt.Format("2006-01-02")
+			if !dateInRange(uDate, startDate, endDate) {
+				continue
+			}
+			evidence.AgentThreadsCount++
+			sum := strings.ReplaceAll(strings.TrimSpace(th.Summary), "\n", " ")
+			if len([]rune(sum)) > 140 {
+				sum = string([]rune(sum)[:140]) + "…"
+			}
+			lines = append(lines, fmt.Sprintf("- [%s/%s] **%s**（消息 %d）：%s",
+				th.Source, th.WorkstationName, th.Title, th.MessageCount, sum))
+		}
+		if len(lines) > 0 {
+			sections["agent_threads"] = strings.Join(lines, "\n")
+		}
+	}
+
+	if srcSet["knowledge"] {
+		kbs, _ := store.ListKnowledgeBases(ctx)
+		var lines []string
+		for _, kb := range kbs {
+			docs, _ := store.ListKnowledgeDocs(ctx, kb.ID)
+			for _, doc := range docs {
+				if !dateInRange(doc.UpdatedAt.Format("2006-01-02"), startDate, endDate) {
+					continue
+				}
+				evidence.KnowledgeCount++
+				lines = append(lines, fmt.Sprintf("- [%s] `%s`（%s）", kb.Name, doc.RelPath, doc.Title))
+			}
+		}
+		if len(lines) > 0 {
+			sections["knowledge"] = strings.Join(lines, "\n")
+		}
+	}
+
+	if len(taskLines) > 0 {
+		sections["tasks"] = strings.Join(taskLines, "\n")
+	}
+	if len(commitLines) > 0 {
+		sections["commits"] = strings.Join(commitLines, "\n")
+	}
+	if len(remoteLines) > 0 {
+		sections["remote_links"] = strings.Join(remoteLines, "\n")
+	}
+
+	// Deterministic baseline template render
+	baselineMD := tpl
+	baselineMD = strings.ReplaceAll(baselineMD, "{{title}}", title)
+	baselineMD = strings.ReplaceAll(baselineMD, "{{period}}", startDate+" ~ "+endDate)
+	baselineMD = strings.ReplaceAll(baselineMD, "{{tasks}}", sections["tasks"])
+	baselineMD = strings.ReplaceAll(baselineMD, "{{commits}}", sections["commits"])
+	baselineMD = strings.ReplaceAll(baselineMD, "{{remote_links}}", sections["remote_links"])
+	baselineMD = strings.ReplaceAll(baselineMD, "{{agent_threads}}", sections["agent_threads"])
+	baselineMD = strings.ReplaceAll(baselineMD, "{{knowledge}}", sections["knowledge"])
+
+	renderedMD := baselineMD
+	usedProfileID := ""
+	usedModel := ""
+	status := "completed"
+
+	// Optional LLM synthesis strictly grounded on collected evidence
+	llmPrompt := fmt.Sprintf(
+		"请基于以下已核实的工程证据草稿，整理生成精炼、客观的 Markdown 工程报告。\n"+
+			"严格约束：\n"+
+			"1. 只能陈述下方事实证据中存在的任务、提交哈希、工单编号、Agent 线索和知识库文档，禁止编造任何未出现的数据或编号。\n"+
+			"2. 保留原有章节结构并提炼核心结论与风险。\n"+
+			"3. 直接输出 Markdown 正文，不要在整篇报告外层包裹 ```markdown 代码块。\n\n"+
+			"--- 事实证据草稿 ---\n%s", baselineMD)
+
+	// Determine whether any LLM was explicitly requested or routed for "report"
+	llmExpected := llmProfileID != ""
+	if !llmExpected {
+		if routes, rErr := store.ListLLMRoutes(ctx); rErr == nil {
+			for _, r := range routes {
+				if r.Scenario == "report" && (strings.TrimSpace(r.ProfileID) != "" || strings.TrimSpace(r.FallbackProfileID) != "") {
+					llmExpected = true
+					break
+				}
+			}
+		}
+	}
+
+	out, usedProfile, llmErr := s.GenerateWithLLM(ctx, "report", llmProfileID, llmPrompt, components.GenerateOptions{
+		System:      "你是严谨的个人工程台账报告助手，必须完全基于提供的事实证据输出 Markdown 报告，严禁臆测。",
+		Temperature: 0.2,
+		MaxTokens:   2048,
+	})
+	if llmErr == nil && strings.TrimSpace(out) != "" {
+		renderedMD = stripOuterMarkdownFence(out)
+		usedProfileID = usedProfile.ID
+		usedModel = usedProfile.Model
+	} else if llmExpected {
+		// Explicit or scenario-routed LLM failed -> clean deterministic template fallback
+		status = "fallback"
+	}
+
+	factCheck := domain.FactCheckResult{Enabled: verifyFacts, Passed: true}
+	if verifyFacts {
+		factCheck = verifyReportFacts(renderedMD, evidence)
+	}
+
+	snap, err := store.CreateReportSnapshot(ctx, domain.ReportSnapshot{
+		ID:           "snap-" + uuid.NewString()[:8],
+		ConfigID:     cfg.ID,
+		Title:        title,
+		PeriodStart:  startDate,
+		PeriodEnd:    endDate,
+		Sources:      sources,
+		Evidence:     evidence,
+		RenderedMD:   renderedMD,
+		LLMProfileID: usedProfileID,
+		LLMModel:     usedModel,
+		FactCheck:    factCheck,
+		Status:       status,
+	})
+	if err != nil {
+		return domain.ReportSnapshot{}, err
+	}
+
+	dispatchRole := strings.TrimSpace(in.DispatchBotRole)
+	if dispatchRole == "" {
+		dispatchRole = strings.TrimSpace(cfg.BotRole)
+	}
+	if dispatchRole != "" {
+		_, _ = s.EnqueueOutboxByRole(ctx, dispatchRole, "", snap.Title, snap.RenderedMD, "report:"+snap.ID)
+	}
+	return snap, nil
+}
+
+func (s *Service) DispatchReportSnapshot(ctx context.Context, snapshotID, botID, role, target string) ([]domain.OutboxMessage, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return nil, err
+	}
+	snap, err := store.GetReportSnapshot(ctx, strings.TrimSpace(snapshotID))
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(botID) != "" {
+		msg, err := s.EnqueueOutboxForBot(ctx, botID, role, target, snap.Title, snap.RenderedMD, "")
+		if err != nil {
+			return nil, err
+		}
+		_, _ = s.FlushOutbox(ctx)
+		return []domain.OutboxMessage{msg}, nil
+	}
+	if strings.TrimSpace(role) == "" {
+		role = "report"
+	}
+	msgs, err := s.EnqueueOutboxByRole(ctx, role, target, snap.Title, snap.RenderedMD, "")
+	if err != nil {
+		return nil, err
+	}
+	_, _ = s.FlushOutbox(ctx)
+	return msgs, nil
+}
+
+var (
+	reIssueKey  = regexp.MustCompile(`\b[A-Z][A-Z0-9_]{1,10}-\d+\b`)
+	reCommitSHA = regexp.MustCompile("`([0-9a-f]{7,40})`")
+)
+
+func verifyReportFacts(markdown string, ev domain.ReportEvidenceSummary) domain.FactCheckResult {
+	res := domain.FactCheckResult{Enabled: true, Passed: true}
+	knownKeys := map[string]bool{}
+	for _, k := range ev.KnownRemoteKeys {
+		knownKeys[k] = true
+	}
+	knownSHAs := map[string]bool{}
+	for _, sha := range ev.KnownCommitSHAs {
+		knownSHAs[strings.ToLower(sha)] = true
+	}
+
+	seenWarn := map[string]bool{}
+	for _, k := range reIssueKey.FindAllString(markdown, -1) {
+		if knownKeys[k] {
+			res.VerifiedItems++
+		} else if !seenWarn["key:"+k] {
+			seenWarn["key:"+k] = true
+			res.Warnings = append(res.Warnings, fmt.Sprintf("报告中提及工单号 %s 未在本周期证据集中出现", k))
+		}
+	}
+	for _, m := range reCommitSHA.FindAllStringSubmatch(markdown, -1) {
+		sha := strings.ToLower(m[1])
+		short := sha
+		if len(short) > 8 {
+			short = short[:8]
+		}
+		if knownSHAs[sha] || knownSHAs[short] {
+			res.VerifiedItems++
+		} else if !seenWarn["sha:"+short] {
+			seenWarn["sha:"+short] = true
+			res.Warnings = append(res.Warnings, fmt.Sprintf("报告中提及提交 %s 未在本周期证据集中出现", short))
+		}
+	}
+	for _, title := range ev.KnownTaskTitles {
+		if title != "" && strings.Contains(markdown, title) {
+			res.VerifiedItems++
+		}
+	}
+	if len(res.Warnings) > 0 {
+		res.Passed = false
+	}
+	return res
+}
+
+func normalizePeriodType(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "weekly", "custom":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "daily"
+	}
+}
+
+func normalizeReportSources(in []string) []string {
+	valid := map[string]bool{
+		"tasks": true, "commits": true, "remote_links": true, "agent_threads": true, "knowledge": true,
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if valid[s] && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	if len(out) == 0 {
+		return []string{"tasks", "commits", "remote_links", "agent_threads"}
+	}
+	return out
+}
+
+func resolveReportPeriod(periodType, startIn, endIn string) (string, string) {
+	now := time.Now()
+	end := strings.TrimSpace(endIn)
+	if end == "" {
+		end = now.Format("2006-01-02")
+	}
+	start := strings.TrimSpace(startIn)
+	if start == "" {
+		if periodType == "weekly" {
+			start = now.AddDate(0, 0, -6).Format("2006-01-02")
+		} else {
+			start = end
+		}
+	}
+	return start, end
+}
+
+func dateInRange(d, start, end string) bool {
+	if len(d) < 10 {
+		return false
+	}
+	d = d[:10]
+	return d >= start && d <= end
+}
+
+func extractDatePrefix(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if len(raw) >= 10 && raw[4] == '-' && raw[7] == '-' {
+		return raw[:10]
+	}
+	return ""
+}
+
+// stripOuterMarkdownFence removes a single outer ```markdown / ```md / ``` code
+// fence that some LLMs wrap around an entire Markdown document, while preserving
+// any inner code blocks inside the report body.
+func stripOuterMarkdownFence(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "```") {
+		return trimmed
+	}
+	lines := strings.Split(strings.ReplaceAll(trimmed, "\r\n", "\n"), "\n")
+	if len(lines) < 2 {
+		return trimmed
+	}
+	first := strings.ToLower(strings.TrimSpace(lines[0]))
+	last := strings.TrimSpace(lines[len(lines)-1])
+	if last != "```" {
+		return trimmed
+	}
+	if first == "```markdown" || first == "```md" {
+		return strings.TrimSpace(strings.Join(lines[1:len(lines)-1], "\n"))
+	}
+	if first == "```" {
+		// Only unwrap a bare ``` fence when there are no nested fences inside.
+		for _, mid := range lines[1 : len(lines)-1] {
+			if strings.HasPrefix(strings.TrimSpace(mid), "```") {
+				return trimmed
+			}
+		}
+		return strings.TrimSpace(strings.Join(lines[1:len(lines)-1], "\n"))
+	}
+	return trimmed
+}

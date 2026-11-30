@@ -1,0 +1,878 @@
+package storage
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/lagrangian-dev/lagrangian/internal/domain"
+)
+
+// --- LLM Profiles & Scenario Routes ---
+
+func (s *Store) ListLLMProfiles(ctx context.Context) ([]domain.LLMProfile, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, driver, base_url, model, secret_ref, command_template,
+		       timeout_sec, temperature, max_tokens, supports_tools, enabled,
+		       options_json, last_error, last_tested_at, created_at, updated_at
+		FROM llm_profiles
+		ORDER BY created_at ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]domain.LLMProfile, 0)
+	for rows.Next() {
+		p, err := scanLLMProfile(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetLLMProfile(ctx context.Context, id string) (domain.LLMProfile, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, name, driver, base_url, model, secret_ref, command_template,
+		       timeout_sec, temperature, max_tokens, supports_tools, enabled,
+		       options_json, last_error, last_tested_at, created_at, updated_at
+		FROM llm_profiles WHERE id = ?
+	`, id)
+	p, err := scanLLMProfile(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.LLMProfile{}, ErrNotFound
+	}
+	return p, err
+}
+
+func (s *Store) CreateLLMProfile(ctx context.Context, p domain.LLMProfile) (domain.LLMProfile, error) {
+	if p.ID == "" {
+		p.ID = uuid.NewString()
+	}
+	now := time.Now().UTC()
+	p.CreatedAt = now
+	p.UpdatedAt = now
+	optsRaw := marshalJSON(p.Options, "{}")
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO llm_profiles (
+			id, name, driver, base_url, model, secret_ref, command_template,
+			timeout_sec, temperature, max_tokens, supports_tools, enabled,
+			options_json, last_error, last_tested_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+	`,
+		p.ID, p.Name, p.Driver, p.BaseURL, p.Model, p.SecretRef, p.CommandTemplate,
+		p.TimeoutSec, p.Temperature, p.MaxTokens, boolToInt(p.SupportsTools), boolToInt(p.Enabled),
+		optsRaw, p.LastError,
+		p.CreatedAt.UTC().Format(time.RFC3339Nano),
+		p.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return domain.LLMProfile{}, err
+	}
+	p.HasSecret = p.SecretRef != ""
+	return p, nil
+}
+
+func (s *Store) UpdateLLMProfile(ctx context.Context, id string, fn func(*domain.LLMProfile) error) (domain.LLMProfile, error) {
+	p, err := s.GetLLMProfile(ctx, id)
+	if err != nil {
+		return domain.LLMProfile{}, err
+	}
+	if err := fn(&p); err != nil {
+		return domain.LLMProfile{}, err
+	}
+	p.UpdatedAt = time.Now().UTC()
+	testedRaw := ""
+	if p.LastTestedAt != nil && !p.LastTestedAt.IsZero() {
+		testedRaw = p.LastTestedAt.UTC().Format(time.RFC3339Nano)
+	}
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE llm_profiles
+		SET name = ?, driver = ?, base_url = ?, model = ?, secret_ref = ?, command_template = ?,
+		    timeout_sec = ?, temperature = ?, max_tokens = ?, supports_tools = ?, enabled = ?,
+		    options_json = ?, last_error = ?, last_tested_at = ?, updated_at = ?
+		WHERE id = ?
+	`,
+		p.Name, p.Driver, p.BaseURL, p.Model, p.SecretRef, p.CommandTemplate,
+		p.TimeoutSec, p.Temperature, p.MaxTokens, boolToInt(p.SupportsTools), boolToInt(p.Enabled),
+		marshalJSON(p.Options, "{}"), p.LastError, testedRaw,
+		p.UpdatedAt.UTC().Format(time.RFC3339Nano), p.ID,
+	)
+	if err != nil {
+		return domain.LLMProfile{}, err
+	}
+	p.HasSecret = p.SecretRef != ""
+	return p, nil
+}
+
+func (s *Store) DeleteLLMProfile(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM llm_profiles WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	_, _ = s.db.ExecContext(ctx, `UPDATE llm_routes SET profile_id = '' WHERE profile_id = ?`, id)
+	_, _ = s.db.ExecContext(ctx, `UPDATE llm_routes SET fallback_profile_id = '' WHERE fallback_profile_id = ?`, id)
+	return nil
+}
+
+func (s *Store) ListLLMRoutes(ctx context.Context) ([]domain.LLMRoute, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT scenario, profile_id, fallback_profile_id, updated_at
+		FROM llm_routes ORDER BY scenario ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.LLMRoute, 0)
+	for rows.Next() {
+		var r domain.LLMRoute
+		var updRaw string
+		if err := rows.Scan(&r.Scenario, &r.ProfileID, &r.FallbackProfileID, &updRaw); err != nil {
+			return nil, err
+		}
+		r.UpdatedAt = parseTime(updRaw)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertLLMRoutes(ctx context.Context, routes []domain.LLMRoute) ([]domain.LLMRoute, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, r := range routes {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO llm_routes (scenario, profile_id, fallback_profile_id, updated_at)
+			VALUES (?, ?, ?, ?)
+			ON CONFLICT(scenario) DO UPDATE SET
+				profile_id = excluded.profile_id,
+				fallback_profile_id = excluded.fallback_profile_id,
+				updated_at = excluded.updated_at
+		`, r.Scenario, r.ProfileID, r.FallbackProfileID, now); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.ListLLMRoutes(ctx)
+}
+
+func scanLLMProfile(row mcpRowScanner) (domain.LLMProfile, error) {
+	var p domain.LLMProfile
+	var supportsTools, enabled int
+	var optsRaw, testedRaw, createdRaw, updatedRaw string
+	if err := row.Scan(
+		&p.ID, &p.Name, &p.Driver, &p.BaseURL, &p.Model, &p.SecretRef, &p.CommandTemplate,
+		&p.TimeoutSec, &p.Temperature, &p.MaxTokens, &supportsTools, &enabled,
+		&optsRaw, &p.LastError, &testedRaw, &createdRaw, &updatedRaw,
+	); err != nil {
+		return domain.LLMProfile{}, err
+	}
+	p.SupportsTools = supportsTools != 0
+	p.Enabled = enabled != 0
+	p.HasSecret = p.SecretRef != ""
+	p.Options = unmarshalStringMap(optsRaw)
+	if strings.TrimSpace(testedRaw) != "" {
+		t := parseTime(testedRaw)
+		if !t.IsZero() {
+			p.LastTestedAt = &t
+		}
+	}
+	p.CreatedAt = parseTime(createdRaw)
+	p.UpdatedAt = parseTime(updatedRaw)
+	return p, nil
+}
+
+// --- Report Configs & Snapshots ---
+
+func (s *Store) ListReportConfigs(ctx context.Context) ([]domain.ReportConfig, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, period_type, sources_json, template, llm_profile_id,
+		       verify_facts, cron_expr, bot_role, enabled, created_at, updated_at
+		FROM report_configs ORDER BY created_at ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.ReportConfig, 0)
+	for rows.Next() {
+		c, err := scanReportConfig(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetReportConfig(ctx context.Context, id string) (domain.ReportConfig, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, name, period_type, sources_json, template, llm_profile_id,
+		       verify_facts, cron_expr, bot_role, enabled, created_at, updated_at
+		FROM report_configs WHERE id = ?
+	`, id)
+	c, err := scanReportConfig(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.ReportConfig{}, ErrNotFound
+	}
+	return c, err
+}
+
+func (s *Store) CreateReportConfig(ctx context.Context, c domain.ReportConfig) (domain.ReportConfig, error) {
+	if c.ID == "" {
+		c.ID = uuid.NewString()
+	}
+	now := time.Now().UTC()
+	c.CreatedAt = now
+	c.UpdatedAt = now
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO report_configs (
+			id, name, period_type, sources_json, template, llm_profile_id,
+			verify_facts, cron_expr, bot_role, enabled, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`,
+		c.ID, c.Name, c.PeriodType, marshalJSON(c.Sources, "[]"), c.Template, c.LLMProfileID,
+		boolToInt(c.VerifyFacts), c.CronExpr, c.BotRole, boolToInt(c.Enabled),
+		c.CreatedAt.UTC().Format(time.RFC3339Nano),
+		c.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return domain.ReportConfig{}, err
+	}
+	return c, nil
+}
+
+func (s *Store) UpdateReportConfig(ctx context.Context, id string, fn func(*domain.ReportConfig) error) (domain.ReportConfig, error) {
+	c, err := s.GetReportConfig(ctx, id)
+	if err != nil {
+		return domain.ReportConfig{}, err
+	}
+	if err := fn(&c); err != nil {
+		return domain.ReportConfig{}, err
+	}
+	c.UpdatedAt = time.Now().UTC()
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE report_configs
+		SET name = ?, period_type = ?, sources_json = ?, template = ?, llm_profile_id = ?,
+		    verify_facts = ?, cron_expr = ?, bot_role = ?, enabled = ?, updated_at = ?
+		WHERE id = ?
+	`,
+		c.Name, c.PeriodType, marshalJSON(c.Sources, "[]"), c.Template, c.LLMProfileID,
+		boolToInt(c.VerifyFacts), c.CronExpr, c.BotRole, boolToInt(c.Enabled),
+		c.UpdatedAt.UTC().Format(time.RFC3339Nano), c.ID,
+	)
+	if err != nil {
+		return domain.ReportConfig{}, err
+	}
+	return c, nil
+}
+
+func (s *Store) DeleteReportConfig(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM report_configs WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) CreateReportSnapshot(ctx context.Context, snap domain.ReportSnapshot) (domain.ReportSnapshot, error) {
+	if snap.ID == "" {
+		snap.ID = uuid.NewString()
+	}
+	if snap.CreatedAt.IsZero() {
+		snap.CreatedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO report_snapshots (
+			id, config_id, title, period_start, period_end, sources_json,
+			evidence_json, rendered_md, llm_profile_id, llm_model, fact_check_json, status, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`,
+		snap.ID, snap.ConfigID, snap.Title, snap.PeriodStart, snap.PeriodEnd,
+		marshalJSON(snap.Sources, "[]"), marshalJSON(snap.Evidence, "{}"),
+		snap.RenderedMD, snap.LLMProfileID, snap.LLMModel, marshalJSON(snap.FactCheck, "{}"),
+		snap.Status, snap.CreatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return domain.ReportSnapshot{}, err
+	}
+	return snap, nil
+}
+
+func (s *Store) ListReportSnapshots(ctx context.Context, configID string, limit int) ([]domain.ReportSnapshot, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	var rows *sql.Rows
+	var err error
+	if strings.TrimSpace(configID) != "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, config_id, title, period_start, period_end, sources_json,
+			       evidence_json, rendered_md, llm_profile_id, llm_model, fact_check_json, status, created_at
+			FROM report_snapshots WHERE config_id = ?
+			ORDER BY created_at DESC LIMIT ?
+		`, strings.TrimSpace(configID), limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, config_id, title, period_start, period_end, sources_json,
+			       evidence_json, rendered_md, llm_profile_id, llm_model, fact_check_json, status, created_at
+			FROM report_snapshots ORDER BY created_at DESC LIMIT ?
+		`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.ReportSnapshot, 0)
+	for rows.Next() {
+		sn, err := scanReportSnapshot(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sn)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetReportSnapshot(ctx context.Context, id string) (domain.ReportSnapshot, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, config_id, title, period_start, period_end, sources_json,
+		       evidence_json, rendered_md, llm_profile_id, llm_model, fact_check_json, status, created_at
+		FROM report_snapshots WHERE id = ?
+	`, id)
+	sn, err := scanReportSnapshot(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.ReportSnapshot{}, ErrNotFound
+	}
+	return sn, err
+}
+
+func (s *Store) DeleteReportSnapshot(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM report_snapshots WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func scanReportConfig(row mcpRowScanner) (domain.ReportConfig, error) {
+	var c domain.ReportConfig
+	var sourcesRaw, createdRaw, updatedRaw string
+	var verifyFacts, enabled int
+	if err := row.Scan(
+		&c.ID, &c.Name, &c.PeriodType, &sourcesRaw, &c.Template, &c.LLMProfileID,
+		&verifyFacts, &c.CronExpr, &c.BotRole, &enabled, &createdRaw, &updatedRaw,
+	); err != nil {
+		return domain.ReportConfig{}, err
+	}
+	c.Sources = unmarshalStringSlice(sourcesRaw)
+	c.VerifyFacts = verifyFacts != 0
+	c.Enabled = enabled != 0
+	c.CreatedAt = parseTime(createdRaw)
+	c.UpdatedAt = parseTime(updatedRaw)
+	return c, nil
+}
+
+func scanReportSnapshot(row mcpRowScanner) (domain.ReportSnapshot, error) {
+	var sn domain.ReportSnapshot
+	var sourcesRaw, evidenceRaw, factRaw, createdRaw string
+	if err := row.Scan(
+		&sn.ID, &sn.ConfigID, &sn.Title, &sn.PeriodStart, &sn.PeriodEnd,
+		&sourcesRaw, &evidenceRaw, &sn.RenderedMD, &sn.LLMProfileID, &sn.LLMModel,
+		&factRaw, &sn.Status, &createdRaw,
+	); err != nil {
+		return domain.ReportSnapshot{}, err
+	}
+	sn.Sources = unmarshalStringSlice(sourcesRaw)
+	_ = json.Unmarshal([]byte(evidenceRaw), &sn.Evidence)
+	_ = json.Unmarshal([]byte(factRaw), &sn.FactCheck)
+	sn.CreatedAt = parseTime(createdRaw)
+	return sn, nil
+}
+
+// --- Bot Instances, Routes & Outbox Queue ---
+
+func (s *Store) ListBotInstances(ctx context.Context) ([]domain.BotInstance, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, driver, secret_ref, roles_json, options_json, enabled,
+		       status, last_heartbeat_at, last_error, created_at, updated_at
+		FROM bot_instances ORDER BY created_at ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.BotInstance, 0)
+	for rows.Next() {
+		b, err := scanBotInstance(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetBotInstance(ctx context.Context, id string) (domain.BotInstance, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, name, driver, secret_ref, roles_json, options_json, enabled,
+		       status, last_heartbeat_at, last_error, created_at, updated_at
+		FROM bot_instances WHERE id = ?
+	`, id)
+	b, err := scanBotInstance(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.BotInstance{}, ErrNotFound
+	}
+	return b, err
+}
+
+func (s *Store) CreateBotInstance(ctx context.Context, b domain.BotInstance) (domain.BotInstance, error) {
+	if b.ID == "" {
+		b.ID = uuid.NewString()
+	}
+	now := time.Now().UTC()
+	b.CreatedAt = now
+	b.UpdatedAt = now
+	if b.Status == "" {
+		if b.Enabled {
+			b.Status = "idle"
+		} else {
+			b.Status = "disabled"
+		}
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO bot_instances (
+			id, name, driver, secret_ref, roles_json, options_json, enabled,
+			status, last_heartbeat_at, last_error, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)
+	`,
+		b.ID, b.Name, b.Driver, b.SecretRef, marshalJSON(b.Roles, "[]"),
+		marshalJSON(b.Options, "{}"), boolToInt(b.Enabled), b.Status, b.LastError,
+		b.CreatedAt.UTC().Format(time.RFC3339Nano),
+		b.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return domain.BotInstance{}, err
+	}
+	b.HasSecret = b.SecretRef != ""
+	return b, nil
+}
+
+func (s *Store) UpdateBotInstance(ctx context.Context, id string, fn func(*domain.BotInstance) error) (domain.BotInstance, error) {
+	b, err := s.GetBotInstance(ctx, id)
+	if err != nil {
+		return domain.BotInstance{}, err
+	}
+	if err := fn(&b); err != nil {
+		return domain.BotInstance{}, err
+	}
+	b.UpdatedAt = time.Now().UTC()
+	hbRaw := ""
+	if b.LastHeartbeatAt != nil && !b.LastHeartbeatAt.IsZero() {
+		hbRaw = b.LastHeartbeatAt.UTC().Format(time.RFC3339Nano)
+	}
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE bot_instances
+		SET name = ?, driver = ?, secret_ref = ?, roles_json = ?, options_json = ?,
+		    enabled = ?, status = ?, last_heartbeat_at = ?, last_error = ?, updated_at = ?
+		WHERE id = ?
+	`,
+		b.Name, b.Driver, b.SecretRef, marshalJSON(b.Roles, "[]"), marshalJSON(b.Options, "{}"),
+		boolToInt(b.Enabled), b.Status, hbRaw, b.LastError,
+		b.UpdatedAt.UTC().Format(time.RFC3339Nano), b.ID,
+	)
+	if err != nil {
+		return domain.BotInstance{}, err
+	}
+	b.HasSecret = b.SecretRef != ""
+	return b, nil
+}
+
+func (s *Store) UpdateBotHeartbeat(ctx context.Context, id, status, lastErr string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE bot_instances
+		SET status = ?, last_heartbeat_at = ?, last_error = ?, updated_at = ?
+		WHERE id = ?
+	`, status, now, lastErr, now, id)
+	return err
+}
+
+func (s *Store) DeleteBotInstance(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM bot_instances WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM bot_routes WHERE bot_id = ?`, id)
+	return nil
+}
+
+func (s *Store) ListBotRoutes(ctx context.Context) ([]domain.BotRoute, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, bot_id, name, role, event_kind, cron_expr, filter_json, enabled, last_run_at, created_at, updated_at
+		FROM bot_routes ORDER BY created_at ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.BotRoute, 0)
+	for rows.Next() {
+		r, err := scanBotRoute(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetBotRoute(ctx context.Context, id string) (domain.BotRoute, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, bot_id, name, role, event_kind, cron_expr, filter_json, enabled, last_run_at, created_at, updated_at
+		FROM bot_routes WHERE id = ?
+	`, id)
+	r, err := scanBotRoute(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.BotRoute{}, ErrNotFound
+	}
+	return r, err
+}
+
+func (s *Store) CreateBotRoute(ctx context.Context, r domain.BotRoute) (domain.BotRoute, error) {
+	if r.ID == "" {
+		r.ID = uuid.NewString()
+	}
+	now := time.Now().UTC()
+	r.CreatedAt = now
+	r.UpdatedAt = now
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO bot_routes (id, bot_id, name, role, event_kind, cron_expr, filter_json, enabled, last_run_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+	`,
+		r.ID, r.BotID, r.Name, r.Role, r.EventKind, r.CronExpr, marshalJSON(r.Filter, "{}"),
+		boolToInt(r.Enabled), r.CreatedAt.UTC().Format(time.RFC3339Nano), r.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return domain.BotRoute{}, err
+	}
+	return r, nil
+}
+
+func (s *Store) UpdateBotRoute(ctx context.Context, id string, fn func(*domain.BotRoute) error) (domain.BotRoute, error) {
+	r, err := s.GetBotRoute(ctx, id)
+	if err != nil {
+		return domain.BotRoute{}, err
+	}
+	if err := fn(&r); err != nil {
+		return domain.BotRoute{}, err
+	}
+	r.UpdatedAt = time.Now().UTC()
+	lastRunRaw := ""
+	if r.LastRunAt != nil && !r.LastRunAt.IsZero() {
+		lastRunRaw = r.LastRunAt.UTC().Format(time.RFC3339Nano)
+	}
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE bot_routes
+		SET bot_id = ?, name = ?, role = ?, event_kind = ?, cron_expr = ?, filter_json = ?,
+		    enabled = ?, last_run_at = ?, updated_at = ?
+		WHERE id = ?
+	`,
+		r.BotID, r.Name, r.Role, r.EventKind, r.CronExpr, marshalJSON(r.Filter, "{}"),
+		boolToInt(r.Enabled), lastRunRaw, r.UpdatedAt.UTC().Format(time.RFC3339Nano), r.ID,
+	)
+	if err != nil {
+		return domain.BotRoute{}, err
+	}
+	return r, nil
+}
+
+func (s *Store) MarkBotRouteRan(ctx context.Context, id string, at time.Time) error {
+	ts := at.UTC().Format(time.RFC3339Nano)
+	_, err := s.db.ExecContext(ctx, `UPDATE bot_routes SET last_run_at = ?, updated_at = ? WHERE id = ?`, ts, ts, id)
+	return err
+}
+
+func (s *Store) DeleteBotRoute(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM bot_routes WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// EnqueueOutboxMessage inserts an outbox message idempotently (dedupe_key skips duplicates).
+func (s *Store) EnqueueOutboxMessage(ctx context.Context, m domain.OutboxMessage) (domain.OutboxMessage, bool, error) {
+	if m.ID == "" {
+		m.ID = uuid.NewString()
+	}
+	now := time.Now().UTC()
+	m.CreatedAt = now
+	m.UpdatedAt = now
+	if m.Status == "" {
+		m.Status = "pending"
+	}
+	if m.MaxAttempts <= 0 {
+		m.MaxAttempts = 5
+	}
+	nextRetry := now.Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO outbox_messages (
+			id, bot_id, role, target, title, content_md, dedupe_key,
+			status, attempts, max_attempts, next_retry_at, last_error, sent_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, '', '', ?, ?)
+	`,
+		m.ID, m.BotID, m.Role, m.Target, m.Title, m.ContentMD, m.DedupeKey,
+		m.Status, m.MaxAttempts, nextRetry,
+		m.CreatedAt.UTC().Format(time.RFC3339Nano),
+		m.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return domain.OutboxMessage{}, false, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return m, false, nil // deduplicated
+	}
+	return m, true, nil
+}
+
+func (s *Store) ListOutboxMessages(ctx context.Context, status string, limit int) ([]domain.OutboxMessage, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 60
+	}
+	var where string
+	var args []any
+	if st := strings.TrimSpace(status); st != "" {
+		where = " WHERE om.status = ?"
+		args = append(args, st)
+	}
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT om.id, om.bot_id, COALESCE(b.name, om.bot_id), om.role, om.target, om.title, om.content_md,
+		       om.dedupe_key, om.status, om.attempts, om.max_attempts, om.next_retry_at, om.last_error,
+		       om.sent_at, om.created_at, om.updated_at
+		FROM outbox_messages om
+		LEFT JOIN bot_instances b ON b.id = om.bot_id
+	`+where+` ORDER BY om.created_at DESC LIMIT ?`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.OutboxMessage, 0)
+	for rows.Next() {
+		m, err := scanOutboxMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListDueOutboxMessages(ctx context.Context, now time.Time, limit int) ([]domain.OutboxMessage, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	nowStr := now.UTC().Format(time.RFC3339Nano)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT om.id, om.bot_id, COALESCE(b.name, om.bot_id), om.role, om.target, om.title, om.content_md,
+		       om.dedupe_key, om.status, om.attempts, om.max_attempts, om.next_retry_at, om.last_error,
+		       om.sent_at, om.created_at, om.updated_at
+		FROM outbox_messages om
+		LEFT JOIN bot_instances b ON b.id = om.bot_id
+		WHERE om.status IN ('pending', 'failed')
+		  AND (om.next_retry_at = '' OR om.next_retry_at <= ?)
+		ORDER BY om.created_at ASC
+		LIMIT ?
+	`, nowStr, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.OutboxMessage, 0)
+	for rows.Next() {
+		m, err := scanOutboxMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) MarkOutboxSent(ctx context.Context, id string, attempts int) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE outbox_messages
+		SET status = 'sent', attempts = ?, last_error = '', sent_at = ?, updated_at = ?
+		WHERE id = ?
+	`, attempts, now, now, id)
+	return err
+}
+
+func (s *Store) MarkOutboxFailed(ctx context.Context, id string, attempts, maxAttempts int, errMsg string, nextRetry time.Time) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	status := "failed"
+	retryStr := nextRetry.UTC().Format(time.RFC3339Nano)
+	if attempts >= maxAttempts {
+		status = "dead"
+		retryStr = ""
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE outbox_messages
+		SET status = ?, attempts = ?, next_retry_at = ?, last_error = ?, updated_at = ?
+		WHERE id = ?
+	`, status, attempts, retryStr, errMsg, now, id)
+	return err
+}
+
+func (s *Store) ResetOutboxForRetry(ctx context.Context, id string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE outbox_messages
+		SET status = 'pending', attempts = 0, next_retry_at = ?, last_error = '', updated_at = ?
+		WHERE id = ?
+	`, now, now, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeleteOutboxMessage(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM outbox_messages WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func scanBotInstance(row mcpRowScanner) (domain.BotInstance, error) {
+	var b domain.BotInstance
+	var rolesRaw, optsRaw, hbRaw, createdRaw, updatedRaw string
+	var enabled int
+	if err := row.Scan(
+		&b.ID, &b.Name, &b.Driver, &b.SecretRef, &rolesRaw, &optsRaw, &enabled,
+		&b.Status, &hbRaw, &b.LastError, &createdRaw, &updatedRaw,
+	); err != nil {
+		return domain.BotInstance{}, err
+	}
+	b.Roles = unmarshalStringSlice(rolesRaw)
+	b.Options = unmarshalStringMap(optsRaw)
+	b.Enabled = enabled != 0
+	b.HasSecret = b.SecretRef != ""
+	if strings.TrimSpace(hbRaw) != "" {
+		t := parseTime(hbRaw)
+		if !t.IsZero() {
+			b.LastHeartbeatAt = &t
+		}
+	}
+	b.CreatedAt = parseTime(createdRaw)
+	b.UpdatedAt = parseTime(updatedRaw)
+	return b, nil
+}
+
+func scanBotRoute(row mcpRowScanner) (domain.BotRoute, error) {
+	var r domain.BotRoute
+	var filterRaw, lastRunRaw, createdRaw, updatedRaw string
+	var enabled int
+	if err := row.Scan(
+		&r.ID, &r.BotID, &r.Name, &r.Role, &r.EventKind, &r.CronExpr,
+		&filterRaw, &enabled, &lastRunRaw, &createdRaw, &updatedRaw,
+	); err != nil {
+		return domain.BotRoute{}, err
+	}
+	r.Filter = unmarshalStringMap(filterRaw)
+	r.Enabled = enabled != 0
+	if strings.TrimSpace(lastRunRaw) != "" {
+		t := parseTime(lastRunRaw)
+		if !t.IsZero() {
+			r.LastRunAt = &t
+		}
+	}
+	r.CreatedAt = parseTime(createdRaw)
+	r.UpdatedAt = parseTime(updatedRaw)
+	return r, nil
+}
+
+func scanOutboxMessage(row mcpRowScanner) (domain.OutboxMessage, error) {
+	var m domain.OutboxMessage
+	var retryRaw, sentRaw, createdRaw, updatedRaw string
+	if err := row.Scan(
+		&m.ID, &m.BotID, &m.BotName, &m.Role, &m.Target, &m.Title, &m.ContentMD,
+		&m.DedupeKey, &m.Status, &m.Attempts, &m.MaxAttempts, &retryRaw, &m.LastError,
+		&sentRaw, &createdRaw, &updatedRaw,
+	); err != nil {
+		return domain.OutboxMessage{}, err
+	}
+	if strings.TrimSpace(retryRaw) != "" {
+		t := parseTime(retryRaw)
+		if !t.IsZero() {
+			m.NextRetryAt = &t
+		}
+	}
+	if strings.TrimSpace(sentRaw) != "" {
+		t := parseTime(sentRaw)
+		if !t.IsZero() {
+			m.SentAt = &t
+		}
+	}
+	m.CreatedAt = parseTime(createdRaw)
+	m.UpdatedAt = parseTime(updatedRaw)
+	return m, nil
+}
+
+func marshalJSON(v any, fallback string) string {
+	b, err := json.Marshal(v)
+	if err != nil || len(b) == 0 || string(b) == "null" {
+		return fallback
+	}
+	return string(b)
+}
+
+func unmarshalStringMap(raw string) map[string]string {
+	out := map[string]string{}
+	_ = json.Unmarshal([]byte(raw), &out)
+	return out
+}
+
+func unmarshalStringSlice(raw string) []string {
+	out := []string{}
+	_ = json.Unmarshal([]byte(raw), &out)
+	return out
+}

@@ -468,3 +468,153 @@ export interface MCPClient {
 export interface MCPClientCreated extends MCPClient {
   token: string
 }
+
+// --- Phase 4: Multi-LLM Router, Configurable Report Engine, Multi-Bot WeCom & Outbox ---
+
+export interface LLMProfile {
+  id: string
+  name: string
+  driver: 'openai_compat' | 'ollama' | 'cli_command' | string
+  base_url: string
+  model: string
+  has_secret: boolean
+  command_template?: string
+  timeout_sec: number
+  temperature: number
+  max_tokens: number
+  supports_tools: boolean
+  enabled: boolean
+  options?: Record<string, string>
+  last_error?: string
+  last_tested_at?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface LLMRoute {
+  scenario: 'report' | 'bot' | 'digest' | 'knowledge_qa' | string
+  profile_id: string
+  fallback_profile_id: string
+  updated_at?: string
+}
+
+export interface LLMTestResult {
+  ok: boolean
+  model: string
+  latency_ms: number
+  preview?: string
+  error?: string
+}
+
+export interface ReportConfig {
+  id: string
+  name: string
+  period_type: 'daily' | 'weekly' | 'custom' | string
+  sources: string[]
+  template: string
+  llm_profile_id: string
+  verify_facts: boolean
+  cron_expr: string
+  bot_role: string
+  enabled: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface ReportEvidenceSummary {
+  tasks_count: number
+  progress_count: number
+  commits_count: number
+  remote_links_count: number
+  agent_threads_count: number
+  knowledge_count: number
+  known_task_titles?: string[]
+  known_commit_shas?: string[]
+  known_remote_keys?: string[]
+}
+
+export interface FactCheckResult {
+  enabled: boolean
+  passed: boolean
+  verified_items: number
+  warnings?: string[]
+}
+
+export interface ReportSnapshot {
+  id: string
+  config_id: string
+  title: string
+  period_start: string
+  period_end: string
+  sources: string[]
+  evidence: ReportEvidenceSummary
+  rendered_md: string
+  llm_profile_id?: string
+  llm_model?: string
+  fact_check: FactCheckResult
+  status: string
+  created_at: string
+}
+
+export interface BotInstance {
+  id: string
+  name: string
+  driver: 'wecom_aibot' | 'wecom_webhook' | 'wecom_app' | 'generic_webhook' | string
+  has_secret: boolean
+  roles: string[]
+  options?: Record<string, string>
+  enabled: boolean
+  status: 'online' | 'idle' | 'degraded' | 'disabled' | string
+  last_heartbeat_at?: string
+  last_error?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface BotRoute {
+  id: string
+  bot_id: string
+  name: string
+  role: string
+  event_kind: 'inspection' | 'nightly_digest' | 'report' | 'task_alert' | 'inbound_command' | string
+  cron_expr: string
+  filter?: Record<string, string>
+  enabled: boolean
+  last_run_at?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface OutboxMessage {
+  id: string
+  bot_id: string
+  bot_name?: string
+  role: string
+  target: string
+  title: string
+  content_md: string
+  dedupe_key?: string
+  status: 'pending' | 'sent' | 'failed' | 'dead' | string
+  attempts: number
+  max_attempts: number
+  next_retry_at?: string
+  last_error?: string
+  sent_at?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface BotInboundResult {
+  bot_id: string
+  bot_name: string
+  intent: string
+  reply_md: string
+  handled: boolean
+}
+
+export interface OutboxFlushResult {
+  processed: number
+  sent: number
+  failed: number
+  dead: number
+}

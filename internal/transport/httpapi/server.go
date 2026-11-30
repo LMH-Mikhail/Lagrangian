@@ -88,6 +88,9 @@ func (s *Server) registerRoutes() {
 	// Phase 3: Multi-Agent conversation sync, workstations & universal MCP gateway
 	s.registerPhase3Routes()
 
+	// Phase 4: Unified Multi-LLM Router, Report Engine & Multi-Bot WeCom + Outbox
+	s.registerPhase4Routes()
+
 	// SPA static frontend fallback
 	s.mux.HandleFunc("/", s.handleSPA)
 }

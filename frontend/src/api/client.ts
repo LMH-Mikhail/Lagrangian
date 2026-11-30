@@ -3,6 +3,9 @@ import type {
   AgentThreadDetail,
   AppConfig,
   Attachment,
+  BotInboundResult,
+  BotInstance,
+  BotRoute,
   CommitCandidate,
   CommitLink,
   ComponentStatus,
@@ -18,14 +21,21 @@ import type {
   KnowledgeDocContent,
   KnowledgeGraph,
   KnowledgeSearchHit,
+  LLMProfile,
+  LLMRoute,
+  LLMTestResult,
   MCPClient,
   MCPClientCreated,
   MCPToolsResponse,
   OrbitSnapshot,
+  OutboxFlushResult,
+  OutboxMessage,
   ProgressEntry,
   ReconcileResult,
   RemoteLink,
   RepoBinding,
+  ReportConfig,
+  ReportSnapshot,
   Task,
   TaskDetail,
   WorkstationAgentSource,
@@ -508,6 +518,193 @@ export const api = {
     }),
   deleteMCPClient: (id: string) =>
     request<{ deleted: boolean }>(`/api/v1/mcp/clients/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  // --- Phase 4: Multi-LLM Router, Report Engine, Multi-Bot & Outbox ---
+  listLLMProfiles: () => request<{ profiles: LLMProfile[] }>('/api/v1/llm/profiles'),
+  createLLMProfile: (body: {
+    name: string
+    driver: string
+    base_url?: string
+    model?: string
+    secret?: string
+    command_template?: string
+    timeout_sec?: number
+    temperature?: number
+    max_tokens?: number
+    supports_tools?: boolean
+    enabled?: boolean
+  }) =>
+    request<LLMProfile>('/api/v1/llm/profiles', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateLLMProfile: (
+    id: string,
+    body: Partial<{
+      name: string
+      driver: string
+      base_url: string
+      model: string
+      secret: string
+      command_template: string
+      timeout_sec: number
+      temperature: number
+      max_tokens: number
+      supports_tools: boolean
+      enabled: boolean
+    }>,
+  ) =>
+    request<LLMProfile>(`/api/v1/llm/profiles/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteLLMProfile: (id: string) =>
+    request<{ deleted: boolean }>(`/api/v1/llm/profiles/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  testLLMProfile: (id: string, prompt?: string) =>
+    request<LLMTestResult>(`/api/v1/llm/profiles/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+      body: JSON.stringify(prompt ? { prompt } : {}),
+    }),
+  listLLMRoutes: () => request<{ routes: LLMRoute[] }>('/api/v1/llm/routes'),
+  updateLLMRoutes: (routes: LLMRoute[]) =>
+    request<{ routes: LLMRoute[] }>('/api/v1/llm/routes', {
+      method: 'PUT',
+      body: JSON.stringify({ routes }),
+    }),
+
+  listReportConfigs: () => request<{ configs: ReportConfig[] }>('/api/v1/reports/configs'),
+  createReportConfig: (body: {
+    name: string
+    period_type: string
+    sources: string[]
+    template?: string
+    llm_profile_id?: string
+    verify_facts?: boolean
+    cron_expr?: string
+    bot_role?: string
+    enabled?: boolean
+  }) =>
+    request<ReportConfig>('/api/v1/reports/configs', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateReportConfig: (id: string, body: Record<string, unknown>) =>
+    request<ReportConfig>(`/api/v1/reports/configs/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteReportConfig: (id: string) =>
+    request<{ deleted: boolean }>(`/api/v1/reports/configs/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  generateReport: (body: {
+    config_id?: string
+    title?: string
+    period_start?: string
+    period_end?: string
+    sources?: string[]
+    template?: string
+    llm_profile_id?: string
+    verify_facts?: boolean
+    dispatch_bot_role?: string
+  }) =>
+    request<ReportSnapshot>('/api/v1/reports/generate', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  listReportSnapshots: (configId?: string, limit = 30) => {
+    const qs = new URLSearchParams({ limit: String(limit) })
+    if (configId) qs.set('config_id', configId)
+    return request<{ snapshots: ReportSnapshot[] }>(`/api/v1/reports/snapshots?${qs.toString()}`)
+  },
+  deleteReportSnapshot: (id: string) =>
+    request<{ deleted: boolean }>(`/api/v1/reports/snapshots/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  dispatchReportSnapshot: (id: string, body: { bot_id?: string; role?: string; target?: string }) =>
+    request<{ queued: number; messages: OutboxMessage[] }>(
+      `/api/v1/reports/snapshots/${encodeURIComponent(id)}/dispatch`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+
+  listBots: () => request<{ bots: BotInstance[] }>('/api/v1/bots'),
+  createBot: (body: {
+    name: string
+    driver: string
+    secret?: string
+    roles: string[]
+    options?: Record<string, string>
+    enabled?: boolean
+  }) =>
+    request<BotInstance>('/api/v1/bots', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateBot: (id: string, body: Record<string, unknown>) =>
+    request<BotInstance>(`/api/v1/bots/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteBot: (id: string) =>
+    request<{ deleted: boolean }>(`/api/v1/bots/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  testBot: (id: string, body?: { target?: string; message?: string }) =>
+    request<OutboxMessage>(`/api/v1/bots/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+  sendBotInbound: (id: string, sender: string, text: string) =>
+    request<BotInboundResult>(`/api/v1/bots/${encodeURIComponent(id)}/inbound`, {
+      method: 'POST',
+      body: JSON.stringify({ sender, text }),
+    }),
+
+  listBotRoutes: () => request<{ routes: BotRoute[] }>('/api/v1/bots/routes'),
+  createBotRoute: (body: {
+    bot_id?: string
+    name: string
+    role?: string
+    event_kind: string
+    cron_expr?: string
+    filter?: Record<string, string>
+    enabled?: boolean
+  }) =>
+    request<BotRoute>('/api/v1/bots/routes', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateBotRoute: (id: string, body: Record<string, unknown>) =>
+    request<BotRoute>(`/api/v1/bots/routes/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteBotRoute: (id: string) =>
+    request<{ deleted: boolean }>(`/api/v1/bots/routes/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  triggerBotRoute: (id: string) =>
+    request<{ queued: number; messages: OutboxMessage[] }>(
+      `/api/v1/bots/routes/${encodeURIComponent(id)}/trigger`,
+      { method: 'POST' },
+    ),
+
+  listOutbox: (status?: string, limit = 60) => {
+    const qs = new URLSearchParams({ limit: String(limit) })
+    if (status) qs.set('status', status)
+    return request<{ messages: OutboxMessage[] }>(`/api/v1/bots/outbox?${qs.toString()}`)
+  },
+  flushOutbox: () => request<OutboxFlushResult>('/api/v1/bots/outbox/flush', { method: 'POST' }),
+  retryOutbox: (id: string) =>
+    request<OutboxFlushResult>(`/api/v1/bots/outbox/${encodeURIComponent(id)}/retry`, {
+      method: 'POST',
+    }),
+  deleteOutbox: (id: string) =>
+    request<{ deleted: boolean }>(`/api/v1/bots/outbox/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
 }

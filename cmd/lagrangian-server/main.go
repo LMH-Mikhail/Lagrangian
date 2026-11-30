@@ -155,6 +155,9 @@ func runServeCommand(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// Start Phase 4 background workers (Outbox retry loop, 5-field Cron scheduler, WeCom AI Bot WS Hub)
+	svc.StartBackgroundWorkers(ctx)
+
 	go func() {
 		log.Printf("Lagrangian server listening on http://%s (mode=%s, os=%s/%s, auth=%v, config=%s, dev=%v)",
 			addr, cfg.Server.Mode, runtime.GOOS, runtime.GOARCH, cfg.Server.AuthEnabled, svc.SetupStatus().ConfigPath, *devFlag)

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { api } from '../api/client'
+import Phase4SettingsPanels from '../components/Phase4SettingsPanels.vue'
 import { useAutoDismiss } from '../utils/autoDismiss'
 import type {
   AppConfig,
@@ -2452,7 +2453,7 @@ async function copySnippet(text: string, label: string) {
         </div>
       </div>
 
-      <!-- 7. Phase 4 Component Slot Info Panels -->
+      <!-- 7. Phase 4 Live Panels: Unified Multi-LLM Router & Multi-Bot WeCom + Outbox -->
       <div v-else class="card stack">
         <div class="row" style="justify-content: space-between">
           <div>
@@ -2465,19 +2466,10 @@ async function copySnippet(text: string, label: string) {
           </div>
         </div>
 
-        <div class="sub-card stack">
-          <div class="row" style="justify-content: space-between">
-            <strong>当前运行时状态</strong>
-            <span class="badge">{{ statusByKind.get(activeSection)?.state || 'disabled' }}</span>
-          </div>
-          <p class="muted" style="margin: 0">
-            {{ statusByKind.get(activeSection)?.detail || '尚未配置组件实例' }}
-          </p>
-          <p class="muted" style="margin: 0; font-size: 12px">
-            该组件的接口契约与配置槽位已预留，具体适配器表单与连通性测试将在
-            <strong>{{ currentMeta.phase }}</strong> 落地。
-          </p>
-        </div>
+        <Phase4SettingsPanels
+          :section="activeSection === 'llm_provider' ? 'llm_provider' : 'bot_channel'"
+          @changed="() => { loadComponentStatuses(); emit('changed') }"
+        />
       </div>
     </section>
   </div>

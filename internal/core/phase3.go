@@ -753,6 +753,10 @@ func (s *Service) liveComponentStatuses(ctx context.Context) []components.Status
 	now := time.Now().UTC()
 	wsList, _ := store.ListWorkstationSummaries(ctx, WorkstationOnlineThreshold)
 	threadCount, _ := store.CountAgentThreads(ctx)
+	llmProfiles, _ := store.ListLLMProfiles(ctx)
+	botInstances, _ := store.ListBotInstances(ctx)
+	outboxPending, _ := store.ListOutboxMessages(ctx, "pending", 100)
+	outboxFailed, _ := store.ListOutboxMessages(ctx, "failed", 100)
 
 	onlineWS := 0
 	for _, ws := range wsList {
@@ -761,7 +765,7 @@ func (s *Service) liveComponentStatuses(ctx context.Context) []components.Status
 		}
 	}
 
-	out := make([]components.Status, 0, len(base))
+	out := make([]components.Status, 0, len(base)+len(llmProfiles)+len(botInstances))
 	for _, st := range base {
 		switch st.Kind {
 		case components.KindMCPGateway:
@@ -795,8 +799,84 @@ func (s *Service) liveComponentStatuses(ctx context.Context) []components.Status
 				st.Detail = fmt.Sprintf("%d 个工作节点（在线 %d）· %d 条对话索引", len(wsList), onlineWS, threadCount)
 				st.CheckedAt = now
 			}
+		case components.KindLLMProvider:
+			if len(llmProfiles) > 0 && strings.HasSuffix(st.ID, ":unconfigured") {
+				enabledCount := 0
+				hasErr := false
+				for _, p := range llmProfiles {
+					if p.Enabled {
+						enabledCount++
+					}
+					if p.Enabled && p.LastError != "" {
+						hasErr = true
+					}
+				}
+				st.Enabled = enabledCount > 0
+				st.Driver = "router"
+				if enabledCount == 0 {
+					st.State = components.HealthDisabled
+					st.Detail = fmt.Sprintf("已配置 %d 个模型，当前全部停用", len(llmProfiles))
+				} else if hasErr {
+					st.State = components.HealthDegraded
+					st.Detail = fmt.Sprintf("%d/%d 个模型已启用（部分实例异常）", enabledCount, len(llmProfiles))
+				} else {
+					st.State = components.HealthReady
+					st.Detail = fmt.Sprintf("%d/%d 个模型就绪，支持场景热切换", enabledCount, len(llmProfiles))
+				}
+				st.CheckedAt = now
+			}
+		case components.KindBotChannel:
+			if len(botInstances) > 0 && strings.HasSuffix(st.ID, ":unconfigured") {
+				// Replace placeholder with live summary + individual bot heartbeat nodes
+				enabledCount := 0
+				degraded := 0
+				for _, b := range botInstances {
+					if b.Enabled {
+						enabledCount++
+					}
+					if b.Enabled && (b.Status == "degraded" || b.LastError != "") {
+						degraded++
+					}
+				}
+				st.Enabled = enabledCount > 0
+				st.Driver = "multi_bot"
+				if enabledCount == 0 {
+					st.State = components.HealthDisabled
+					st.Detail = fmt.Sprintf("已配置 %d 个机器人，当前全部停用", len(botInstances))
+				} else if degraded > 0 {
+					st.State = components.HealthDegraded
+					st.Detail = fmt.Sprintf("%d 个机器人启用（%d 异常）· Outbox 待补发 %d", enabledCount, degraded, len(outboxPending)+len(outboxFailed))
+				} else {
+					st.State = components.HealthReady
+					st.Detail = fmt.Sprintf("%d 个机器人就绪 · Outbox 待发 %d", enabledCount, len(outboxPending)+len(outboxFailed))
+				}
+				st.CheckedAt = now
+			}
 		}
 		out = append(out, st)
+	}
+	for _, b := range botInstances {
+		state := components.HealthReady
+		detail := fmt.Sprintf("%s · 职责: %s", b.Driver, strings.Join(b.Roles, ", "))
+		if !b.Enabled {
+			state = components.HealthDisabled
+			detail = "已停用"
+		} else if b.Status == "degraded" || b.LastError != "" {
+			state = components.HealthDegraded
+			if b.LastError != "" {
+				detail = b.LastError
+			}
+		}
+		out = append(out, components.Status{
+			ID:        "bot:" + b.ID,
+			Kind:      components.KindBotChannel,
+			Driver:    b.Driver,
+			Name:      b.Name,
+			Enabled:   b.Enabled,
+			State:     state,
+			Detail:    detail,
+			CheckedAt: now,
+		})
 	}
 	return out
 }

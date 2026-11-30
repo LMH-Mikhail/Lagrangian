@@ -6,10 +6,11 @@ import OrbitView from './views/OrbitView.vue'
 import AgentsView from './views/AgentsView.vue'
 import IntegrationsView from './views/IntegrationsView.vue'
 import KnowledgeView from './views/KnowledgeView.vue'
+import ReportsView from './views/ReportsView.vue'
 import SettingsView from './views/SettingsView.vue'
 import TasksView from './views/TasksView.vue'
 
-type Tab = 'orbit' | 'tasks' | 'integrations' | 'knowledge' | 'agents' | 'settings'
+type Tab = 'orbit' | 'tasks' | 'integrations' | 'knowledge' | 'agents' | 'reports' | 'settings'
 
 const loading = ref(true)
 const appConfig = ref<AppConfig | null>(null)
@@ -130,6 +131,9 @@ function openTask(taskId: string) {
         <button :class="{ primary: activeTab === 'agents' }" @click="activeTab = 'agents'">
           Agent 对话
         </button>
+        <button :class="{ primary: activeTab === 'reports' }" @click="activeTab = 'reports'">
+          工作报告
+        </button>
         <button :class="{ primary: activeTab === 'settings' }" @click="activeTab = 'settings'">
           配置与组件
         </button>
@@ -179,6 +183,12 @@ function openTask(taskId: string) {
         v-else-if="activeTab === 'agents'"
         @changed="refreshOrbit"
         @open-task="openTask"
+        @open-settings="activeTab = 'settings'"
+      />
+
+      <ReportsView
+        v-else-if="activeTab === 'reports'"
+        @changed="refreshOrbit"
         @open-settings="activeTab = 'settings'"
       />
 
