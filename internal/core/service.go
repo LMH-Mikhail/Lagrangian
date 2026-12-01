@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -52,6 +53,7 @@ type Service struct {
 	botHub        *bot.AIBotHub
 	schedulerCtx  context.Context
 	cronExecuted  map[string]bool
+	runCancels    map[string]context.CancelFunc
 }
 
 func NewService(layout paths.Layout, configPath string, secretStore secrets.Store) (*Service, error) {
@@ -84,6 +86,12 @@ func NewService(layout paths.Layout, configPath string, secretStore secrets.Stor
 func (s *Service) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for id, fn := range s.runCancels {
+		if fn != nil {
+			fn()
+		}
+		delete(s.runCancels, id)
+	}
 	if s.store != nil {
 		return s.store.Close()
 	}
@@ -272,9 +280,10 @@ func (s *Service) UpdateSystemConfig(patch SystemConfigPatch) (config.Config, er
 }
 
 type ComponentConfigInput struct {
-	Git   *config.GitConfig      `json:"git,omitempty"`
-	Slots []config.ComponentSlot `json:"slots,omitempty"`
-	MCP   *config.MCPConfig      `json:"mcp,omitempty"`
+	Git    *config.GitConfig      `json:"git,omitempty"`
+	Slots  []config.ComponentSlot `json:"slots,omitempty"`
+	MCP    *config.MCPConfig      `json:"mcp,omitempty"`
+	Runner *config.RunnerConfig   `json:"runner,omitempty"`
 }
 
 // UpdateComponentConfig updates a single component family independently.
@@ -317,6 +326,13 @@ func (s *Service) UpdateComponentConfig(kind components.Kind, in ComponentConfig
 	case components.KindMCPGateway:
 		if in.MCP != nil {
 			next.Components.MCP = *in.MCP
+		}
+	case components.KindAutoRunner:
+		if in.Runner != nil {
+			r := *in.Runner
+			// Preserve hidden internal EnableAutoPickup flag so UI config saves cannot toggle it.
+			r.EnableAutoPickup = s.cfg.Components.Runner.EnableAutoPickup
+			next.Components.Runner = r
 		}
 	default:
 		return config.Config{}, fmt.Errorf("%w: 未知组件类型 %q", ErrValidation, kind)
@@ -851,7 +867,7 @@ func (s *Service) CommitCandidates(ctx context.Context, taskID string, limit int
 
 	for _, r := range repos {
 		if r.RepoPath == "" {
-			warnings = append(warnings, fmt.Sprintf("%s/%s 未配置本地仓库路径（远端 Git 托管候选将在 Phase 2 接入）", r.RepoName, r.BranchName))
+			warnings = append(warnings, fmt.Sprintf("%s/%s 未配置本地仓库路径，请使用「拉取远端提交」获取 GitLab/GitHub 提交", r.RepoName, r.BranchName))
 			continue
 		}
 		if _, statErr := os.Stat(r.RepoPath); statErr != nil {
@@ -1095,6 +1111,8 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 	if err != nil {
 		return domain.OrbitSnapshot{}, err
 	}
+	workspaceRepos, _ := store.ListWorkspaceRepos(ctx, storage.WorkspaceRepoFilter{})
+	projectSettings, _ := store.ListProjectSettings(ctx)
 	compStatuses := s.liveComponentStatuses(ctx)
 
 	statusColor := map[string]string{}
@@ -1104,7 +1122,8 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		statusLabel[st.Key] = st.Label
 	}
 
-	nodes := make([]domain.OrbitNode, 0, len(tasks)+len(repos)+len(compStatuses))
+	nodes := make([]domain.OrbitNode, 0, len(tasks)+len(remoteLinks)+len(workspaceRepos)+len(repos)+len(compStatuses))
+	edges := make([]domain.OrbitEdge, 0, len(remoteLinks)+len(repos))
 	stats := domain.OrbitStats{
 		TotalTasks:            len(tasks),
 		BoundRepos:            len(repos),
@@ -1114,6 +1133,7 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 	}
 
 	// Ring 1: Active / Blocked / Open Tasks
+	activeTaskIDs := map[string]bool{}
 	for _, t := range tasks {
 		cat := cfg.StatusCategory(t.Status)
 		if cat == "active" {
@@ -1125,6 +1145,7 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		if cat == "done" {
 			continue
 		}
+		activeTaskIDs[t.ID] = true
 		color := statusColor[t.Status]
 		if color == "" {
 			color = "#58a6ff"
@@ -1149,58 +1170,247 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		})
 	}
 
-	// Ring 2: Bound Repositories & Branches + Linked Remote Issues/MRs
-	seenRepo := map[string]bool{}
-	for _, r := range repos {
-		key := r.RepoName + "@" + r.BranchName
-		if seenRepo[key] {
-			continue
-		}
-		seenRepo[key] = true
-		nodes = append(nodes, domain.OrbitNode{
-			ID:       r.ID,
-			Ring:     2,
-			Kind:     "repo",
-			Label:    r.RepoName,
-			Subtitle: r.BranchName,
-			Status:   "bound",
-			Color:    "#38bdf8",
-			Meta: map[string]string{
-				"task_id":        r.TaskID,
-				"workstation_id": r.WorkstationID,
-				"repo_path":      r.RepoPath,
-				"branch":         r.BranchName,
-			},
-		})
+	// Ring 2: Jira Issues linked to active tasks (deduplicated by remote_key)
+	type issueAgg struct {
+		nodeID      string
+		key         string
+		title       string
+		remoteState string
+		webURL      string
+		taskIDs     []string
+		taskSeen    map[string]bool
 	}
-	seenRemote := map[string]bool{}
+	issueMap := map[string]*issueAgg{}
+	issueOrder := []string{}
 	for _, rl := range remoteLinks {
-		key := rl.RemoteKind + ":" + rl.RemoteKey
-		if seenRemote[key] {
+		if !activeTaskIDs[rl.TaskID] || rl.RemoteKind != "issue" {
 			continue
 		}
-		seenRemote[key] = true
-		color := "#f59e0b"
-		if rl.RemoteKind == "merge_request" {
-			color = "#c084fc"
+		key := strings.TrimSpace(rl.RemoteKey)
+		if key == "" {
+			continue
+		}
+		canon := strings.ToUpper(key)
+		agg, ok := issueMap[canon]
+		if !ok {
+			agg = &issueAgg{
+				nodeID:      "issue:" + key,
+				key:         key,
+				title:       rl.Title,
+				remoteState: rl.RemoteState,
+				webURL:      rl.WebURL,
+				taskSeen:    map[string]bool{},
+			}
+			issueMap[canon] = agg
+			issueOrder = append(issueOrder, canon)
+		}
+		if !agg.taskSeen[rl.TaskID] {
+			agg.taskSeen[rl.TaskID] = true
+			agg.taskIDs = append(agg.taskIDs, rl.TaskID)
+			edges = append(edges, domain.OrbitEdge{
+				FromID: rl.TaskID,
+				ToID:   agg.nodeID,
+				Kind:   "task_issue",
+			})
+		}
+	}
+	sort.Strings(issueOrder)
+	for _, canon := range issueOrder {
+		agg := issueMap[canon]
+		firstTask := ""
+		if len(agg.taskIDs) > 0 {
+			firstTask = agg.taskIDs[0]
 		}
 		nodes = append(nodes, domain.OrbitNode{
-			ID:       rl.ID,
+			ID:       agg.nodeID,
 			Ring:     2,
-			Kind:     "repo",
-			Label:    truncateRunes(rl.RemoteKey, 20),
-			Subtitle: truncateRunes(rl.Title, 32),
-			Status:   rl.RemoteState,
-			Color:    color,
+			Kind:     "issue",
+			Label:    truncateRunes(agg.key, 20),
+			Subtitle: truncateRunes(agg.title, 32),
+			Status:   agg.remoteState,
+			Color:    "#f59e0b",
 			Meta: map[string]string{
-				"task_id":     rl.TaskID,
-				"remote_kind": rl.RemoteKind,
-				"web_url":     rl.WebURL,
+				"issue_key":   agg.key,
+				"remote_kind": "issue",
+				"web_url":     agg.webURL,
+				"task_id":     firstTask,
+				"task_ids":    strings.Join(agg.taskIDs, ","),
 			},
 		})
 	}
 
-	// Ring 3: Connected Workstation Nodes + Pluggable Components
+	// Ring 3: All Projects (unified from workspace_repos catalog + task repo_bindings, default main branch)
+	type projectAgg struct {
+		nodeID              string
+		canonKey            string
+		name                string
+		defaultBranch       string
+		defaultBranchSource string
+		hasRemoteDefault    bool
+		repoPath            string
+		sourceMode          string
+		webURL              string
+		status              string
+		dirty               bool
+		branchSet           map[string]bool
+	}
+	projectMap := map[string]*projectAgg{}
+	projectOrder := []string{}
+	ensureProject := func(name, repoPath string) *projectAgg {
+		n := strings.TrimSpace(name)
+		if n == "" && strings.TrimSpace(repoPath) != "" {
+			n = filepath.Base(strings.TrimRight(strings.TrimSpace(repoPath), "/"))
+		}
+		if n == "" {
+			return nil
+		}
+		canon := strings.ToLower(n)
+		if p, ok := projectMap[canon]; ok {
+			return p
+		}
+		p := &projectAgg{
+			nodeID:              "project:" + canon,
+			canonKey:            canon,
+			name:                n,
+			defaultBranch:       "main",
+			defaultBranchSource: "auto",
+			repoPath:            strings.TrimSpace(repoPath),
+			status:              "ready",
+			branchSet:           map[string]bool{},
+		}
+		projectMap[canon] = p
+		projectOrder = append(projectOrder, canon)
+		return p
+	}
+	addCandidateBranch := func(p *projectAgg, raw string) {
+		b := strings.TrimSpace(raw)
+		if b == "" {
+			return
+		}
+		b = strings.TrimPrefix(b, "origin/")
+		if b != "" && b != "HEAD" {
+			p.branchSet[b] = true
+		}
+	}
+
+	for _, wr := range workspaceRepos {
+		p := ensureProject(wr.Name, wr.RepoPath)
+		if p == nil {
+			continue
+		}
+		mode := wr.SourceMode
+		if mode == "" {
+			if strings.HasPrefix(wr.WorkstationID, "remote:") {
+				mode = "remote_host"
+			} else if strings.HasPrefix(wr.WorkstationID, "local:") {
+				mode = "server_local"
+			} else {
+				mode = "workstation"
+			}
+		}
+		inferred := inferOrbitMainBranch(wr)
+		if mode == "remote_host" {
+			p.defaultBranch = inferred
+			p.hasRemoteDefault = true
+		} else if !p.hasRemoteDefault {
+			p.defaultBranch = inferred
+		}
+		addCandidateBranch(p, wr.Branch)
+		for _, lb := range wr.LocalBranches {
+			addCandidateBranch(p, lb)
+		}
+		for _, rb := range wr.RemoteBranches {
+			addCandidateBranch(p, rb)
+		}
+		if wr.RepoPath != "" {
+			p.repoPath = wr.RepoPath
+		}
+		p.sourceMode = mode
+		if wr.WebURL != "" {
+			p.webURL = wr.WebURL
+		}
+		if wr.Dirty {
+			p.dirty = true
+			p.status = "dirty"
+		} else if p.sourceMode == "remote_host" && p.status == "ready" {
+			p.status = "remote"
+		}
+	}
+
+	seenTaskProjEdge := map[string]bool{}
+	for _, r := range repos {
+		p := ensureProject(r.RepoName, r.RepoPath)
+		if p == nil {
+			continue
+		}
+		if p.repoPath == "" && r.RepoPath != "" {
+			p.repoPath = r.RepoPath
+		}
+		addCandidateBranch(p, r.BranchName)
+		if !p.hasRemoteDefault && p.defaultBranch == "main" && strings.EqualFold(strings.TrimSpace(r.BranchName), "master") {
+			p.defaultBranch = "master"
+		}
+		if !activeTaskIDs[r.TaskID] {
+			continue
+		}
+		br := strings.TrimSpace(r.BranchName)
+		edgeKey := r.TaskID + "|" + p.nodeID + "|" + br
+		if seenTaskProjEdge[edgeKey] {
+			continue
+		}
+		seenTaskProjEdge[edgeKey] = true
+		edges = append(edges, domain.OrbitEdge{
+			FromID: r.TaskID,
+			ToID:   p.nodeID,
+			Kind:   "task_project",
+			Branch: br,
+		})
+	}
+
+	sort.Strings(projectOrder)
+	for _, canon := range projectOrder {
+		p := projectMap[canon]
+		// Manual project-level main branch always takes highest priority
+		if ps, ok := projectSettings[canon]; ok && strings.TrimSpace(ps.DefaultBranch) != "" {
+			p.defaultBranch = strings.TrimSpace(ps.DefaultBranch)
+			p.defaultBranchSource = "manual"
+			addCandidateBranch(p, p.defaultBranch)
+		}
+		branchList := make([]string, 0, len(p.branchSet))
+		for b := range p.branchSet {
+			branchList = append(branchList, b)
+		}
+		sort.Strings(branchList)
+		if len(branchList) > 200 {
+			branchList = branchList[:200]
+		}
+		color := "#38bdf8"
+		if p.dirty {
+			color = "#f59e0b"
+		} else if p.sourceMode == "remote_host" {
+			color = "#818cf8"
+		}
+		nodes = append(nodes, domain.OrbitNode{
+			ID:       p.nodeID,
+			Ring:     3,
+			Kind:     "project",
+			Label:    p.name,
+			Subtitle: p.defaultBranch,
+			Status:   p.status,
+			Color:    color,
+			Meta: map[string]string{
+				"repo_name":             p.name,
+				"repo_path":             p.repoPath,
+				"default_branch":        p.defaultBranch,
+				"default_branch_source": p.defaultBranchSource,
+				"branches":              strings.Join(branchList, ","),
+				"source_mode":           p.sourceMode,
+				"web_url":               p.webURL,
+			},
+		})
+	}
+
+	// Ring 4: Connected Workstation Nodes + Pluggable Components
 	for _, ws := range workstations {
 		color := "#64748b"
 		status := "offline"
@@ -1210,7 +1420,7 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		}
 		nodes = append(nodes, domain.OrbitNode{
 			ID:       "workstation:" + ws.ID,
-			Ring:     3,
+			Ring:     4,
 			Kind:     "component",
 			Label:    ws.Name,
 			Subtitle: fmt.Sprintf("%s/%s · %d 条对话索引", ws.OS, ws.Arch, ws.ThreadCount),
@@ -1240,7 +1450,7 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		}
 		nodes = append(nodes, domain.OrbitNode{
 			ID:       c.ID,
-			Ring:     3,
+			Ring:     4,
 			Kind:     "component",
 			Label:    c.Name,
 			Subtitle: c.Detail,
@@ -1258,8 +1468,30 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		Mode:        cfg.Server.Mode,
 		HostOS:      runtime.GOOS + "/" + runtime.GOARCH,
 		Nodes:       nodes,
+		Edges:       edges,
 		Stats:       stats,
 	}, nil
+}
+
+func inferOrbitMainBranch(r domain.WorkspaceRepo) string {
+	if (r.SourceMode == "remote_host" || strings.HasPrefix(r.WorkstationID, "remote:")) && strings.TrimSpace(r.Branch) != "" {
+		return strings.TrimSpace(r.Branch)
+	}
+	candidates := make([]string, 0, len(r.RemoteBranches)+len(r.LocalBranches))
+	candidates = append(candidates, r.RemoteBranches...)
+	candidates = append(candidates, r.LocalBranches...)
+	for _, want := range []string{"main", "master"} {
+		for _, b := range candidates {
+			clean := strings.TrimSpace(b)
+			if clean == want || strings.HasSuffix(clean, "/"+want) {
+				return want
+			}
+		}
+	}
+	if strings.TrimSpace(r.Branch) != "" {
+		return strings.TrimSpace(r.Branch)
+	}
+	return "main"
 }
 
 // --- Helpers ---

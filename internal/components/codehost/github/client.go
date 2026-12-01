@@ -4,6 +4,7 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -284,11 +285,30 @@ func (c *Client) QueryPullRequests(ctx context.Context, repo, scope, state, sear
 // ListRemoteCommits queries commits on a GitHub branch. If the branch was deleted
 // after PR merge, it falls back to closed/merged PRs matching that head branch name.
 func (c *Client) ListRemoteCommits(ctx context.Context, project, branch string, authors []string) ([]components.RemoteCommit, error) {
-	owner, name, ok := splitRepo(project)
-	if !ok || strings.TrimSpace(branch) == "" {
+	project = strings.TrimSpace(project)
+	branch = strings.TrimSpace(branch)
+	if project == "" || branch == "" {
 		return nil, fmt.Errorf("GitHub 仓库路径（owner/repo）与分支名不能为空")
 	}
-	branch = strings.TrimSpace(branch)
+	owner, name, ok := splitRepo(project)
+	if !ok && !strings.Contains(project, "/") && !strings.Contains(project, ":") {
+		// Bare repo name (e.g. "Lagrangian"): resolve owner from configured username or /user login
+		inferredOwner := strings.TrimSpace(c.cfg.Username)
+		if inferredOwner == "" {
+			var me struct {
+				Login string `json:"login"`
+			}
+			if err := c.getJSON(ctx, "/user", nil, &me); err == nil {
+				inferredOwner = strings.TrimSpace(me.Login)
+			}
+		}
+		if inferredOwner != "" {
+			owner, name, ok = inferredOwner, strings.TrimSuffix(project, ".git"), true
+		}
+	}
+	if !ok {
+		return nil, fmt.Errorf("GitHub 仓库路径格式应为 owner/repo（或完整仓库 URL），当前输入为 %q", project)
+	}
 	q := url.Values{}
 	q.Set("sha", branch)
 	q.Set("per_page", "50")
@@ -403,12 +423,164 @@ func (c *Client) getJSON(ctx context.Context, apiPath string, query url.Values, 
 	return nil
 }
 
+type BranchInfo struct {
+	Name      string
+	CommitSHA string
+}
+
+// ListBranches returns up to perPage branches for a GitHub repository (owner/repo or bare repo name).
+func (c *Client) ListBranches(ctx context.Context, project string, perPage int) ([]BranchInfo, error) {
+	owner, repoName, ok := splitRepo(project)
+	if !ok {
+		return nil, fmt.Errorf("GitHub 仓库路径无效: %q", project)
+	}
+	if owner == "" {
+		owner = strings.TrimSpace(c.cfg.Username)
+		if owner == "" {
+			if login, err := c.TestConnection(ctx); err == nil && login != "" && login != "authenticated" {
+				owner = login
+			}
+		}
+		if owner == "" {
+			return nil, fmt.Errorf("无法解析仓库 %q 的 owner，请使用 owner/repo 格式", project)
+		}
+	}
+	if perPage <= 0 || perPage > 100 {
+		perPage = 100
+	}
+	q := url.Values{}
+	q.Set("per_page", strconv.Itoa(perPage))
+	var raw []struct {
+		Name   string `json:"name"`
+		Commit struct {
+			SHA string `json:"sha"`
+		} `json:"commit"`
+	}
+	apiPath := fmt.Sprintf("/repos/%s/%s/branches", url.PathEscape(owner), url.PathEscape(repoName))
+	if err := c.getJSON(ctx, apiPath, q, &raw); err != nil {
+		return nil, err
+	}
+	out := make([]BranchInfo, 0, len(raw))
+	for _, b := range raw {
+		out = append(out, BranchInfo{Name: b.Name, CommitSHA: b.Commit.SHA})
+	}
+	return out, nil
+}
+
+// CreateBranch creates a new branch on GitHub by resolving baseRef SHA and creating refs/heads/<newBranch>.
+func (c *Client) CreateBranch(ctx context.Context, project, newBranch, baseRef string) (BranchInfo, error) {
+	owner, repoName, ok := splitRepo(project)
+	if !ok {
+		return BranchInfo{}, fmt.Errorf("GitHub 仓库路径无效: %q", project)
+	}
+	if owner == "" {
+		owner = strings.TrimSpace(c.cfg.Username)
+		if owner == "" {
+			if login, err := c.TestConnection(ctx); err == nil && login != "" && login != "authenticated" {
+				owner = login
+			}
+		}
+		if owner == "" {
+			return BranchInfo{}, fmt.Errorf("无法解析仓库 %q 的 owner", project)
+		}
+	}
+	newBranch = strings.TrimSpace(newBranch)
+	baseRef = strings.TrimPrefix(strings.TrimSpace(baseRef), "origin/")
+	if newBranch == "" || baseRef == "" {
+		return BranchInfo{}, fmt.Errorf("新分支名与基准分支不能为空")
+	}
+
+	// Resolve baseRef commit SHA
+	var refResp struct {
+		Object struct {
+			SHA string `json:"sha"`
+		} `json:"object"`
+	}
+	refPath := fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", url.PathEscape(owner), url.PathEscape(repoName), url.PathEscape(baseRef))
+	if err := c.getJSON(ctx, refPath, nil, &refResp); err != nil {
+		return BranchInfo{}, fmt.Errorf("解析基准分支 %s 失败: %w", baseRef, err)
+	}
+	sha := strings.TrimSpace(refResp.Object.SHA)
+	if sha == "" {
+		return BranchInfo{}, fmt.Errorf("基准分支 %s 未返回有效 SHA", baseRef)
+	}
+
+	var created struct {
+		Ref    string `json:"ref"`
+		Object struct {
+			SHA string `json:"sha"`
+		} `json:"object"`
+	}
+	createPath := fmt.Sprintf("/repos/%s/%s/git/refs", url.PathEscape(owner), url.PathEscape(repoName))
+	if err := c.postJSON(ctx, createPath, map[string]string{
+		"ref": "refs/heads/" + newBranch,
+		"sha": sha,
+	}, &created); err != nil {
+		return BranchInfo{}, err
+	}
+	return BranchInfo{Name: newBranch, CommitSHA: created.Object.SHA}, nil
+}
+
+func (c *Client) postJSON(ctx context.Context, apiPath string, payload any, dst any) error {
+	rawBody, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.BaseURL+apiPath, bytes.NewReader(rawBody))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "Lagrangian/0.2")
+	if c.cfg.Secret != "" {
+		req.Header.Set("Authorization", "Bearer "+c.cfg.Secret)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("GitHub 网络请求失败: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return fmt.Errorf("GitHub 认证或权限失败 (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("GitHub 返回错误 (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if dst != nil && len(body) > 0 {
+		if err := json.Unmarshal(body, dst); err != nil {
+			return fmt.Errorf("解析 GitHub 响应失败: %w", err)
+		}
+	}
+	return nil
+}
+
 func splitRepo(repo string) (string, string, bool) {
-	parts := strings.Split(strings.Trim(strings.TrimSpace(repo), "/"), "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+	s := strings.TrimSpace(repo)
+	if s == "" {
 		return "", "", false
 	}
-	return parts[0], parts[1], true
+	// Handle SSH form: git@github.com:owner/repo(.git)
+	if idx := strings.Index(s, ":"); idx > 0 && !strings.Contains(s[:idx], "/") && !strings.HasPrefix(s, "http") {
+		s = s[idx+1:]
+	}
+	// Handle HTTPS/HTTP URLs: https://github.com/owner/repo(.git|/tree/...)
+	if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
+		if u, err := url.Parse(s); err == nil {
+			s = u.Path
+		}
+	}
+	s = strings.Trim(strings.TrimSpace(s), "/")
+	parts := strings.Split(s, "/")
+	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", false
+	}
+	return parts[0], strings.TrimSuffix(parts[1], ".git"), true
 }
 
 func extractRepoFromAPIURL(repoURL string) string {

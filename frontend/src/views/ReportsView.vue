@@ -3,7 +3,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import DOMPurify from 'dompurify'
 import { marked } from 'marked'
 import { api } from '../api/client'
-import { useAutoDismiss } from '../utils/autoDismiss'
+import FloatingToast from '../components/FloatingToast.vue'
 import type { BotInstance, LLMProfile, ReportConfig, ReportSnapshot } from '../types/models'
 
 const emit = defineEmits<{
@@ -30,8 +30,6 @@ const generating = ref(false)
 const dispatching = ref(false)
 const msg = ref('')
 const errMsg = ref('')
-useAutoDismiss(msg, 3000)
-useAutoDismiss(errMsg, 3000)
 
 const todayStr = new Date().toISOString().slice(0, 10)
 const genForm = reactive({
@@ -214,8 +212,8 @@ async function dispatchSelected() {
     emit('changed')
     msg.value =
       res.queued > 0
-        ? `已将报告加入 ${res.queued} 个机器人的 Outbox 发送队列。`
-        : '未匹配到启用中的目标机器人，请先在「配置与组件 → 多机器人通道」启用机器人。'
+        ? `已将报告加入 ${res.queued} 个机器人的发送队列。`
+        : '未匹配到启用中的目标机器人，请先在「接入与设置 → 聊天机器人」启用机器人。'
   } catch (err) {
     errMsg.value = err instanceof Error ? err.message : '推送报告失败'
   } finally {
@@ -251,90 +249,104 @@ async function copyMarkdown() {
     <div class="card row" style="justify-content: space-between; flex-wrap: wrap; gap: 10px">
       <div>
         <div class="row" style="gap: 8px">
-          <h2 style="margin: 0; font-size: 16px">可配置报告引擎</h2>
-          <span class="badge">配置 {{ configs.length }}</span>
-          <span class="badge">快照 {{ snapshots.length }}</span>
+          <h2 style="margin: 0; font-size: 16px">工作报告</h2>
+          <span class="badge">模板 {{ configs.length }}</span>
+          <span class="badge">历史报告 {{ snapshots.length }}</span>
         </div>
         <span class="muted">
-          自由组合任务进展、Git 提交、外部工单/MR、Agent 证据与知识库，支持自定义模板、LLM 路由合成与事实核验。
+          自动汇总任务进展、代码提交、工单记录与知识库变更，支持按模板生成日报/周报并推送到聊天机器人。
         </span>
       </div>
       <div class="row" style="gap: 8px">
-        <button @click="showCreateConfig = !showCreateConfig">
-          {{ showCreateConfig ? '收起模板表单' : '+ 新建报告模板' }}
-        </button>
-        <button @click="emit('open-settings')">配置 LLM 与机器人</button>
+        <button class="primary" @click="showCreateConfig = true">+ 新建报告模板</button>
+        <button @click="emit('open-settings')">配置 AI 模型与机器人</button>
       </div>
     </div>
 
-    <div v-if="msg" class="ok-banner">{{ msg }}</div>
-    <div v-if="errMsg" class="error-banner">{{ errMsg }}</div>
+    <FloatingToast
+      :error="errMsg"
+      :notice="msg"
+      @clear-error="errMsg = ''"
+      @clear-notice="msg = ''"
+    />
 
-    <!-- Create / Edit Report Config Form -->
-    <div v-if="showCreateConfig" class="card stack" style="gap: 10px">
-      <strong>{{ editingConfigId ? '编辑报告配置模板' : '新建报告配置模板' }}</strong>
-      <div class="grid-3">
-        <label class="field">
-          <span>报告名称</span>
-          <input v-model="configForm.name" placeholder="例如：每日工程日报 / 周度技术周报" />
-        </label>
-        <label class="field">
-          <span>默认周期</span>
-          <select v-model="configForm.period_type">
-            <option value="daily">daily（日报：当天）</option>
-            <option value="weekly">weekly（周报：近 7 天）</option>
-            <option value="custom">custom（自定义区间）</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>绑定 LLM Profile（留空走 report 场景路由）</span>
-          <select v-model="configForm.llm_profile_id">
-            <option value="">默认使用场景路由（无模型时退化为模板直出）</option>
-            <option v-for="p in llmProfiles" :key="p.id" :value="p.id">
-              {{ p.name }} ({{ p.driver }} · {{ p.model }})
-            </option>
-          </select>
-        </label>
-      </div>
-
-      <div class="stack" style="gap: 4px">
-        <span class="muted" style="font-size: 12px">选择采集数据源</span>
-        <div class="row" style="flex-wrap: wrap; gap: 10px">
-          <label v-for="s in SOURCE_OPTIONS" :key="s.key" class="row" style="cursor: pointer; font-size: 13px">
-            <input
-              type="checkbox"
-              :checked="configForm.sources.includes(s.key)"
-              style="width: auto"
-              @change="toggleSource(s.key)"
-            />
-            <span>{{ s.label }}</span>
-          </label>
+    <!-- Modal: Create / Edit Report Config Form -->
+    <div v-if="showCreateConfig" class="lg-modal-backdrop" @click.self="resetConfigForm">
+      <div class="lg-modal-card">
+        <div class="lg-modal-head">
+          <h3>{{ editingConfigId ? '编辑报告模板' : '新建报告模板' }}</h3>
+          <button class="ghost" @click="resetConfigForm">关闭</button>
         </div>
-      </div>
+        <div class="lg-modal-body">
+          <div class="grid-2">
+            <label class="field">
+              <span>模板名称</span>
+              <input v-model="configForm.name" placeholder="例如：每日工作日报 / 技术周报" />
+            </label>
+            <label class="field">
+              <span>统计周期</span>
+              <select v-model="configForm.period_type">
+                <option value="daily">日报（当天）</option>
+                <option value="weekly">周报（近 7 天）</option>
+                <option value="custom">自定义日期区间</option>
+              </select>
+            </label>
+          </div>
 
-      <div class="grid-3">
-        <label class="field">
-          <span>定时 Cron（可选，5 段：分 时 日 月 周）</span>
-          <input v-model="configForm.cron_expr" placeholder="例如：0 20 * * 1-5" />
-        </label>
-        <label class="field">
-          <span>生成后自动推送机器人职责（可选）</span>
-          <input v-model="configForm.bot_role" placeholder="report / digest（留空不自动推送）" />
-        </label>
-        <label class="row" style="cursor: pointer; align-self: end; padding-bottom: 6px">
-          <input v-model="configForm.verify_facts" type="checkbox" style="width: auto" />
-          <span>开启事实核验（校验工单号与提交哈希）</span>
-        </label>
-      </div>
+          <div class="stack" style="gap: 6px">
+            <span class="muted" style="font-size: 12px">报告包含的数据来源：</span>
+            <div class="row" style="flex-wrap: wrap; gap: 12px">
+              <label v-for="s in SOURCE_OPTIONS" :key="s.key" class="row" style="cursor: pointer; font-size: 13px">
+                <input
+                  type="checkbox"
+                  :checked="configForm.sources.includes(s.key)"
+                  style="width: auto"
+                  @change="toggleSource(s.key)"
+                />
+                <span>{{ s.label }}</span>
+              </label>
+            </div>
+          </div>
 
-      <label class="field">
-        <span>自定义 Markdown 模板（留空使用标准模板，支持 &#123;&#123;title&#125;&#125; &#123;&#123;period&#125;&#125; &#123;&#123;tasks&#125;&#125; &#123;&#123;commits&#125;&#125; &#123;&#123;remote_links&#125;&#125; &#123;&#123;agent_threads&#125;&#125; &#123;&#123;knowledge&#125;&#125;）</span>
-        <textarea v-model="configForm.template" rows="4" placeholder="留空采用默认五段式工程报告模板"></textarea>
-      </label>
-
-      <div class="row">
-        <button class="primary" @click="createConfig">{{ editingConfigId ? '更新报告模板' : '保存报告模板' }}</button>
-        <button @click="resetConfigForm">取消</button>
+          <details class="lg-disclosure">
+            <summary>高级选项（AI 模型、定时推送与自定义模板）</summary>
+            <div class="lg-disclosure-body">
+              <label class="field">
+                <span>指定 AI 模型（留空使用系统默认）</span>
+                <select v-model="configForm.llm_profile_id">
+                  <option value="">使用默认模型（未配置模型时直接输出整理草稿）</option>
+                  <option v-for="p in llmProfiles" :key="p.id" :value="p.id">
+                    {{ p.name }} ({{ p.model }})
+                  </option>
+                </select>
+              </label>
+              <div class="grid-2">
+                <label class="field">
+                  <span>定时生成计划（可选，5 段 Cron）</span>
+                  <input v-model="configForm.cron_expr" placeholder="例如：0 20 * * 1-5" />
+                </label>
+                <label class="field">
+                  <span>生成后自动推送机器人类型（可选）</span>
+                  <input v-model="configForm.bot_role" placeholder="report / digest（留空不自动推送）" />
+                </label>
+              </div>
+              <label class="row" style="cursor: pointer; font-size: 13px">
+                <input v-model="configForm.verify_facts" type="checkbox" style="width: auto" />
+                <span>开启事实核验（检查工单号与提交记录是否真实存在）</span>
+              </label>
+              <label class="field">
+                <span>自定义 Markdown 格式模板（留空使用标准模板）</span>
+                <textarea v-model="configForm.template" rows="3" placeholder="留空采用默认报告格式"></textarea>
+              </label>
+            </div>
+          </details>
+        </div>
+        <div class="lg-modal-foot">
+          <button class="ghost" @click="resetConfigForm">取消</button>
+          <button class="primary" @click="createConfig">
+            {{ editingConfigId ? '保存修改' : '保存模板' }}
+          </button>
+        </div>
       </div>
     </div>
 
@@ -477,34 +489,37 @@ async function copyMarkdown() {
   gap: 10px;
 }
 .list-item {
-  padding: 8px 10px;
+  padding: 12px 12px;
   border-radius: 8px;
-  border: 1px solid var(--border-subtle);
-  background: rgba(15, 23, 42, 0.5);
+  border: none;
+  border-bottom: 1px solid var(--hairline);
+  background: transparent;
+  transition: background 0.14s ease;
+}
+.list-item:hover {
+  background: var(--bg-subtle);
 }
 .list-item.selected {
-  border-color: var(--accent-cyan);
-  background: rgba(56, 189, 248, 0.12);
+  background: var(--bg-active);
 }
 .fact-box {
-  padding: 10px 12px;
+  padding: 12px 14px;
   border-radius: 8px;
-  font-size: 12px;
-  border: 1px solid rgba(52, 211, 153, 0.45);
-  background: rgba(16, 185, 129, 0.08);
-  color: var(--accent-emerald);
+  font-size: 13px;
+  border: none;
+  background: var(--ok-bg);
+  color: var(--ok-text);
 }
 .fact-box.warn {
-  border-color: rgba(245, 158, 11, 0.55);
-  background: rgba(245, 158, 11, 0.1);
-  color: var(--accent-amber);
+  background: var(--warn-bg);
+  color: var(--warn-text);
 }
 .markdown-body {
-  padding: 12px 16px;
-  border-radius: 8px;
-  border: 1px solid var(--border-subtle);
-  background: rgba(7, 11, 20, 0.45);
-  line-height: 1.65;
+  padding: 18px 22px;
+  border-radius: 10px;
+  border: none;
+  background: var(--bg-surface);
+  line-height: 1.75;
   overflow-x: auto;
 }
 @media (max-width: 960px) {

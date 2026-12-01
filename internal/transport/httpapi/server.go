@@ -91,6 +91,12 @@ func (s *Server) registerRoutes() {
 	// Phase 4: Unified Multi-LLM Router, Report Engine & Multi-Bot WeCom + Outbox
 	s.registerPhase4Routes()
 
+	// Phase 4.5: 7x24 Autonomous Task Runner & Customizable Workflow Templates
+	s.registerPhase45Routes()
+
+	// Workspace Git Repository Catalog & Branch Management
+	s.registerRepoRoutes()
+
 	// SPA static frontend fallback
 	s.mux.HandleFunc("/", s.handleSPA)
 }
@@ -324,13 +330,32 @@ func (s *Server) handleDownloadAttachment(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusNotFound, "file_missing", "附件文件不存在")
 		return
 	}
-	if att.MimeType != "" {
-		w.Header().Set("Content-Type", att.MimeType)
+	lowerName := strings.ToLower(strings.TrimSpace(att.Filename))
+	mimeType := strings.TrimSpace(att.MimeType)
+	isHTML := strings.HasPrefix(strings.ToLower(mimeType), "text/html") ||
+		strings.HasSuffix(lowerName, ".html") ||
+		strings.HasSuffix(lowerName, ".htm")
+	isSVG := strings.HasPrefix(strings.ToLower(mimeType), "image/svg+xml") ||
+		strings.HasSuffix(lowerName, ".svg")
+
+	if isHTML {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	} else if isSVG {
+		w.Header().Set("Content-Type", "image/svg+xml")
+	} else if mimeType != "" {
+		w.Header().Set("Content-Type", mimeType)
 	}
+
+	forceDownload := r.URL.Query().Get("download") == "1" || r.URL.Query().Get("download") == "true"
 	disposition := "attachment"
-	if strings.HasPrefix(att.MimeType, "image/") || att.MimeType == "application/pdf" || strings.HasPrefix(att.MimeType, "text/plain") {
+	if !forceDownload && (isHTML || isSVG ||
+		strings.HasPrefix(strings.ToLower(mimeType), "image/") ||
+		strings.ToLower(mimeType) == "application/pdf" ||
+		strings.HasPrefix(strings.ToLower(mimeType), "text/plain") ||
+		strings.HasSuffix(lowerName, ".pdf")) {
 		disposition = "inline"
 	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("%s; filename=%q", disposition, att.Filename))
 	http.ServeFile(w, r, fullPath)
 }
@@ -473,6 +498,8 @@ func handleServiceError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusPreconditionRequired, "setup_required", "请先完成首次初始化配置")
 	case errors.Is(err, core.ErrValidation):
 		writeError(w, http.StatusBadRequest, "validation_error", err.Error())
+	case errors.Is(err, core.ErrFeatureDisabled):
+		writeError(w, http.StatusForbidden, "feature_disabled", err.Error())
 	case errors.Is(err, storage.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "记录不存在")
 	case errors.Is(err, storage.ErrConflict):

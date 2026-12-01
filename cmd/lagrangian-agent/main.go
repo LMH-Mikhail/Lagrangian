@@ -40,9 +40,16 @@ func main() {
 		antiMaxThreads  = flag.Int("antigravity-max-threads", 0, "Antigravity 单次最大扫描条数（0 表示沿用 --max-threads）")
 		overrideSources = flag.Bool("override-sources", false, "强制用本次命令行参数覆盖服务端已保存的该节点对话源配置")
 		reposRaw        = flag.String("repos", "", "逗号分隔的本地 Git 仓库路径列表（用于跨机提交归并）")
+		workspaceRoots  = flag.String("workspace-roots", "", "逗号分隔的本机工作区扫描根目录（自动发现所有 Git 仓库并上报状态与分支）")
+		scanDepth       = flag.Int("scan-depth", 5, "工作区目录递归扫描最大深度（默认 5）")
+		repoJobInterval = flag.String("repo-job-interval", "3s", "远端分支操作指令轮询间隔（守护模式生效）")
 		maxThreads      = flag.Int("max-threads", 60, "默认每个对话源单次扫描的最大对话条数")
 		intervalStr     = flag.String("interval", "", "可选：周期同步间隔（如 1m、2m）；未配置时默认执行一次推送后退出")
 		once            = flag.Bool("once", false, "强制仅执行一次同步后退出（覆盖配置中的 interval）")
+		enableWorker    = flag.Bool("worker", false, "启用远端自主执行工作节点模式（轮询认领服务端派发给本机的自主执行任务）")
+		workerInterval  = flag.String("worker-interval", "15s", "远端自主执行任务轮询间隔（启用 --worker 时生效）")
+		runnerID        = flag.String("runner-id", "", "可选：仅认领指定执行器 ID 的自主执行任务")
+		worktreeDir     = flag.String("worktree-dir", "", "可选：远端执行隔离 git worktree 根目录（默认 ~/.lagrangian/worktrees）")
 	)
 	flag.Parse()
 
@@ -147,6 +154,20 @@ func main() {
 			}
 		}
 	}
+	if strings.TrimSpace(*workspaceRoots) != "" {
+		for _, p := range strings.Split(*workspaceRoots, ",") {
+			if t := strings.TrimSpace(p); t != "" {
+				cfg.WorkspaceRoots = append(cfg.WorkspaceRoots, t)
+			}
+		}
+	}
+	if visited["scan-depth"] || cfg.ScanDepth <= 0 {
+		cfg.ScanDepth = *scanDepth
+	}
+	repoJobTick, err := time.ParseDuration(strings.TrimSpace(*repoJobInterval))
+	if err != nil || repoJobTick <= 0 {
+		repoJobTick = 3 * time.Second
+	}
 	if rawInterval := strings.TrimSpace(*intervalStr); rawInterval != "" {
 		d, err := time.ParseDuration(rawInterval)
 		if err != nil || d <= 0 {
@@ -162,10 +183,37 @@ func main() {
 		os.Exit(2)
 	}
 
-	runOnceOnly := *once || cfg.Interval <= 0
+	var workerTick time.Duration
+	if *enableWorker {
+		d, err := time.ParseDuration(strings.TrimSpace(*workerInterval))
+		if err != nil || d <= 0 {
+			log.Fatalf("无效的 --worker-interval 参数 %q（示例：15s、30s）", *workerInterval)
+		}
+		workerTick = d
+	}
+
+	runOnceOnly := *once || (cfg.Interval <= 0 && !*enableWorker)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	runWorkerOnce := func() {
+		res, err := agentclient.ClaimAndExecuteOnce(ctx, agentclient.WorkerConfig{
+			ServerURL:       cfg.ServerURL,
+			Token:           cfg.Token,
+			WorkstationID:   cfg.WorkstationID,
+			RunnerID:        strings.TrimSpace(*runnerID),
+			WorktreeBaseDir: strings.TrimSpace(*worktreeDir),
+		}, nil)
+		if err != nil {
+			log.Printf("[worker] 轮询/执行异常: %v", err)
+			return
+		}
+		if res.Claimed {
+			log.Printf("[worker] 执行完成 run=%s status=%s branch=%s commit=%s err=%s",
+				res.RunID, res.Outcome.Status, res.Outcome.WorkBranch, res.Outcome.CommitSHA, res.Outcome.ErrorMsg)
+		}
+	}
 
 	run := func(isFirst bool) error {
 		runCfg := cfg
@@ -190,10 +238,10 @@ func main() {
 		if originLabel == "" {
 			originLabel = detail.ConfigOrigin
 		}
-		log.Printf("[sync] node=%s (%s/%s) config=%s threads=%d evidence=%d repos=%d commits=%d reconciled=%d",
+		log.Printf("[sync] node=%s (%s/%s) config=%s threads=%d evidence=%d repos=%d ws_repos=%d commits=%d reconciled=%d pending_branch_jobs=%d",
 			res.Workstation.ID, res.Workstation.OS, res.Workstation.Arch,
 			originLabel, res.ThreadsSynced, res.EvidenceSynced,
-			res.ReposProcessed, res.CommitsSynced, res.CommitsReconciled)
+			res.ReposProcessed, res.WorkspaceReposSynced, res.CommitsSynced, res.CommitsReconciled, res.PendingBranchJobs)
 		for _, st := range detail.SourceStats {
 			if !st.Enabled {
 				log.Printf("  - [%s] %s: 已停用 (dir=%s)", st.Driver, st.Name, st.EffectiveDir)
@@ -209,13 +257,68 @@ func main() {
 		return nil
 	}
 
+	runBranchJobOnce := func() {
+		for i := 0; i < 5; i++ {
+			res, err := agentclient.ClaimAndExecuteBranchJobOnce(ctx, cfg, nil)
+			if err != nil {
+				log.Printf("[branch-job] 轮询/执行异常: %v", err)
+				return
+			}
+			if !res.Claimed {
+				return
+			}
+			log.Printf("[branch-job] 执行完成 id=%s op=%s repo=%s status=%s err=%s",
+				res.JobID, res.Operation, res.RepoName, res.Status, res.ErrorMsg)
+		}
+	}
+
 	if err := run(true); err != nil {
 		if runOnceOnly {
 			log.Fatalf("同步失败: %v", err)
 		}
 		log.Printf("[error] 首次同步失败: %v", err)
 	}
+	runBranchJobOnce()
+	if *enableWorker {
+		runWorkerOnce()
+	}
 	if runOnceOnly {
+		return
+	}
+
+	// Lightweight background poller for web-dispatched Git branch operations
+	go func() {
+		bt := time.NewTicker(repoJobTick)
+		defer bt.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-bt.C:
+				runBranchJobOnce()
+			}
+		}
+	}()
+
+	if *enableWorker {
+		log.Printf("lagrangian-agent 远端执行器已启动（node=%s，轮询间隔 %s）", cfg.WorkstationID, workerTick)
+		go func() {
+			wt := time.NewTicker(workerTick)
+			defer wt.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-wt.C:
+					runWorkerOnce()
+				}
+			}
+		}()
+	}
+
+	if cfg.Interval <= 0 {
+		<-ctx.Done()
+		log.Println("lagrangian-agent 已停止")
 		return
 	}
 

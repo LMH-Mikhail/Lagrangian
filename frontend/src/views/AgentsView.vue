@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import DOMPurify from 'dompurify'
 import { marked } from 'marked'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { api } from '../api/client'
-import { useAutoDismiss } from '../utils/autoDismiss'
+import FloatingToast from '../components/FloatingToast.vue'
 import type {
   AgentMessage,
   AgentThread,
@@ -11,6 +11,10 @@ import type {
   Task,
   WorkstationSummary,
 } from '../types/models'
+
+const props = defineProps<{
+  initialWorkstationId?: string
+}>()
 
 const emit = defineEmits<{
   (e: 'changed'): void
@@ -24,7 +28,7 @@ const tasks = ref<Task[]>([])
 const selectedId = ref('')
 const detail = ref<AgentThreadDetail | null>(null)
 
-const filterWorkstation = ref('')
+const filterWorkstation = ref(props.initialWorkstationId || '')
 const filterSource = ref('')
 const searchQuery = ref('')
 const showIgnored = ref(false)
@@ -32,14 +36,22 @@ const bindTaskId = ref('')
 const detailTab = ref<'messages' | 'summary'>('messages')
 const msgFilter = ref('')
 
+watch(
+  () => props.initialWorkstationId,
+  (ws) => {
+    if (ws !== undefined && ws !== filterWorkstation.value) {
+      filterWorkstation.value = ws
+      loadAll()
+    }
+  },
+)
+
 const loading = ref(false)
 const syncing = ref(false)
 const binding = ref(false)
 const busyThreadId = ref('')
 const msg = ref('')
 const errMsg = ref('')
-useAutoDismiss(msg, 3000)
-useAutoDismiss(errMsg, 3000)
 
 const taskMap = computed(() => {
   const m = new Map<string, Task>()
@@ -309,8 +321,12 @@ function formatTime(ts?: string): string {
       </div>
     </div>
 
-    <div v-if="msg" class="notice-banner">{{ msg }}</div>
-    <div v-if="errMsg" class="error-banner">{{ errMsg }}</div>
+    <FloatingToast
+      :error="errMsg"
+      :notice="msg"
+      @clear-error="errMsg = ''"
+      @clear-notice="msg = ''"
+    />
 
     <div class="agents-layout">
       <!-- Left: Thread List -->
@@ -321,7 +337,7 @@ function formatTime(ts?: string): string {
         <div v-else-if="threads.length === 0" class="muted stack" style="padding: 20px; text-align: center">
           <span>{{ showIgnored ? '当前没有已屏蔽的会话。' : '暂无已同步的 Agent 对话。' }}</span>
           <span v-if="!showIgnored" style="font-size: 12px">
-            可在「配置与组件 → Agent 对话同步」添加工作节点并运行 <code>lagrangian-agent</code> 同步。
+            可在「接入与设置 → AI 对话同步」添加电脑节点并运行 <code>lagrangian-agent</code> 同步。
           </span>
         </div>
 
@@ -545,80 +561,78 @@ function formatTime(ts?: string): string {
   min-width: 0;
 }
 .thread-item {
-  border: 1px solid var(--border-subtle);
+  border: none;
+  border-bottom: 1px solid var(--hairline);
   border-radius: 8px;
-  padding: 10px 12px;
+  padding: 12px 12px;
   cursor: pointer;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  background: rgba(7, 11, 20, 0.35);
+  background: transparent;
+  transition: background 0.14s ease;
 }
-.thread-item:hover,
+.thread-item:hover {
+  background: var(--bg-subtle);
+}
 .thread-item.selected {
-  border-color: var(--accent-cyan);
-  background: rgba(56, 189, 248, 0.09);
+  background: var(--bg-active);
 }
 .thread-title {
   font-weight: 500;
-  font-size: 13px;
-  line-height: 1.4;
+  font-size: 14px;
+  line-height: 1.45;
 }
 .mono-ellipsis {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11px;
+  font-family: var(--font-mono);
+  font-size: 12px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .source-badge.codex {
-  border-color: rgba(56, 189, 248, 0.5);
-  color: #7dd3fc;
+  color: var(--accent-cyan);
 }
 .source-badge.antigravity {
-  border-color: rgba(167, 139, 250, 0.5);
-  color: #c4b5fd;
+  color: var(--accent-violet);
 }
 .sub-card {
-  background: rgba(7, 11, 20, 0.45);
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
-  padding: 10px 12px;
+  background: var(--bg-surface);
+  border: none;
+  border-radius: 10px;
+  padding: 14px 16px;
 }
 .messages-stream {
-  max-height: calc(100vh - 380px);
+  max-height: calc(100vh - 360px);
   overflow-y: auto;
   padding-right: 4px;
-  gap: 10px;
+  gap: 12px;
 }
 .msg-card {
-  border: 1px solid var(--border-subtle);
-  border-radius: 9px;
-  padding: 10px 14px;
+  border: none;
+  border-radius: 10px;
+  padding: 14px 16px;
   gap: 8px;
 }
 .msg-user {
-  background: rgba(30, 58, 138, 0.22);
-  border-color: rgba(56, 189, 248, 0.3);
+  background: var(--bg-active);
 }
 .msg-assistant {
-  background: rgba(15, 23, 42, 0.65);
+  background: var(--bg-surface);
 }
 .role-user {
-  color: #7dd3fc;
-  border-color: rgba(56, 189, 248, 0.45);
+  color: var(--accent-cyan);
 }
 .role-assistant {
-  color: #a7f3d0;
-  border-color: rgba(52, 211, 153, 0.45);
+  color: var(--accent-emerald);
 }
 .tool-badge {
   max-width: 360px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: #cbd5e1;
-  font-size: 11px;
+  color: var(--text-secondary);
+  font-size: 12px;
 }
 .user-text,
 .summary-pre,
@@ -627,14 +641,14 @@ function formatTime(ts?: string): string {
   white-space: pre-wrap;
   word-break: break-word;
   font-family: inherit;
-  font-size: 13px;
-  line-height: 1.6;
-  color: #e2e8f0;
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--text-primary);
 }
 .md-body {
-  font-size: 13.5px;
-  line-height: 1.65;
-  color: #e2e8f0;
+  font-size: 14px;
+  line-height: 1.7;
+  color: var(--text-primary);
   word-break: break-word;
 }
 .md-body :deep(p) {
@@ -644,10 +658,10 @@ function formatTime(ts?: string): string {
   margin-bottom: 0;
 }
 .md-body :deep(pre) {
-  background: rgba(2, 6, 23, 0.85);
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  padding: 10px 12px;
+  background: var(--bg-code);
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  padding: 12px 14px;
   overflow-x: auto;
   font-size: 12px;
 }
@@ -674,31 +688,24 @@ function formatTime(ts?: string): string {
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   padding: 10px 12px;
-  background: rgba(15, 23, 42, 0.5);
+  background: var(--bg-surface);
   gap: 6px;
 }
 .ev-kind.decision {
-  color: #34d399;
+  color: var(--accent-emerald);
 }
 .ev-kind.command {
-  color: #38bdf8;
+  color: var(--accent-cyan);
 }
 .ev-kind.file_change {
-  color: #fbbf24;
+  color: var(--accent-amber);
 }
 .ev-kind.artifact {
-  color: #c084fc;
+  color: var(--accent-violet);
 }
 .task-chip a {
   color: var(--accent-cyan);
   text-decoration: none;
-}
-.notice-banner {
-  background: rgba(52, 211, 153, 0.12);
-  border: 1px solid rgba(52, 211, 153, 0.35);
-  color: #a7f3d0;
-  border-radius: 8px;
-  padding: 8px 12px;
 }
 @media (max-width: 960px) {
   .filter-bar,

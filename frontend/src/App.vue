@@ -1,28 +1,239 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import {
+  PhCheck,
+  PhGearSix,
+  PhMonitor,
+  PhMoon,
+  PhPlus,
+  PhSignOut,
+  PhSun,
+} from '@phosphor-icons/vue'
 import { APIError, api, saveToken } from './api/client'
+import FloatingToast from './components/FloatingToast.vue'
+import { useTheme, type ThemePreference } from './utils/theme'
 import type { AppConfig, OrbitSnapshot } from './types/models'
 import OrbitView from './views/OrbitView.vue'
 import AgentsView from './views/AgentsView.vue'
 import IntegrationsView from './views/IntegrationsView.vue'
 import KnowledgeView from './views/KnowledgeView.vue'
+import ReposView from './views/ReposView.vue'
 import ReportsView from './views/ReportsView.vue'
+import RunnerView from './views/RunnerView.vue'
 import SettingsView from './views/SettingsView.vue'
 import TasksView from './views/TasksView.vue'
 
-type Tab = 'orbit' | 'tasks' | 'integrations' | 'knowledge' | 'agents' | 'reports' | 'settings'
+type Tab =
+  | 'orbit'
+  | 'tasks'
+  | 'repos'
+  | 'integrations'
+  | 'knowledge'
+  | 'agents'
+  | 'runner'
+  | 'reports'
+  | 'settings'
 
+const VALID_TABS = new Set<Tab>([
+  'orbit',
+  'tasks',
+  'repos',
+  'integrations',
+  'knowledge',
+  'agents',
+  'runner',
+  'reports',
+  'settings',
+])
+
+const primaryNavItems: { key: Exclude<Tab, 'settings'>; label: string }[] = [
+  { key: 'orbit', label: '星轨总览' },
+  { key: 'tasks', label: '任务台账' },
+  { key: 'repos', label: '项目与代码' },
+  { key: 'integrations', label: '工单跟踪' },
+]
+
+const secondaryNavItems: { key: Exclude<Tab, 'settings'>; label: string }[] = [
+  { key: 'knowledge', label: '知识库' },
+  { key: 'agents', label: 'AI 对话' },
+  { key: 'reports', label: '工作报告' },
+  { key: 'runner', label: '自动执行' },
+]
+
+interface RouteState {
+  tab: Tab
+  taskId: string
+  section: string
+  repo: string
+  conn: string
+  issue: string
+  kb: string
+  ws: string
+}
+
+function parseLocation(): RouteState {
+  if (typeof window === 'undefined') {
+    return { tab: 'orbit', taskId: '', section: '', repo: '', conn: '', issue: '', kb: '', ws: '' }
+  }
+  const seg = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/')[0] as Tab
+  const tab: Tab = VALID_TABS.has(seg) ? seg : 'orbit'
+  const params = new URLSearchParams(window.location.search)
+  return {
+    tab,
+    taskId: params.get('id') || '',
+    section: params.get('section') || '',
+    repo: params.get('repo') || '',
+    conn: params.get('conn') || '',
+    issue: params.get('issue') || '',
+    kb: params.get('kb') || '',
+    ws: params.get('ws') || '',
+  }
+}
+
+function buildURL(state: RouteState): string {
+  const params = new URLSearchParams()
+  if (state.tab === 'tasks' && state.taskId) params.set('id', state.taskId)
+  if (state.tab === 'settings' && state.section) params.set('section', state.section)
+  if (state.tab === 'repos') {
+    if (state.repo) params.set('repo', state.repo)
+    if (state.conn) params.set('conn', state.conn)
+  }
+  if (state.tab === 'integrations') {
+    if (state.conn) params.set('conn', state.conn)
+    if (state.issue) params.set('issue', state.issue)
+  }
+  if (state.tab === 'knowledge' && state.kb) params.set('kb', state.kb)
+  if (state.tab === 'agents' && state.ws) params.set('ws', state.ws)
+  const qs = params.toString()
+  return `/${state.tab}${qs ? '?' + qs : ''}`
+}
+
+const initialRoute = parseLocation()
 const loading = ref(true)
 const appConfig = ref<AppConfig | null>(null)
 const orbit = ref<OrbitSnapshot | null>(null)
-const activeTab = ref<Tab>('orbit')
-const focusTaskId = ref<string>('')
+const activeTab = ref<Tab>(initialRoute.tab)
+const focusTaskId = ref<string>(initialRoute.taskId)
+const focusRepo = ref<string>(initialRoute.repo)
+const focusConn = ref<string>(initialRoute.conn)
+const focusIssue = ref<string>(initialRoute.issue)
+const focusKB = ref<string>(initialRoute.kb)
+const focusWS = ref<string>(initialRoute.ws)
+const createTaskTrigger = ref(0)
+const settingsSection = ref<string>(initialRoute.section)
 const needAuth = ref(false)
 const tokenInput = ref('')
 const authError = ref('')
 const globalError = ref('')
 
-onMounted(bootstrap)
+function syncFromLocation() {
+  const next = parseLocation()
+  activeTab.value = next.tab
+  focusTaskId.value = next.taskId
+  settingsSection.value = next.section
+  focusRepo.value = next.repo
+  focusConn.value = next.conn
+  focusIssue.value = next.issue
+  focusKB.value = next.kb
+  focusWS.value = next.ws
+}
+
+function navigateTo(
+  tab: Tab,
+  opts?: {
+    taskId?: string
+    section?: string
+    repo?: string
+    conn?: string
+    issue?: string
+    kb?: string
+    ws?: string
+    replace?: boolean
+  },
+) {
+  const next: RouteState = {
+    tab,
+    taskId: tab === 'tasks' ? (opts?.taskId ?? '') : '',
+    section: tab === 'settings' ? (opts?.section ?? '') : '',
+    repo: tab === 'repos' ? (opts?.repo ?? '') : '',
+    conn: tab === 'repos' || tab === 'integrations' ? (opts?.conn ?? '') : '',
+    issue: tab === 'integrations' ? (opts?.issue ?? '') : '',
+    kb: tab === 'knowledge' ? (opts?.kb ?? '') : '',
+    ws: tab === 'agents' ? (opts?.ws ?? '') : '',
+  }
+  const targetURL = buildURL(next)
+  const currentURL = window.location.pathname + window.location.search
+
+  activeTab.value = next.tab
+  focusTaskId.value = next.taskId
+  settingsSection.value = next.section
+  focusRepo.value = next.repo
+  focusConn.value = next.conn
+  focusIssue.value = next.issue
+  focusKB.value = next.kb
+  focusWS.value = next.ws
+
+  if (typeof window !== 'undefined' && currentURL !== targetURL) {
+    if (opts?.replace) {
+      window.history.replaceState(next, '', targetURL)
+    } else {
+      window.history.pushState(next, '', targetURL)
+    }
+  }
+}
+
+onMounted(() => {
+  if (typeof window !== 'undefined') {
+    const curState: RouteState = {
+      tab: activeTab.value,
+      taskId: focusTaskId.value,
+      section: settingsSection.value,
+      repo: focusRepo.value,
+      conn: focusConn.value,
+      issue: focusIssue.value,
+      kb: focusKB.value,
+      ws: focusWS.value,
+    }
+    const normalized = buildURL(curState)
+    if (window.location.pathname === '/' || window.location.pathname === '') {
+      window.history.replaceState(curState, '', normalized)
+    }
+    window.addEventListener('popstate', syncFromLocation)
+    window.addEventListener('click', handleDocClick)
+  }
+  bootstrap()
+})
+
+onUnmounted(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('popstate', syncFromLocation)
+    window.removeEventListener('click', handleDocClick)
+  }
+})
+
+const { preference: themePref, resolvedTheme, setPreference: setThemePref } = useTheme()
+const showThemeMenu = ref(false)
+const themeMenuRef = ref<HTMLElement | null>(null)
+
+const themeTooltip = computed(() => {
+  if (themePref.value === 'system') {
+    return `外观：跟随系统（当前${resolvedTheme.value === 'dark' ? '深色' : '浅色'}）`
+  }
+  return themePref.value === 'dark' ? '外观：深色模式' : '外观：浅色模式'
+})
+
+function handleDocClick(ev: MouseEvent) {
+  if (!showThemeMenu.value) return
+  const el = themeMenuRef.value
+  if (el && ev.target instanceof Node && !el.contains(ev.target)) {
+    showThemeMenu.value = false
+  }
+}
+
+function selectTheme(next: ThemePreference) {
+  setThemePref(next)
+  showThemeMenu.value = false
+}
 
 async function bootstrap() {
   loading.value = true
@@ -83,73 +294,175 @@ function logout() {
 }
 
 function openTask(taskId: string) {
-  focusTaskId.value = taskId
-  activeTab.value = 'tasks'
+  navigateTo('tasks', { taskId })
+}
+
+function triggerQuickNewTask() {
+  navigateTo('tasks')
+  createTaskTrigger.value++
+}
+
+function openSettings(section = '') {
+  navigateTo('settings', { section })
+}
+
+function handleOrbitNavigate(
+  tab: Tab,
+  target?: string | { section?: string; repo?: string; conn?: string; issue?: string; kb?: string; ws?: string },
+) {
+  if (typeof target === 'string') {
+    if (tab === 'settings') {
+      openSettings(target)
+      return
+    }
+    navigateTo(tab)
+    return
+  }
+  if (tab === 'settings') {
+    openSettings(target?.section || '')
+    return
+  }
+  navigateTo(tab, {
+    section: target?.section,
+    repo: target?.repo,
+    conn: target?.conn,
+    issue: target?.issue,
+    kb: target?.kb,
+    ws: target?.ws,
+  })
 }
 </script>
 
 <template>
-  <div v-if="loading" class="center-screen muted">正在连接 Lagrangian Core…</div>
+  <div v-if="loading" class="center-screen muted">正在连接 Lagrangian…</div>
 
   <div v-else-if="needAuth" class="center-screen">
-    <div class="card stack" style="width: 390px">
-      <div style="font-size: 11px; letter-spacing: 0.14em; color: var(--accent-cyan)">
-        LAGRANGIAN · ACCESS CONTROL
+    <div class="auth-panel stack">
+      <div class="brand-lockup">
+        <img src="/Logo.svg" alt="Lagrangian" class="brand-icon" width="24" height="24" />
+        <span class="brand-name">Lagrangian</span>
       </div>
-      <h2 style="margin: 0">输入访问令牌</h2>
+      <h2 style="margin: 4px 0 0">输入访问令牌</h2>
       <p class="muted" style="margin: 0">
-        当前 Lagrangian 实例已启用 Bearer Token 接口鉴权，请输入在终端执行
-        <code>lagrangian-server init</code> 时生成的访问令牌。
+        当前实例已启用令牌鉴权，请输入初始化时生成的访问令牌。
       </p>
-      <div v-if="authError" class="error-banner">{{ authError }}</div>
-      <input v-model="tokenInput" type="password" placeholder="lg_..." @keyup.enter="submitToken" />
-      <button class="primary" @click="submitToken">验证并进入</button>
+      <FloatingToast :error="authError" @clear-error="authError = ''" />
+      <input v-model="tokenInput" type="password" placeholder="输入访问令牌…" @keyup.enter="submitToken" />
+      <button class="primary" style="width: 100%; padding: 10px 16px" @click="submitToken">
+        验证并进入
+      </button>
     </div>
   </div>
 
   <div v-else-if="appConfig" class="app-shell">
     <header class="topbar">
-      <div class="row">
-        <span class="brand-dot"></span>
-        <strong style="letter-spacing: 0.04em">Lagrangian</strong>
-        <span class="badge">{{ appConfig.server.mode }}</span>
-        <span v-if="orbit?.host_os" class="badge">{{ orbit.host_os }}</span>
-      </div>
-      <nav class="row">
-        <button :class="{ primary: activeTab === 'orbit' }" @click="activeTab = 'orbit'">
-          星轨总览
+      <button class="brand-btn" @click="navigateTo('orbit')">
+        <img src="/Logo.svg" alt="Lagrangian" class="brand-icon" width="24" height="24" />
+        <span class="brand-name">Lagrangian</span>
+      </button>
+
+      <nav class="top-nav" aria-label="主导航">
+        <div class="nav-group" role="group" aria-label="日常工作">
+          <button
+            v-for="item in primaryNavItems"
+            :key="item.key"
+            class="nav-link"
+            :class="{ active: activeTab === item.key }"
+            @click="navigateTo(item.key)"
+          >
+            {{ item.label }}
+          </button>
+        </div>
+        <span class="nav-divider" aria-hidden="true"></span>
+        <div class="nav-group" role="group" aria-label="沉淀与自动">
+          <button
+            v-for="item in secondaryNavItems"
+            :key="item.key"
+            class="nav-link"
+            :class="{ active: activeTab === item.key }"
+            @click="navigateTo(item.key)"
+          >
+            {{ item.label }}
+          </button>
+        </div>
+      </nav>
+
+      <div class="top-actions">
+        <button class="primary cta-btn" @click="triggerQuickNewTask">
+          <PhPlus :size="15" weight="bold" />
+          <span>新建任务</span>
         </button>
-        <button :class="{ primary: activeTab === 'tasks' }" @click="activeTab = 'tasks'">
-          任务台账
-        </button>
-        <button :class="{ primary: activeTab === 'integrations' }" @click="activeTab = 'integrations'">
-          集成中心
-        </button>
-        <button :class="{ primary: activeTab === 'knowledge' }" @click="activeTab = 'knowledge'">
-          知识库
-        </button>
-        <button :class="{ primary: activeTab === 'agents' }" @click="activeTab = 'agents'">
-          Agent 对话
-        </button>
-        <button :class="{ primary: activeTab === 'reports' }" @click="activeTab = 'reports'">
-          工作报告
-        </button>
-        <button :class="{ primary: activeTab === 'settings' }" @click="activeTab = 'settings'">
-          配置与组件
+        <div ref="themeMenuRef" class="theme-picker">
+          <button
+            class="icon-btn"
+            :class="{ active: showThemeMenu }"
+            :title="themeTooltip"
+            :aria-label="themeTooltip"
+            @click.stop="showThemeMenu = !showThemeMenu"
+          >
+            <PhMonitor v-if="themePref === 'system'" :size="18" weight="regular" />
+            <PhSun v-else-if="themePref === 'light'" :size="18" weight="regular" />
+            <PhMoon v-else :size="18" weight="regular" />
+          </button>
+          <div v-if="showThemeMenu" class="theme-menu" role="menu">
+            <button
+              class="theme-opt"
+              :class="{ active: themePref === 'system' }"
+              role="menuitemradio"
+              :aria-checked="themePref === 'system'"
+              @click="selectTheme('system')"
+            >
+              <PhMonitor :size="15" />
+              <span>跟随系统</span>
+              <PhCheck v-if="themePref === 'system'" :size="14" class="theme-check" />
+            </button>
+            <button
+              class="theme-opt"
+              :class="{ active: themePref === 'light' }"
+              role="menuitemradio"
+              :aria-checked="themePref === 'light'"
+              @click="selectTheme('light')"
+            >
+              <PhSun :size="15" />
+              <span>浅色模式</span>
+              <PhCheck v-if="themePref === 'light'" :size="14" class="theme-check" />
+            </button>
+            <button
+              class="theme-opt"
+              :class="{ active: themePref === 'dark' }"
+              role="menuitemradio"
+              :aria-checked="themePref === 'dark'"
+              @click="selectTheme('dark')"
+            >
+              <PhMoon :size="15" />
+              <span>深色模式</span>
+              <PhCheck v-if="themePref === 'dark'" :size="14" class="theme-check" />
+            </button>
+          </div>
+        </div>
+        <button
+          class="icon-btn"
+          :class="{ active: activeTab === 'settings' }"
+          title="接入与设置"
+          aria-label="接入与设置"
+          @click="openSettings()"
+        >
+          <PhGearSix :size="19" :weight="activeTab === 'settings' ? 'fill' : 'regular'" />
         </button>
         <button
           v-if="appConfig.server.auth_enabled"
-          class="ghost danger"
-          style="margin-left: 6px"
+          class="icon-btn danger-hover"
+          title="退出登录"
+          aria-label="退出登录"
           @click="logout"
         >
-          退出登录
+          <PhSignOut :size="18" weight="regular" />
         </button>
-      </nav>
+      </div>
     </header>
 
-    <main class="main-content">
-      <div v-if="globalError" class="error-banner" style="margin-bottom: 12px">{{ globalError }}</div>
+    <main class="main-content" :class="{ 'full-bleed': activeTab === 'orbit' }">
+      <FloatingToast :error="globalError" @clear-error="globalError = ''" />
 
       <OrbitView
         v-if="activeTab === 'orbit'"
@@ -157,44 +470,66 @@ function openTask(taskId: string) {
         :loading="false"
         @refresh="refreshOrbit"
         @open-task="openTask"
-        @open-settings="activeTab = 'settings'"
+        @navigate="handleOrbitNavigate"
       />
 
       <TasksView
         v-else-if="activeTab === 'tasks'"
         :config="appConfig"
         :initial-task-id="focusTaskId"
+        :create-trigger="createTaskTrigger"
         @changed="refreshOrbit"
+      />
+
+      <ReposView
+        v-else-if="activeTab === 'repos'"
+        :initial-repo="focusRepo"
+        :initial-connection-id="focusConn"
+        @changed="refreshOrbit"
+        @open-task="openTask"
+        @open-settings="openSettings('code_host')"
       />
 
       <IntegrationsView
         v-else-if="activeTab === 'integrations'"
+        :initial-connection-id="focusConn"
+        :initial-issue-key="focusIssue"
         @changed="refreshOrbit"
-        @open-settings="activeTab = 'settings'"
+        @open-settings="openSettings('issue_tracker')"
       />
 
       <KnowledgeView
         v-else-if="activeTab === 'knowledge'"
+        :initial-kb-id="focusKB"
         @changed="refreshOrbit"
-        @open-settings="activeTab = 'settings'"
+        @open-settings="openSettings('knowledge_base')"
       />
 
       <AgentsView
         v-else-if="activeTab === 'agents'"
+        :initial-workstation-id="focusWS"
         @changed="refreshOrbit"
         @open-task="openTask"
-        @open-settings="activeTab = 'settings'"
+        @open-settings="openSettings('agent_source')"
+      />
+
+      <RunnerView
+        v-else-if="activeTab === 'runner'"
+        @changed="refreshOrbit"
+        @open-task="openTask"
+        @open-settings="openSettings('auto_runner')"
       />
 
       <ReportsView
         v-else-if="activeTab === 'reports'"
         @changed="refreshOrbit"
-        @open-settings="activeTab = 'settings'"
+        @open-settings="openSettings('llm_provider')"
       />
 
       <SettingsView
         v-else
         :config="appConfig"
+        :initial-section="settingsSection"
         @updated="(cfg) => { appConfig = cfg; refreshOrbit() }"
         @changed="refreshOrbit"
       />
@@ -209,38 +544,236 @@ function openTask(taskId: string) {
 <style scoped>
 .center-screen {
   min-height: 100vh;
-  display: grid;
-  place-items: center;
-  padding: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
 }
+
+.auth-panel {
+  width: 380px;
+  background: var(--bg-panel);
+  border-radius: var(--radius-lg);
+  padding: 28px;
+}
+
 .app-shell {
   min-height: 100vh;
   display: flex;
   flex-direction: column;
+  background: var(--bg-canvas);
 }
+
 .topbar {
+  height: 58px;
+  padding: 0 28px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 20px;
-  border-bottom: 1px solid var(--border-subtle);
-  background: rgba(11, 17, 32, 0.85);
-  backdrop-filter: blur(8px);
+  gap: 24px;
+  background: var(--bg-canvas);
+  border-bottom: 1px solid var(--hairline);
   position: sticky;
   top: 0;
-  z-index: 10;
+  z-index: 20;
 }
-.brand-dot {
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: radial-gradient(circle, #38bdf8, #6366f1);
-  box-shadow: 0 0 10px #38bdf8;
+
+.brand-btn,
+.brand-lockup {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  background: transparent;
+  padding: 4px 0;
+  color: var(--text-primary);
 }
-.main-content {
-  padding: 16px 20px;
-  max-width: 1440px;
+
+.brand-btn:hover {
+  background: transparent;
+}
+
+.brand-icon {
+  width: 24px;
+  height: 24px;
+  display: block;
+  flex-shrink: 0;
+}
+
+.brand-name {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.top-nav {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  height: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.nav-group {
+  display: flex;
+  align-items: stretch;
+  gap: 22px;
+  height: 100%;
+}
+
+.nav-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--hairline-strong);
+  flex-shrink: 0;
+}
+
+.top-nav::-webkit-scrollbar {
+  display: none;
+}
+
+.nav-link {
+  position: relative;
+  background: transparent;
+  border-radius: 0;
+  padding: 0 2px;
+  height: 100%;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.nav-link:hover {
+  background: transparent;
+  color: var(--text-primary);
+}
+
+.nav-link.active {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.nav-link.active::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--text-primary);
+  border-radius: 2px 2px 0 0;
+}
+
+.top-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.cta-btn {
+  padding: 7px 14px;
+  font-size: 14px;
+  border-radius: 8px;
+}
+
+.icon-btn {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 8px;
+}
+
+.icon-btn:hover {
+  background: var(--bg-subtle-hover);
+  color: var(--text-primary);
+}
+
+.icon-btn.active {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.theme-picker {
+  position: relative;
+}
+
+.theme-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  min-width: 146px;
+  padding: 6px;
+  border-radius: 10px;
+  background: var(--overlay-surface);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: var(--overlay-shadow);
+  backdrop-filter: blur(12px);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 60;
+}
+
+.theme-opt {
   width: 100%;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.theme-opt:hover {
+  background: var(--bg-subtle-hover);
+  color: var(--text-primary);
+}
+
+.theme-opt.active {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+
+.theme-check {
+  margin-left: auto;
+  color: var(--accent-primary);
+}
+
+.icon-btn.danger-hover:hover {
+  color: var(--accent-rose);
+}
+
+.main-content {
+  flex: 1;
+  width: 100%;
+  max-width: 1440px;
   margin: 0 auto;
+  padding: 26px 32px 48px;
+}
+
+.main-content.full-bleed {
+  max-width: none;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+@media (max-width: 1024px) {
+  .topbar {
+    padding: 0 16px;
+    gap: 12px;
+  }
+  .top-nav {
+    gap: 16px;
+  }
+  .main-content {
+    padding: 18px 16px 36px;
+  }
 }
 </style>

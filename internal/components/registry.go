@@ -123,6 +123,34 @@ func (r *Registry) SyncFromConfig(cfg config.Config) {
 		CheckedAt: now,
 	})
 
+	runnerState := HealthDisabled
+	runnerDetail := "自主执行调度已暂停（可在配置与组件中启用）"
+	if cfg.Components.Runner.Enabled {
+		runnerState = HealthReady
+		runnerDetail = fmt.Sprintf("7×24 自主执行就绪（本机并发上限 %d · 窗口 %s）", cfg.Components.Runner.MaxConcurrent, cfg.Components.Runner.DefaultWindow)
+	}
+	list = append(list, Status{
+		ID:        "runner:autonomous",
+		Kind:      KindAutoRunner,
+		Driver:    "dual_mode",
+		Name:      "自主执行引擎 (7×24)",
+		Enabled:   cfg.Components.Runner.Enabled,
+		State:     runnerState,
+		Detail:    runnerDetail,
+		CheckedAt: now,
+	})
+
+	list = append(list, Status{
+		ID:        "workspace_repo:catalog",
+		Kind:      KindWorkspaceRepo,
+		Driver:    "multi_mode",
+		Name:      "项目与分支管理",
+		Enabled:   true,
+		State:     HealthPlanned,
+		Detail:    "支持工作节点、服务节点、远端仓库三种模式接入",
+		CheckedAt: now,
+	})
+
 	r.mu.Lock()
 	r.slots = list
 	r.mu.Unlock()

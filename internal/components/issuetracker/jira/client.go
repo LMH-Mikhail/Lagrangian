@@ -182,6 +182,8 @@ func BuildJQL(query components.IssueQuery) string {
 		if len(quoted) > 0 {
 			clauses = append(clauses, "status in ("+strings.Join(quoted, ", ")+")")
 		}
+	} else if query.ExcludeDone {
+		clauses = append(clauses, "statusCategory != Done")
 	}
 	if assignee := strings.TrimSpace(query.Assignee); assignee != "" {
 		if strings.EqualFold(assignee, "currentUser()") || strings.EqualFold(assignee, "me") {

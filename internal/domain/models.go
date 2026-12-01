@@ -131,11 +131,12 @@ type ReconcileResult struct {
 }
 
 // OrbitNode represents an interactive orbital element rendered in the
-// Lagrangian Orbit View (inner ring: tasks, middle ring: repos/branches, outer ring: components/nodes).
+// Lagrangian 4-Ring Orbit View:
+// Ring 1 = tasks, Ring 2 = Jira issues, Ring 3 = projects (default main branch), Ring 4 = components/nodes.
 type OrbitNode struct {
 	ID       string            `json:"id"`
-	Ring     int               `json:"ring"` // 1 = inner (tasks), 2 = middle (repos), 3 = outer (components)
-	Kind     string            `json:"kind"` // "task" | "repo" | "component"
+	Ring     int               `json:"ring"` // 1 = tasks, 2 = issues, 3 = projects, 4 = components
+	Kind     string            `json:"kind"` // "task" | "issue" | "project" | "component"
 	Label    string            `json:"label"`
 	Subtitle string            `json:"subtitle"`
 	Status   string            `json:"status"`
@@ -143,11 +144,20 @@ type OrbitNode struct {
 	Meta     map[string]string `json:"meta,omitempty"`
 }
 
+// OrbitEdge links tasks (Ring 1), Jira issues (Ring 2), and projects (Ring 3).
+type OrbitEdge struct {
+	FromID string `json:"from_id"`
+	ToID   string `json:"to_id"`
+	Kind   string `json:"kind"` // "task_issue" | "task_project"
+	Branch string `json:"branch,omitempty"`
+}
+
 type OrbitSnapshot struct {
 	CenterLabel string      `json:"center_label"`
 	Mode        string      `json:"mode"`
 	HostOS      string      `json:"host_os"`
 	Nodes       []OrbitNode `json:"nodes"`
+	Edges       []OrbitEdge `json:"edges,omitempty"`
 	Stats       OrbitStats  `json:"stats"`
 }
 

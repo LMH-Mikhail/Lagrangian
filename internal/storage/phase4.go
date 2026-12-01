@@ -529,7 +529,80 @@ func (s *Store) DeleteBotInstance(ctx context.Context, id string) error {
 		return ErrNotFound
 	}
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM bot_routes WHERE bot_id = ?`, id)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM bot_chat_messages WHERE bot_id = ?`, id)
 	return nil
+}
+
+// --- Bot Multi-Turn Chat Memory ---
+
+func (s *Store) AppendBotChatMessage(ctx context.Context, botID, senderID, role, content string, maxKeep int) error {
+	botID = strings.TrimSpace(botID)
+	senderID = strings.TrimSpace(senderID)
+	role = strings.TrimSpace(role)
+	content = strings.TrimSpace(content)
+	if botID == "" || senderID == "" || role == "" || content == "" {
+		return nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO bot_chat_messages (id, bot_id, sender_id, role, content, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`, "bmsg-"+uuid.NewString()[:8], botID, senderID, role, content, now); err != nil {
+		return err
+	}
+	if maxKeep <= 0 {
+		maxKeep = 40
+	}
+	_, _ = s.db.ExecContext(ctx, `
+		DELETE FROM bot_chat_messages
+		WHERE bot_id = ? AND sender_id = ?
+		  AND id NOT IN (
+			SELECT id FROM bot_chat_messages
+			WHERE bot_id = ? AND sender_id = ?
+			ORDER BY created_at DESC
+			LIMIT ?
+		  )
+	`, botID, senderID, botID, senderID, maxKeep)
+	return nil
+}
+
+func (s *Store) ListBotChatMessages(ctx context.Context, botID, senderID string, limit int) ([]domain.BotChatMessage, error) {
+	if limit <= 0 {
+		limit = 16
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, bot_id, sender_id, role, content, created_at
+		FROM (
+			SELECT id, bot_id, sender_id, role, content, created_at
+			FROM bot_chat_messages
+			WHERE bot_id = ? AND sender_id = ?
+			ORDER BY created_at DESC
+			LIMIT ?
+		)
+		ORDER BY created_at ASC
+	`, strings.TrimSpace(botID), strings.TrimSpace(senderID), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.BotChatMessage, 0)
+	for rows.Next() {
+		var m domain.BotChatMessage
+		var createdRaw string
+		if err := rows.Scan(&m.ID, &m.BotID, &m.SenderID, &m.Role, &m.Content, &createdRaw); err != nil {
+			return nil, err
+		}
+		m.CreatedAt = parseTime(createdRaw)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ClearBotChatMessages(ctx context.Context, botID, senderID string) error {
+	_, err := s.db.ExecContext(ctx, `
+		DELETE FROM bot_chat_messages WHERE bot_id = ? AND sender_id = ?
+	`, strings.TrimSpace(botID), strings.TrimSpace(senderID))
+	return err
 }
 
 func (s *Store) ListBotRoutes(ctx context.Context) ([]domain.BotRoute, error) {

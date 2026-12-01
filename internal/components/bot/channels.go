@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -597,6 +598,9 @@ func (h *AIBotHub) runSession(ctx context.Context, sess *aiBotSession) {
 		if ctx.Err() != nil {
 			return
 		}
+		if err != nil {
+			log.Printf("[wecom_aibot] bot=%s session ended: %v (reconnect in %s)", sess.botID, err, backoff)
+		}
 		if h.reporter != nil && err != nil {
 			h.reporter(context.Background(), sess.botID, "degraded", err.Error())
 		}
@@ -639,8 +643,10 @@ func (h *AIBotHub) connectAndServe(ctx context.Context, sess *aiBotSession) erro
 		return err
 	}
 	if ack.ErrCode != 0 {
+		log.Printf("[wecom_aibot] bot=%s subscribe failed errcode=%d errmsg=%s", sess.botID, ack.ErrCode, ack.ErrMsg)
 		return fmt.Errorf("企微 AI Bot 订阅鉴权失败 (%d): %s", ack.ErrCode, ack.ErrMsg)
 	}
+	log.Printf("[wecom_aibot] bot=%s subscribed online (ws=%s, ack_cmd=%q, ack_errcode=%d, ack_errmsg=%q)", sess.botID, sess.wsURL, ack.Cmd, ack.ErrCode, ack.ErrMsg)
 	_ = conn.SetReadDeadline(time.Time{})
 
 	sess.connMu.Lock()
@@ -662,7 +668,9 @@ func (h *AIBotHub) connectAndServe(ctx context.Context, sess *aiBotSession) erro
 			case <-pingDone:
 				return
 			case <-ticker.C:
-				_ = sess.writeFrame(aibotFrame{Cmd: "ping", Headers: map[string]string{"req_id": uuid.NewString()}})
+				if err := sess.writeFrame(aibotFrame{Cmd: "ping", Headers: map[string]string{"req_id": uuid.NewString()}}); err != nil {
+					log.Printf("[wecom_aibot] bot=%s ping error: %v", sess.botID, err)
+				}
 			}
 		}
 	}()
@@ -671,13 +679,21 @@ func (h *AIBotHub) connectAndServe(ctx context.Context, sess *aiBotSession) erro
 	for {
 		var frame aibotFrame
 		if err := conn.ReadJSON(&frame); err != nil {
+			log.Printf("[wecom_aibot] bot=%s read closed: %v", sess.botID, err)
 			return err
 		}
+		reqID := frame.Headers["req_id"]
 		if frame.Cmd == "aibot_msg_callback" {
+			log.Printf("[wecom_aibot] bot=%s recv cmd=%s req_id=%s body=%s", sess.botID, frame.Cmd, reqID, string(frame.Body))
 			go h.handleCallback(ctx, sess, frame)
 			continue
 		}
-		if reqID := frame.Headers["req_id"]; reqID != "" {
+		if frame.Cmd != "" && frame.Cmd != "pong" {
+			log.Printf("[wecom_aibot] bot=%s recv cmd=%s req_id=%s errcode=%d errmsg=%s body=%s", sess.botID, frame.Cmd, reqID, frame.ErrCode, frame.ErrMsg, string(frame.Body))
+		} else if frame.ErrCode != 0 {
+			log.Printf("[wecom_aibot] bot=%s recv ack req_id=%s errcode=%d errmsg=%s", sess.botID, reqID, frame.ErrCode, frame.ErrMsg)
+		}
+		if reqID != "" {
 			sess.acksMu.Lock()
 			ch, ok := sess.acks[reqID]
 			if ok {
@@ -703,20 +719,41 @@ func (h *AIBotHub) handleCallback(ctx context.Context, sess *aiBotSession, frame
 		Text    struct {
 			Content string `json:"content"`
 		} `json:"text"`
+		Mixed struct {
+			MsgItem []struct {
+				MsgType string `json:"msgtype"`
+				Text    struct {
+					Content string `json:"content"`
+				} `json:"text"`
+			} `json:"msg_item"`
+		} `json:"mixed"`
 	}
 	if err := json.Unmarshal(frame.Body, &body); err != nil {
+		log.Printf("[wecom_aibot] bot=%s unmarshal callback failed: %v", sess.botID, err)
 		return
 	}
-	if body.MsgType != "text" || strings.TrimSpace(body.Text.Content) == "" {
+	content := strings.TrimSpace(body.Text.Content)
+	if content == "" && body.MsgType == "mixed" {
+		var parts []string
+		for _, it := range body.Mixed.MsgItem {
+			if it.MsgType == "text" && strings.TrimSpace(it.Text.Content) != "" {
+				parts = append(parts, strings.TrimSpace(it.Text.Content))
+			}
+		}
+		content = strings.Join(parts, "\n")
+	}
+	if content == "" {
+		log.Printf("[wecom_aibot] bot=%s ignored callback msgtype=%s from=%s (empty text)", sess.botID, body.MsgType, body.From.UserID)
 		return
 	}
-	reply, err := h.handler(ctx, sess.botID, body.From.UserID, strings.TrimSpace(body.Text.Content))
+	reply, err := h.handler(ctx, sess.botID, body.From.UserID, content)
 	if err != nil {
 		reply = "处理消息失败：" + err.Error()
 	}
 	if strings.TrimSpace(reply) == "" {
 		return
 	}
+	reqID := frame.Headers["req_id"]
 	respBody, _ := json.Marshal(map[string]any{
 		"msgtype": "stream",
 		"stream": map[string]any{
@@ -725,9 +762,13 @@ func (h *AIBotHub) handleCallback(ctx context.Context, sess *aiBotSession, frame
 			"content": reply,
 		},
 	})
-	_ = sess.writeFrame(aibotFrame{
+	if err := sess.writeFrame(aibotFrame{
 		Cmd:     "aibot_respond_msg",
-		Headers: map[string]string{"req_id": frame.Headers["req_id"]},
+		Headers: map[string]string{"req_id": reqID},
 		Body:    respBody,
-	})
+	}); err != nil {
+		log.Printf("[wecom_aibot] bot=%s send aibot_respond_msg failed req_id=%s err=%v", sess.botID, reqID, err)
+	} else {
+		log.Printf("[wecom_aibot] bot=%s sent aibot_respond_msg req_id=%s from=%s len=%d", sess.botID, reqID, body.From.UserID, len(reply))
+	}
 }

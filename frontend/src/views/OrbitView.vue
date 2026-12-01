@@ -1,290 +1,2392 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import type { OrbitNode, OrbitSnapshot } from '../types/models'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import {
+  PhArrowRight,
+  PhArrowUpRight,
+  PhArrowsClockwise,
+  PhCompass,
+  PhPause,
+  PhPlay,
+  PhSidebarSimple,
+  PhX,
+} from '@phosphor-icons/vue'
+import { api } from '../api/client'
+import type { OrbitEdge, OrbitNode, OrbitSnapshot, Task } from '../types/models'
+import { useTheme } from '../utils/theme'
+
+const { isDark } = useTheme()
 
 const props = defineProps<{
   snapshot: OrbitSnapshot | null
   loading: boolean
 }>()
 
+type NavTab = 'orbit' | 'tasks' | 'repos' | 'integrations' | 'knowledge' | 'agents' | 'runner' | 'reports' | 'settings'
+
+interface NavTarget {
+  section?: string
+  repo?: string
+  conn?: string
+  issue?: string
+  kb?: string
+  ws?: string
+}
+
 const emit = defineEmits<{
   (e: 'refresh'): void
   (e: 'open-task', taskId: string): void
-  (e: 'open-settings'): void
+  (e: 'navigate', tab: NavTab, target?: string | NavTarget): void
 }>()
 
-const selected = ref<OrbitNode | null>(null)
+type ScopeMode = 'all' | 'active'
 
-const ringRadii: Record<number, number> = {
-  1: 112,
-  2: 186,
-  3: 256,
+const scope = ref<ScopeMode>('all')
+const selectedId = ref<string>('')
+const hoveredId = ref<string>('')
+const inspectorOpen = ref(false)
+const projectMainBranchDraft = ref('')
+const projectBranchCustomMode = ref(false)
+const savingProjectBranch = ref(false)
+const projectBranchHint = ref('')
+const recentTasks = ref<Task[]>([])
+const isOrbitRunning = ref(true)
+
+const stageRef = ref<HTMLElement | null>(null)
+const canvasRef = ref<HTMLCanvasElement | null>(null)
+
+// 3D Camera orientation calibrated for wide 4-ring legibility with generous inter-ring channels
+const DEFAULT_ELEV = 0.72
+const DEFAULT_ROLL = -0.14
+const DEFAULT_ZOOM = 1.0
+const elevAngle = ref(DEFAULT_ELEV)
+const rollZ = ref(DEFAULT_ROLL)
+const cameraZoom = ref(DEFAULT_ZOOM)
+
+// Interactive drag-to-tilt state
+let dragging = false
+let dragMoved = false
+let dragStartX = 0
+let dragStartY = 0
+let dragInitElev = DEFAULT_ELEV
+let dragInitRoll = DEFAULT_ROLL
+
+// Animation clock
+let rafId: number | null = null
+let lastFrameTs = 0
+let elapsedSec = 0
+let currentSpeedFactor = 1
+let isHoveringNode = false
+let canvasW = 1280
+let canvasH = 800
+let dpr = 1
+
+// 4-Ring 3D Orbital radii in galaxy space (widely spaced channels for all 4 layers):
+// Ring 1 = Tasks, Ring 2 = Jira Issues, Ring 3 = Projects (all), Ring 4 = Components
+const RING_RADII: Record<number, number> = {
+  1: 0.24,
+  2: 0.49,
+  3: 0.78,
+  4: 1.06,
 }
 
-interface PositionedNode extends OrbitNode {
-  x: number
-  y: number
+// Keplerian differential angular speeds (rad/s)
+const RING_SPEED: Record<number, number> = {
+  1: 0.105,
+  2: 0.068,
+  3: 0.042,
+  4: 0.026,
 }
 
-const positionedNodes = computed<PositionedNode[]>(() => {
-  if (!props.snapshot) return []
-  const byRing: Record<number, OrbitNode[]> = { 1: [], 2: [], 3: [] }
-  for (const node of props.snapshot.nodes) {
-    byRing[node.ring]?.push(node)
+// --- Pre-generated 3D Galactic Starfield Particles ---
+interface StarParticle {
+  r: number       // radial distance in galaxy units (0.04 .. 1.12)
+  angle: number   // initial azimuth (rad)
+  y: number       // slight vertical thickness off galactic plane
+  speed: number   // differential orbital angular speed
+  size: number    // sprite radius
+  alpha: number   // base opacity
+  tint: 0 | 1 | 2 | 3 // 0=white, 1=ice-blue, 2=periwinkle, 3=violet
+  twinklePhase: number
+}
+
+interface BgStar {
+  nx: number
+  ny: number
+  r: number
+  alpha: number
+  phase: number
+}
+
+function createStarfield(): StarParticle[] {
+  const list: StarParticle[] = []
+  let seed = 20261130
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0
+    return seed / 4294967296
   }
-  const result: PositionedNode[] = []
-  const cx = 310
-  const cy = 290
-  const offsets: Record<number, number> = { 1: -Math.PI / 2, 2: -Math.PI / 4, 3: 0 }
+  const gauss = () => (rand() + rand() + rand() - 1.5) * 0.66
 
-  for (const ring of [1, 2, 3]) {
-    const items = byRing[ring]
-    const r = ringRadii[ring]
-    items.forEach((node, idx) => {
-      const angle = offsets[ring] + (2 * Math.PI * idx) / Math.max(items.length, 1)
-      result.push({
-        ...node,
-        x: cx + r * Math.cos(angle),
-        y: cy + r * Math.sin(angle),
-      })
+  // 1. Dense blazing white-blue galactic core (650 fine stars)
+  for (let i = 0; i < 650; i++) {
+    const r = Math.pow(rand(), 1.9) * 0.28
+    const angle = rand() * Math.PI * 2
+    list.push({
+      r,
+      angle,
+      y: gauss() * 0.036 * (1 - r * 2.2),
+      speed: 0.18 + (0.28 - r) * 0.35,
+      size: 0.75 + rand() * 1.35,
+      alpha: 0.5 + rand() * 0.5,
+      tint: rand() < 0.62 ? 0 : 1,
+      twinklePhase: rand() * Math.PI * 2,
     })
   }
-  return result
+
+  // 2. Silky multi-turn logarithmic spiral arms (2,800 fine luminous stars)
+  // Matches the bright multi-ring blue-white -> violet spiral structure in the reference
+  const arms = 2
+  const turns = 2.6
+  for (let i = 0; i < 2800; i++) {
+    const t = Math.pow(rand(), 0.72) // denser toward outer visible arms too
+    const r = 0.12 + t * 0.98
+    const armIndex = i % arms
+    const baseSpiralAngle = t * turns * Math.PI * 2 + (armIndex * Math.PI * 2) / arms
+    const radialScatter = gauss() * (0.042 + t * 0.068)
+    const angularScatter = gauss() * (0.26 + (1 - t) * 0.22)
+    const finalR = Math.max(0.08, r + radialScatter)
+    const y = gauss() * (0.018 + t * 0.022)
+    const speed = 0.048 + (1.15 - Math.min(finalR, 1.1)) * 0.11
+
+    const roll = rand()
+    const tint: 0 | 1 | 2 | 3 =
+      finalR < 0.42
+        ? roll < 0.48
+          ? 0
+          : roll < 0.88
+            ? 1
+            : 2
+        : finalR < 0.74
+          ? roll < 0.22
+            ? 0
+            : roll < 0.56
+              ? 1
+              : roll < 0.86
+                ? 2
+                : 3
+          : roll < 0.14
+            ? 0
+            : roll < 0.34
+              ? 1
+              : roll < 0.62
+                ? 2
+                : 3
+
+    list.push({
+      r: finalR,
+      angle: baseSpiralAngle + angularScatter,
+      y,
+      speed,
+      size: 0.62 + rand() * 1.25,
+      alpha: 0.34 + rand() * 0.62,
+      tint,
+      twinklePhase: rand() * Math.PI * 2,
+    })
+  }
+
+  // 3. Four subtle concentric orbital dust bands anchoring the 4 interactive rings (1,360 stars)
+  const bandCenters = [0.24, 0.49, 0.78, 1.06]
+  const bandCounts = [280, 320, 380, 380]
+  for (let b = 0; b < 4; b++) {
+    const baseR = bandCenters[b]
+    for (let i = 0; i < bandCounts[b]; i++) {
+      const r = Math.max(0.10, baseR + gauss() * 0.044)
+      const tint: 0 | 1 | 2 | 3 =
+        b === 0
+          ? rand() < 0.5 ? 0 : 1
+          : b === 1
+            ? rand() < 0.5 ? 1 : 2
+            : b === 2
+              ? rand() < 0.5 ? 1 : 2
+              : rand() < 0.5 ? 2 : 3
+      list.push({
+        r,
+        angle: rand() * Math.PI * 2,
+        y: gauss() * 0.018,
+        speed: RING_SPEED[b + 1] * (0.92 + rand() * 0.16),
+        size: 0.58 + rand() * 1.1,
+        alpha: 0.24 + rand() * 0.48,
+        tint,
+        twinklePhase: rand() * Math.PI * 2,
+      })
+    }
+  }
+
+  // 4. Outer violet cosmic mist (550 pinpoint dust stars)
+  for (let i = 0; i < 550; i++) {
+    const r = 0.35 + rand() * 0.85
+    list.push({
+      r,
+      angle: rand() * Math.PI * 2,
+      y: gauss() * 0.065,
+      speed: 0.028 + (1.2 - Math.min(r, 1.15)) * 0.04,
+      size: 0.55 + rand() * 0.95,
+      alpha: 0.16 + rand() * 0.32,
+      tint: rand() < 0.35 ? 2 : 3,
+      twinklePhase: rand() * Math.PI * 2,
+    })
+  }
+
+  return list
+}
+
+function createBgStars(): BgStar[] {
+  let seed = 987654321
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0
+    return seed / 4294967296
+  }
+  const out: BgStar[] = []
+  for (let i = 0; i < 110; i++) {
+    out.push({
+      nx: rand(),
+      ny: rand(),
+      r: 0.5 + rand() * 1.15,
+      alpha: 0.14 + rand() * 0.34,
+      phase: rand() * Math.PI * 2,
+    })
+  }
+  return out
+}
+
+const starParticles = createStarfield()
+const bgStars = createBgStars()
+
+// Offscreen pre-rendered glow sprites for zero-cost 60fps star rendering (dark additive & light ink)
+let darkStarSprites: HTMLCanvasElement[] = []
+let lightStarSprites: HTMLCanvasElement[] = []
+
+function buildSpritesFromPalettes(palettes: [string, string, string][]): HTMLCanvasElement[] {
+  return palettes.map(([c0, c1, c2]) => {
+    const c = document.createElement('canvas')
+    c.width = 32
+    c.height = 32
+    const g = c.getContext('2d')!
+    const grad = g.createRadialGradient(16, 16, 0, 16, 16, 16)
+    grad.addColorStop(0, c0)
+    grad.addColorStop(0.28, c1)
+    grad.addColorStop(1, c2)
+    g.fillStyle = grad
+    g.fillRect(0, 0, 32, 32)
+    return c
+  })
+}
+
+function buildDarkStarSprites(): HTMLCanvasElement[] {
+  return buildSpritesFromPalettes([
+    ['rgba(255,255,255,1)', 'rgba(219,234,254,0.65)', 'rgba(147,197,253,0)'], // 0: white-core
+    ['rgba(224,242,254,1)', 'rgba(125,211,252,0.58)', 'rgba(56,189,248,0)'], // 1: ice-blue
+    ['rgba(224,231,255,0.98)', 'rgba(129,140,248,0.55)', 'rgba(99,102,241,0)'], // 2: periwinkle
+    ['rgba(243,232,255,0.95)', 'rgba(167,139,250,0.52)', 'rgba(124,58,237,0)'], // 3: cosmic violet
+  ])
+}
+
+function buildLightStarSprites(): HTMLCanvasElement[] {
+  return buildSpritesFromPalettes([
+    ['rgba(30,58,138,0.95)', 'rgba(37,99,235,0.45)', 'rgba(37,99,235,0)'], // 0: deep sapphire
+    ['rgba(2,132,199,0.92)', 'rgba(56,189,248,0.42)', 'rgba(56,189,248,0)'], // 1: cerulean
+    ['rgba(67,56,202,0.9)', 'rgba(99,102,241,0.42)', 'rgba(99,102,241,0)'], // 2: indigo
+    ['rgba(109,40,217,0.85)', 'rgba(139,92,246,0.38)', 'rgba(139,92,246,0)'], // 3: royal violet
+  ])
+}
+
+// --- 3D Perspective Projection ---
+interface ProjectedPoint {
+  sx: number
+  sy: number
+  depth: number // z in camera space (>0 closer to viewer, <0 behind core)
+  scale: number
+}
+
+function project3D(gx: number, gy: number, gz: number): ProjectedPoint {
+  const baseScale = Math.min(canvasW * 0.415, canvasH * 0.49) * cameraZoom.value
+  const aspectStretchX = Math.min(1.26, Math.max(1.0, (canvasW / Math.max(canvasH, 1)) * 0.72))
+  const cx = canvasW * 0.5
+  // Compensate for 3D perspective asymmetry (near bottom arc projects ~1.58x farther from core than far top arc)
+  const cy = canvasH * 0.435
+
+  // 1. Apply camera elevation angle
+  const sinE = Math.sin(elevAngle.value)
+  const cosE = Math.cos(elevAngle.value)
+  const py0 = gy * cosE - gz * sinE
+  const pz = gy * sinE + gz * cosE
+
+  // 2. Perspective divide (viewer along +Z looking at origin)
+  const camDist = 3.55
+  const persp = camDist / (camDist - pz)
+  const ux = gx * baseScale * aspectStretchX * persp
+  const uy = -py0 * baseScale * persp
+
+  // 3. Subtle diagonal screen-plane galactic roll
+  const cosR = Math.cos(rollZ.value)
+  const sinR = Math.sin(rollZ.value)
+  return {
+    sx: cx + (ux * cosR - uy * sinR),
+    sy: cy + (ux * sinR + uy * cosR),
+    depth: pz,
+    scale: persp,
+  }
+}
+
+// Interactive projected nodes stored each frame for hit-testing & reactive label/inspector sync
+interface ProjectedOrbitNode {
+  node: OrbitNode
+  sx: number
+  sy: number
+  depth: number
+  scale: number
+  angle: number
+  ringRadius: number
+  planetRadius: number
+  displayLabel: string
+  branchTag: string
+  branchHighlighted: boolean
+  highlighted: boolean
+  dimmed: boolean
+  labelX: number
+  labelY: number
+  labelHW: number
+  labelHH: number
+  leaderNeeded: boolean
+}
+
+function estimateLabelBox(text: string, branchTag: string, ring: number): { hw: number; hh: number } {
+  const fontSize = ring === 1 ? 13 : ring === 4 ? 12 : 11.5
+  let textW = 0
+  for (const ch of text) {
+    textW += ch.charCodeAt(0) > 127 ? fontSize * 1.02 : fontSize * 0.62
+  }
+  let branchW = 0
+  if (branchTag) {
+    for (const ch of branchTag) {
+      branchW += ch.charCodeAt(0) > 127 ? 10.5 : 6.8
+    }
+    branchW += 12
+  }
+  const w = Math.max(36, Math.max(textW, branchW) + 10)
+  const h = branchTag ? 34 : 20
+  return { hw: w * 0.5, hh: h * 0.5 }
+}
+
+const projectedNodesRef = ref<ProjectedOrbitNode[]>([])
+const coreScreenRef = ref<{ sx: number; sy: number; scale: number }>({ sx: 600, sy: 420, scale: 1 })
+
+function truncateLabel(raw: string, max = 14): string {
+  const chars = Array.from(raw.trim())
+  if (chars.length <= max) return raw.trim()
+  return chars.slice(0, max - 1).join('') + '…'
+}
+
+const filteredRawNodes = computed<OrbitNode[]>(() => {
+  if (!props.snapshot) return []
+  const out: OrbitNode[] = []
+  for (const n of props.snapshot.nodes) {
+    if (n.ring === 4 && scope.value === 'active') continue
+    out.push(n)
+  }
+  return out
 })
 
-const lagrangeMarkers = [
-  { id: 'L1', x: 310, y: 178 },
-  { id: 'L2', x: 310, y: 402 },
-  { id: 'L3', x: 124, y: 290 },
-  { id: 'L4', x: 472, y: 196 },
-  { id: 'L5', x: 472, y: 384 },
-]
+// Clear selection if selected node disappears after snapshot refresh; DO NOT auto-select on load
+watch(
+  () => props.snapshot?.nodes,
+  (nodes) => {
+    if (!nodes || nodes.length === 0) {
+      selectedId.value = ''
+      return
+    }
+    if (selectedId.value && !nodes.some((n) => n.id === selectedId.value)) {
+      selectedId.value = ''
+    }
+  },
+)
 
-function selectNode(node: PositionedNode) {
-  selected.value = node
+const selectedNode = computed<OrbitNode | null>(() => {
+  if (!props.snapshot || !selectedId.value) return null
+  return (
+    filteredRawNodes.value.find((n) => n.id === selectedId.value) ||
+    props.snapshot.nodes.find((n) => n.id === selectedId.value) ||
+    null
+  )
+})
+
+interface ConstellationBeam {
+  fromId: string
+  toId: string
+  kind: 'task_issue' | 'task_project' | 'issue_project'
+  branch?: string
+}
+
+interface FocusConstellation {
+  active: boolean
+  highlightedIds: Set<string>
+  projectBranchMap: Map<string, string[]>
+  beams: ConstellationBeam[]
+}
+
+// Constellation target: preview immediately on hovering a Task/Jira Issue, or stay locked on clicked Task/Jira Issue
+const constellationTargetNode = computed<OrbitNode | null>(() => {
+  if (!props.snapshot) return null
+  const findNode = (id: string) =>
+    filteredRawNodes.value.find((n) => n.id === id) ||
+    props.snapshot?.nodes.find((n) => n.id === id) ||
+    null
+
+  if (hoveredId.value) {
+    const hov = findNode(hoveredId.value)
+    if (hov && (hov.kind === 'task' || hov.kind === 'issue')) {
+      return hov
+    }
+  }
+  if (selectedNode.value && (selectedNode.value.kind === 'task' || selectedNode.value.kind === 'issue')) {
+    return selectedNode.value
+  }
+  return null
+})
+
+// Active highlight constellation triggered when a Ring-1 Task or Ring-2 Jira Issue is hovered or selected
+const focusConstellation = computed<FocusConstellation>(() => {
+  const empty: FocusConstellation = {
+    active: false,
+    highlightedIds: new Set<string>(),
+    projectBranchMap: new Map<string, string[]>(),
+    beams: [],
+  }
+  const sel = constellationTargetNode.value
+  if (!sel || !props.snapshot) return empty
+
+  const edges: OrbitEdge[] = props.snapshot.edges || []
+  const highlightedIds = new Set<string>([sel.id])
+  const projectBranchMap = new Map<string, string[]>()
+  const beams: ConstellationBeam[] = []
+  const seenBeam = new Set<string>()
+
+  const addBranch = (projId: string, branch?: string) => {
+    const b = (branch || '').trim()
+    if (!b) return
+    const list = projectBranchMap.get(projId) || []
+    if (!list.includes(b)) {
+      list.push(b)
+      projectBranchMap.set(projId, list)
+    }
+  }
+  const addBeam = (fromId: string, toId: string, kind: ConstellationBeam['kind'], branch?: string) => {
+    const key = `${kind}:${fromId}->${toId}`
+    if (seenBeam.has(key)) return
+    seenBeam.add(key)
+    beams.push({ fromId, toId, kind, branch })
+  }
+
+  if (sel.kind === 'task') {
+    const taskId = sel.id
+    for (const e of edges) {
+      if (e.kind === 'task_issue' && e.from_id === taskId) {
+        highlightedIds.add(e.to_id)
+        addBeam(taskId, e.to_id, 'task_issue')
+      } else if (e.kind === 'task_project' && e.from_id === taskId) {
+        highlightedIds.add(e.to_id)
+        addBranch(e.to_id, e.branch)
+        addBeam(taskId, e.to_id, 'task_project', e.branch)
+      }
+    }
+  } else if (sel.kind === 'issue') {
+    const issueId = sel.id
+    const linkedTaskIds = new Set<string>()
+    for (const e of edges) {
+      if (e.kind === 'task_issue' && e.to_id === issueId) {
+        linkedTaskIds.add(e.from_id)
+        highlightedIds.add(e.from_id)
+        addBeam(e.from_id, issueId, 'task_issue')
+      }
+    }
+    for (const e of edges) {
+      if (e.kind === 'task_project' && linkedTaskIds.has(e.from_id)) {
+        highlightedIds.add(e.to_id)
+        addBranch(e.to_id, e.branch)
+        addBeam(issueId, e.to_id, 'issue_project', e.branch)
+      }
+    }
+  }
+
+  return {
+    active: true,
+    highlightedIds,
+    projectBranchMap,
+    beams,
+  }
+})
+
+function computeProjectedNodes(): ProjectedOrbitNode[] {
+  const byRing: Record<number, OrbitNode[]> = { 1: [], 2: [], 3: [], 4: [] }
+  for (const n of filteredRawNodes.value) {
+    byRing[n.ring]?.push(n)
+  }
+  const baseOffsets: Record<number, number> = {
+    1: -0.65,
+    2: 0.38,
+    3: -1.12,
+    4: 0.85,
+  }
+  const coreProj = project3D(0, 0, 0)
+  coreScreenRef.value = { sx: coreProj.sx, sy: coreProj.sy, scale: coreProj.scale }
+
+  const fc = focusConstellation.value
+  const out: ProjectedOrbitNode[] = []
+  const anchors: Array<{ ax: number; ay: number }> = []
+
+  for (const ring of [1, 2, 3, 4]) {
+    const items = byRing[ring]
+    const r = RING_RADII[ring]
+    const omega = RING_SPEED[ring]
+    const count = Math.max(items.length, 1)
+    items.forEach((node, idx) => {
+      const angle = baseOffsets[ring] + (2 * Math.PI * idx) / count + elapsedSec * omega
+      const gx = r * Math.cos(angle)
+      const gz = r * Math.sin(angle)
+      const p = project3D(gx, 0, gz)
+      const baseR = ring === 1 ? 10.5 : ring === 2 ? 8.6 : ring === 3 ? 8.2 : 8.8
+      const planetRadius = baseR * p.scale
+
+      const highlighted = fc.active && fc.highlightedIds.has(node.id)
+      const dimmed = fc.active && !highlighted && hoveredId.value !== node.id
+
+      // Ring 3 projects: show branch ONLY on hover, direct selection, or Task/Jira highlight
+      let branchTag = ''
+      let branchHighlighted = false
+      if (node.ring === 3) {
+        const boundBranches = fc.active ? fc.projectBranchMap.get(node.id) : undefined
+        if (boundBranches && boundBranches.length > 0) {
+          branchTag = boundBranches.join(', ')
+          branchHighlighted = true
+        } else if (hoveredId.value === node.id || selectedId.value === node.id) {
+          branchTag = node.meta?.default_branch || node.subtitle || 'main'
+        }
+      }
+
+      const displayLabel = truncateLabel(node.label, ring === 1 ? 15 : ring === 3 ? 16 : 13)
+      const { hw, hh } = estimateLabelBox(displayLabel, branchTag, ring)
+
+      // Initial outward radial placement with subtle alternating stagger on dense rings
+      const dx = p.sx - coreProj.sx
+      const dy = p.sy - coreProj.sy
+      const dist = Math.hypot(dx, dy) || 1
+      let ux = dx / dist
+      let uy = dy / dist
+      if (p.sx > canvasW - hw * 2 - 28 && ux > 0) ux = -ux
+      if (p.sx < hw * 2 + 28 && ux < 0) ux = -ux
+      if (p.sy > canvasH - hh * 2 - 28 && uy > 0) uy = -uy
+      if (p.sy < 64 + hh * 2 && uy < 0) uy = -uy
+
+      const stagger = count >= 12 ? (idx % 2 === 0 ? 0 : 12) : 0
+      const gap = planetRadius + 10 + stagger
+      const ax = p.sx + ux * (gap + hw * Math.abs(ux))
+      const ay = p.sy + uy * (gap + hh * Math.abs(uy))
+
+      out.push({
+        node,
+        sx: p.sx,
+        sy: p.sy,
+        depth: p.depth,
+        scale: p.scale,
+        angle,
+        ringRadius: r,
+        planetRadius,
+        displayLabel,
+        branchTag,
+        branchHighlighted,
+        highlighted,
+        dimmed,
+        labelX: Math.max(hw + 12, Math.min(canvasW - hw - 12, ax)),
+        labelY: Math.max(62 + hh, Math.min(canvasH - hh - 10, ay)),
+        labelHW: hw,
+        labelHH: hh,
+        leaderNeeded: false,
+      })
+      anchors.push({ ax, ay })
+    })
+  }
+
+  // Real-time 2D label collision relaxation + strict planet sphere exclusion
+  const n = out.length
+  const iterations = 7
+  for (let iter = 0; iter < iterations; iter++) {
+    // 1. Label-vs-label AABB separation
+    for (let i = 0; i < n; i++) {
+      const a = out[i]
+      for (let j = i + 1; j < n; j++) {
+        const b = out[j]
+        const dx = b.labelX - a.labelX
+        const dy = b.labelY - a.labelY
+        const ox = a.labelHW + b.labelHW + 6 - Math.abs(dx)
+        const oy = a.labelHH + b.labelHH + 4 - Math.abs(dy)
+        if (ox > 0 && oy > 0) {
+          // Prefer vertical separation since text labels are wide rectangles
+          if (oy * 1.4 <= ox) {
+            const dir = dy === 0 ? (i % 2 === 0 ? 1 : -1) : Math.sign(dy)
+            const push = oy * 0.52
+            a.labelY -= dir * push
+            b.labelY += dir * push
+          } else {
+            const dir = dx === 0 ? (i % 2 === 0 ? 1 : -1) : Math.sign(dx)
+            const push = ox * 0.52
+            a.labelX -= dir * push
+            b.labelX += dir * push
+          }
+        }
+      }
+    }
+
+    // 2. Gentle tether back toward each label's ideal radial anchor (early passes only)
+    if (iter < 4) {
+      for (let i = 0; i < n; i++) {
+        out[i].labelX += (anchors[i].ax - out[i].labelX) * 0.08
+        out[i].labelY += (anchors[i].ay - out[i].labelY) * 0.08
+      }
+    }
+
+    // 3. Strict planet sphere exclusion so NO label covers any planet circle
+    for (let i = 0; i < n; i++) {
+      const lbl = out[i]
+      for (let j = 0; j < n; j++) {
+        const pl = out[j]
+        const minClear = pl.planetRadius + 7
+        const qx = Math.max(lbl.labelX - lbl.labelHW, Math.min(pl.sx, lbl.labelX + lbl.labelHW))
+        const qy = Math.max(lbl.labelY - lbl.labelHH, Math.min(pl.sy, lbl.labelY + lbl.labelHH))
+        const vx = qx - pl.sx
+        const vy = qy - pl.sy
+        const d = Math.hypot(vx, vy)
+        if (d < minClear) {
+          let nx: number
+          let ny: number
+          if (d > 0.001) {
+            nx = vx / d
+            ny = vy / d
+          } else {
+            // Planet center is inside label box: push radially away from planet center
+            const rdx = lbl.labelX - pl.sx
+            const rdy = lbl.labelY - pl.sy
+            const rlen = Math.hypot(rdx, rdy) || 1
+            nx = rdx / rlen
+            ny = rdy / rlen
+          }
+          const push = minClear - d + 2
+          lbl.labelX += nx * push
+          lbl.labelY += ny * push
+        }
+      }
+      // Viewport boundary clamp
+      lbl.labelX = Math.max(lbl.labelHW + 10, Math.min(canvasW - lbl.labelHW - 10, lbl.labelX))
+      lbl.labelY = Math.max(60 + lbl.labelHH, Math.min(canvasH - lbl.labelHH - 8, lbl.labelY))
+    }
+  }
+
+  // Flag labels displaced significantly from their planet so a subtle hairline leader connects them
+  for (let i = 0; i < n; i++) {
+    const item = out[i]
+    const qx = Math.max(item.labelX - item.labelHW, Math.min(item.sx, item.labelX + item.labelHW))
+    const qy = Math.max(item.labelY - item.labelHH, Math.min(item.sy, item.labelY + item.labelHH))
+    const edgeGap = Math.hypot(qx - item.sx, qy - item.sy) - item.planetRadius
+    item.leaderNeeded = edgeGap > 14
+  }
+
+  out.sort((a, b) => a.depth - b.depth)
+  return out
+}
+
+function drawGalaxyFrame(ctx: CanvasRenderingContext2D) {
+  const dark = isDark.value
+  const activeSprites = dark ? darkStarSprites : lightStarSprites
+
+  ctx.save()
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+
+  // Seamless spatial backdrop matching --bg-canvas in both dark & light themes
+  ctx.fillStyle = dark ? '#141518' : '#f3f5f8'
+  ctx.fillRect(0, 0, canvasW, canvasH)
+
+  // Soft atmospheric nebula bloom behind the tilted galaxy disk
+  const coreProj = project3D(0, 0, 0)
+  const nebulaR = Math.min(canvasW, canvasH) * 0.56 * cameraZoom.value
+  const bgNebula = ctx.createRadialGradient(
+    coreProj.sx,
+    coreProj.sy,
+    nebulaR * 0.04,
+    coreProj.sx,
+    coreProj.sy,
+    nebulaR,
+  )
+  if (dark) {
+    bgNebula.addColorStop(0, 'rgba(99, 128, 255, 0.22)')
+    bgNebula.addColorStop(0.38, 'rgba(88, 76, 188, 0.12)')
+    bgNebula.addColorStop(0.72, 'rgba(30, 32, 62, 0.05)')
+    bgNebula.addColorStop(1, 'rgba(20, 21, 24, 0)')
+  } else {
+    bgNebula.addColorStop(0, 'rgba(59, 130, 246, 0.14)')
+    bgNebula.addColorStop(0.38, 'rgba(99, 102, 241, 0.075)')
+    bgNebula.addColorStop(0.72, 'rgba(139, 92, 246, 0.03)')
+    bgNebula.addColorStop(1, 'rgba(243, 245, 248, 0)')
+  }
+  ctx.fillStyle = bgNebula
+  ctx.fillRect(0, 0, canvasW, canvasH)
+
+  // Distant subtle background starfield
+  for (let i = 0; i < bgStars.length; i++) {
+    const s = bgStars[i]
+    const tw = 0.65 + 0.35 * Math.sin(elapsedSec * 1.4 + s.phase)
+    ctx.fillStyle = dark
+      ? `rgba(219, 234, 254, ${(s.alpha * tw).toFixed(3)})`
+      : `rgba(71, 85, 105, ${(s.alpha * tw * 0.55).toFixed(3)})`
+    ctx.beginPath()
+    ctx.arc(s.nx * canvasW, s.ny * canvasH, s.r, 0, Math.PI * 2)
+    ctx.fill()
+  }
+
+  // Subtle projected 3D concentric guide orbits (4 rings)
+  const steps = 96
+  const visibleRings = scope.value === 'all' ? [4, 3, 2, 1] : [3, 2, 1]
+  for (const ring of visibleRings) {
+    const r = RING_RADII[ring]
+    ctx.beginPath()
+    for (let i = 0; i <= steps; i++) {
+      const a = (i / steps) * Math.PI * 2
+      const p = project3D(r * Math.cos(a), 0, r * Math.sin(a))
+      if (i === 0) ctx.moveTo(p.sx, p.sy)
+      else ctx.lineTo(p.sx, p.sy)
+    }
+    if (dark) {
+      ctx.strokeStyle =
+        ring === 1
+          ? 'rgba(165, 200, 255, 0.20)'
+          : ring === 3
+            ? 'rgba(125, 211, 252, 0.15)'
+            : 'rgba(148, 163, 235, 0.10)'
+    } else {
+      ctx.strokeStyle =
+        ring === 1
+          ? 'rgba(37, 99, 235, 0.26)'
+          : ring === 3
+            ? 'rgba(2, 132, 199, 0.20)'
+            : 'rgba(79, 70, 229, 0.13)'
+    }
+    ctx.lineWidth = ring === 1 ? 1.15 : ring === 3 ? 1.0 : 0.85
+    ctx.stroke()
+  }
+
+  // Star particles: additive glow in dark mode, refined celestial ink in light mode
+  ctx.globalCompositeOperation = dark ? 'lighter' : 'source-over'
+
+  const renderParticle = (sp: StarParticle, p: ProjectedPoint) => {
+    const sprite = activeSprites[sp.tint]
+    if (!sprite) return
+    const depthFade = Math.max(0.32, Math.min(1.2, 0.72 + p.depth * 0.38))
+    const twinkle = 0.76 + 0.24 * Math.sin(elapsedSec * 2.4 + sp.twinklePhase)
+    const drawR = sp.size * p.scale * (dark ? 2.1 : 1.85)
+    ctx.globalAlpha = Math.min(1, sp.alpha * depthFade * twinkle * (dark ? 1 : 0.78))
+    ctx.drawImage(sprite, p.sx - drawR, p.sy - drawR, drawR * 2, drawR * 2)
+  }
+
+  // Pass A: Back-hemisphere stars (depth < 0)
+  const frontStars: { sp: StarParticle; p: ProjectedPoint }[] = []
+  for (let i = 0; i < starParticles.length; i++) {
+    const sp = starParticles[i]
+    const a = sp.angle + elapsedSec * sp.speed
+    const p = project3D(sp.r * Math.cos(a), sp.y, sp.r * Math.sin(a))
+    if (p.depth < 0) {
+      renderParticle(sp, p)
+    } else {
+      frontStars.push({ sp, p })
+    }
+  }
+
+  // Radiant central star core
+  ctx.globalAlpha = 1
+  const corePulse = 1 + 0.04 * Math.sin(elapsedSec * 1.8)
+  const coreOuter = (dark ? 68 : 54) * coreProj.scale * corePulse
+  const coreGrad = ctx.createRadialGradient(
+    coreProj.sx,
+    coreProj.sy,
+    0,
+    coreProj.sx,
+    coreProj.sy,
+    coreOuter,
+  )
+  if (dark) {
+    coreGrad.addColorStop(0, 'rgba(255, 255, 255, 1)')
+    coreGrad.addColorStop(0.14, 'rgba(224, 242, 254, 0.92)')
+    coreGrad.addColorStop(0.36, 'rgba(147, 197, 253, 0.42)')
+    coreGrad.addColorStop(0.7, 'rgba(129, 140, 248, 0.14)')
+    coreGrad.addColorStop(1, 'rgba(129, 140, 248, 0)')
+  } else {
+    coreGrad.addColorStop(0, 'rgba(255, 255, 255, 0.98)')
+    coreGrad.addColorStop(0.16, 'rgba(37, 99, 235, 0.92)')
+    coreGrad.addColorStop(0.4, 'rgba(79, 70, 229, 0.36)')
+    coreGrad.addColorStop(0.72, 'rgba(99, 102, 241, 0.12)')
+    coreGrad.addColorStop(1, 'rgba(99, 102, 241, 0)')
+  }
+  ctx.fillStyle = coreGrad
+  ctx.beginPath()
+  ctx.arc(coreProj.sx, coreProj.sy, coreOuter, 0, Math.PI * 2)
+  ctx.fill()
+
+  // Pass B: Front-hemisphere stars (depth >= 0)
+  for (let i = 0; i < frontStars.length; i++) {
+    const item = frontStars[i]
+    renderParticle(item.sp, item.p)
+  }
+
+  // Switch back to crisp normal blending for interactive orbital planets & readable labels
+  ctx.globalCompositeOperation = 'source-over'
+  ctx.globalAlpha = 1
+
+  const projected = computeProjectedNodes()
+  projectedNodesRef.value = projected
+
+  const projById = new Map<string, ProjectedOrbitNode>()
+  for (const p of projected) {
+    projById.set(p.node.id, p)
+  }
+
+  // Draw constellation beams ONLY when a Task (Ring 1) or Jira Issue (Ring 2) is selected
+  const fc = focusConstellation.value
+  if (fc.active && fc.beams.length > 0) {
+    for (const beam of fc.beams) {
+      const fromItem = projById.get(beam.fromId)
+      const toItem = projById.get(beam.toId)
+      if (!fromItem || !toItem) continue
+
+      const isIssueBeam = beam.kind === 'task_issue'
+      const grad = ctx.createLinearGradient(fromItem.sx, fromItem.sy, toItem.sx, toItem.sy)
+      if (isIssueBeam) {
+        grad.addColorStop(0, dark ? 'rgba(251, 191, 36, 0.92)' : 'rgba(217, 119, 6, 0.90)')
+        grad.addColorStop(1, dark ? 'rgba(245, 158, 11, 0.70)' : 'rgba(245, 158, 11, 0.65)')
+      } else {
+        grad.addColorStop(0, dark ? 'rgba(56, 189, 248, 0.92)' : 'rgba(37, 99, 235, 0.88)')
+        grad.addColorStop(1, dark ? 'rgba(125, 211, 252, 0.72)' : 'rgba(2, 132, 199, 0.68)')
+      }
+
+      // Gentle outward arc through midpoint so overlapping lines stay legible
+      const mx = (fromItem.sx + toItem.sx) * 0.5
+      const my = (fromItem.sy + toItem.sy) * 0.5
+      const dx = toItem.sx - fromItem.sx
+      const dy = toItem.sy - fromItem.sy
+      const len = Math.hypot(dx, dy) || 1
+      const bend = Math.min(34, len * 0.14)
+      const cpx = mx - (dy / len) * bend
+      const cpy = my + (dx / len) * bend
+
+      // Soft outer glow stroke
+      ctx.save()
+      ctx.strokeStyle = grad
+      ctx.lineWidth = 4.2
+      ctx.globalAlpha = dark ? 0.24 : 0.18
+      ctx.lineCap = 'round'
+      ctx.beginPath()
+      ctx.moveTo(fromItem.sx, fromItem.sy)
+      ctx.quadraticCurveTo(cpx, cpy, toItem.sx, toItem.sy)
+      ctx.stroke()
+
+      // Crisp inner beam
+      ctx.lineWidth = 1.85
+      ctx.globalAlpha = 0.95
+      ctx.beginPath()
+      ctx.moveTo(fromItem.sx, fromItem.sy)
+      ctx.quadraticCurveTo(cpx, cpy, toItem.sx, toItem.sy)
+      ctx.stroke()
+      ctx.restore()
+    }
+  }
+
+  // Render subtle leader hairlines for labels pushed away by collision avoidance
+  for (const item of projected) {
+    if (!item.leaderNeeded) continue
+    const isEmphasized = item.node.id === selectedId.value || item.node.id === hoveredId.value || item.highlighted
+    const qx = Math.max(item.labelX - item.labelHW, Math.min(item.sx, item.labelX + item.labelHW))
+    const qy = Math.max(item.labelY - item.labelHH, Math.min(item.sy, item.labelY + item.labelHH))
+    ctx.save()
+    ctx.strokeStyle = isEmphasized
+      ? dark
+        ? 'rgba(125, 211, 252, 0.72)'
+        : 'rgba(37, 99, 235, 0.65)'
+      : dark
+        ? 'rgba(148, 163, 184, 0.34)'
+        : 'rgba(100, 116, 139, 0.32)'
+    ctx.globalAlpha = item.dimmed ? 0.25 : 1
+    ctx.lineWidth = isEmphasized ? 1.1 : 0.8
+    ctx.beginPath()
+    ctx.moveTo(item.sx, item.sy)
+    ctx.lineTo(qx, qy)
+    ctx.stroke()
+    ctx.restore()
+  }
+
+  // Render each interactive planet with curved 3D wake trail and shaded sphere
+  for (const item of projected) {
+    const isSelected = item.node.id === selectedId.value
+    const isHovered = item.node.id === hoveredId.value
+    const isEmphasized = isSelected || isHovered || item.highlighted
+    const dimmed = item.dimmed || (Boolean(hoveredId.value) && !fc.active && !isHovered && !isSelected)
+    const depthAlpha = Math.max(0.72, Math.min(1, 0.88 + item.depth * 0.18))
+    const finalAlpha = dimmed ? depthAlpha * 0.30 : depthAlpha
+    const rawColor = item.node.color || (dark ? '#8cc2e8' : '#2563eb')
+    const color =
+      rawColor === '#64748b' || rawColor === '#475569'
+        ? dark
+          ? '#94a3b8'
+          : '#475569'
+        : rawColor
+
+    // 3D curved wake arc behind planet along its exact inclined circular trajectory
+    const wakeSpan = item.node.ring === 1 ? 0.52 : item.node.ring === 2 ? 0.38 : item.node.ring === 3 ? 0.30 : 0.24
+    ctx.beginPath()
+    const segs = 16
+    for (let s = 0; s <= segs; s++) {
+      const a = item.angle - wakeSpan * (1 - s / segs)
+      const wp = project3D(item.ringRadius * Math.cos(a), 0, item.ringRadius * Math.sin(a))
+      if (s === 0) ctx.moveTo(wp.sx, wp.sy)
+      else ctx.lineTo(wp.sx, wp.sy)
+    }
+    ctx.strokeStyle = color
+    ctx.globalAlpha = (isEmphasized ? 0.85 : dark ? 0.38 : 0.50) * finalAlpha
+    ctx.lineWidth = (item.node.ring === 1 ? 2.5 : 1.7) * item.scale
+    ctx.lineCap = 'round'
+    ctx.stroke()
+
+    // Planet outer atmospheric halo
+    ctx.globalAlpha = finalAlpha
+    const haloR = item.planetRadius * (isEmphasized ? 3.4 : 2.25)
+    const halo = ctx.createRadialGradient(item.sx, item.sy, 0, item.sx, item.sy, haloR)
+    halo.addColorStop(0, color)
+    halo.addColorStop(0.45, dark ? `${color}70` : `${color}48`)
+    halo.addColorStop(1, dark ? 'rgba(20, 21, 24, 0)' : 'rgba(243, 245, 248, 0)')
+    ctx.fillStyle = halo
+    ctx.beginPath()
+    ctx.arc(item.sx, item.sy, haloR, 0, Math.PI * 2)
+    ctx.fill()
+
+    // Planet orbital ring bezel
+    ctx.beginPath()
+    ctx.arc(item.sx, item.sy, item.planetRadius + (isEmphasized ? 4.4 : 3.2), 0, Math.PI * 2)
+    ctx.strokeStyle = isSelected || isHovered ? (dark ? '#ffffff' : '#0f172a') : color
+    ctx.globalAlpha = (isEmphasized ? 0.96 : 0.62) * finalAlpha
+    ctx.lineWidth = isEmphasized ? 2.0 : 1.2
+    ctx.stroke()
+
+    // 3D lit planet sphere
+    ctx.globalAlpha = finalAlpha
+    const sphereGrad = ctx.createRadialGradient(
+      item.sx - item.planetRadius * 0.34,
+      item.sy - item.planetRadius * 0.34,
+      item.planetRadius * 0.12,
+      item.sx,
+      item.sy,
+      item.planetRadius,
+    )
+    sphereGrad.addColorStop(0, '#ffffff')
+    sphereGrad.addColorStop(0.42, color)
+    sphereGrad.addColorStop(1, dark ? '#111827' : '#1e293b')
+    ctx.fillStyle = sphereGrad
+    ctx.beginPath()
+    ctx.arc(item.sx, item.sy, item.planetRadius, 0, Math.PI * 2)
+    ctx.fill()
+  }
+
+  ctx.restore()
+}
+
+function stepLoop(ts: number) {
+  if (!lastFrameTs) lastFrameTs = ts
+  const dt = Math.min((ts - lastFrameTs) / 1000, 0.05)
+  lastFrameTs = ts
+
+  const targetSpeed = !isOrbitRunning.value ? 0 : isHoveringNode ? 0.14 : 1
+  currentSpeedFactor += (targetSpeed - currentSpeedFactor) * Math.min(1, dt * 6)
+  elapsedSec += dt * currentSpeedFactor
+
+  const canvas = canvasRef.value
+  if (canvas) {
+    const ctx = canvas.getContext('2d')
+    if (ctx) drawGalaxyFrame(ctx)
+  }
+  rafId = window.requestAnimationFrame(stepLoop)
+}
+
+function resizeCanvas() {
+  const el = stageRef.value
+  const canvas = canvasRef.value
+  if (!el || !canvas) return
+  const rect = el.getBoundingClientRect()
+  canvasW = Math.max(360, Math.floor(rect.width))
+  canvasH = Math.max(480, Math.floor(rect.height))
+  dpr = Math.min(window.devicePixelRatio || 1, 2)
+  canvas.width = Math.floor(canvasW * dpr)
+  canvas.height = Math.floor(canvasH * dpr)
+}
+
+function hitTestNode(clientX: number, clientY: number): ProjectedOrbitNode | null {
+  const canvas = canvasRef.value
+  if (!canvas) return null
+  const rect = canvas.getBoundingClientRect()
+  const mx = clientX - rect.left
+  const my = clientY - rect.top
+
+  // Check front-to-back
+  const nodes = projectedNodesRef.value
+  let best: ProjectedOrbitNode | null = null
+  let bestDist = 24
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const item = nodes[i]
+    const dx = mx - item.sx
+    const dy = my - item.sy
+    const dist = Math.hypot(dx, dy)
+    if (dist <= bestDist) {
+      bestDist = dist
+      best = item
+    }
+  }
+  return best
+}
+
+function onPointerDown(e: PointerEvent) {
+  dragging = true
+  dragMoved = false
+  dragStartX = e.clientX
+  dragStartY = e.clientY
+  dragInitElev = elevAngle.value
+  dragInitRoll = rollZ.value
+}
+
+function onPointerMove(e: PointerEvent) {
+  if (dragging) {
+    const dx = e.clientX - dragStartX
+    const dy = e.clientY - dragStartY
+    if (Math.hypot(dx, dy) > 4) dragMoved = true
+    elevAngle.value = Math.max(0.22, Math.min(1.38, dragInitElev + dy * 0.0045))
+    rollZ.value = Math.max(-0.85, Math.min(0.85, dragInitRoll + dx * 0.0045))
+    return
+  }
+  const hit = hitTestNode(e.clientX, e.clientY)
+  hoveredId.value = hit ? hit.node.id : ''
+  isHoveringNode = Boolean(hit)
+}
+
+function selectNode(nodeId: string) {
+  selectedId.value = nodeId
+  inspectorOpen.value = true
+}
+
+function clearSelectionAndClose() {
+  selectedId.value = ''
+  inspectorOpen.value = false
+}
+
+function onPointerUp(e: PointerEvent) {
+  if (!dragging) return
+  dragging = false
+  if (!dragMoved) {
+    const hit = hitTestNode(e.clientX, e.clientY)
+    if (hit) {
+      selectNode(hit.node.id)
+    } else {
+      clearSelectionAndClose()
+    }
+  }
+}
+
+function onPointerLeave() {
+  dragging = false
+  hoveredId.value = ''
+  isHoveringNode = false
+}
+
+function onWheel(e: WheelEvent) {
+  e.preventDefault()
+  const delta = e.deltaY > 0 ? -0.06 : 0.06
+  cameraZoom.value = Math.max(0.75, Math.min(1.65, cameraZoom.value + delta))
+}
+
+function resetCamera() {
+  elevAngle.value = DEFAULT_ELEV
+  rollZ.value = DEFAULT_ROLL
+  cameraZoom.value = DEFAULT_ZOOM
+}
+
+async function loadRecentTasks() {
+  try {
+    const res = await api.listTasks({ include_archived: false })
+    recentTasks.value = (res.tasks || []).slice(0, 6)
+  } catch {
+    // ignore transient load failure
+  }
+}
+
+let resizeObs: ResizeObserver | null = null
+
+onMounted(() => {
+  darkStarSprites = buildDarkStarSprites()
+  lightStarSprites = buildLightStarSprites()
+  resizeCanvas()
+  if (stageRef.value && typeof ResizeObserver !== 'undefined') {
+    resizeObs = new ResizeObserver(() => resizeCanvas())
+    resizeObs.observe(stageRef.value)
+  }
+  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+    isOrbitRunning.value = false
+  }
+  rafId = window.requestAnimationFrame(stepLoop)
+  loadRecentTasks()
+})
+
+onUnmounted(() => {
+  if (rafId !== null) window.cancelAnimationFrame(rafId)
+  if (resizeObs) resizeObs.disconnect()
+})
+
+const friendlyMetaEntries = computed(() => {
+  const meta = selectedNode.value?.meta
+  if (!meta) return []
+  const labels: Record<string, string> = {
+    status: '当前状态',
+    priority: '优先级',
+    due_date: '截止日期',
+    default_branch: '默认主分支',
+    source_mode: '仓库来源',
+    branch: '关联分支',
+    repo_name: '项目名称',
+    issue_key: '工单号',
+    driver: '驱动类型',
+    workstation: '所属节点',
+    remote_state: '远端状态',
+    agent_version: '接入方式',
+    kind: '组件分类',
+    os: '操作系统',
+    arch: '架构',
+  }
+  const sourceModeMap: Record<string, string> = {
+    workstation: '工作节点',
+    server_local: '服务节点',
+    remote_host: '远端仓库',
+  }
+  const kindMap: Record<string, string> = {
+    code_host: '代码托管',
+    workspace_repo: '项目与分支管理',
+    issue_tracker: '工单系统',
+    knowledge_base: '知识库',
+    agent_source: 'Agent 对话源',
+    workstation: '工作节点',
+    auto_runner: '自主执行引擎',
+    llm_provider: 'LLM 模型路由',
+    bot_channel: '机器人通道',
+    mcp_gateway: 'MCP 网关',
+  }
+  const priorityMap: Record<string, string> = {
+    low: '低优先级',
+    medium: '中优先级',
+    high: '高优先级',
+    urgent: '紧急',
+  }
+  const hidden = new Set([
+    'task_id',
+    'task_ids',
+    'web_url',
+    'workstation_id',
+    'repo_path',
+    'remote_kind',
+    'blocker',
+    'folded_count',
+    'default_branch_source',
+    'branches',
+  ])
+  const entries = Object.entries(meta)
+    .filter(([k, v]) => !hidden.has(k) && String(v || '').trim() !== '')
+    .map(([k, v]) => ({
+      key: k,
+      label: labels[k] || k,
+      value:
+        k === 'priority'
+          ? priorityMap[v] || v
+          : k === 'kind'
+            ? kindMap[v] || v
+            : k === 'source_mode'
+              ? sourceModeMap[v] || v
+              : v,
+    }))
+
+  const sel = selectedNode.value
+  if (sel && props.snapshot) {
+    const edges = props.snapshot.edges || []
+    if (sel.kind === 'task') {
+      const issueCnt = edges.filter((e) => e.kind === 'task_issue' && e.from_id === sel.id).length
+      const projCnt = new Set(
+        edges.filter((e) => e.kind === 'task_project' && e.from_id === sel.id).map((e) => e.to_id),
+      ).size
+      const parts: string[] = []
+      if (issueCnt > 0) parts.push(`${issueCnt} 个 Jira 工单`)
+      if (projCnt > 0) parts.push(`${projCnt} 个项目`)
+      entries.push({
+        key: 'linked_summary',
+        label: '星轨关联',
+        value: parts.length > 0 ? parts.join(' · ') : '暂无关联工单或项目',
+      })
+    }
+  }
+  return entries
+})
+
+// Detailed linked items for the Inspector panel (Task/Issue -> Projects+Branches, Project -> Tasks+Branches)
+const inspectorRelatedItems = computed<
+  Array<{ id: string; title: string; badge: string; kind: 'task' | 'issue' | 'project' }>
+>(() => {
+  const sel = selectedNode.value
+  if (!sel || !props.snapshot) return []
+  const edges = props.snapshot.edges || []
+  const nodeById = new Map<string, OrbitNode>()
+  for (const n of props.snapshot.nodes) nodeById.set(n.id, n)
+
+  const out: Array<{ id: string; title: string; badge: string; kind: 'task' | 'issue' | 'project' }> = []
+  if (sel.kind === 'task') {
+    for (const e of edges) {
+      if (e.kind === 'task_issue' && e.from_id === sel.id) {
+        const n = nodeById.get(e.to_id)
+        if (n) out.push({ id: n.id, title: n.label, badge: 'Jira', kind: 'issue' })
+      } else if (e.kind === 'task_project' && e.from_id === sel.id) {
+        const n = nodeById.get(e.to_id)
+        if (n) out.push({ id: n.id, title: n.label, badge: e.branch || 'main', kind: 'project' })
+      }
+    }
+  } else if (sel.kind === 'issue') {
+    const taskIds = new Set<string>()
+    for (const e of edges) {
+      if (e.kind === 'task_issue' && e.to_id === sel.id) {
+        taskIds.add(e.from_id)
+        const tn = nodeById.get(e.from_id)
+        if (tn) out.push({ id: tn.id, title: tn.label, badge: '任务', kind: 'task' })
+      }
+    }
+    for (const e of edges) {
+      if (e.kind === 'task_project' && taskIds.has(e.from_id)) {
+        const pn = nodeById.get(e.to_id)
+        if (pn) out.push({ id: pn.id, title: pn.label, badge: e.branch || 'main', kind: 'project' })
+      }
+    }
+  } else if (sel.kind === 'project') {
+    for (const e of edges) {
+      if (e.kind === 'task_project' && e.to_id === sel.id) {
+        const tn = nodeById.get(e.from_id)
+        if (tn) out.push({ id: tn.id, title: tn.label, badge: e.branch || 'main', kind: 'task' })
+      }
+    }
+  }
+  return out
+})
+
+interface NodeDestination {
+  primaryLabel: string
+  tab: NavTab
+  target?: NavTarget
+  secondarySettingsSection?: string
+}
+
+function stripPrefix(id: string, prefix: string): string {
+  if (!id.startsWith(prefix)) return ''
+  const rest = id.slice(prefix.length)
+  if (!rest || rest === 'unconfigured' || rest === 'local-git' || rest === 'catalog') return ''
+  return rest
+}
+
+function resolveNodeDestination(node: OrbitNode | null): NodeDestination | null {
+  if (!node) return null
+  if (node.kind === 'task' && node.meta?.task_id) {
+    return { primaryLabel: '打开任务详情', tab: 'tasks' }
+  }
+  if (node.kind === 'issue') {
+    if (node.meta?.task_id) {
+      return { primaryLabel: '查看所属任务', tab: 'tasks' }
+    }
+    return {
+      primaryLabel: '进入外部工单',
+      tab: 'integrations',
+      target: { issue: node.meta?.issue_key || node.label },
+    }
+  }
+  if (node.kind === 'project') {
+    return {
+      primaryLabel: '进入项目与分支',
+      tab: 'repos',
+      target: { repo: node.meta?.repo_name || node.label },
+    }
+  }
+  if (node.kind === 'repo' && node.meta?.task_id) {
+    return { primaryLabel: '查看所属任务', tab: 'tasks' }
+  }
+  if (node.kind !== 'component') return null
+
+  const compKind = node.meta?.kind || ''
+  switch (compKind) {
+    case 'code_host': {
+      const connId = stripPrefix(node.id, 'code_host:')
+      return {
+        primaryLabel: '进入项目与分支',
+        tab: 'repos',
+        target: connId ? { conn: connId } : undefined,
+        secondarySettingsSection: 'code_host',
+      }
+    }
+    case 'workspace_repo':
+      return { primaryLabel: '进入项目与分支', tab: 'repos', secondarySettingsSection: 'code_host' }
+    case 'issue_tracker': {
+      const connId = stripPrefix(node.id, 'issue_tracker:')
+      return {
+        primaryLabel: '进入外部工单',
+        tab: 'integrations',
+        target: connId ? { conn: connId } : undefined,
+        secondarySettingsSection: 'issue_tracker',
+      }
+    }
+    case 'knowledge_base': {
+      const kbId = stripPrefix(node.id, 'knowledge_base:')
+      return {
+        primaryLabel: '进入知识库',
+        tab: 'knowledge',
+        target: kbId ? { kb: kbId } : undefined,
+        secondarySettingsSection: 'knowledge_base',
+      }
+    }
+    case 'workstation':
+      return {
+        primaryLabel: '查看该节点对话',
+        tab: 'agents',
+        target: node.meta?.workstation_id ? { ws: node.meta.workstation_id } : undefined,
+        secondarySettingsSection: 'agent_source',
+      }
+    case 'agent_source':
+      return { primaryLabel: '进入 Agent 对话', tab: 'agents', secondarySettingsSection: 'agent_source' }
+    case 'auto_runner':
+      return { primaryLabel: '进入自主执行', tab: 'runner', secondarySettingsSection: 'auto_runner' }
+    case 'llm_provider':
+      return { primaryLabel: '进入工作报告', tab: 'reports', secondarySettingsSection: 'llm_provider' }
+    case 'bot_channel':
+      return { primaryLabel: '进入工作报告', tab: 'reports', secondarySettingsSection: 'bot_channel' }
+    case 'mcp_gateway':
+      return {
+        primaryLabel: '打开 MCP 网关配置',
+        tab: 'settings',
+        target: { section: 'mcp_gateway' },
+      }
+    default:
+      return { primaryLabel: '打开接入与设置', tab: 'settings' }
+  }
+}
+
+const selectedDestination = computed(() => resolveNodeDestination(selectedNode.value))
+
+function openNodeDestination(node: OrbitNode | null) {
+  if (!node) return
+  if ((node.kind === 'task' || node.kind === 'issue' || node.kind === 'repo') && node.meta?.task_id) {
+    emit('open-task', node.meta.task_id)
+    return
+  }
+  const dest = resolveNodeDestination(node)
+  if (!dest) return
+  emit('navigate', dest.tab, dest.target)
+}
+
+function statusLabel(st?: string): string {
+  const map: Record<string, string> = {
+    backlog: '待规划',
+    todo: '待规划',
+    ready: '就绪',
+    in_progress: '进行中',
+    blocked: '阻塞中',
+    in_review: '待验收',
+    review: '待验收',
+    done: '已完成',
+    canceled: '已取消',
+    bound: '已关联',
+    open: '开放中',
+    merged: '已合并',
+    closed: '已关闭',
+    online: '在线',
+    offline: '离线',
+    degraded: '异常',
+    disabled: '已停用',
+    planned: '待配置',
+    dirty: '有改动',
+    remote: '远端托管',
+  }
+  return (st && map[st]) || st || '运行中'
+}
+
+function formatClock(raw?: string): string {
+  if (!raw) return ''
+  const d = new Date(raw)
+  if (Number.isNaN(d.getTime())) return ''
+  return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+}
+
+const selectedProjectBranches = computed<string[]>(() => {
+  const set = new Set<string>()
+  const def = (selectedNode.value?.meta?.default_branch || selectedNode.value?.subtitle || '').trim()
+  if (def) set.add(def)
+  const raw = selectedNode.value?.meta?.branches || ''
+  if (raw) {
+    for (const s of raw.split(',')) {
+      const t = s.trim()
+      if (t) set.add(t)
+    }
+  }
+  return Array.from(set)
+})
+
+watch(
+  selectedNode,
+  (node) => {
+    projectBranchHint.value = ''
+    projectBranchCustomMode.value = false
+    if (node && node.kind === 'project') {
+      projectMainBranchDraft.value = node.meta?.default_branch || node.subtitle || 'main'
+    } else {
+      projectMainBranchDraft.value = ''
+    }
+  },
+  { immediate: true },
+)
+
+function onOrbitBranchSelectChange(ev: Event) {
+  const val = (ev.target as HTMLSelectElement).value
+  if (val === '__custom__') {
+    projectBranchCustomMode.value = true
+    projectMainBranchDraft.value = ''
+  } else {
+    projectBranchCustomMode.value = false
+    projectMainBranchDraft.value = val
+  }
+}
+
+async function saveOrbitProjectMainBranch(clearOverride = false) {
+  const node = selectedNode.value
+  if (!node || node.kind !== 'project') return
+  const projectName = node.meta?.repo_name || node.label
+  const target = clearOverride ? '' : projectMainBranchDraft.value.trim()
+  if (!clearOverride && !target) {
+    projectBranchHint.value = '主分支名不能为空'
+    return
+  }
+  savingProjectBranch.value = true
+  projectBranchHint.value = ''
+  try {
+    await api.setProjectDefaultBranch(projectName, target)
+    projectBranchHint.value = clearOverride ? '已恢复自动识别' : `已保存主分支：${target}`
+    emit('refresh')
+  } catch (err) {
+    projectBranchHint.value = err instanceof Error ? err.message : '保存失败'
+  } finally {
+    savingProjectBranch.value = false
+  }
+}
+
+function handleRefresh() {
+  emit('refresh')
+  loadRecentTasks()
 }
 </script>
 
 <template>
-  <div class="orbit-layout">
-    <section class="orbit-canvas card">
-      <div class="row" style="justify-content: space-between; margin-bottom: 8px">
-        <div>
-          <h2 style="margin: 0; font-size: 16px">Lagrangian 轨道总览</h2>
-          <span class="muted">内轨：活跃任务 · 中轨：仓库分支与远端工单/MR · 外轨：实时组件与知识库</span>
+  <div class="spatial-orbit" :class="{ 'is-light': !isDark, 'inspector-open': inspectorOpen }">
+    <!-- Full-Bleed 3D Tilted Luminous Particle Galaxy -->
+    <section class="orbit-stage" ref="stageRef">
+      <canvas
+        ref="canvasRef"
+        class="galaxy-canvas"
+        :class="{ 'is-pointer': Boolean(hoveredId) }"
+        aria-label="Lagrangian 四层三维星系动态星轨"
+        @pointerdown="onPointerDown"
+        @pointermove="onPointerMove"
+        @pointerup="onPointerUp"
+        @pointerleave="onPointerLeave"
+        @dblclick="(e) => { const hit = hitTestNode(e.clientX, e.clientY); if (hit) openNodeDestination(hit.node) }"
+        @wheel="onWheel"
+      />
+
+      <!-- Floating quiet top toolbar -->
+      <div class="stage-toolbar">
+        <div class="toolbar-left">
+          <div class="scope-switch" role="tablist" aria-label="轨道视图筛选">
+            <button
+              class="plain-tab"
+              :class="{ active: scope === 'all' }"
+              @click="scope = 'all'"
+            >
+              全部四层轨道
+            </button>
+            <span class="sep">/</span>
+            <button
+              class="plain-tab"
+              :class="{ active: scope === 'active' }"
+              @click="scope = 'active'"
+            >
+              仅业务轨道
+            </button>
+          </div>
+          <span class="ring-legend">
+            内 → 外：任务 · Jira 工单 · 项目 · 组件
+          </span>
         </div>
-        <button @click="emit('refresh')" :disabled="loading">
-          {{ loading ? '同步中…' : '刷新星轨' }}
+
+        <div class="stage-controls">
+          <button
+            class="plain-ctrl"
+            :title="isOrbitRunning ? '暂停星系公转' : '恢复星系公转'"
+            @click="isOrbitRunning = !isOrbitRunning"
+          >
+            <PhPause v-if="isOrbitRunning" :size="14" weight="bold" />
+            <PhPlay v-else :size="14" weight="fill" />
+            <span>{{ isOrbitRunning ? '公转中' : '已暂停' }}</span>
+          </button>
+          <button class="plain-ctrl" title="重置 3D 视角" @click="resetCamera">
+            <PhCompass :size="15" />
+            <span>重置视角</span>
+          </button>
+          <button class="plain-ctrl" :disabled="loading" @click="handleRefresh">
+            <PhArrowsClockwise :size="15" :class="{ spinning: loading }" />
+            <span>刷新</span>
+          </button>
+          <button
+            class="plain-ctrl sidebar-toggle"
+            :class="{ active: inspectorOpen }"
+            :title="inspectorOpen ? '收起侧边栏' : '展开侧边栏'"
+            @click="inspectorOpen = !inspectorOpen"
+          >
+            <PhSidebarSimple :size="15" :weight="inspectorOpen ? 'fill' : 'regular'" />
+            <span>{{ inspectorOpen ? '收起详情' : '展开详情' }}</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Native Retina-sharp DOM overlay labels synced 60fps to 3D projected planets -->
+      <div class="planet-labels-layer" aria-label="轨道节点标签">
+        <div
+          class="core-dom-label"
+          :style="{
+            transform: `translate3d(${coreScreenRef.sx.toFixed(1)}px, ${(coreScreenRef.sy + 28 * coreScreenRef.scale).toFixed(1)}px, 0) translate(-50%, 0)`,
+          }"
+        >
+          Lagrangian
+        </div>
+
+        <button
+          v-for="item in projectedNodesRef"
+          :key="item.node.id"
+          class="planet-dom-label"
+          :class="[
+            `ring-${item.node.ring}`,
+            {
+              active: selectedId === item.node.id,
+              highlighted: item.highlighted,
+              dimmed: item.dimmed,
+              hovered: hoveredId === item.node.id,
+              primary: item.node.ring === 1,
+            },
+          ]"
+          :data-node-id="item.node.id"
+          :data-sx="item.sx.toFixed(2)"
+          :data-sy="item.sy.toFixed(2)"
+          :title="item.branchTag ? `${item.node.label} (${item.branchTag})` : item.node.label"
+          :style="{
+            transform: `translate3d(${item.labelX.toFixed(1)}px, ${item.labelY.toFixed(1)}px, 0) translate(-50%, -50%)`,
+          }"
+          @click="selectNode(item.node.id)"
+          @dblclick="openNodeDestination(item.node)"
+          @mouseenter="hoveredId = item.node.id; isHoveringNode = true"
+          @mouseleave="hoveredId = ''; isHoveringNode = false"
+        >
+          <span class="label-main">
+            {{ hoveredId === item.node.id ? item.node.label : item.displayLabel }}
+          </span>
+          <span
+            v-if="item.branchTag"
+            class="label-branch"
+            :class="{ emphasized: item.branchHighlighted }"
+          >
+            {{ item.branchTag }}
+          </span>
+          <span
+            v-else-if="hoveredId === item.node.id && item.node.subtitle && item.node.subtitle.trim() !== statusLabel(item.node.status)"
+            class="label-sub"
+          >
+            {{ item.node.subtitle }}
+          </span>
+        </button>
+      </div>
+    </section>
+
+    <!-- Collapsible Right Overlay Inspector Drawer (collapsed by default, auto-expands on node click) -->
+    <aside v-if="inspectorOpen" class="orbit-inspector">
+      <div class="inspector-header">
+        <span class="section-caption">星轨详情</span>
+        <button
+          class="plain-ctrl"
+          title="收起侧边栏"
+          @click="inspectorOpen = false"
+        >
+          <PhX :size="15" />
+          <span>收起</span>
         </button>
       </div>
 
-      <svg viewBox="0 0 620 580" class="orbit-svg" role="img" aria-label="Lagrangian 轨道视图">
-        <defs>
-          <radialGradient id="coreGlow" cx="50%" cy="50%" r="50%">
-            <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.55" />
-            <stop offset="65%" stop-color="#6366f1" stop-opacity="0.18" />
-            <stop offset="100%" stop-color="#070b14" stop-opacity="0" />
-          </radialGradient>
-        </defs>
-
-        <circle cx="310" cy="290" r="256" class="ring ring-outer" />
-        <circle cx="310" cy="290" r="186" class="ring ring-mid" />
-        <circle cx="310" cy="290" r="112" class="ring ring-inner" />
-
-        <g v-for="m in lagrangeMarkers" :key="m.id" opacity="0.45">
-          <circle :cx="m.x" :cy="m.y" r="2.2" fill="#94a3b8" />
-          <text :x="m.x + 5" :y="m.y + 3" class="l-marker">{{ m.id }}</text>
-        </g>
-
-        <circle cx="310" cy="290" r="64" fill="url(#coreGlow)" />
-        <circle cx="310" cy="290" r="36" fill="#0f172a" stroke="#38bdf8" stroke-width="1.6" />
-        <text x="310" y="285" text-anchor="middle" class="core-title">Lagrangian</text>
-        <text x="310" y="300" text-anchor="middle" class="core-sub">
-          {{ snapshot?.mode || 'standalone' }}
-        </text>
-        <text x="310" y="312" text-anchor="middle" class="core-os">
-          {{ snapshot?.host_os || '' }}
-        </text>
-
-        <g
-          v-for="node in positionedNodes"
-          :key="node.id"
-          class="orbit-node"
-          :class="{ active: selected?.id === node.id }"
-          @click="selectNode(node)"
-        >
-          <circle
-            :cx="node.x"
-            :cy="node.y"
-            :r="node.ring === 1 ? 11 : node.ring === 2 ? 8.5 : 7.5"
-            :fill="node.color"
-            fill-opacity="0.22"
-            :stroke="node.color"
-            stroke-width="1.8"
-          />
-          <circle :cx="node.x" :cy="node.y" r="3.4" :fill="node.color" />
-          <text :x="node.x" :y="node.y + 21" text-anchor="middle" class="node-label">
-            {{ node.label }}
-          </text>
-        </g>
-      </svg>
-    </section>
-
-    <aside class="orbit-inspector stack">
-      <div class="card stats-grid" v-if="snapshot">
-        <div class="stat">
-          <span class="muted">进行中任务</span>
-          <strong>{{ snapshot.stats.active_tasks }}</strong>
+      <div class="kpi-strip" v-if="snapshot">
+        <div class="kpi-item">
+          <strong class="tabular">{{ snapshot.stats.active_tasks }}</strong>
+          <span>进行中</span>
         </div>
-        <div class="stat">
-          <span class="muted">阻塞任务</span>
-          <strong style="color: var(--accent-rose)">{{ snapshot.stats.blocked_tasks }}</strong>
+        <div class="kpi-item">
+          <strong class="tabular" :class="{ 'kpi-alert': snapshot.stats.blocked_tasks > 0 }">
+            {{ snapshot.stats.blocked_tasks }}
+          </strong>
+          <span>阻塞</span>
         </div>
-        <div class="stat">
-          <span class="muted">绑定分支 / 有效提交</span>
-          <strong>{{ snapshot.stats.bound_repos }} / {{ snapshot.stats.active_commits }}</strong>
-        </div>
-        <div class="stat">
-          <span class="muted">已接入工作节点</span>
-          <strong>{{ snapshot.stats.connected_workstations }}</strong>
+        <div class="kpi-item">
+          <strong class="tabular">{{ snapshot.stats.enabled_components }}</strong>
+          <span>组件就绪</span>
         </div>
       </div>
 
-      <div class="card stack" style="flex: 1">
-        <h3 style="margin: 0; font-size: 14px">节点透视面板</h3>
-        <template v-if="selected">
-          <div class="row">
-            <span class="dot" :style="{ background: selected.color }"></span>
-            <strong>{{ selected.label }}</strong>
-            <span class="badge">{{ selected.kind }}</span>
+      <div class="hairline-divider"></div>
+
+      <div class="inspector-section">
+        <div class="section-caption">当前焦点</div>
+
+        <template v-if="selectedNode">
+          <h2 class="focus-title">{{ selectedNode.label }}</h2>
+          <div class="focus-meta">
+            <span class="dot" :style="{ background: selectedNode.color || 'var(--accent-emerald)' }"></span>
+            <span>{{ statusLabel(selectedNode.status) }}</span>
+            <span v-if="selectedNode.ring === 1">· 第一层 · 核心任务</span>
+            <span v-else-if="selectedNode.ring === 2">· 第二层 · Jira 工单</span>
+            <span v-else-if="selectedNode.ring === 3">· 第三层 · 项目仓库</span>
+            <span v-else>· 第四层 · 实时组件</span>
           </div>
-          <p class="muted" style="margin: 0">{{ selected.subtitle }}</p>
-          <div class="meta-list" v-if="selected.meta">
-            <div v-for="(val, key) in selected.meta" :key="key" class="meta-row">
-              <span class="muted">{{ key }}</span>
-              <code>{{ val || '-' }}</code>
+
+          <p
+            v-if="selectedNode.subtitle && selectedNode.subtitle.trim() !== statusLabel(selectedNode.status)"
+            class="focus-desc"
+          >
+            {{ selectedNode.subtitle }}
+          </p>
+
+          <dl v-if="friendlyMetaEntries.length > 0" class="kv-list">
+            <div v-for="entry in friendlyMetaEntries" :key="entry.key" class="kv-row">
+              <dt>{{ entry.label }}</dt>
+              <dd>{{ entry.value }}</dd>
+            </div>
+          </dl>
+
+          <!-- Project-level Manual Main Branch Editor -->
+          <div v-if="selectedNode.kind === 'project'" class="project-branch-box">
+            <div class="branch-box-head">
+              <span class="section-caption">手动指定主分支</span>
+              <span class="branch-source-tag">
+                {{ selectedNode.meta?.default_branch_source === 'manual' ? '已手动指定' : '自动识别' }}
+              </span>
+            </div>
+            <div class="branch-box-row">
+              <select
+                v-if="!projectBranchCustomMode"
+                :value="projectMainBranchDraft"
+                @change="onOrbitBranchSelectChange"
+              >
+                <option v-for="b in selectedProjectBranches" :key="b" :value="b">{{ b }}</option>
+                <option value="__custom__">+ 手动输入其他分支名…</option>
+              </select>
+              <input
+                v-else
+                v-model="projectMainBranchDraft"
+                placeholder="输入自定义主分支名"
+                @keyup.enter="saveOrbitProjectMainBranch(false)"
+              />
+            </div>
+            <div class="branch-box-actions">
+              <button
+                class="primary"
+                style="padding: 5px 12px; font-size: 12.5px"
+                :disabled="savingProjectBranch || !projectMainBranchDraft.trim()"
+                @click="saveOrbitProjectMainBranch(false)"
+              >
+                {{ savingProjectBranch ? '保存中…' : '保存主分支' }}
+              </button>
+              <button
+                v-if="projectBranchCustomMode"
+                class="ghost"
+                style="padding: 5px 10px; font-size: 12.5px"
+                @click="
+                  projectBranchCustomMode = false;
+                  projectMainBranchDraft = selectedNode.meta?.default_branch || selectedNode.subtitle || 'main'
+                "
+              >
+                返回列表
+              </button>
+              <button
+                v-if="selectedNode.meta?.default_branch_source === 'manual'"
+                class="ghost"
+                style="padding: 5px 10px; font-size: 12.5px"
+                :disabled="savingProjectBranch"
+                @click="saveOrbitProjectMainBranch(true)"
+              >
+                恢复自动
+              </button>
+            </div>
+            <div v-if="projectBranchHint" class="branch-hint">{{ projectBranchHint }}</div>
+          </div>
+
+          <div v-if="inspectorRelatedItems.length > 0" class="related-block">
+            <div class="section-caption">
+              {{ selectedNode.kind === 'project' ? '关联任务与分支' : '关联工单 / 项目分支' }}
+            </div>
+            <div class="related-list">
+              <button
+                v-for="(rel, idx) in inspectorRelatedItems"
+                :key="`${rel.id}-${rel.badge}-${idx}`"
+                class="related-chip"
+                @click="selectNode(rel.id)"
+              >
+                <span class="related-title">{{ rel.title }}</span>
+                <code class="related-branch">{{ rel.badge }}</code>
+              </button>
             </div>
           </div>
-          <div class="row" style="margin-top: 8px">
+
+          <div class="focus-actions">
             <button
-              v-if="selected.kind === 'task' && selected.meta?.task_id"
-              class="primary"
-              @click="emit('open-task', selected.meta.task_id)"
+              v-if="selectedDestination"
+              class="text-link"
+              @click="openNodeDestination(selectedNode)"
             >
-              进入任务详情
-            </button>
-            <button
-              v-else-if="selected.kind === 'repo' && selected.meta?.task_id"
-              @click="emit('open-task', selected.meta.task_id)"
-            >
-              查看所属任务
+              <span>{{ selectedDestination.primaryLabel }}</span>
+              <PhArrowRight :size="15" />
             </button>
             <a
-              v-if="selected.meta?.web_url"
-              :href="selected.meta.web_url"
+              v-if="selectedNode.meta?.web_url"
+              :href="selectedNode.meta.web_url"
               target="_blank"
               rel="noopener"
-              class="badge"
-              style="color: var(--accent-cyan); text-decoration: none; padding: 6px 10px"
+              class="text-link"
             >
-              打开外部链接 ↗
+              <span>外部链接</span>
+              <PhArrowUpRight :size="15" />
             </a>
             <button
-              v-else-if="selected.kind === 'component'"
-              @click="emit('open-settings')"
+              v-if="selectedDestination?.secondarySettingsSection"
+              class="text-link secondary-link"
+              @click="emit('navigate', 'settings', selectedDestination.secondarySettingsSection)"
             >
-              打开组件配置
+              <span>组件配置</span>
             </button>
           </div>
         </template>
-        <p v-else class="muted" style="margin: 0">
-          点击左侧轨道上的任意任务、仓库分支或可插拔组件节点，可在此查看状态并快速跳转。
+
+        <p v-else class="muted" style="margin: 8px 0 0; font-size: 13px">
+          点击星轨上的任务或 Jira 工单即可高亮关联项目并显示对应分支连线；点击空白处恢复全局视图。
         </p>
+      </div>
+
+      <div class="hairline-divider"></div>
+
+      <div class="inspector-section feed-section">
+        <div class="section-caption">近期动态</div>
+        <div v-if="recentTasks.length === 0" class="muted" style="font-size: 13px">
+          暂无活跃任务动态。
+        </div>
+        <ul v-else class="activity-list">
+          <li
+            v-for="t in recentTasks"
+            :key="t.id"
+            class="activity-row"
+            @click="emit('open-task', t.id)"
+          >
+            <span class="activity-time tabular">{{ formatClock(t.updated_at) || '今日' }}</span>
+            <span class="activity-title">{{ t.title }}</span>
+          </li>
+        </ul>
       </div>
     </aside>
   </div>
 </template>
 
 <style scoped>
-.orbit-layout {
-  display: grid;
-  grid-template-columns: minmax(420px, 1.45fr) minmax(280px, 0.85fr);
-  gap: 14px;
-  align-items: start;
-}
-.orbit-svg {
-  width: 100%;
-  max-height: 560px;
+.spatial-orbit {
+  position: relative;
+  flex: 1;
   display: block;
+  min-height: calc(100vh - 58px);
+  background: var(--bg-canvas);
+  overflow: hidden;
 }
-.ring {
-  fill: none;
-  stroke: rgba(148, 163, 184, 0.2);
-  stroke-dasharray: 4 6;
+
+.orbit-stage {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  min-height: calc(100vh - 58px);
+  overflow: hidden;
+  user-select: none;
 }
-.ring-inner {
-  stroke: rgba(56, 189, 248, 0.34);
+
+.toolbar-left {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 16px;
+  pointer-events: auto;
 }
-.ring-mid {
-  stroke: rgba(167, 139, 250, 0.25);
+
+.ring-legend {
+  font-size: 12px;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
 }
-.core-title {
-  fill: #f8fafc;
-  font-size: 10.5px;
-  font-weight: 600;
+
+.sidebar-toggle.active {
+  background: var(--bg-active);
+  color: var(--accent-primary);
 }
-.core-sub {
-  fill: #94a3b8;
-  font-size: 8.5px;
+
+.galaxy-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: grab;
 }
-.core-os {
-  fill: #64748b;
-  font-size: 7.5px;
+
+.galaxy-canvas:active {
+  cursor: grabbing;
 }
-.l-marker {
-  fill: #64748b;
-  font-size: 9px;
-}
-.orbit-node {
+
+.galaxy-canvas.is-pointer {
   cursor: pointer;
 }
-.orbit-node:hover circle,
-.orbit-node.active circle {
-  filter: drop-shadow(0 0 6px currentColor);
-}
-.node-label {
-  fill: #cbd5e1;
-  font-size: 10px;
+
+.stage-toolbar {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 22px 28px 0;
   pointer-events: none;
 }
-.stats-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+
+.scope-switch,
+.stage-controls {
+  pointer-events: auto;
+}
+
+.scope-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.sep {
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.plain-tab {
+  background: transparent;
+  padding: 2px 0;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-muted);
+  border-radius: 0;
+}
+
+.plain-tab:hover {
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.plain-tab.active {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.stage-controls {
+  display: inline-flex;
+  align-items: center;
   gap: 12px;
 }
-.stat {
-  display: flex;
+
+.plain-ctrl {
+  background: transparent;
+  padding: 4px 8px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  border-radius: 6px;
+}
+
+.plain-ctrl:hover {
+  background: var(--bg-subtle-hover);
+  color: var(--text-primary);
+}
+
+.spinning {
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.planet-labels-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.core-dom-label {
+  position: absolute;
+  top: 0;
+  left: 0;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: rgba(242, 243, 245, 0.92);
+  text-shadow: 0 1px 6px rgba(10, 11, 16, 0.98), 0 0 14px rgba(10, 11, 16, 0.95);
+  pointer-events: none;
+  user-select: none;
+  will-change: transform;
+}
+
+.planet-dom-label {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1;
+  display: inline-flex;
   flex-direction: column;
+  align-items: center;
   gap: 2px;
+  pointer-events: auto;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  padding: 2px 4px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  color: #eef1f6;
+  text-align: center;
+  text-shadow: 0 1px 4px rgba(10, 11, 16, 0.96), 0 0 12px rgba(10, 11, 16, 0.9);
+  white-space: nowrap;
+  cursor: pointer;
+  will-change: transform;
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
 }
-.stat strong {
-  font-size: 18px;
+
+.planet-dom-label.ring-1,
+.planet-dom-label.primary {
+  font-size: 13px;
+  font-weight: 600;
+  color: #ffffff;
 }
-.meta-list {
+
+.planet-dom-label.ring-2,
+.planet-dom-label.ring-3 {
+  font-size: 11.5px;
+}
+
+.planet-dom-label.ring-4 {
+  font-size: 12px;
+}
+
+.planet-dom-label.active,
+.planet-dom-label.highlighted {
+  z-index: 6;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.planet-dom-label.dimmed {
+  opacity: 0.32;
+}
+
+.planet-dom-label:hover,
+.planet-dom-label.hovered {
+  z-index: 20;
+  opacity: 1;
+  max-width: 340px;
+  white-space: normal;
+  padding: 7px 12px;
+  border-radius: 8px;
+  background: rgba(22, 25, 32, 0.95);
+  color: #ffffff;
+  text-shadow: none;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+}
+
+.spatial-orbit.is-light .core-dom-label {
+  color: #1e293b;
+  text-shadow: 0 0 6px rgba(243, 245, 248, 0.98), 0 0 12px rgba(243, 245, 248, 0.94);
+}
+
+.spatial-orbit.is-light .planet-dom-label {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  color: #1e293b;
+  text-shadow: 0 0 6px rgba(243, 245, 248, 0.98), 0 0 12px rgba(243, 245, 248, 0.95);
+}
+
+.spatial-orbit.is-light .planet-dom-label.primary {
+  color: #0f172a;
+}
+
+.spatial-orbit.is-light .planet-dom-label.active,
+.spatial-orbit.is-light .planet-dom-label.highlighted {
+  color: #2563eb;
+  font-weight: 600;
+}
+
+.spatial-orbit.is-light .planet-dom-label:hover,
+.spatial-orbit.is-light .planet-dom-label.hovered {
+  background: rgba(255, 255, 255, 0.96);
+  border: none;
+  color: #0f172a;
+  text-shadow: none;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14);
+}
+
+.label-main {
+  word-break: break-word;
+}
+
+.label-branch {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+  color: rgba(186, 230, 253, 0.72);
+}
+
+.spatial-orbit.is-light .label-branch {
+  color: #64748b;
+}
+
+.label-branch.emphasized {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(56, 189, 248, 0.22);
+  color: #7dd3fc;
+  font-weight: 600;
+  text-shadow: none;
+}
+
+.spatial-orbit.is-light .label-branch.emphasized {
+  background: rgba(37, 99, 235, 0.14);
+  color: #1d4ed8;
+}
+
+.label-sub {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-secondary);
+  line-height: 1.45;
+  text-shadow: none;
+  word-break: break-word;
+}
+
+/* Right Collapsible Overlay Inspector */
+.orbit-inspector {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 360px;
+  max-width: 92vw;
+  background: var(--bg-panel);
+  border-left: 1px solid var(--hairline);
+  box-shadow: -12px 0 32px rgba(0, 0, 0, 0.16);
+  padding: 20px 24px 28px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  border-top: 1px solid var(--border-subtle);
-  padding-top: 8px;
+  gap: 20px;
+  z-index: 12;
+  overflow-y: auto;
 }
-.meta-row {
+
+.inspector-header {
   display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
 }
-@media (max-width: 960px) {
-  .orbit-layout {
+
+.related-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.related-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.related-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.related-chip:hover {
+  background: var(--bg-active);
+}
+
+.related-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.related-branch {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--accent-primary);
+}
+
+.project-branch-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+}
+
+.branch-box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.branch-source-tag {
+  font-size: 11.5px;
+  color: var(--accent-primary);
+}
+
+.branch-box-row input,
+.branch-box-row select {
+  width: 100%;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.branch-box-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.branch-hint {
+  font-size: 12px;
+  color: var(--accent-emerald);
+}
+
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+  text-align: center;
+}
+
+.kpi-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.kpi-item strong {
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.1;
+  color: var(--text-primary);
+}
+
+.kpi-item strong.kpi-alert {
+  color: var(--accent-rose);
+}
+
+.kpi-item span {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.inspector-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.section-caption {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.focus-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.35;
+}
+
+.focus-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.focus-desc {
+  margin: 4px 0 0;
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--text-secondary);
+}
+
+.kv-list {
+  margin: 6px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.kv-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  font-size: 13px;
+}
+
+.kv-row dt {
+  color: var(--text-muted);
+}
+
+.kv-row dd {
+  margin: 0;
+  color: var(--text-primary);
+  text-align: right;
+  word-break: break-all;
+}
+
+.focus-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 18px;
+  margin-top: 6px;
+}
+
+.secondary-link {
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.secondary-link:hover {
+  color: var(--text-primary);
+}
+
+.feed-section {
+  flex: 1;
+}
+
+.activity-list {
+  list-style: none;
+  margin: 2px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.activity-row {
+  display: flex;
+  align-items: baseline;
+  gap: 14px;
+  cursor: pointer;
+  padding: 4px 6px;
+  margin: 0 -6px;
+  border-radius: 6px;
+  transition: background 0.14s ease;
+}
+
+.activity-row:hover {
+  background: var(--bg-subtle);
+}
+
+.activity-time {
+  font-size: 13px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  width: 44px;
+}
+
+.activity-title {
+  font-size: 14px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.activity-row:hover .activity-title {
+  color: var(--text-primary);
+}
+
+@media (max-width: 1024px) {
+  .spatial-orbit {
     grid-template-columns: 1fr;
+  }
+  .orbit-stage {
+    min-height: 540px;
+  }
+  .orbit-inspector {
+    border-left: none;
+    border-top: 1px solid var(--hairline);
   }
 }
 </style>

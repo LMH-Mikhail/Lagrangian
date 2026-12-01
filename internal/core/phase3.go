@@ -311,11 +311,44 @@ func (s *Service) IngestWorkstationSync(ctx context.Context, payload domain.Work
 		}
 	}
 
+	// Server-authoritative workspace scan config reconciliation
+	wsCfg, hasWsCfg, _ := store.GetWorkstationWorkspaceConfig(ctx, ws.ID)
+	if (!hasWsCfg || len(wsCfg.Roots) == 0) && len(payload.InitialScanRoots) > 0 {
+		depth := payload.InitialScanDepth
+		if depth <= 0 {
+			depth = 5
+		}
+		if saved, werr := store.SaveWorkstationWorkspaceConfig(ctx, domain.WorkstationWorkspaceConfig{
+			WorkstationID: ws.ID,
+			Roots:         payload.InitialScanRoots,
+			MaxDepth:      depth,
+			ExcludeNames:  storage.DefaultWorkspaceExcludes(),
+		}); werr == nil {
+			wsCfg = saved
+		}
+	}
+
+	wsReposSynced := 0
+	if payload.WorkspaceCatalogSet || len(payload.WorkspaceRepos) > 0 {
+		if cnt, rerr := store.ReplaceWorkstationRepos(ctx, ws.ID, payload.WorkspaceRepos, payload.WorkspaceCatalogSet); rerr != nil {
+			resWarnings := fmt.Sprintf("写入工作区仓库目录失败: %v", rerr)
+			_ = resWarnings
+		} else {
+			wsReposSynced = cnt
+		}
+	}
+	pendingBranchJobs, _ := store.CountPendingBranchJobs(ctx, ws.ID)
+
 	res := domain.WorkstationSyncResult{
-		Workstation:      ws,
-		EffectiveSources: effectiveSources,
-		SyncedAt:         now,
-		Warnings:         []string{},
+		Workstation:             ws,
+		EffectiveSources:        effectiveSources,
+		EffectiveWorkspaceRoots: wsCfg.Roots,
+		EffectiveScanDepth:      wsCfg.MaxDepth,
+		EffectiveExcludeNames:   wsCfg.ExcludeNames,
+		WorkspaceReposSynced:    wsReposSynced,
+		PendingBranchJobs:       pendingBranchJobs,
+		SyncedAt:                now,
+		Warnings:                []string{},
 	}
 
 	for _, pt := range payload.Threads {
@@ -757,6 +790,11 @@ func (s *Service) liveComponentStatuses(ctx context.Context) []components.Status
 	botInstances, _ := store.ListBotInstances(ctx)
 	outboxPending, _ := store.ListOutboxMessages(ctx, "pending", 100)
 	outboxFailed, _ := store.ListOutboxMessages(ctx, "failed", 100)
+	agentRunners, _ := store.ListAgentRunners(ctx)
+	queuedRuns, _ := store.ListAutoRuns(ctx, "", "queued", 50)
+	runningRuns, _ := store.ListAutoRuns(ctx, "", "running", 50)
+	repoSources, _ := store.ListRepoSources(ctx)
+	allWorkspaceRepos, _ := store.ListWorkspaceRepos(ctx, storage.WorkspaceRepoFilter{})
 
 	onlineWS := 0
 	for _, ws := range wsList {
@@ -784,6 +822,43 @@ func (s *Service) liveComponentStatuses(ctx context.Context) []components.Status
 				st.State = components.HealthDisabled
 				st.Detail = "未启用 MCP 网关（可在设置中开启 Streamable HTTP 或 stdio）"
 				st.CheckedAt = now
+			}
+		case components.KindAutoRunner:
+			enabledRunners := 0
+			for _, ar := range agentRunners {
+				if ar.Enabled {
+					enabledRunners++
+				}
+			}
+			st.Enabled = cfg.Components.Runner.Enabled
+			st.Driver = "dual_mode"
+			st.CheckedAt = now
+			if !cfg.Components.Runner.Enabled {
+				st.State = components.HealthDisabled
+				st.Detail = fmt.Sprintf("调度已停用（已注册 %d 个执行器 · 排队 %d）", len(agentRunners), len(queuedRuns))
+			} else if enabledRunners == 0 {
+				st.State = components.HealthPlanned
+				st.Detail = fmt.Sprintf("调度已启用（并发上限 %d），尚未注册 CLI 执行器", cfg.Components.Runner.MaxConcurrent)
+			} else {
+				st.State = components.HealthReady
+				st.Detail = fmt.Sprintf("%d 个执行器就绪 · 运行中 %d / 排队 %d（并发上限 %d）", enabledRunners, len(runningRuns), len(queuedRuns), cfg.Components.Runner.MaxConcurrent)
+			}
+		case components.KindWorkspaceRepo:
+			st.CheckedAt = now
+			if len(allWorkspaceRepos) > 0 || len(repoSources) > 0 {
+				dirtyCnt := 0
+				for _, r := range allWorkspaceRepos {
+					if r.Dirty {
+						dirtyCnt++
+					}
+				}
+				st.Enabled = true
+				st.State = components.HealthReady
+				st.Detail = fmt.Sprintf("%d 个来源 · %d 个仓库（%d 有改动）", len(repoSources), len(allWorkspaceRepos), dirtyCnt)
+			} else {
+				st.Enabled = true
+				st.State = components.HealthPlanned
+				st.Detail = "尚未配置仓库来源（支持工作节点 / 服务节点 / 远端仓库）"
 			}
 		case components.KindAgentSource:
 			if strings.HasSuffix(st.ID, ":unconfigured") {

@@ -393,6 +393,7 @@ func TestPhase4_LLMRouter_ReportEngine_MultiBotOutbox(t *testing.T) {
 	}
 
 	// --- 6. Live remote Jira + GitLab inspection inside inspection route & routed fallback status ---
+	var capturedInspectJQL string
 	remoteMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -401,6 +402,7 @@ func TestPhase4_LLMRouter_ReportEngine_MultiBotOutbox(t *testing.T) {
 		case strings.Contains(r.URL.Path, "/api/v4/user"):
 			_, _ = w.Write([]byte(`{"username":"alice","name":"Alice"}`))
 		case strings.Contains(r.URL.Path, "/rest/api/2/search"):
+			capturedInspectJQL = r.URL.Query().Get("jql")
 			_, _ = w.Write([]byte(`{"issues":[
 				{"key":"OPS-101","fields":{"summary":"生产巡检告警工单","status":{"name":"处理中"},"assignee":{"displayName":"alice"}}},
 				{"key":"OPS-102","fields":{"summary":"已搁置旧工单","status":{"name":"处理中"},"assignee":{"displayName":"alice"}}}
@@ -439,8 +441,82 @@ func TestPhase4_LLMRouter_ReportEngine_MultiBotOutbox(t *testing.T) {
 	})
 	var inInspect domain.BotInboundResult
 	_ = json.Unmarshal(inInspectRR.Body.Bytes(), &inInspect)
+	if !strings.Contains(capturedInspectJQL, "assignee = currentUser()") || !strings.Contains(capturedInspectJQL, "statusCategory != Done") {
+		t.Fatalf("expected neutral default inspection JQL (assignee = currentUser() AND statusCategory != Done), got %q", capturedInspectJQL)
+	}
 	if !strings.Contains(inInspect.ReplyMD, "OPS-101") || strings.Contains(inInspect.ReplyMD, "OPS-102") || !strings.Contains(inInspect.ReplyMD, "feat: phase4 remote patrol mr") {
 		t.Fatalf("expected live Jira OPS-101 & GitLab MR in inspection while filtering paused OPS-102, got:\n%s", inInspect.ReplyMD)
+	}
+
+	// --- 6.5 Multi-turn Tool Calling conversation using prior inspection memory ---
+	toolCallRound := 0
+	sawHistoryInLLM := false
+	toolLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+			Tools []any `json:"tools"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		for _, m := range req.Messages {
+			if m.Role == "assistant" && strings.Contains(m.Content, "OPS-101") {
+				sawHistoryInLLM = true
+			}
+		}
+		toolCallRound++
+		if toolCallRound == 1 {
+			if len(req.Tools) == 0 {
+				t.Errorf("expected dynamic tools to be sent to LLM")
+			}
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"tc_1","type":"function","function":{"name":"query_issues","arguments":"{\"assignee\":\"me\"}"}}]}}]}`))
+			return
+		}
+		// Second round: verify tool result is included
+		sawToolResult := false
+		for _, m := range req.Messages {
+			if m.Role == "tool" && strings.Contains(m.Content, "OPS-101") {
+				sawToolResult = true
+			}
+		}
+		if !sawToolResult {
+			t.Errorf("expected query_issues tool result in round 2 messages")
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"已核实：当前指派给你的未完成工单为 OPS-101。"}}]}`))
+	}))
+	defer toolLLM.Close()
+
+	tcProfRR := doAuthedJSON(t, srv, token, http.MethodPost, "/api/v1/llm/profiles", map[string]any{
+		"name": "ToolLLM", "driver": "openai_compat", "base_url": toolLLM.URL + "/v1", "model": "tool-m", "enabled": true,
+	})
+	var tcProf domain.LLMProfile
+	_ = json.Unmarshal(tcProfRR.Body.Bytes(), &tcProf)
+	_ = doAuthedJSON(t, srv, token, http.MethodPut, "/api/v1/llm/routes", map[string]any{
+		"routes": []map[string]any{
+			{"scenario": "bot", "profile_id": tcProf.ID, "fallback_profile_id": ""},
+		},
+	})
+	followRR := doAuthedJSON(t, srv, token, http.MethodPost, "/api/v1/bots/"+bot1.ID+"/inbound", map[string]any{
+		"sender": "user1", "text": "帮我核对一下刚才巡检里指派给我的工单",
+	})
+	var followRes domain.BotInboundResult
+	_ = json.Unmarshal(followRR.Body.Bytes(), &followRes)
+	if !sawHistoryInLLM {
+		t.Fatalf("expected multi-turn history containing prior OPS-101 inspection to be sent to LLM")
+	}
+	if followRes.Intent != "agent_tool_chat" || !strings.Contains(followRes.ReplyMD, "OPS-101") {
+		t.Fatalf("expected agent_tool_chat reply mentioning OPS-101, got %+v", followRes)
+	}
+	// Clear session memory
+	clearRR := doAuthedJSON(t, srv, token, http.MethodPost, "/api/v1/bots/"+bot1.ID+"/inbound", map[string]any{
+		"sender": "user1", "text": "/clear",
+	})
+	var clearRes domain.BotInboundResult
+	_ = json.Unmarshal(clearRR.Body.Bytes(), &clearRes)
+	if clearRes.Intent != "clear_memory" {
+		t.Fatalf("expected clear_memory intent, got %+v", clearRes)
 	}
 
 	// Route report scenario to broken primary ONLY (no working fallback) -> snapshot status must be "fallback"

@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api/client'
+import FloatingToast from '../components/FloatingToast.vue'
 import Phase4SettingsPanels from '../components/Phase4SettingsPanels.vue'
-import { useAutoDismiss } from '../utils/autoDismiss'
+import Phase45RunnerSettingsPanel from '../components/Phase45RunnerSettingsPanel.vue'
+import WorkspaceRepoSettingsPanel from '../components/WorkspaceRepoSettingsPanel.vue'
 import type {
   AppConfig,
   ComponentStatus,
@@ -17,6 +19,7 @@ import type {
 
 const props = defineProps<{
   config: AppConfig
+  initialSection?: string
 }>()
 
 const emit = defineEmits<{
@@ -25,87 +28,157 @@ const emit = defineEmits<{
 }>()
 
 type SectionKey =
-  | 'system'
+  | 'guide'
   | 'code_host'
   | 'issue_tracker'
   | 'knowledge_base'
-  | 'agent_source'
-  | 'mcp_gateway'
   | 'llm_provider'
   | 'bot_channel'
+  | 'agent_source'
+  | 'mcp_gateway'
+  | 'auto_runner'
+  | 'system'
 
 interface SectionMeta {
   key: SectionKey
+  group: 'start' | 'stage1' | 'stage2' | 'stage3'
+  step?: string
   title: string
-  phase: string
-  contract: string
+  tag: string
+  prerequisite?: string
   description: string
 }
 
 const sections: SectionMeta[] = [
   {
-    key: 'system',
-    title: '基础系统',
-    phase: 'Phase 1',
-    contract: 'core.Config',
-    description: '控制运行模式、网络监听与 SQLite/附件存储目录，不包含任何外部组件参数。',
+    key: 'guide',
+    group: 'start',
+    title: '快速开始',
+    tag: '推荐顺序',
+    description: '按以下 3 个阶段从上到下接入即可，标「可选」的模块随时需要随时再配。',
   },
   {
     key: 'code_host',
-    title: 'Git 与代码托管',
-    phase: 'Phase 1 + 2',
-    contract: 'components.CodeHost',
-    description: '统一管理本地 Git 提交作者筛选、patch-id Rebase 自动归并，以及多实例远端 GitLab / GitHub 连接。',
+    group: 'stage1',
+    step: '1',
+    title: '代码与仓库',
+    tag: '常用',
+    description: '连接 GitLab / GitHub 账号或本机开发目录，让「项目与代码」和任务分支联动起来。',
   },
   {
     key: 'issue_tracker',
-    title: '工单系统 (Jira)',
-    phase: 'Phase 2',
-    contract: 'components.IssueTracker',
-    description: '多实例 Jira REST API v2 连接管理、可配置巡检状态白名单与本地搁置/验收跟踪。',
+    group: 'stage1',
+    step: '2',
+    title: '工单系统',
+    tag: '可选',
+    description: '连接 Jira 后，可在「工单跟踪」与机器人巡检中统一查看指派给你的未完成工单。',
   },
   {
     key: 'knowledge_base',
-    title: '通用知识库',
-    phase: 'Phase 2',
-    contract: 'components.KnowledgeSource',
-    description: '自定义任意数量本地目录或远端 Git 知识库，支持同步镜像与 SQLite FTS5 全文检索。',
-  },
-  {
-    key: 'agent_source',
-    title: 'Agent 对话同步',
-    phase: 'Phase 3',
-    contract: 'components.AgentSource',
-    description: '支持本机直连 (local_direct) 与跨工作节点推送 (remote_push) 同步 Codex / Antigravity 对话索引与脱敏证据。',
-  },
-  {
-    key: 'mcp_gateway',
-    title: '通用 MCP 网关',
-    phase: 'Phase 3',
-    contract: 'transport.MCPServer',
-    description: '支持跨主机 Streamable HTTP/SSE (/mcp) 与本地 stdio (lagrangian-mcp) 接入任意兼容 MCP 的客户端。',
+    group: 'stage1',
+    step: '3',
+    title: '知识库',
+    tag: '可选',
+    description: '挂载本地 Markdown 目录或远端 Git 文档库，自动建立全文检索供页面查阅与 AI 问答使用。',
   },
   {
     key: 'llm_provider',
-    title: 'LLM 模型路由',
-    phase: 'Phase 4',
-    contract: 'components.LLMProvider',
-    description: '统一接入本地模型（Ollama / CLI）与远端模型（OpenAI 兼容 API），按场景路由（将在 Phase 4 激活）。',
+    group: 'stage2',
+    step: '4',
+    title: 'AI 大模型',
+    tag: '推荐',
+    description: '接入一个可用的大模型（OpenAI 兼容接口或本地 Ollama），为机器人对话和工作报告提供 AI 能力。',
   },
   {
     key: 'bot_channel',
-    title: '多机器人通道',
-    phase: 'Phase 4',
-    contract: 'components.BotChannel',
-    description: '支持绑定多个企业微信等机器人实例并按规则分配巡检、任务、汇报职责（将在 Phase 4 激活）。',
+    group: 'stage2',
+    step: '5',
+    title: '聊天机器人',
+    tag: '可选',
+    prerequisite: '建议先完成「4. AI 大模型」以开启自然语言问答',
+    description: '接入企业微信智能机器人或群机器人，在聊天窗口里随时问进度、查工单、收定时巡检。',
+  },
+  {
+    key: 'agent_source',
+    group: 'stage3',
+    step: '6',
+    title: 'AI 对话同步',
+    tag: '进阶',
+    description: '同步本机或开发机上的 Codex / Antigravity 历史对话，便于关联到对应任务做过程追溯。',
+  },
+  {
+    key: 'mcp_gateway',
+    group: 'stage3',
+    step: '7',
+    title: 'MCP 工具接入',
+    tag: '进阶',
+    description: '签发访问令牌给外部 AI 编程工具，让它们在写代码时直接读写 Lagrangian 任务与知识库。',
+  },
+  {
+    key: 'auto_runner',
+    group: 'stage3',
+    step: '8',
+    title: '自动执行引擎',
+    tag: '进阶',
+    description: '注册本机或开发机上的命令行 AI 工具，按任务契约在隔离分支自动完成编码与验证。',
+  },
+  {
+    key: 'system',
+    group: 'stage3',
+    step: '9',
+    title: '系统基础设置',
+    tag: '默认已就绪',
+    description: '调整部署方式、端口、数据目录与自定义任务状态流（默认开箱即用，无需改动）。',
   },
 ]
+
+const navGroups: { key: SectionMeta['group']; label: string }[] = [
+  { key: 'start', label: '上手引导' },
+  { key: 'stage1', label: '第 1 步 · 连接数据' },
+  { key: 'stage2', label: '第 2 步 · AI 与消息' },
+  { key: 'stage3', label: '第 3 步 · 进阶与系统' },
+]
+
+function sectionsInGroup(group: SectionMeta['group']): SectionMeta[] {
+  return sections.filter((s) => s.group === group)
+}
+
+function isSectionReady(key: SectionKey): boolean {
+  if (key === 'system') return true
+  if (key === 'guide') return false
+  return statusByKind.value.get(key)?.state === 'ready'
+}
+
+const setupProgress = computed(() => {
+  const trackable = sections.filter((s) => s.key !== 'guide' && s.key !== 'system')
+  const ready = trackable.filter((s) => isSectionReady(s.key)).length
+  return { ready, total: trackable.length }
+})
+
+const showAddCodeHostModal = ref(false)
+const showAddJiraModal = ref(false)
+const showAddKBModal = ref(false)
 
 function cloneConfig(cfg: AppConfig): AppConfig {
   return JSON.parse(JSON.stringify(cfg)) as AppConfig
 }
 
-const activeSection = ref<SectionKey>('system')
+function normalizeSectionKey(raw?: string): SectionKey {
+  if (raw === 'workspace_repo') return 'code_host'
+  if (raw && sections.some((s) => s.key === raw)) return raw as SectionKey
+  return 'guide'
+}
+
+const activeSection = ref<SectionKey>(normalizeSectionKey(props.initialSection))
+
+watch(
+  () => props.initialSection,
+  (next) => {
+    if (next) {
+      activeSection.value = normalizeSectionKey(next)
+    }
+  },
+)
 const draft = ref<AppConfig>(cloneConfig(props.config))
 const aliasesText = ref((props.config.git?.author_aliases || []).join(', '))
 const components = ref<ComponentStatus[]>([])
@@ -207,8 +280,6 @@ const testingDraft = ref(false)
 const busyId = ref('')
 const msg = ref('')
 const errMsg = ref('')
-useAutoDismiss(msg, 3000)
-useAutoDismiss(errMsg, 3000)
 
 // New CodeHost (GitLab / GitHub) connection form
 const gitlabForm = reactive({
@@ -678,6 +749,7 @@ async function addGitLabConnection() {
     gitlabDraftVerified.ok = false
     gitlabDraftVerified.identity = ''
     gitlabDraftVerified.fingerprint = ''
+    showAddCodeHostModal.value = false
     await Promise.all([loadConnections(), loadComponentStatuses()])
     emit('changed')
     msg.value = `${label} 连接已验证并保存，凭据已写入安全存储。`
@@ -774,6 +846,7 @@ async function addJiraConnection() {
     jiraForm.base_url = ''
     jiraForm.username = ''
     jiraForm.secret = ''
+    showAddJiraModal.value = false
     jiraForm.default_project = ''
     jiraForm.inspection_statuses = ''
     jiraDraftVerified.ok = false
@@ -1035,6 +1108,7 @@ async function addKnowledgeBase() {
     if (created.last_error) {
       errMsg.value = `知识库已创建，但首次同步失败：${created.last_error}`
     } else {
+      showAddKBModal.value = false
       msg.value = `知识库「${created.name}」已创建并完成索引（${created.doc_count} 篇文档）。`
     }
   } catch (err) {
@@ -1354,86 +1428,160 @@ async function copySnippet(text: string, label: string) {
 
 <template>
   <div class="settings-layout">
-    <!-- Left Independent Navigation -->
+    <!-- Left Ordered Navigation -->
     <aside class="card stack nav-col">
-      <div class="muted" style="font-size: 11px; letter-spacing: 0.08em">基础与组件配置</div>
-      <button
-        v-for="sec in sections"
-        :key="sec.key"
-        class="nav-item"
-        :class="{ active: activeSection === sec.key }"
-        @click="selectSection(sec.key)"
-      >
-        <div class="row" style="justify-content: space-between; width: 100%">
-          <span>{{ sec.title }}</span>
-          <span
-            v-if="sec.key === 'system'"
-            class="badge"
-            style="color: var(--accent-emerald)"
-          >
-            ready
-          </span>
-          <span
-            v-else
-            class="badge"
-            :style="{
-              color:
-                statusByKind.get(sec.key)?.state === 'ready'
+      <div class="row" style="justify-content: space-between; padding: 0 4px 4px">
+        <span style="font-size: 13px; font-weight: 600">接入与设置</span>
+        <span class="badge tabular">{{ setupProgress.ready }}/{{ setupProgress.total }}</span>
+      </div>
+      <div v-for="grp in navGroups" :key="grp.key" class="nav-stage stack" style="gap: 3px">
+        <div class="nav-group-label">{{ grp.label }}</div>
+        <button
+          v-for="sec in sectionsInGroup(grp.key)"
+          :key="sec.key"
+          class="nav-item"
+          :class="{ active: activeSection === sec.key }"
+          @click="selectSection(sec.key)"
+        >
+          <div class="row" style="justify-content: space-between; width: 100%; gap: 8px">
+            <span class="row" style="gap: 7px">
+              <span v-if="sec.step" class="step-num">{{ sec.step }}</span>
+              <span>{{ sec.title }}</span>
+            </span>
+            <span
+              v-if="sec.key !== 'guide'"
+              class="dot"
+              :title="isSectionReady(sec.key) ? '已就绪' : statusByKind.get(sec.key)?.state === 'degraded' ? '配置异常' : '未配置'"
+              :style="{
+                background: isSectionReady(sec.key)
                   ? 'var(--accent-emerald)'
                   : statusByKind.get(sec.key)?.state === 'degraded'
                     ? 'var(--accent-rose)'
-                    : 'var(--text-secondary)',
-            }"
-          >
-            {{ statusByKind.get(sec.key)?.state || 'disabled' }}
-          </span>
-        </div>
-        <span class="muted" style="font-size: 11px">{{ sec.phase }}</span>
-      </button>
+                    : 'var(--text-muted)',
+              }"
+            ></span>
+          </div>
+        </button>
+      </div>
     </aside>
 
     <!-- Right Independent Config Panel -->
     <section class="stack panel-col">
-      <div v-if="errMsg" class="error-banner">{{ errMsg }}</div>
-      <div v-if="msg" class="card" style="border-color: var(--accent-emerald)">{{ msg }}</div>
+      <FloatingToast
+        :error="errMsg"
+        :notice="msg"
+        @clear-error="errMsg = ''"
+        @clear-notice="msg = ''"
+      />
+
+      <!-- 0. Guided Quick-Start Checklist -->
+      <div v-if="activeSection === 'guide'" class="card stack" style="gap: 18px">
+        <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 10px">
+          <div class="stack" style="gap: 4px">
+            <h2 style="margin: 0; font-size: 17px">按步骤接入你的工作台</h2>
+            <span class="muted">
+              不需要一次配完。按下面 3 个阶段从上到下接入即可，用不到的模块随时跳过。
+            </span>
+          </div>
+          <span class="badge tabular" style="font-size: 12px">
+            已完成 {{ setupProgress.ready }} / {{ setupProgress.total }} 项外部接入
+          </span>
+        </div>
+
+        <div
+          v-for="grp in navGroups.filter((g) => g.key !== 'start')"
+          :key="grp.key"
+          class="sub-card stack"
+          style="gap: 10px"
+        >
+          <strong style="font-size: 14px">{{ grp.label }}</strong>
+          <div class="guide-list stack" style="gap: 8px">
+            <div
+              v-for="sec in sectionsInGroup(grp.key)"
+              :key="sec.key"
+              class="guide-item row"
+              style="justify-content: space-between; gap: 12px; flex-wrap: wrap"
+            >
+              <div class="stack" style="gap: 3px; flex: 1; min-width: 240px">
+                <div class="row" style="gap: 8px; flex-wrap: wrap">
+                  <span class="step-pill">{{ sec.step }}</span>
+                  <strong>{{ sec.title }}</strong>
+                  <span class="badge">{{ sec.tag }}</span>
+                  <span
+                    class="badge"
+                    :style="{
+                      color: isSectionReady(sec.key)
+                        ? 'var(--accent-emerald)'
+                        : statusByKind.get(sec.key)?.state === 'degraded'
+                          ? 'var(--accent-rose)'
+                          : undefined,
+                    }"
+                  >
+                    {{
+                      isSectionReady(sec.key)
+                        ? '已就绪'
+                        : statusByKind.get(sec.key)?.state === 'degraded'
+                          ? '存在异常'
+                          : '未配置'
+                    }}
+                  </span>
+                </div>
+                <span class="muted" style="font-size: 12.5px">{{ sec.description }}</span>
+                <span
+                  v-if="sec.prerequisite && !isSectionReady('llm_provider')"
+                  style="font-size: 12px; color: var(--accent-amber)"
+                >
+                  前置建议：{{ sec.prerequisite }}
+                </span>
+              </div>
+              <button
+                :class="{ primary: !isSectionReady(sec.key) && sec.key !== 'system' }"
+                @click="selectSection(sec.key)"
+              >
+                {{ isSectionReady(sec.key) ? '管理配置 →' : '前往配置 →' }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
 
       <!-- 1. Base System Panel -->
-      <div v-if="activeSection === 'system'" class="card stack">
+      <div v-else-if="activeSection === 'system'" class="card stack">
         <div class="row" style="justify-content: space-between">
           <div>
             <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
             <span class="muted">{{ currentMeta.description }}</span>
           </div>
           <button class="primary" :disabled="saving" @click="saveSystem">
-            {{ saving ? '保存中…' : '保存基础配置' }}
+            {{ saving ? '保存中…' : '保存基础设置' }}
           </button>
         </div>
 
         <div class="grid-2">
           <label class="field">
-            <span>部署模式</span>
+            <span>部署方式</span>
             <select v-model="draft.server.mode">
-              <option value="standalone">standalone (单机 · 自动监听 127.0.0.1)</option>
-              <option value="server">server (常驻节点 · 自动监听 0.0.0.0)</option>
+              <option value="standalone">单机自用（仅本机访问 127.0.0.1）</option>
+              <option value="server">服务端常驻（局域网可访问 0.0.0.0）</option>
             </select>
           </label>
           <label class="field">
-            <span>监听端口</span>
+            <span>服务端口</span>
             <input v-model.number="draft.server.port" type="number" />
           </label>
         </div>
 
         <label class="field">
-          <span>数据目录（SQLite 台账与附件目录）</span>
+          <span>本地数据存储目录（数据库与附件）</span>
           <input v-model="draft.storage.data_dir" />
         </label>
 
         <div class="sub-card stack">
           <div class="row" style="justify-content: space-between; flex-wrap: wrap">
             <div>
-              <strong>自定义任务状态流（workflow.task_statuses）</strong>
+              <strong>任务状态流设置</strong>
               <div class="muted" style="font-size: 12px">
-                可按个人工作流增删改状态名称、分类与颜色，保存后立即同步到任务台账与星轨总览。
+                可按习惯增删或调整任务状态名称、阶段归类与颜色，保存后同步生效。
               </div>
             </div>
             <div class="row">
@@ -1447,13 +1595,13 @@ async function copySnippet(text: string, label: string) {
             :key="idx"
             class="status-row"
           >
-            <input v-model="st.key" placeholder="状态键 (如 in_progress)" />
+            <input v-model="st.key" placeholder="内部标识 (如 in_progress)" />
             <input v-model="st.label" placeholder="显示名称" />
             <select v-model="st.category">
-              <option value="todo">todo (待办)</option>
-              <option value="active">active (进行中)</option>
-              <option value="blocked">blocked (阻塞)</option>
-              <option value="done">done (结束)</option>
+              <option value="todo">待办</option>
+              <option value="active">进行中</option>
+              <option value="blocked">阻塞</option>
+              <option value="done">已结束</option>
             </select>
             <input v-model="st.color" type="color" class="color-input" title="状态颜色" />
             <div class="row" style="gap: 4px">
@@ -1475,46 +1623,30 @@ async function copySnippet(text: string, label: string) {
         </div>
 
         <div class="muted" style="font-size: 12px">
-          监听地址随部署模式自动推导（<code>standalone → 127.0.0.1</code>，<code>server → 0.0.0.0</code>），高级场景可在启动命令使用 <code>--host</code> 覆盖；修改模式或端口后需重启 <code>lagrangian-server</code> 生效。
+          修改部署方式或端口后，重启服务生效。
         </div>
       </div>
 
-      <!-- 2. Git & CodeHost Component Panel (Phase 1 Local + Phase 2 GitLab) -->
+      <!-- 2. Git & CodeHost Component Panel -->
       <div v-else-if="activeSection === 'code_host'" class="card stack">
-        <div class="row" style="justify-content: space-between">
+        <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
           <div>
-            <div class="row">
-              <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-              <span class="badge"><code>{{ currentMeta.contract }}</code></span>
-            </div>
+            <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
             <span class="muted">{{ currentMeta.description }}</span>
           </div>
-          <button class="primary" :disabled="saving" @click="saveCodeHostComponent">
-            {{ saving ? '保存中…' : '保存本地 Git 规则' }}
-          </button>
         </div>
 
         <div class="sub-card stack">
-          <strong>本地 Git 提交与归并规则</strong>
-          <label class="field">
-            <span>Git 提交作者别名（逗号分隔，用于扫描本地与远端分支时筛选个人提交）</span>
-            <input v-model="aliasesText" placeholder="例如：alice, alice@example.com" />
-          </label>
-
-          <label class="row" style="cursor: pointer">
-            <input v-model="draft.git.auto_reconcile_rebase" type="checkbox" style="width: auto" />
-            <span>启用基于 git patch-id 一对一核验的 Rebase 自动归并</span>
-          </label>
-        </div>
-
-        <div class="sub-card stack">
-          <div class="row" style="justify-content: space-between">
-            <strong>远端代码托管连接实例 ({{ gitlabConnections.length }})</strong>
-            <span class="badge">GitLab v4 / GitHub v3 · 凭据隔离存储</span>
+          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+            <div class="stack" style="gap: 2px">
+              <strong>代码托管平台连接 ({{ gitlabConnections.length }})</strong>
+              <span class="muted" style="font-size: 12px">连接 GitLab 或 GitHub，用于浏览合并请求、同步远端仓库与拉取提交。</span>
+            </div>
+            <button class="primary" @click="showAddCodeHostModal = true">+ 添加平台连接</button>
           </div>
 
-          <div v-if="gitlabConnections.length === 0" class="muted" style="font-size: 12px">
-            尚未配置 GitLab 或 GitHub 实例。配置后可在「集成中心」浏览 MR / PR 并在任务台账拉取远端分支与已合并提交。
+          <div v-if="gitlabConnections.length === 0" class="muted" style="font-size: 13px; padding: 6px 0">
+            尚未连接 GitLab 或 GitHub。点击右上角「+ 添加平台连接」即可接入。
           </div>
 
           <div v-for="c in gitlabConnections" :key="c.id" class="conn-item stack">
@@ -1621,79 +1753,84 @@ async function copySnippet(text: string, label: string) {
             </div>
           </div>
 
-          <div class="form-box stack">
-            <strong style="font-size: 13px">+ 新增代码托管实例（GitLab / GitHub）</strong>
-            <div class="grid-3-even">
-              <label class="field">
-                <span>平台类型</span>
-                <select v-model="gitlabForm.driver" @change="onCodeHostDriverChange">
-                  <option value="gitlab">GitLab (REST API v4)</option>
-                  <option value="github">GitHub (REST API v3)</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>连接名称</span>
-                <input
-                  v-model="gitlabForm.name"
-                  :placeholder="gitlabForm.driver === 'github' ? '例如：个人 GitHub' : '例如：主代码仓 GitLab'"
-                />
-              </label>
-              <label class="field">
-                <span>{{ gitlabForm.driver === 'github' ? 'API 地址（公有云填 https://api.github.com）' : '服务地址（Base URL）' }}</span>
-                <input
-                  v-model="gitlabForm.base_url"
-                  :placeholder="gitlabForm.driver === 'github' ? 'https://api.github.com' : 'https://gitlab.example.com'"
-                />
-              </label>
-            </div>
-            <div v-if="gitlabForm.driver === 'gitlab'" class="grid-3-even">
-              <label class="field">
-                <span>认证方式</span>
-                <select v-model="gitlabForm.auth_type">
-                  <option value="pat">Personal Access Token (PAT，推荐)</option>
-                  <option value="oauth_password">OAuth2 密码登录 (/oauth/token)</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>{{ gitlabForm.auth_type === 'oauth_password' ? '用户名（必填）' : '用户名（PAT 可留空）' }}</span>
-                <input
-                  v-model="gitlabForm.username"
-                  :placeholder="gitlabForm.auth_type === 'oauth_password' ? 'GitLab 登录用户名' : '可选'"
-                />
-              </label>
-              <label class="field">
-                <span>{{
-                  gitlabForm.auth_type === 'oauth_password'
-                    ? '登录密码（仅换取 OAuth Token，不存明文密码）'
-                    : 'Personal Access Token（需 read_api 权限）'
-                }}</span>
-                <input
-                  v-model="gitlabForm.secret"
-                  type="password"
-                  :placeholder="gitlabForm.auth_type === 'oauth_password' ? '输入 GitLab 登录密码' : 'glpat-...'"
-                />
-              </label>
-            </div>
-            <label v-else class="field">
-              <span>GitHub Personal Access Token（需 repo 权限，默认 PAT 认证）</span>
-              <input v-model="gitlabForm.secret" type="password" placeholder="ghp_... 或 github_pat_..." />
-            </label>
-            <div v-if="gitlabForm.driver === 'gitlab' && gitlabForm.auth_type === 'oauth_password'" class="muted" style="font-size: 12px">
-              GitLab REST API v4 不支持账号密码 Basic Auth；此模式通过 <code>POST /oauth/token</code> 换取临时会话令牌。若实例禁用密码授权或账号已开启 2FA，请改用 PAT。
-            </div>
-            <div class="row" style="justify-content: space-between; flex-wrap: wrap">
-              <span
-                class="muted"
-                style="font-size: 12px"
-                :style="{ color: isGitLabDraftReady ? 'var(--accent-emerald)' : undefined }"
-              >
-                {{
-                  isGitLabDraftReady
-                    ? `✓ 连通性已通过（${gitlabDraftVerified.identity}）`
-                    : '请先测试连通性，通过后才允许保存连接'
-                }}
-              </span>
-              <div class="row">
+          <div v-if="showAddCodeHostModal" class="lg-modal-backdrop" @click.self="showAddCodeHostModal = false">
+            <div class="lg-modal-card">
+              <div class="lg-modal-head">
+                <h3>添加代码托管连接（GitLab / GitHub）</h3>
+                <button class="ghost" @click="showAddCodeHostModal = false">关闭</button>
+              </div>
+              <div class="lg-modal-body">
+                <div class="grid-2">
+                  <label class="field">
+                    <span>平台类型</span>
+                    <select v-model="gitlabForm.driver" @change="onCodeHostDriverChange">
+                      <option value="gitlab">GitLab</option>
+                      <option value="github">GitHub</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>连接名称</span>
+                    <input
+                      v-model="gitlabForm.name"
+                      :placeholder="gitlabForm.driver === 'github' ? '例如：个人 GitHub' : '例如：公司 GitLab'"
+                    />
+                  </label>
+                </div>
+                <label class="field">
+                  <span>{{ gitlabForm.driver === 'github' ? 'API 地址（公有云默认 https://api.github.com）' : '服务地址' }}</span>
+                  <input
+                    v-model="gitlabForm.base_url"
+                    :placeholder="gitlabForm.driver === 'github' ? 'https://api.github.com' : 'https://gitlab.example.com'"
+                  />
+                </label>
+                <div v-if="gitlabForm.driver === 'gitlab'" class="stack" style="gap: 12px">
+                  <div class="grid-2">
+                    <label class="field">
+                      <span>认证方式</span>
+                      <select v-model="gitlabForm.auth_type">
+                        <option value="pat">访问令牌 PAT（推荐）</option>
+                        <option value="oauth_password">账号密码登录</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>{{ gitlabForm.auth_type === 'oauth_password' ? '用户名（必填）' : '用户名（可选）' }}</span>
+                      <input
+                        v-model="gitlabForm.username"
+                        :placeholder="gitlabForm.auth_type === 'oauth_password' ? 'GitLab 登录用户名' : '可选'"
+                      />
+                    </label>
+                  </div>
+                  <label class="field">
+                    <span>{{
+                      gitlabForm.auth_type === 'oauth_password'
+                        ? '登录密码（仅换取令牌，不保存明文密码）'
+                        : 'Personal Access Token（需 read_api 权限）'
+                    }}</span>
+                    <input
+                      v-model="gitlabForm.secret"
+                      type="password"
+                      :placeholder="gitlabForm.auth_type === 'oauth_password' ? '输入登录密码' : 'glpat-...'"
+                    />
+                  </label>
+                </div>
+                <label v-else class="field">
+                  <span>GitHub Access Token（需 repo 权限）</span>
+                  <input v-model="gitlabForm.secret" type="password" placeholder="ghp_... 或 github_pat_..." />
+                </label>
+                <span
+                  class="muted"
+                  style="font-size: 12px"
+                  :style="{ color: isGitLabDraftReady ? 'var(--accent-emerald)' : undefined }"
+                >
+                  {{
+                    isGitLabDraftReady
+                      ? `✓ 连通性已通过（${gitlabDraftVerified.identity}）`
+                      : '请先点击「测试连通性」，通过后再保存。'
+                  }}
+                </span>
+              </div>
+              <div class="lg-modal-foot">
+                <button class="ghost" @click="showAddCodeHostModal = false">取消</button>
                 <button :disabled="testingDraft || saving" @click="testGitLabDraft">
                   {{ testingDraft ? '测试中…' : '测试连通性' }}
                 </button>
@@ -1702,35 +1839,56 @@ async function copySnippet(text: string, label: string) {
                   :disabled="saving || testingDraft || !isGitLabDraftReady"
                   @click="addGitLabConnection"
                 >
-                  添加 {{ gitlabForm.driver === 'github' ? 'GitHub' : 'GitLab' }} 连接
+                  保存连接
                 </button>
               </div>
             </div>
           </div>
         </div>
+
+        <WorkspaceRepoSettingsPanel
+          embedded
+          :code-host-version="gitlabConnections.map((c) => `${c.id}:${c.enabled}`).join('|')"
+          @changed="() => { loadComponentStatuses(); emit('changed') }"
+        />
+
+        <details class="lg-disclosure">
+          <summary>本地 Git 提交识别规则（作者别名与变基归并，可选）</summary>
+          <div class="lg-disclosure-body">
+            <label class="field">
+              <span>你的 Git 提交作者别名（逗号分隔，用于自动筛选你的提交记录）</span>
+              <input v-model="aliasesText" placeholder="例如：alice, alice@example.com" />
+            </label>
+            <label class="row" style="cursor: pointer">
+              <input v-model="draft.git.auto_reconcile_rebase" type="checkbox" style="width: auto" />
+              <span>自动识别 Rebase 变基后的同名提交，避免重复记录</span>
+            </label>
+            <div class="row" style="justify-content: flex-end">
+              <button class="primary" :disabled="saving" @click="saveCodeHostComponent">
+                {{ saving ? '保存中…' : '保存 Git 规则' }}
+              </button>
+            </div>
+          </div>
+        </details>
       </div>
 
-      <!-- 3. IssueTracker (Jira) Component Panel (Phase 2) -->
+      <!-- 3. IssueTracker (Jira) Component Panel -->
       <div v-else-if="activeSection === 'issue_tracker'" class="card stack">
-        <div class="row" style="justify-content: space-between">
+        <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
           <div>
-            <div class="row">
-              <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-              <span class="badge"><code>{{ currentMeta.contract }}</code></span>
-              <span class="badge">REST API v2</span>
-            </div>
+            <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
             <span class="muted">{{ currentMeta.description }}</span>
           </div>
+          <button class="primary" @click="showAddJiraModal = true">+ 添加 Jira 连接</button>
         </div>
 
         <div class="sub-card stack">
           <div class="row" style="justify-content: space-between">
-            <strong>Jira 连接实例 ({{ jiraConnections.length }})</strong>
-            <span class="badge">支持任意项目与自定义状态白名单</span>
+            <strong>已连接工单系统 ({{ jiraConnections.length }})</strong>
           </div>
 
-          <div v-if="jiraConnections.length === 0" class="muted" style="font-size: 12px">
-            尚未配置 Jira 实例。添加后可在「集成中心」按自定义状态白名单检索工单、标记本地搁置/复测状态并关联任务。
+          <div v-if="jiraConnections.length === 0" class="muted" style="font-size: 13px; padding: 6px 0">
+            尚未连接工单系统。点击右上角「+ 添加 Jira 连接」，即可在「工单跟踪」和机器人巡检中自动查看指派给你的工单。
           </div>
 
           <div v-for="c in jiraConnections" :key="c.id" class="conn-item stack">
@@ -1866,78 +2024,89 @@ async function copySnippet(text: string, label: string) {
             </div>
           </div>
 
-          <div class="form-box stack">
-            <strong style="font-size: 13px">+ 新增 Jira 实例</strong>
-            <div class="grid-even">
-              <label class="field">
-                <span>连接名称</span>
-                <input v-model="jiraForm.name" placeholder="例如：研发 Jira" />
-              </label>
-              <label class="field">
-                <span>服务地址（Base URL）</span>
-                <input v-model="jiraForm.base_url" placeholder="https://jira.example.com" />
-              </label>
-            </div>
-            <div class="grid-3-even">
-              <label class="field">
-                <span>认证方式</span>
-                <select v-model="jiraForm.auth_type">
-                  <option value="pat">Bearer Token (PAT)</option>
-                  <option value="basic">Basic Auth (账号/API Token)</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>用户名（Basic 必填：Server 填短用户名，Cloud 填邮箱）</span>
-                <input v-model="jiraForm.username" placeholder="Jira Server 填短用户名，Jira Cloud 填邮箱" />
-              </label>
-              <label class="field">
-                <span>Token / 密码（仅入安全存储）</span>
-                <input v-model="jiraForm.secret" type="password" placeholder="输入 Token 或密码" />
-              </label>
-            </div>
-            <div class="grid-even">
-              <label class="field">
-                <span>默认项目键（可选，例如 PROJ）</span>
-                <input v-model="jiraForm.default_project" placeholder="留空表示跨项目查询" />
-              </label>
-              <label class="field">
-                <span>默认巡检状态白名单（留空不限状态，多个用逗号分隔）</span>
-                <input
-                  v-model="jiraForm.inspection_statuses"
-                  placeholder="留空不限状态；例如：开放, 处理中, 重新打开"
-                />
-              </label>
-            </div>
-            <div v-if="isJiraDraftReady && jiraDraftVerified.statuses.length" class="stack" style="gap: 6px">
-              <span class="muted" style="font-size: 12px">
-                已从当前 Jira 实例读取到以下状态（点击快速加入/移出白名单）：
-              </span>
-              <div class="row" style="flex-wrap: wrap; gap: 6px">
-                <button
-                  v-for="st in jiraDraftVerified.statuses"
-                  :key="st"
-                  type="button"
-                  :class="{ primary: selectedJiraStatuses.includes(st) }"
-                  style="padding: 3px 9px; font-size: 12px"
-                  @click="toggleJiraStatusChip(st)"
-                >
-                  {{ selectedJiraStatuses.includes(st) ? '✓ ' : '+ ' }}{{ st }}
-                </button>
+          <div v-if="showAddJiraModal" class="lg-modal-backdrop" @click.self="showAddJiraModal = false">
+            <div class="lg-modal-card">
+              <div class="lg-modal-head">
+                <h3>添加 Jira 工单系统</h3>
+                <button class="ghost" @click="showAddJiraModal = false">关闭</button>
               </div>
-            </div>
-            <div class="row" style="justify-content: space-between; flex-wrap: wrap">
-              <span
-                class="muted"
-                style="font-size: 12px"
-                :style="{ color: isJiraDraftReady ? 'var(--accent-emerald)' : undefined }"
-              >
-                {{
-                  isJiraDraftReady
-                    ? `✓ 连通性已通过（${jiraDraftVerified.identity}）`
-                    : '请先测试连通性，通过后才允许保存连接'
-                }}
-              </span>
-              <div class="row">
+              <div class="lg-modal-body">
+                <div class="grid-even">
+                  <label class="field">
+                    <span>连接名称</span>
+                    <input v-model="jiraForm.name" placeholder="例如：研发 Jira" />
+                  </label>
+                  <label class="field">
+                    <span>服务地址</span>
+                    <input v-model="jiraForm.base_url" placeholder="https://jira.example.com" />
+                  </label>
+                </div>
+                <div class="grid-3-even">
+                  <label class="field">
+                    <span>认证方式</span>
+                    <select v-model="jiraForm.auth_type">
+                      <option value="pat">访问令牌 (PAT)</option>
+                      <option value="basic">账号密码 / API Token</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>用户名（账号认证必填）</span>
+                    <input v-model="jiraForm.username" placeholder="Server 填用户名，Cloud 填邮箱" />
+                  </label>
+                  <label class="field">
+                    <span>Token / 密码（加密保存）</span>
+                    <input v-model="jiraForm.secret" type="password" placeholder="输入 Token 或密码" />
+                  </label>
+                </div>
+                <details class="lg-disclosure">
+                  <summary>默认筛选范围（可选，留空默认拉取未完成工单）</summary>
+                  <div class="lg-disclosure-body">
+                    <div class="grid-even">
+                      <label class="field">
+                        <span>默认项目 Key（可选）</span>
+                        <input v-model="jiraForm.default_project" placeholder="留空表示不限项目" />
+                      </label>
+                      <label class="field">
+                        <span>默认状态白名单（可选，逗号分隔）</span>
+                        <input
+                          v-model="jiraForm.inspection_statuses"
+                          placeholder="留空默认自动排除已完成状态"
+                        />
+                      </label>
+                    </div>
+                    <div v-if="isJiraDraftReady && jiraDraftVerified.statuses.length" class="stack" style="gap: 6px">
+                      <span class="muted" style="font-size: 12px">
+                        从该实例读取到的状态（点击快速勾选）：
+                      </span>
+                      <div class="row" style="flex-wrap: wrap; gap: 6px">
+                        <button
+                          v-for="st in jiraDraftVerified.statuses"
+                          :key="st"
+                          type="button"
+                          :class="{ primary: selectedJiraStatuses.includes(st) }"
+                          style="padding: 3px 9px; font-size: 12px"
+                          @click="toggleJiraStatusChip(st)"
+                        >
+                          {{ selectedJiraStatuses.includes(st) ? '✓ ' : '+ ' }}{{ st }}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </details>
+                <span
+                  class="muted"
+                  style="font-size: 12px"
+                  :style="{ color: isJiraDraftReady ? 'var(--accent-emerald)' : undefined }"
+                >
+                  {{
+                    isJiraDraftReady
+                      ? `✓ 连通性已通过（${jiraDraftVerified.identity}）`
+                      : '请先点击「测试连通性」，通过后再保存。'
+                  }}
+                </span>
+              </div>
+              <div class="lg-modal-foot">
+                <button class="ghost" @click="showAddJiraModal = false">取消</button>
                 <button :disabled="testingDraft || saving" @click="testJiraDraft">
                   {{ testingDraft ? '测试中…' : '测试连通性' }}
                 </button>
@@ -1946,7 +2115,7 @@ async function copySnippet(text: string, label: string) {
                   :disabled="saving || testingDraft || !isJiraDraftReady"
                   @click="addJiraConnection"
                 >
-                  添加 Jira 连接
+                  保存连接
                 </button>
               </div>
             </div>
@@ -1954,27 +2123,23 @@ async function copySnippet(text: string, label: string) {
         </div>
       </div>
 
-      <!-- 4. KnowledgeBase Component Panel (Phase 2) -->
+      <!-- 4. KnowledgeBase Component Panel -->
       <div v-else-if="activeSection === 'knowledge_base'" class="card stack">
-        <div class="row" style="justify-content: space-between">
+        <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
           <div>
-            <div class="row">
-              <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-              <span class="badge"><code>{{ currentMeta.contract }}</code></span>
-              <span class="badge">SQLite FTS5</span>
-            </div>
+            <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
             <span class="muted">{{ currentMeta.description }}</span>
           </div>
+          <button class="primary" @click="showAddKBModal = true">+ 添加知识库</button>
         </div>
 
         <div class="sub-card stack">
           <div class="row" style="justify-content: space-between">
-            <strong>已配置知识库 ({{ knowledgeBases.length }})</strong>
-            <span class="badge">支持本地目录与远端 Git 双向同步</span>
+            <strong>已挂载知识库 ({{ knowledgeBases.length }})</strong>
           </div>
 
-          <div v-if="knowledgeBases.length === 0" class="muted" style="font-size: 12px">
-            尚未配置知识库。添加本地 Markdown 目录或远端 Git 仓库后，系统将自动建立 FTS5 全文索引并在「知识库」视图中可用。
+          <div v-if="knowledgeBases.length === 0" class="muted" style="font-size: 13px; padding: 6px 0">
+            尚未挂载知识库。点击右上角「+ 添加知识库」，接入本地文档目录或远端 Git 文档仓库。
           </div>
 
           <div v-for="kb in knowledgeBases" :key="kb.id" class="conn-item stack">
@@ -2003,70 +2168,70 @@ async function copySnippet(text: string, label: string) {
             </div>
           </div>
 
-          <div class="form-box stack">
-            <strong style="font-size: 13px">+ 新增知识库</strong>
-            <div class="grid-even">
-              <label class="field">
-                <span>知识库名称</span>
-                <input v-model="kbForm.name" placeholder="例如：工程规范手册 / 个人架构笔记" />
-              </label>
-              <label class="field">
-                <span>来源类型</span>
-                <select v-model="kbForm.source_type">
-                  <option value="local_dir">local_dir（本地 Markdown 目录）</option>
-                  <option value="remote_git">remote_git（远端 Git 仓库，支持可写自动推送或只读）</option>
-                </select>
-              </label>
-            </div>
-            <label class="field">
-              <span>{{ kbForm.source_type === 'local_dir' ? '本地目录绝对路径' : 'Git 仓库地址（HTTP/HTTPS/SSH/本地路径）' }}</span>
-              <input
-                v-model="kbForm.location"
-                :placeholder="kbForm.source_type === 'local_dir' ? '/path/to/docs' : 'https://git.example.com/team/wiki.git'"
-              />
-            </label>
-            <div v-if="kbForm.source_type === 'remote_git'" class="grid-even">
-              <label class="field">
-                <span>跟踪分支（可选，留空用默认分支）</span>
-                <input v-model="kbForm.branch" placeholder="main" />
-              </label>
-              <label class="field">
-                <span>访问凭据 Token（私有 HTTPS 仓库必填，可写模式需具备 write_repository 权限）</span>
-                <input v-model="kbForm.secret" type="password" placeholder="公开或 SSH 仓库可留空" />
-              </label>
-            </div>
-            <label class="row" style="cursor: pointer">
-              <input v-model="kbForm.readonly" type="checkbox" style="width: auto" />
-              <span>{{
-                kbForm.source_type === 'remote_git'
-                  ? '以只读模式挂载（取消勾选则保存文档时自动安全变基并 commit + push 回远端分支）'
-                  : '以只读模式挂载（禁止在页面中编辑写入）'
-              }}</span>
-            </label>
-            <div class="row" style="justify-content: flex-end">
-              <button class="primary" :disabled="saving" @click="addKnowledgeBase">
-                添加并建立索引
-              </button>
+          <div v-if="showAddKBModal" class="lg-modal-backdrop" @click.self="showAddKBModal = false">
+            <div class="lg-modal-card">
+              <div class="lg-modal-head">
+                <h3>添加知识库</h3>
+                <button class="ghost" @click="showAddKBModal = false">关闭</button>
+              </div>
+              <div class="lg-modal-body">
+                <div class="grid-even">
+                  <label class="field">
+                    <span>知识库名称</span>
+                    <input v-model="kbForm.name" placeholder="例如：工程手册 / 个人笔记" />
+                  </label>
+                  <label class="field">
+                    <span>来源方式</span>
+                    <select v-model="kbForm.source_type">
+                      <option value="local_dir">本地 Markdown 目录</option>
+                      <option value="remote_git">远端 Git 文档仓库</option>
+                    </select>
+                  </label>
+                </div>
+                <label class="field">
+                  <span>{{ kbForm.source_type === 'local_dir' ? '本地目录路径' : 'Git 仓库地址' }}</span>
+                  <input
+                    v-model="kbForm.location"
+                    :placeholder="kbForm.source_type === 'local_dir' ? '/path/to/docs' : 'https://git.example.com/team/wiki.git'"
+                  />
+                </label>
+                <div v-if="kbForm.source_type === 'remote_git'" class="grid-even">
+                  <label class="field">
+                    <span>分支名（留空使用默认分支）</span>
+                    <input v-model="kbForm.branch" placeholder="main" />
+                  </label>
+                  <label class="field">
+                    <span>访问令牌 Token（私有仓库必填）</span>
+                    <input v-model="kbForm.secret" type="password" placeholder="公开或 SSH 仓库可留空" />
+                  </label>
+                </div>
+                <label class="row" style="cursor: pointer">
+                  <input v-model="kbForm.readonly" type="checkbox" style="width: auto" />
+                  <span>以只读方式挂载（勾选后仅查阅，不允许在页面编辑保存）</span>
+                </label>
+              </div>
+              <div class="lg-modal-foot">
+                <button class="ghost" @click="showAddKBModal = false">取消</button>
+                <button class="primary" :disabled="saving" @click="addKnowledgeBase">
+                  {{ saving ? '索引中…' : '添加并建立索引' }}
+                </button>
+              </div>
             </div>
           </div>
         </div>
       </div>
 
-      <!-- 5. Agent Source & Workstation Sync Panel (Phase 3: Workstation-First Master-Detail) -->
+      <!-- 5. Agent Source & Workstation Sync Panel -->
       <div v-else-if="activeSection === 'agent_source'" class="card stack">
-        <div class="row" style="justify-content: space-between; flex-wrap: wrap">
+        <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
           <div>
-            <div class="row">
-              <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-              <span class="badge"><code>{{ currentMeta.contract }}</code></span>
-              <span class="badge">Codex / Antigravity</span>
-            </div>
+            <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
             <span class="muted">
-              先添加或选择工作节点，再管理该节点专属的对话源配置；服务端保存的最新配置对远端代理与本机扫描统一生效。
+              先选择或添加电脑节点，再配置该电脑上 Codex / Antigravity 对话目录的同步规则。
             </span>
           </div>
           <button class="primary" @click="showAddWorkstation = !showAddWorkstation">
-            {{ showAddWorkstation ? '收起表单' : '+ 添加工作节点' }}
+            {{ showAddWorkstation ? '收起表单' : '+ 添加电脑节点' }}
           </button>
         </div>
 
@@ -2311,35 +2476,31 @@ async function copySnippet(text: string, label: string) {
 
       <!-- 6. Universal MCP Gateway Panel (Phase 3) -->
       <div v-else-if="activeSection === 'mcp_gateway'" class="card stack">
-        <div class="row" style="justify-content: space-between; flex-wrap: wrap">
+        <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
           <div>
-            <div class="row">
-              <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-              <span class="badge"><code>{{ currentMeta.contract }}</code></span>
-              <span class="badge">JSON-RPC 2.0 · /mcp</span>
-            </div>
+            <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
             <span class="muted">{{ currentMeta.description }}</span>
           </div>
-          <button class="primary" :disabled="saving" @click="saveMCPConfig">保存 MCP 网关配置</button>
+          <button class="primary" :disabled="saving" @click="saveMCPConfig">保存设置</button>
         </div>
 
         <div class="sub-card stack">
-          <strong>网关开关与安全权限</strong>
+          <strong>网关开关与默认权限</strong>
           <label class="row" style="cursor: pointer">
             <input v-model="draft.components.mcp.enabled" type="checkbox" style="width: auto" />
-            <span>启用通用 MCP 网关（对外开放 <code>/mcp</code> Streamable HTTP / SSE 端点）</span>
+            <span>启用 MCP 服务（对外开放 <code>/mcp</code> 接入地址）</span>
           </label>
 
           <div class="grid-even">
             <label class="field">
-              <span>首选传输模式</span>
+              <span>连接方式</span>
               <select v-model="draft.components.mcp.transport">
-                <option value="http_sse">http_sse（跨主机 Streamable HTTP / SSE，推荐 server 模式）</option>
-                <option value="stdio">stdio（本机标准输入输出，配合 lagrangian-mcp 使用）</option>
+                <option value="http_sse">HTTP 远程接入（推荐跨设备使用）</option>
+                <option value="stdio">本机命令桥接（stdio）</option>
               </select>
             </label>
             <div class="field">
-              <span>当前端点地址</span>
+              <span>当前接入地址</span>
               <input :value="`${currentOrigin}/mcp`" readonly />
             </div>
           </div>
@@ -2347,7 +2508,7 @@ async function copySnippet(text: string, label: string) {
           <label class="row" style="cursor: pointer">
             <input v-model="draft.components.mcp.allow_write" type="checkbox" style="width: auto" />
             <span>
-              允许外部 MCP 客户端执行写操作（<code>allow_write</code>：开启后开放创建/更新任务、追加进展、写入可写知识库与关联 Agent 对话工具；关闭时严格保持只读）
+              允许外部 AI 工具写入数据（开启后可创建/更新任务、记录进展与写入知识库；关闭时仅允许查询）
             </span>
           </label>
         </div>
@@ -2355,9 +2516,9 @@ async function copySnippet(text: string, label: string) {
         <div class="sub-card stack">
           <div class="row" style="justify-content: space-between; flex-wrap: wrap">
             <div>
-              <strong>客户端独立 API Token ({{ mcpClients.length }})</strong>
+              <strong>外部客户端访问令牌 ({{ mcpClients.length }})</strong>
               <div class="muted" style="font-size: 12px">
-                为不同 Agent / IDE 分别签发仅限 <code>/mcp</code> 使用的独立 Token（仅存哈希），支持按客户端控制只读/读写、停用与轮换，不暴露主管理令牌。
+                为每个 IDE / AI 客户端生成独立令牌，支持单独开关读写权限或随时吊销。
               </div>
             </div>
           </div>
@@ -2370,18 +2531,18 @@ async function copySnippet(text: string, label: string) {
             />
             <label class="row" style="cursor: pointer; font-size: 12px">
               <input v-model="newMCPClientForm.allow_write" type="checkbox" style="width: auto" />
-              <span>允许写操作</span>
+              <span>允许写入</span>
             </label>
-            <button class="primary" :disabled="saving" @click="createMCPClientToken">签发独立 Token</button>
+            <button class="primary" :disabled="saving" @click="createMCPClientToken">生成访问令牌</button>
           </div>
 
           <div v-if="issuedMCPToken" class="conn-item stack" style="border-color: var(--accent-emerald)">
             <div class="row" style="justify-content: space-between; flex-wrap: wrap">
               <strong style="color: var(--accent-emerald)">
-                新签发 Token（{{ issuedMCPToken.name }} · 明文仅显示一次，下方配置片段已自动代入）
+                新令牌已生成（{{ issuedMCPToken.name }} · 仅显示一次，下方配置示例已自动填入）
               </strong>
               <div class="row">
-                <button @click="copySnippet(issuedMCPToken.token, `${issuedMCPToken.name} Token`)">复制 Token</button>
+                <button @click="copySnippet(issuedMCPToken.token, `${issuedMCPToken.name} Token`)">复制令牌</button>
                 <button @click="issuedMCPToken = null">收起</button>
               </div>
             </div>
@@ -2402,72 +2563,80 @@ async function copySnippet(text: string, label: string) {
                   </span>
                 </div>
                 <span class="muted" style="font-size: 11px">
-                  最近调用：{{ client.last_used_at ? new Date(client.last_used_at).toLocaleString() : '尚未使用' }}
+                  最近使用：{{ client.last_used_at ? new Date(client.last_used_at).toLocaleString() : '尚未使用' }}
                 </span>
               </div>
               <div class="row" style="gap: 6px">
                 <button :disabled="busyId === client.id" @click="toggleMCPClientWrite(client)">
-                  {{ client.allow_write ? '降为只读' : '授予写权限' }}
+                  {{ client.allow_write ? '改为只读' : '开放写入' }}
                 </button>
                 <button :disabled="busyId === client.id" @click="toggleMCPClientEnabled(client)">
                   {{ client.enabled ? '停用' : '启用' }}
                 </button>
-                <button :disabled="busyId === client.id" @click="rotateMCPClient(client)">轮换</button>
+                <button :disabled="busyId === client.id" @click="rotateMCPClient(client)">重置令牌</button>
                 <button class="danger" :disabled="busyId === client.id" @click="removeMCPClient(client)">删除</button>
               </div>
             </div>
           </div>
           <span v-else class="muted" style="font-size: 12px">
-            尚未签发独立客户端 Token（当前仍兼容使用服务端主 Bearer Token 访问 <code>/mcp</code>）。
+            尚未生成独立客户端令牌。
           </span>
         </div>
 
-        <div class="sub-card stack">
-          <div class="row" style="justify-content: space-between">
-            <strong>当前暴露的 MCP Tools 白名单 ({{ mcpToolsInfo?.tools?.length || 0 }})</strong>
-            <span class="badge" :style="{ color: mcpToolsInfo?.allow_write ? 'var(--accent-amber)' : 'var(--accent-emerald)' }">
-              {{ mcpToolsInfo?.allow_write ? '读写权限已开启' : '仅只读工具' }}
-            </span>
+        <details class="lg-disclosure" :open="Boolean(issuedMCPToken)">
+          <summary>复制客户端接入配置 JSON（支持 Codex / Antigravity / Cursor / Claude）</summary>
+          <div class="lg-disclosure-body">
+            <div class="row" style="justify-content: space-between">
+              <strong style="font-size: 13px">方式 A：HTTP 远程接入（推荐）</strong>
+              <button @click="copySnippet(mcpHttpSnippet, 'MCP HTTP 配置')">复制 JSON</button>
+            </div>
+            <pre class="code-box">{{ mcpHttpSnippet }}</pre>
+
+            <div class="row" style="justify-content: space-between; margin-top: 6px">
+              <strong style="font-size: 13px">方式 B：本机命令桥接</strong>
+              <button @click="copySnippet(mcpStdioSnippet, 'MCP 本机配置')">复制 JSON</button>
+            </div>
+            <pre class="code-box">{{ mcpStdioSnippet }}</pre>
+            <span v-if="copiedTip" class="muted" style="font-size: 12px; color: var(--accent-emerald)">{{ copiedTip }}</span>
           </div>
-          <div class="tools-grid">
-            <div v-for="tool in mcpToolsInfo?.tools || []" :key="tool.name" class="tool-card">
-              <code>{{ tool.name }}</code>
-              <span class="muted" style="font-size: 12px">{{ tool.description }}</span>
+        </details>
+
+        <details class="lg-disclosure">
+          <summary>查看当前开放的 MCP 工具列表 ({{ mcpToolsInfo?.tools?.length || 0 }} 项)</summary>
+          <div class="lg-disclosure-body">
+            <div class="tools-grid">
+              <div v-for="tool in mcpToolsInfo?.tools || []" :key="tool.name" class="tool-card">
+                <code>{{ tool.name }}</code>
+                <span class="muted" style="font-size: 12px">{{ tool.description }}</span>
+              </div>
             </div>
           </div>
-        </div>
-
-        <div class="sub-card stack">
-          <div class="row" style="justify-content: space-between">
-            <strong>MCP 客户端配置片段：方式 A — 跨主机 Streamable HTTP</strong>
-            <button @click="copySnippet(mcpHttpSnippet, 'MCP HTTP 配置')">复制 JSON</button>
-          </div>
-          <pre class="code-box">{{ mcpHttpSnippet }}</pre>
-
-          <div class="row" style="justify-content: space-between; margin-top: 6px">
-            <strong>MCP 客户端配置片段：方式 B — 本地 stdio 桥接（Codex / Antigravity / Cursor / Claude）</strong>
-            <button @click="copySnippet(mcpStdioSnippet, 'MCP stdio 配置')">复制 JSON</button>
-          </div>
-          <pre class="code-box">{{ mcpStdioSnippet }}</pre>
-          <span v-if="copiedTip" class="muted" style="font-size: 12px; color: var(--accent-emerald)">{{ copiedTip }}</span>
-        </div>
+        </details>
       </div>
 
-      <!-- 7. Phase 4 Live Panels: Unified Multi-LLM Router & Multi-Bot WeCom + Outbox -->
-      <div v-else class="card stack">
-        <div class="row" style="justify-content: space-between">
-          <div>
-            <div class="row">
-              <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-              <span class="badge"><code>{{ currentMeta.contract }}</code></span>
-              <span class="badge">{{ currentMeta.phase }}</span>
-            </div>
-            <span class="muted">{{ currentMeta.description }}</span>
-          </div>
+      <!-- 7. AI Model & Bot Panels -->
+      <div v-else-if="activeSection === 'llm_provider' || activeSection === 'bot_channel'" class="card stack">
+        <div>
+          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+          <span class="muted">{{ currentMeta.description }}</span>
         </div>
 
         <Phase4SettingsPanels
           :section="activeSection === 'llm_provider' ? 'llm_provider' : 'bot_channel'"
+          @changed="() => { loadComponentStatuses(); emit('changed') }"
+        />
+      </div>
+
+      <!-- 8. Autonomous Runner Panel -->
+      <div v-else class="card stack">
+        <div>
+          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+          <span class="muted">{{ currentMeta.description }}</span>
+        </div>
+
+        <Phase45RunnerSettingsPanel
+          :config="draft"
+          @updated="(cfg) => { draft = cloneConfig(cfg); emit('updated', cfg); loadComponentStatuses() }"
           @changed="() => { loadComponentStatuses(); emit('changed') }"
         />
       </div>
@@ -2478,9 +2647,57 @@ async function copySnippet(text: string, label: string) {
 <style scoped>
 .settings-layout {
   display: grid;
-  grid-template-columns: 260px 1fr;
-  gap: 14px;
+  grid-template-columns: 248px 1fr;
+  gap: 24px;
   align-items: start;
+}
+.nav-col {
+  position: sticky;
+  top: 82px;
+  max-height: calc(100vh - 106px);
+  overflow-y: auto;
+  gap: 12px;
+}
+.nav-group-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 4px 8px 2px;
+  letter-spacing: 0.02em;
+}
+.step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.nav-item.active .step-num {
+  background: var(--accent-primary);
+  color: var(--accent-primary-ink);
+}
+.step-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: var(--bg-active);
+  color: var(--accent-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+.guide-item {
+  border-radius: 8px;
+  padding: 12px 14px;
+  background: var(--bg-elevated);
 }
 .nav-item {
   display: flex;
@@ -2489,91 +2706,96 @@ async function copySnippet(text: string, label: string) {
   gap: 4px;
   width: 100%;
   text-align: left;
-  background: rgba(7, 11, 20, 0.4);
-  border: 1px solid var(--border-subtle);
-  padding: 9px 10px;
+  background: transparent;
+  border: none;
+  border-radius: 8px;
+  padding: 10px 12px;
+  color: var(--text-secondary);
+}
+.nav-item:hover {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
 }
 .nav-item.active {
-  border-color: var(--accent-cyan);
-  background: rgba(56, 189, 248, 0.12);
+  background: var(--bg-active);
+  color: var(--text-primary);
 }
 .sub-card {
-  background: rgba(7, 11, 20, 0.45);
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
-  padding: 12px 14px;
+  background: var(--bg-surface);
+  border: none;
+  border-radius: 10px;
+  padding: 16px 18px;
 }
 .conn-item {
-  border: 1px solid var(--border-subtle);
+  border: none;
   border-radius: 8px;
-  padding: 10px 12px;
-  background: rgba(15, 23, 42, 0.55);
+  padding: 12px 14px;
+  background: var(--bg-elevated);
 }
 .ws-card {
-  border: 1px solid var(--border-subtle);
+  border: none;
   border-radius: 8px;
-  padding: 10px 12px;
-  background: rgba(15, 23, 42, 0.55);
+  padding: 12px 14px;
+  background: var(--bg-elevated);
   cursor: pointer;
-  transition: border-color 0.15s ease, background 0.15s ease;
+  transition: background 0.15s ease;
 }
 .ws-card:hover {
-  border-color: rgba(56, 189, 248, 0.55);
+  background: var(--bg-hover);
 }
 .ws-card.selected {
-  border-color: var(--accent-cyan);
-  background: rgba(56, 189, 248, 0.12);
+  background: var(--bg-active-strong);
 }
 .form-box {
-  border-top: 1px dashed var(--border-strong);
-  padding-top: 12px;
-  margin-top: 4px;
+  border-top: 1px solid var(--hairline);
+  padding-top: 14px;
+  margin-top: 6px;
 }
 .grid-2 {
   display: grid;
   grid-template-columns: 1fr 160px;
-  gap: 10px;
+  gap: 12px;
 }
 .grid-even {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 10px;
+  gap: 12px;
 }
 .grid-3-even {
   display: grid;
   grid-template-columns: 1fr 1fr 1fr;
-  gap: 10px;
+  gap: 12px;
 }
 .status-row {
   display: grid;
   grid-template-columns: 130px 1fr 140px 44px auto;
-  gap: 8px;
+  gap: 10px;
   align-items: center;
 }
 .color-input {
   padding: 2px;
-  height: 32px;
+  height: 36px;
   cursor: pointer;
 }
 .field {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
 }
 .field span {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text-secondary);
 }
 .code-box {
   margin: 0;
-  padding: 10px 12px;
+  padding: 12px 14px;
   border-radius: 8px;
-  background: rgba(2, 6, 23, 0.85);
-  border: 1px solid var(--border-subtle);
-  color: #cbd5e1;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
-  line-height: 1.5;
+  background: var(--bg-code);
+  border: 1px solid var(--hairline);
+  color: var(--text-code);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.55;
   overflow-x: auto;
   white-space: pre;
 }
@@ -2585,11 +2807,11 @@ async function copySnippet(text: string, label: string) {
 .tool-card {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 8px 10px;
-  border-radius: 7px;
-  border: 1px solid var(--border-subtle);
-  background: rgba(15, 23, 42, 0.55);
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: none;
+  background: var(--bg-elevated);
 }
 .tool-card code {
   color: var(--accent-cyan);

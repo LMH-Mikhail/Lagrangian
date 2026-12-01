@@ -63,6 +63,10 @@ func Open(dbPath, attachmentsDir string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := s.EnsureBuiltinWorkflowTemplates(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return s, nil
 }
 

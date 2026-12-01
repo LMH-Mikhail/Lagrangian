@@ -1,0 +1,239 @@
+package domain
+
+import "time"
+
+// --- Phase 4.5: 7x24 Autonomous Task Runner & Customizable Workflow Engine ---
+
+type WorkflowTemplate struct {
+	ID                 string    `json:"id"`
+	Name               string    `json:"name"`
+	Description        string    `json:"description"`
+	Builtin            bool      `json:"builtin"`
+	WorkspaceMode      string    `json:"workspace_mode"` // "readonly" | "worktree"
+	Stages             []string  `json:"stages"`         // ordered pipeline stages
+	PromptTemplate     string    `json:"prompt_template"`
+	AllowedPaths       []string  `json:"allowed_paths"`
+	ForbiddenPaths     []string  `json:"forbidden_paths"`
+	MaxDiffFiles       int       `json:"max_diff_files"`
+	MaxDiffLines       int       `json:"max_diff_lines"`
+	VerifyCommands     []string  `json:"verify_commands"`
+	ReproduceCommand   string    `json:"reproduce_command"`
+	MaxFixRounds       int       `json:"max_fix_rounds"`
+	TimeoutSec         int       `json:"timeout_sec"`
+	DeliveryPolicy     string    `json:"delivery_policy"` // "local_branch_only" | "auto_push_branch" | "auto_create_draft_mr"
+	ReviewLLMProfileID string    `json:"review_llm_profile_id"`
+	Enabled            bool      `json:"enabled"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+type AgentRunner struct {
+	ID              string    `json:"id"`
+	Name            string    `json:"name"`
+	Driver          string    `json:"driver"`         // "codex_cli" | "claude_code" | "generic_cli"
+	ExecutionMode   string    `json:"execution_mode"` // "local_runner" | "remote_worker"
+	WorkstationID   string    `json:"workstation_id"`
+	CommandTemplate string    `json:"command_template"`
+	TimeoutSec      int       `json:"timeout_sec"`
+	MaxConcurrent   int       `json:"max_concurrent"`
+	Enabled         bool      `json:"enabled"`
+	LastError       string    `json:"last_error,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+type RunContract struct {
+	Goal               string   `json:"goal"`
+	AcceptanceCriteria string   `json:"acceptance_criteria"`
+	ReferenceAnchors   []string `json:"reference_anchors,omitempty"`
+	AllowedPaths       []string `json:"allowed_paths,omitempty"`
+	ForbiddenPaths     []string `json:"forbidden_paths,omitempty"`
+	VerifyCommands     []string `json:"verify_commands,omitempty"`
+	ReproduceCommand   string   `json:"reproduce_command,omitempty"`
+	MaxDiffFiles       int      `json:"max_diff_files,omitempty"`
+	MaxDiffLines       int      `json:"max_diff_lines,omitempty"`
+	MaxFixRounds       int      `json:"max_fix_rounds,omitempty"`
+	TimeoutSec         int      `json:"timeout_sec,omitempty"`
+	WorkspaceMode      string   `json:"workspace_mode,omitempty"`
+	Stages             []string `json:"stages,omitempty"`
+	PromptTemplate     string   `json:"prompt_template,omitempty"`
+}
+
+type AutoRun struct {
+	ID              string      `json:"id"`
+	TaskID          string      `json:"task_id"`
+	TaskTitle       string      `json:"task_title,omitempty"`
+	TemplateID      string      `json:"template_id"`
+	TemplateName    string      `json:"template_name,omitempty"`
+	RunnerID        string      `json:"runner_id"`
+	RunnerName      string      `json:"runner_name,omitempty"`
+	ExecutionMode   string      `json:"execution_mode"` // "local_runner" | "remote_worker"
+	WorkstationID   string      `json:"workstation_id"`
+	RepoPath        string      `json:"repo_path"`
+	BaseBranch      string      `json:"base_branch"`
+	WorkBranch      string      `json:"work_branch"`
+	WorktreePath    string      `json:"worktree_path"`
+	WorktreeCleaned bool        `json:"worktree_cleaned"`
+	ScheduleMode    string      `json:"schedule_mode"` // "immediate" | "window" | "scheduled"
+	ScheduleWindow  string      `json:"schedule_window"`
+	ScheduledAt     *time.Time  `json:"scheduled_at,omitempty"`
+	DeliveryPolicy  string      `json:"delivery_policy"`
+	Contract        RunContract `json:"contract"`
+	Status          string      `json:"status"` // "queued" | "claimed" | "running" | "succeeded" | "needs_review" | "failed" | "canceled"
+	CurrentStage    string      `json:"current_stage"`
+	FixRoundsUsed   int         `json:"fix_rounds_used"`
+	CommitSHA       string      `json:"commit_sha,omitempty"`
+	DiffSummary     string      `json:"diff_summary,omitempty"`
+	DiffFiles       int         `json:"diff_files"`
+	DiffLines       int         `json:"diff_lines"`
+	OutputMD        string      `json:"output_md,omitempty"`
+	ReviewMD        string      `json:"review_md,omitempty"`
+	ReviewPassed    bool        `json:"review_passed"`
+	MRURL           string      `json:"mr_url,omitempty"`
+	ErrorMsg        string      `json:"error_msg,omitempty"`
+	ClaimedBy       string      `json:"claimed_by,omitempty"`
+	StartedAt       *time.Time  `json:"started_at,omitempty"`
+	FinishedAt      *time.Time  `json:"finished_at,omitempty"`
+	CreatedAt       time.Time   `json:"created_at"`
+	UpdatedAt       time.Time   `json:"updated_at"`
+}
+
+type AutoRunStage struct {
+	ID         string     `json:"id"`
+	RunID      string     `json:"run_id"`
+	Seq        int        `json:"seq"`
+	Stage      string     `json:"stage"`
+	Status     string     `json:"status"` // "pending" | "running" | "passed" | "failed" | "skipped"
+	Summary    string     `json:"summary"`
+	OutputLog  string     `json:"output_log,omitempty"`
+	StartedAt  *time.Time `json:"started_at,omitempty"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
+}
+
+type AutoRunDetail struct {
+	Run    AutoRun        `json:"run"`
+	Stages []AutoRunStage `json:"stages"`
+}
+
+// ClaimedAutoRun bundles everything a remote lagrangian-agent worker needs to
+// execute a claimed run autonomously.
+type ClaimedAutoRun struct {
+	Run      AutoRun          `json:"run"`
+	Template WorkflowTemplate `json:"template"`
+	Runner   AgentRunner      `json:"runner"`
+	Context  string           `json:"context"`
+}
+
+// AutoPickupRule is the internal backend rule model for tag-based automatic
+// queueing (gated behind components.runner.enable_auto_pickup, hidden by default).
+type AutoPickupRule struct {
+	ID             string    `json:"id"`
+	Name           string    `json:"name"`
+	TaskStatus     string    `json:"task_status"`
+	RequiredTags   []string  `json:"required_tags"`
+	TemplateID     string    `json:"template_id"`
+	RunnerID       string    `json:"runner_id"`
+	ScheduleMode   string    `json:"schedule_mode"`
+	ScheduleWindow string    `json:"schedule_window"`
+	DeliveryPolicy string    `json:"delivery_policy"`
+	Enabled        bool      `json:"enabled"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+// BuiltinWorkflowTemplates returns the 5 universal engineering templates that
+// are seeded into SQLite and remain fully customizable by the user (and restorable).
+func BuiltinWorkflowTemplates() []WorkflowTemplate {
+	return []WorkflowTemplate{
+		{
+			ID:             "design",
+			Name:           "需求设计（只读产方案）",
+			Description:    "只读分析代码库与知识库，产出结构化设计方案（边界、改动清单、风险与待确认项），严禁修改任何代码文件。",
+			Builtin:        true,
+			WorkspaceMode:  "readonly",
+			Stages:         []string{"context_gather", "plan_contract", "execute", "scope_guard", "independent_review", "deliver"},
+			PromptTemplate: "你是资深架构师。仅执行只读分析，严禁修改任何源码文件。请基于目标与验收标准，结合代码库现状输出完整的 Markdown 设计方案，包含：1) 复用已有实现与调用链；2) 具体改动文件与数据结构；3) 边界条件与风险；4) 测试验收计划。",
+			AllowedPaths:   []string{},
+			ForbiddenPaths: []string{},
+			MaxDiffFiles:   0,
+			MaxDiffLines:   0,
+			VerifyCommands: []string{},
+			MaxFixRounds:   0,
+			TimeoutSec:     1200,
+			DeliveryPolicy: "local_branch_only",
+			Enabled:        true,
+		},
+		{
+			ID:             "feature",
+			Name:           "需求开发（实现 + 单测 + 审校）",
+			Description:    "在隔离 git worktree 分支中完成功能实现与配套单测，强制执行路径范围守卫、编译/测试硬门禁与独立契约审校。",
+			Builtin:        true,
+			WorkspaceMode:  "worktree",
+			Stages:         []string{"context_gather", "plan_contract", "execute", "scope_guard", "verify_gate", "independent_review", "deliver"},
+			PromptTemplate: "你是资深研发工程师。请严格围绕任务契约和验收标准，在当前隔离分支实现需求并补充对应单元测试。禁止修改与目标无关的模块或重构既有流程。",
+			AllowedPaths:   []string{},
+			ForbiddenPaths: []string{".git/**", "*.env", "*.key", "*.pem"},
+			MaxDiffFiles:   25,
+			MaxDiffLines:   1500,
+			VerifyCommands: []string{},
+			MaxFixRounds:   2,
+			TimeoutSec:     1800,
+			DeliveryPolicy: "local_branch_only",
+			Enabled:        true,
+		},
+		{
+			ID:             "bugfix",
+			Name:           "缺陷修复（TDD 复现 + 最小修复）",
+			Description:    "强制先编写稳定复现缺陷的失败用例并验证失败，再实施最小化业务修复，最终跑通复现用例与全量回归测试。",
+			Builtin:        true,
+			WorkspaceMode:  "worktree",
+			Stages:         []string{"context_gather", "plan_contract", "reproduce", "execute", "scope_guard", "verify_gate", "independent_review", "deliver"},
+			PromptTemplate: "你是故障排查与缺陷修复专家。先在复现阶段编写可稳定复现问题的失败测试；修复阶段仅做最小必要改动使复现测试与回归测试全部通过，禁止顺手重构无关代码。",
+			AllowedPaths:   []string{},
+			ForbiddenPaths: []string{".git/**", "*.env"},
+			MaxDiffFiles:   12,
+			MaxDiffLines:   600,
+			VerifyCommands: []string{},
+			MaxFixRounds:   2,
+			TimeoutSec:     1800,
+			DeliveryPolicy: "local_branch_only",
+			Enabled:        true,
+		},
+		{
+			ID:             "test_qa",
+			Name:           "测试补齐与质量加固",
+			Description:    "强路径白名单限定仅修改测试文件，禁止改动业务源码；补充单测/边界用例并运行竞态与回归测试，暴露的真实业务缺陷仅输出报告。",
+			Builtin:        true,
+			WorkspaceMode:  "worktree",
+			Stages:         []string{"context_gather", "plan_contract", "execute", "scope_guard", "verify_gate", "independent_review", "deliver"},
+			PromptTemplate: "你是 QA 与测试工程师。仅允许新增或修改测试文件，严禁修改业务代码。请针对目标模块补充单元测试、异常边界与回归覆盖；若发现真实业务缺陷，记录清晰复现步骤而非私自改业务代码。",
+			AllowedPaths:   []string{"*_test.go", "tests/**", "test/**", "*_test.py", "test_*.py", "*.spec.ts", "*.test.ts"},
+			ForbiddenPaths: []string{".git/**"},
+			MaxDiffFiles:   20,
+			MaxDiffLines:   1500,
+			VerifyCommands: []string{},
+			MaxFixRounds:   2,
+			TimeoutSec:     1500,
+			DeliveryPolicy: "local_branch_only",
+			Enabled:        true,
+		},
+		{
+			ID:             "review_audit",
+			Name:           "只读代码审查与风险审计",
+			Description:    "完全只读扫描目标分支或提交范围，检查架构违规、并发竞态、错误处理、敏感信息泄露与兼容风险，输出带精确文件行号的审查清单。",
+			Builtin:        true,
+			WorkspaceMode:  "readonly",
+			Stages:         []string{"context_gather", "execute", "scope_guard", "deliver"},
+			PromptTemplate: "你是资深代码审查专家。仅执行只读审查，严禁改动任何文件。请按严重级别（高/中/低）输出审查清单，每条必须附具体文件路径、行号、事实依据与修改建议。",
+			AllowedPaths:   []string{},
+			ForbiddenPaths: []string{},
+			MaxDiffFiles:   0,
+			MaxDiffLines:   0,
+			VerifyCommands: []string{},
+			MaxFixRounds:   0,
+			TimeoutSec:     900,
+			DeliveryPolicy: "local_branch_only",
+			Enabled:        true,
+		},
+	}
+}

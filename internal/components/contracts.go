@@ -19,6 +19,8 @@ const (
 	KindLLMProvider   Kind = "llm_provider"
 	KindKnowledgeBase Kind = "knowledge_base"
 	KindMCPGateway    Kind = "mcp_gateway"
+	KindAutoRunner    Kind = "auto_runner"
+	KindWorkspaceRepo Kind = "workspace_repo"
 )
 
 type HealthState string
@@ -81,10 +83,11 @@ type IssueTracker interface {
 }
 
 type IssueQuery struct {
-	ProjectKey string   `json:"project_key"`
-	Statuses   []string `json:"statuses"`
-	Assignee   string   `json:"assignee"`
-	Keyword    string   `json:"keyword"`
+	ProjectKey  string   `json:"project_key"`
+	Statuses    []string `json:"statuses"`
+	Assignee    string   `json:"assignee"`
+	Keyword     string   `json:"keyword"`
+	ExcludeDone bool     `json:"exclude_done,omitempty"`
 }
 
 type IssueItem struct {
@@ -121,6 +124,39 @@ type AgentThreadMeta struct {
 type LLMProvider interface {
 	Component
 	Generate(ctx context.Context, prompt string, opts GenerateOptions) (string, error)
+}
+
+// ToolCallingLLMProvider is an optional extension implemented by providers that
+// support multi-turn chat messages and structured function/tool calling.
+type ToolCallingLLMProvider interface {
+	LLMProvider
+	ChatWithTools(ctx context.Context, messages []ChatMessage, tools []ToolDefinition, opts GenerateOptions) (ChatResponse, error)
+}
+
+type ChatMessage struct {
+	Role       string     `json:"role"` // "system" | "user" | "assistant" | "tool"
+	Content    string     `json:"content,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
+	ToolName   string     `json:"name,omitempty"`
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+}
+
+type ToolDefinition struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Parameters  map[string]any `json:"parameters"`
+}
+
+type ToolCall struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"` // JSON object string
+}
+
+type ChatResponse struct {
+	Content      string     `json:"content"`
+	ToolCalls    []ToolCall `json:"tool_calls,omitempty"`
+	FinishReason string     `json:"finish_reason,omitempty"`
 }
 
 type GenerateOptions struct {

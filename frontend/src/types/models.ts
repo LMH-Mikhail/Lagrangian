@@ -47,6 +47,13 @@ export interface AppConfig {
       transport: string
       allow_write: boolean
     }
+    runner?: {
+      enabled: boolean
+      max_concurrent: number
+      default_window?: string
+      worktree_base_dir?: string
+      notify_bot_role?: string
+    }
   }
 }
 
@@ -308,8 +315,8 @@ export interface KnowledgeGraph {
 
 export interface OrbitNode {
   id: string
-  ring: 1 | 2 | 3
-  kind: 'task' | 'repo' | 'component'
+  ring: 1 | 2 | 3 | 4
+  kind: 'task' | 'issue' | 'project' | 'component' | 'repo'
   label: string
   subtitle: string
   status: string
@@ -317,11 +324,19 @@ export interface OrbitNode {
   meta?: Record<string, string>
 }
 
+export interface OrbitEdge {
+  from_id: string
+  to_id: string
+  kind: 'task_issue' | 'task_project' | string
+  branch?: string
+}
+
 export interface OrbitSnapshot {
   center_label: string
   mode: string
   host_os: string
   nodes: OrbitNode[]
+  edges?: OrbitEdge[]
   stats: {
     total_tasks: number
     active_tasks: number
@@ -617,4 +632,234 @@ export interface OutboxFlushResult {
   sent: number
   failed: number
   dead: number
+}
+
+// --- Phase 4.5: 7x24 Autonomous Task Runner & Customizable Workflow Templates ---
+
+export interface WorkflowTemplate {
+  id: string
+  name: string
+  description: string
+  builtin: boolean
+  workspace_mode: 'readonly' | 'worktree' | string
+  stages: string[]
+  prompt_template: string
+  allowed_paths: string[]
+  forbidden_paths: string[]
+  max_diff_files: number
+  max_diff_lines: number
+  verify_commands: string[]
+  reproduce_command: string
+  max_fix_rounds: number
+  timeout_sec: number
+  delivery_policy: 'local_branch_only' | 'auto_push_branch' | 'auto_create_draft_mr' | string
+  review_llm_profile_id: string
+  enabled: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface AgentRunner {
+  id: string
+  name: string
+  driver: 'codex_cli' | 'claude_code' | 'generic_cli' | string
+  execution_mode: 'local_runner' | 'remote_worker' | string
+  workstation_id: string
+  command_template: string
+  extra_env?: Record<string, string>
+  timeout_sec: number
+  enabled: boolean
+  last_status: string
+  last_error: string
+  created_at: string
+  updated_at: string
+}
+
+export interface RunContract {
+  goal: string
+  acceptance_criteria: string
+  reference_anchors: string[]
+  workspace_mode: string
+  stages: string[]
+  allowed_paths: string[]
+  forbidden_paths: string[]
+  max_diff_files: number
+  max_diff_lines: number
+  verify_commands: string[]
+  reproduce_command: string
+  max_fix_rounds: number
+  timeout_sec: number
+}
+
+export interface AutoRun {
+  id: string
+  task_id: string
+  task_title?: string
+  template_id: string
+  runner_id: string
+  execution_mode: 'local_runner' | 'remote_worker' | string
+  workstation_id: string
+  repo_path: string
+  base_branch: string
+  work_branch: string
+  worktree_path: string
+  worktree_cleaned: boolean
+  schedule_mode: 'immediate' | 'window' | 'scheduled' | string
+  schedule_window: string
+  scheduled_at?: string
+  delivery_policy: 'local_branch_only' | 'auto_push_branch' | 'auto_create_draft_mr' | string
+  status: 'queued' | 'claimed' | 'running' | 'succeeded' | 'needs_review' | 'failed' | 'canceled' | string
+  current_stage: string
+  contract: RunContract
+  fix_rounds_used: number
+  commit_sha: string
+  diff_summary: string
+  diff_files: number
+  diff_lines: number
+  output_md: string
+  review_md: string
+  review_passed: boolean
+  error_msg: string
+  claimed_by: string
+  started_at?: string
+  finished_at?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface AutoRunStage {
+  id: string
+  run_id: string
+  seq: number
+  stage: string
+  status: 'pending' | 'running' | 'passed' | 'failed' | 'skipped' | string
+  summary: string
+  output_log: string
+  started_at?: string
+  finished_at?: string
+}
+
+export interface AutoRunDetail {
+  run: AutoRun
+  stages: AutoRunStage[]
+}
+
+// --- Workspace Git Repository Catalog & Branch Management ---
+
+export interface BoundTaskRef {
+  task_id: string
+  task_title: string
+  task_status: string
+  branch_name: string
+}
+
+export type RepoSourceMode = 'workstation' | 'server_local' | 'remote_host'
+
+export interface RepoSource {
+  id: string
+  name: string
+  mode: RepoSourceMode
+  workstation_id?: string
+  workstation_name?: string
+  connection_id?: string
+  connection_name?: string
+  connection_driver?: string
+  roots: string[]
+  max_depth: number
+  exclude_names: string[]
+  search_filter?: string
+  selected_projects?: string[]
+  enabled: boolean
+  repo_count?: number
+  last_synced_at?: string
+  last_error?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface SyncRepoSourceResult {
+  source: RepoSource
+  synced_count: number
+  dirty_count: number
+  deferred_note?: string
+}
+
+export interface ProjectSetting {
+  project_key: string
+  project_name: string
+  default_branch: string
+  updated_at: string
+}
+
+export interface WorkspaceRepo {
+  id: string
+  source_mode?: RepoSourceMode | string
+  source_id?: string
+  connection_id?: string
+  workstation_id: string
+  workstation_name?: string
+  name: string
+  rel_path: string
+  repo_path: string
+  branch: string
+  default_branch?: string
+  default_branch_source?: 'manual' | 'auto' | string
+  dirty: boolean
+  staged: number
+  modified: number
+  untracked: number
+  ahead: number
+  behind: number
+  last_commit_sha: string
+  last_commit_date: string
+  last_commit_subject: string
+  remote_url: string
+  web_url?: string
+  local_branches: string[]
+  remote_branches: string[]
+  error?: string
+  bound_tasks?: BoundTaskRef[]
+  synced_at: string
+  updated_at: string
+}
+
+export interface WorkstationWorkspaceConfig {
+  workstation_id: string
+  roots: string[]
+  max_depth: number
+  exclude_names: string[]
+  updated_at: string
+}
+
+export interface PrepareRepoTarget {
+  repo_path: string
+  repo_name: string
+  branch_name: string
+}
+
+export interface BranchActionParams {
+  target_branch?: string
+  base_ref?: string
+  push_remote?: boolean
+  task_id?: string
+  items?: PrepareRepoTarget[]
+}
+
+export interface BranchActionJob {
+  id: string
+  workstation_id: string
+  workstation_name?: string
+  repo_path: string
+  repo_name: string
+  operation: 'fetch' | 'switch_existing' | 'create_branch' | 'prepare_task' | string
+  params: BranchActionParams
+  commands: string[]
+  description: string
+  status: 'preview' | 'queued' | 'running' | 'succeeded' | 'failed' | 'expired' | string
+  output?: string
+  error_msg?: string
+  expires_at: string
+  created_at: string
+  updated_at: string
+  finished_at?: string
 }

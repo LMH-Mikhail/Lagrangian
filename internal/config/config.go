@@ -82,6 +82,15 @@ type MCPConfig struct {
 	AllowWrite bool   `yaml:"allow_write" json:"allow_write"`
 }
 
+type RunnerConfig struct {
+	Enabled          bool   `yaml:"enabled" json:"enabled"`
+	EnableAutoPickup bool   `yaml:"enable_auto_pickup" json:"enable_auto_pickup"` // Hidden internal flag, default false
+	MaxConcurrent    int    `yaml:"max_concurrent" json:"max_concurrent"`
+	DefaultWindow    string `yaml:"default_window,omitempty" json:"default_window,omitempty"`
+	WorktreeBaseDir  string `yaml:"worktree_base_dir,omitempty" json:"worktree_base_dir,omitempty"`
+	NotifyBotRole    string `yaml:"notify_bot_role,omitempty" json:"notify_bot_role,omitempty"`
+}
+
 type ComponentsConfig struct {
 	CodeHosts      []ComponentSlot `yaml:"code_hosts" json:"code_hosts"`
 	IssueTrackers  []ComponentSlot `yaml:"issue_trackers" json:"issue_trackers"`
@@ -90,6 +99,7 @@ type ComponentsConfig struct {
 	LLMProviders   []ComponentSlot `yaml:"llm_providers" json:"llm_providers"`
 	KnowledgeBases []ComponentSlot `yaml:"knowledge_bases" json:"knowledge_bases"`
 	MCP            MCPConfig       `yaml:"mcp" json:"mcp"`
+	Runner         RunnerConfig    `yaml:"runner" json:"runner"`
 }
 
 // Default returns a clean, portable baseline configuration with zero personal data.
@@ -124,6 +134,13 @@ func Default(layout paths.Layout) Config {
 				Enabled:    false,
 				Transport:  "http_sse",
 				AllowWrite: false,
+			},
+			Runner: RunnerConfig{
+				Enabled:          true,
+				EnableAutoPickup: false,
+				MaxConcurrent:    1,
+				DefaultWindow:    "",
+				NotifyBotRole:    "report",
 			},
 		},
 	}

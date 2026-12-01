@@ -4,6 +4,7 @@
 package gitlab
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -365,6 +366,128 @@ func (c *Client) getJSON(ctx context.Context, apiPath string, query url.Values, 
 	}
 	if err := json.Unmarshal(body, dst); err != nil {
 		return fmt.Errorf("解析 GitLab 响应失败: %w", err)
+	}
+	return nil
+}
+
+type BranchInfo struct {
+	Name          string
+	Default       bool
+	CommitSHA     string
+	CommitDate    string
+	CommitSubject string
+}
+
+// ListBranches returns up to limit branches for a GitLab project path or ID.
+func (c *Client) ListBranches(ctx context.Context, project string, limit int) ([]BranchInfo, error) {
+	project = strings.TrimSpace(project)
+	if project == "" {
+		return nil, fmt.Errorf("GitLab 项目路径不能为空")
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 100
+	}
+	q := url.Values{}
+	q.Set("per_page", fmt.Sprintf("%d", limit))
+	var raw []struct {
+		Name    string `json:"name"`
+		Default bool   `json:"default"`
+		Commit  struct {
+			ID            string `json:"id"`
+			Title         string `json:"title"`
+			CommittedDate string `json:"committed_date"`
+		} `json:"commit"`
+	}
+	path := fmt.Sprintf("/api/v4/projects/%s/repository/branches", url.PathEscape(project))
+	if err := c.getJSON(ctx, path, q, &raw); err != nil {
+		return nil, err
+	}
+	out := make([]BranchInfo, 0, len(raw))
+	for _, b := range raw {
+		out = append(out, BranchInfo{
+			Name:          b.Name,
+			Default:       b.Default,
+			CommitSHA:     b.Commit.ID,
+			CommitDate:    b.Commit.CommittedDate,
+			CommitSubject: b.Commit.Title,
+		})
+	}
+	return out, nil
+}
+
+// CreateBranch creates a new remote branch directly on GitLab via REST API v4.
+func (c *Client) CreateBranch(ctx context.Context, project, newBranch, baseRef string) (BranchInfo, error) {
+	project = strings.TrimSpace(project)
+	newBranch = strings.TrimSpace(newBranch)
+	baseRef = strings.TrimSpace(baseRef)
+	if project == "" || newBranch == "" || baseRef == "" {
+		return BranchInfo{}, fmt.Errorf("项目路径、新分支名与基准分支不能为空")
+	}
+	var resp struct {
+		Name    string `json:"name"`
+		Default bool   `json:"default"`
+		Commit  struct {
+			ID            string `json:"id"`
+			Title         string `json:"title"`
+			CommittedDate string `json:"committed_date"`
+		} `json:"commit"`
+	}
+	path := fmt.Sprintf("/api/v4/projects/%s/repository/branches", url.PathEscape(project))
+	if err := c.postJSON(ctx, path, map[string]string{
+		"branch": newBranch,
+		"ref":    baseRef,
+	}, &resp); err != nil {
+		return BranchInfo{}, err
+	}
+	return BranchInfo{
+		Name:          resp.Name,
+		Default:       resp.Default,
+		CommitSHA:     resp.Commit.ID,
+		CommitDate:    resp.Commit.CommittedDate,
+		CommitSubject: resp.Commit.Title,
+	}, nil
+}
+
+func (c *Client) postJSON(ctx context.Context, apiPath string, payload any, dst any) error {
+	if c.cfg.BaseURL == "" {
+		return fmt.Errorf("GitLab base_url 未配置")
+	}
+	rawBody, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.BaseURL+apiPath, bytes.NewReader(rawBody))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if c.cfg.Secret != "" {
+		if strings.EqualFold(c.cfg.AuthType, "oauth_password") {
+			req.Header.Set("Authorization", "Bearer "+c.cfg.Secret)
+		} else {
+			req.Header.Set("PRIVATE-TOKEN", c.cfg.Secret)
+		}
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("GitLab 网络请求失败: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return fmt.Errorf("GitLab 认证或权限失败 (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("GitLab 返回错误 (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if dst != nil && len(body) > 0 {
+		if err := json.Unmarshal(body, dst); err != nil {
+			return fmt.Errorf("解析 GitLab 响应失败: %w", err)
+		}
 	}
 	return nil
 }

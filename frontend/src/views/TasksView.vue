@@ -1,20 +1,23 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { api, attachmentAccessURL } from '../api/client'
-import { useAutoDismiss } from '../utils/autoDismiss'
+import FloatingToast from '../components/FloatingToast.vue'
 import type {
   AppConfig,
+  Attachment,
+  BranchActionJob,
   CommitCandidate,
   GitLabRemoteCommit,
   IntegrationConnection,
-  ReconcileResult,
   Task,
   TaskDetail,
+  WorkspaceRepo,
 } from '../types/models'
 
 const props = defineProps<{
   config: AppConfig
   initialTaskId?: string
+  createTrigger?: number
 }>()
 
 const emit = defineEmits<{
@@ -29,10 +32,76 @@ const searchQuery = ref('')
 const includeArchived = ref(false)
 const errorMsg = ref('')
 const noticeMsg = ref('')
-useAutoDismiss(errorMsg, 3000)
-useAutoDismiss(noticeMsg, 3000)
 
 const showNewTask = ref(false)
+const showTaskMetaModal = ref(false)
+const savingTaskMeta = ref(false)
+const taskMetaDraft = reactive({
+  priority: 'medium' as Task['priority'],
+  due_date: '',
+  tagsText: '',
+  description: '',
+  next_action: '',
+  blocker: '',
+  resume_condition: '',
+})
+const showProgressModal = ref(false)
+const savingProgress = ref(false)
+const showBindRepoModal = ref(false)
+const savingBindRepo = ref(false)
+
+const DEFAULT_SECTION_LIMIT = 3
+const LOAD_MORE_STEP = 10
+const progressLimit = ref(DEFAULT_SECTION_LIMIT)
+const commitsLimit = ref(DEFAULT_SECTION_LIMIT)
+const threadsLimit = ref(DEFAULT_SECTION_LIMIT)
+
+const visibleProgress = computed(() => (detail.value?.progress || []).slice(0, progressLimit.value))
+const visibleCommits = computed(() => (detail.value?.commits || []).slice(0, commitsLimit.value))
+const visibleAgentThreads = computed(() =>
+  (detail.value?.agent_threads || []).slice(0, threadsLimit.value),
+)
+
+watch(selectedId, () => {
+  progressLimit.value = DEFAULT_SECTION_LIMIT
+  commitsLimit.value = DEFAULT_SECTION_LIMIT
+  threadsLimit.value = DEFAULT_SECTION_LIMIT
+})
+
+const collapsedHtmlPreviews = reactive<Record<string, boolean>>({})
+const lightboxAttachment = ref<Attachment | null>(null)
+
+function isHtmlAttachment(a: Attachment): boolean {
+  const mt = (a.mime_type || '').toLowerCase()
+  const fn = (a.filename || '').toLowerCase()
+  return mt.includes('text/html') || fn.endsWith('.html') || fn.endsWith('.htm')
+}
+
+function isImageAttachment(a: Attachment): boolean {
+  const mt = (a.mime_type || '').toLowerCase()
+  const fn = (a.filename || '').toLowerCase()
+  return mt.startsWith('image/') || /\.(png|jpe?g|gif|webp|svg)$/i.test(fn)
+}
+
+function isPdfAttachment(a: Attachment): boolean {
+  const mt = (a.mime_type || '').toLowerCase()
+  const fn = (a.filename || '').toLowerCase()
+  return mt === 'application/pdf' || fn.endsWith('.pdf')
+}
+
+function toggleHtmlPreview(attId: string) {
+  collapsedHtmlPreviews[attId] = !collapsedHtmlPreviews[attId]
+}
+
+function priorityLabel(p: string): string {
+  const m: Record<string, string> = {
+    low: '低优先级',
+    medium: '中优先级',
+    high: '高优先级',
+    urgent: '紧急',
+  }
+  return m[p] || p
+}
 const newTask = reactive({
   title: '',
   description: '',
@@ -51,18 +120,38 @@ const progressForm = reactive({
 const pendingFiles = ref<File[]>([])
 
 const repoForm = reactive({
+  workstation_id: '',
   repo_name: '',
   repo_path: '',
   branch_name: '',
+})
+const workspaceRepos = ref<WorkspaceRepo[]>([])
+const selectedCatalogRepoId = ref('')
+const preparePreviewJob = ref<BranchActionJob | null>(null)
+const preparingBranches = ref(false)
+
+const selectedCatalogRepo = computed(
+  () => workspaceRepos.value.find((r) => r.id === selectedCatalogRepoId.value) || null,
+)
+const catalogBranchOptions = computed(() => {
+  const r = selectedCatalogRepo.value
+  if (!r) return []
+  const set = new Set<string>()
+  if (r.branch) set.add(r.branch)
+  for (const b of r.local_branches || []) set.add(b)
+  for (const rb of r.remote_branches || []) {
+    const idx = rb.indexOf('/')
+    set.add(idx > 0 ? rb.slice(idx + 1) : rb)
+  }
+  return Array.from(set)
 })
 
 const showCandidates = ref(false)
 const candidates = ref<CommitCandidate[]>([])
 const candidateWarnings = ref<string[]>([])
 const selectedSHAs = ref<string[]>([])
-const reconcileResult = ref<ReconcileResult | null>(null)
 
-// Phase 2: Remote GitLab commit lookup & binding
+// Phase 2: Remote GitLab/GitHub commit lookup & binding
 const gitlabConns = ref<IntegrationConnection[]>([])
 const showRemoteCommits = ref(false)
 const remoteForm = reactive({
@@ -70,6 +159,7 @@ const remoteForm = reactive({
   project: '',
   branch: '',
 })
+const remoteProjectOptions = ref<string[]>([])
 const remoteCommits = ref<GitLabRemoteCommit[]>([])
 const selectedRemoteSHAs = ref<string[]>([])
 const loadingRemoteCommits = ref(false)
@@ -92,9 +182,18 @@ watch(
   },
 )
 
+watch(
+  () => props.createTrigger,
+  (n) => {
+    if (n && n > 0) {
+      showNewTask.value = true
+    }
+  },
+)
+
 onMounted(async () => {
   newTask.status = props.config.workflow.task_statuses[0]?.key || 'backlog'
-  await Promise.all([loadTasks(), loadGitLabConnections()])
+  await Promise.all([loadTasks(), loadGitLabConnections(), loadWorkspaceRepos()])
   if (selectedId.value) {
     await loadDetail(selectedId.value)
   } else if (tasks.value.length > 0) {
@@ -102,6 +201,24 @@ onMounted(async () => {
     await loadDetail(selectedId.value)
   }
 })
+
+async function loadWorkspaceRepos() {
+  try {
+    const res = await api.listWorkspaceRepos()
+    workspaceRepos.value = res.repos || []
+  } catch {
+    // non-fatal
+  }
+}
+
+function applyCatalogRepo() {
+  const r = selectedCatalogRepo.value
+  if (!r) return
+  repoForm.workstation_id = r.workstation_id
+  repoForm.repo_name = r.name
+  repoForm.repo_path = r.repo_path
+  repoForm.branch_name = r.branch || ''
+}
 
 async function loadGitLabConnections() {
   try {
@@ -140,7 +257,6 @@ async function loadDetail(id: string) {
   try {
     detail.value = await api.getTaskDetail(id)
     showCandidates.value = false
-    reconcileResult.value = null
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '加载任务详情失败'
   }
@@ -179,6 +295,62 @@ async function createTask() {
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '创建任务失败'
   }
+}
+
+function openTaskMetaModal() {
+  if (!detail.value) return
+  const t = detail.value.task
+  taskMetaDraft.priority = t.priority || 'medium'
+  taskMetaDraft.due_date = t.due_date || ''
+  taskMetaDraft.tagsText = (t.tags || []).join(', ')
+  taskMetaDraft.description = t.description || ''
+  taskMetaDraft.next_action = t.next_action || ''
+  taskMetaDraft.blocker = t.blocker || ''
+  taskMetaDraft.resume_condition = t.resume_condition || ''
+  showTaskMetaModal.value = true
+}
+
+async function saveTaskMetaModal() {
+  if (!detail.value) return
+  savingTaskMeta.value = true
+  errorMsg.value = ''
+  try {
+    await api.updateTask(detail.value.task.id, {
+      priority: taskMetaDraft.priority,
+      due_date: taskMetaDraft.due_date,
+      tags: taskMetaDraft.tagsText
+        .split(/[,，]/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+      description: taskMetaDraft.description,
+      next_action: taskMetaDraft.next_action,
+      blocker: taskMetaDraft.blocker,
+      resume_condition: taskMetaDraft.resume_condition,
+    })
+    showTaskMetaModal.value = false
+    noticeMsg.value = '任务配置已保存。'
+    await Promise.all([loadTasks(), loadDetail(detail.value.task.id)])
+    emit('changed')
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '保存任务配置失败'
+  } finally {
+    savingTaskMeta.value = false
+  }
+}
+
+function openProgressModal() {
+  if (!progressForm.occurred_on) {
+    progressForm.occurred_on = new Date().toISOString().slice(0, 10)
+  }
+  showProgressModal.value = true
+}
+
+function removePendingFile(idx: number) {
+  pendingFiles.value.splice(idx, 1)
+}
+
+function openBindRepoModal() {
+  showBindRepoModal.value = true
 }
 
 async function patchCurrentTask(patch: Partial<Task>) {
@@ -224,7 +396,11 @@ function onPasteProgress(ev: ClipboardEvent) {
 
 async function submitProgress() {
   if (!detail.value) return
-  if (!progressForm.title.trim() && !progressForm.body.trim()) return
+  if (!progressForm.title.trim() && !progressForm.body.trim()) {
+    errorMsg.value = '请填写进展标题或进展正文。'
+    return
+  }
+  savingProgress.value = true
   errorMsg.value = ''
   try {
     const entry = await api.addProgress(detail.value.task.id, {
@@ -238,10 +414,14 @@ async function submitProgress() {
     progressForm.title = ''
     progressForm.body = ''
     pendingFiles.value = []
+    showProgressModal.value = false
+    noticeMsg.value = '工作进展已保存。'
     await Promise.all([loadTasks(), loadDetail(detail.value.task.id)])
     emit('changed')
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '保存进展失败'
+  } finally {
+    savingProgress.value = false
   }
 }
 
@@ -253,21 +433,70 @@ async function deleteProgress(progressId: string) {
 }
 
 async function bindRepo() {
-  if (!detail.value || !repoForm.branch_name.trim()) return
+  if (!detail.value || !repoForm.branch_name.trim()) {
+    errorMsg.value = '请填写分支名称。'
+    return
+  }
+  savingBindRepo.value = true
   errorMsg.value = ''
   try {
     await api.bindRepo(detail.value.task.id, {
+      workstation_id: repoForm.workstation_id || undefined,
       repo_name: repoForm.repo_name,
       repo_path: repoForm.repo_path,
       branch_name: repoForm.branch_name,
     })
+    repoForm.workstation_id = ''
     repoForm.repo_name = ''
     repoForm.repo_path = ''
     repoForm.branch_name = ''
+    selectedCatalogRepoId.value = ''
+    showBindRepoModal.value = false
+    noticeMsg.value = '仓库分支已绑定。'
     await Promise.all([loadTasks(), loadDetail(detail.value.task.id)])
     emit('changed')
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '绑定仓库失败'
+  } finally {
+    savingBindRepo.value = false
+  }
+}
+
+async function previewPrepareTaskBranches() {
+  if (!detail.value) return
+  errorMsg.value = ''
+  preparingBranches.value = true
+  try {
+    preparePreviewJob.value = await api.previewBranchAction({
+      operation: 'prepare_task',
+      task_id: detail.value.task.id,
+    })
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '生成一键切齐预览失败'
+  } finally {
+    preparingBranches.value = false
+  }
+}
+
+async function confirmPrepareTaskBranches() {
+  if (!preparePreviewJob.value) return
+  errorMsg.value = ''
+  preparingBranches.value = true
+  try {
+    const job = await api.executeBranchAction(preparePreviewJob.value.id)
+    preparePreviewJob.value = null
+    if (job.status === 'succeeded') {
+      noticeMsg.value = `已切齐本任务关联分支（${job.description}）。`
+      await loadWorkspaceRepos()
+    } else if (job.status === 'queued' || job.status === 'running') {
+      noticeMsg.value = '一键切齐分支指令已派发至工作节点队列，等待 lagrangian-agent 执行。'
+    } else {
+      errorMsg.value = job.error_msg || '切齐分支执行失败'
+    }
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '执行切齐分支失败'
+  } finally {
+    preparingBranches.value = false
   }
 }
 
@@ -312,9 +541,14 @@ async function unbindCommit(commitId: string) {
 async function runRebaseReconcile() {
   if (!detail.value) return
   errorMsg.value = ''
-  reconcileResult.value = await api.reconcileRebases(detail.value.task.id)
-  await Promise.all([loadTasks(), loadDetail(detail.value.task.id)])
-  emit('changed')
+  try {
+    const res = await api.reconcileRebases(detail.value.task.id)
+    noticeMsg.value = `扫描 ${res.scanned_branches} 条分支，归并 ${res.replaced.length} 条被 rebase 替代的提交。`
+    await Promise.all([loadTasks(), loadDetail(detail.value.task.id)])
+    emit('changed')
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '核验 Rebase 归并失败'
+  }
 }
 
 async function unlinkRemote(linkId: string) {
@@ -329,16 +563,38 @@ async function unlinkRemote(linkId: string) {
   }
 }
 
+async function loadRemoteProjectOptions(connId: string) {
+  remoteProjectOptions.value = []
+  if (!connId) return
+  try {
+    const res = await api.gitlabProjects(connId)
+    remoteProjectOptions.value = (res.projects || [])
+      .map((p) => p.path_with_namespace)
+      .filter(Boolean)
+  } catch {
+    // ignore autocomplete fetch failure
+  }
+}
+
 async function openRemoteCommits() {
   showRemoteCommits.value = !showRemoteCommits.value
-  if (showRemoteCommits.value && gitlabConns.value.length === 0) {
-    await loadGitLabConnections()
+  if (showRemoteCommits.value) {
+    if (gitlabConns.value.length === 0) {
+      await loadGitLabConnections()
+    }
+    if (detail.value && detail.value.repos.length > 0) {
+      if (!remoteForm.project.trim()) remoteForm.project = detail.value.repos[0].repo_name
+      if (!remoteForm.branch.trim()) remoteForm.branch = detail.value.repos[0].branch_name
+    }
+    if (remoteForm.connection_id) {
+      await loadRemoteProjectOptions(remoteForm.connection_id)
+    }
   }
 }
 
 async function queryRemoteCommits() {
   if (!remoteForm.connection_id || !remoteForm.project.trim() || !remoteForm.branch.trim()) {
-    errorMsg.value = '请选择 GitLab 连接并填写项目路径与分支名。'
+    errorMsg.value = '请选择远端连接并填写仓库路径（如 owner/repo）与分支名。'
     return
   }
   loadingRemoteCommits.value = true
@@ -444,10 +700,11 @@ async function unlinkAgentThread(threadId: string) {
       <div class="row">
         <input
           v-model="searchQuery"
-          placeholder="搜索标题、描述、下一步…"
+          style="flex: 1; min-width: 0"
+          placeholder="搜索任务…"
           @keyup.enter="loadTasks"
         />
-        <select v-model="statusFilter" style="width: 120px" @change="loadTasks">
+        <select v-model="statusFilter" style="width: 112px; flex-shrink: 0" @change="loadTasks">
           <option value="">全部状态</option>
           <option v-for="st in config.workflow.task_statuses" :key="st.key" :value="st.key">
             {{ st.label }}
@@ -496,11 +753,12 @@ async function unlinkAgentThread(threadId: string) {
     </section>
 
     <section class="stack detail-col">
-      <div v-if="errorMsg" class="error-banner">{{ errorMsg }}</div>
-      <div v-if="noticeMsg" class="notice-banner row" style="justify-content: space-between">
-        <span>{{ noticeMsg }}</span>
-        <button class="ghost" @click="noticeMsg = ''">关闭</button>
-      </div>
+      <FloatingToast
+        :error="errorMsg"
+        :notice="noticeMsg"
+        @clear-error="errorMsg = ''"
+        @clear-notice="noticeMsg = ''"
+      />
 
       <template v-if="detail">
         <div class="card stack">
@@ -524,6 +782,7 @@ async function unlinkAgentThread(threadId: string) {
               </div>
             </div>
             <div class="row">
+              <button @click="openTaskMetaModal">任务配置</button>
               <button @click="patchCurrentTask({ archived: !detail.task.archived })">
                 {{ detail.task.archived ? '恢复归档' : '归档' }}
               </button>
@@ -531,113 +790,34 @@ async function unlinkAgentThread(threadId: string) {
             </div>
           </div>
 
-          <div class="grid-3">
-            <label class="field">
-              <span>优先级</span>
-              <select
-                :value="detail.task.priority"
-                @change="
-                  patchCurrentTask({
-                    priority: ($event.target as HTMLSelectElement).value as Task['priority'],
-                  })
-                "
-              >
-                <option value="low">低优先级</option>
-                <option value="medium">中优先级</option>
-                <option value="high">高优先级</option>
-                <option value="urgent">紧急</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>截止日期</span>
-              <input
-                type="date"
-                :value="detail.task.due_date"
-                @change="patchCurrentTask({ due_date: ($event.target as HTMLInputElement).value })"
-              />
-            </label>
-            <label class="field">
-              <span>标签（逗号分隔）</span>
-              <input
-                :value="(detail.task.tags || []).join(', ')"
-                placeholder="失焦自动保存"
-                @change="
-                  patchCurrentTask({
-                    tags: ($event.target as HTMLInputElement).value
-                      .split(/[,，]/)
-                      .map((s) => s.trim())
-                      .filter(Boolean),
-                  })
-                "
-              />
-            </label>
+          <!-- Compact Task Meta Summary Strip -->
+          <div class="row task-meta-summary" style="flex-wrap: wrap; gap: 8px">
+            <span class="badge">{{ priorityLabel(detail.task.priority) }}</span>
+            <span v-if="detail.task.due_date" class="badge">截止 {{ detail.task.due_date }}</span>
+            <span v-for="tag in detail.task.tags || []" :key="tag" class="badge">#{{ tag }}</span>
+            <span v-if="detail.task.blocker" class="badge" style="color: var(--accent-rose)">
+              阻塞：{{ detail.task.blocker }}
+            </span>
+            <span v-if="detail.task.next_action" class="muted" style="font-size: 12.5px">
+              下一步：{{ detail.task.next_action }}
+            </span>
           </div>
-
-          <label class="field">
-            <span>任务描述</span>
-            <textarea
-              rows="2"
-              :value="detail.task.description"
-              placeholder="补充任务背景、目标或验收条件（失焦自动保存）"
-              @change="patchCurrentTask({ description: ($event.target as HTMLTextAreaElement).value })"
-            ></textarea>
-          </label>
-
-          <div class="grid-3">
-            <label class="field">
-              <span>下一步行动</span>
-              <input
-                :value="detail.task.next_action"
-                placeholder="失焦自动保存"
-                @change="patchCurrentTask({ next_action: ($event.target as HTMLInputElement).value })"
-              />
-            </label>
-            <label class="field">
-              <span>阻塞与等待</span>
-              <input
-                :value="detail.task.blocker"
-                placeholder="无阻塞留空"
-                @change="patchCurrentTask({ blocker: ($event.target as HTMLInputElement).value })"
-              />
-            </label>
-            <label class="field">
-              <span>恢复条件</span>
-              <input
-                :value="detail.task.resume_condition"
-                placeholder="解除阻塞的条件"
-                @change="patchCurrentTask({ resume_condition: ($event.target as HTMLInputElement).value })"
-              />
-            </label>
-          </div>
+          <p v-if="detail.task.description" class="task-desc-preview">
+            {{ detail.task.description }}
+          </p>
         </div>
 
         <div class="card stack">
-          <strong>工作进展与证据附件</strong>
-          <div class="stack progress-editor" @paste="onPasteProgress">
-            <div class="grid-2">
-              <input v-model="progressForm.title" placeholder="进展标题（留空默认取正文首行）" />
-              <input v-model="progressForm.occurred_on" type="date" />
-            </div>
-            <textarea
-              v-model="progressForm.body"
-              rows="3"
-              placeholder="记录进展正文，支持直接 Ctrl/Cmd+V 粘贴截图作为附件…"
-            ></textarea>
-            <div class="row" style="justify-content: space-between; flex-wrap: wrap">
-              <div class="row">
-                <label class="file-btn">
-                  选择附件（图片/HTML/文件）
-                  <input type="file" multiple hidden @change="onFileSelect" />
-                </label>
-                <span v-if="pendingFiles.length" class="muted">
-                  待上传 {{ pendingFiles.length }} 个文件
-                </span>
-              </div>
-              <button class="primary" @click="submitProgress">保存进展</button>
-            </div>
+          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+            <strong>工作进展与证据附件 ({{ detail.progress.length }})</strong>
+            <button class="primary" @click="openProgressModal">+ 记录进展</button>
           </div>
 
-          <div v-for="p in detail.progress" :key="p.id" class="progress-item stack">
+          <div v-if="detail.progress.length === 0" class="muted" style="font-size: 12.5px">
+            暂无进展记录，点击右上角「+ 记录进展」添加进度或上传可视化 HTML / 截图。
+          </div>
+
+          <div v-for="p in visibleProgress" :key="p.id" class="progress-item stack">
             <div class="row" style="justify-content: space-between">
               <div class="row">
                 <strong>{{ p.title }}</strong>
@@ -646,23 +826,107 @@ async function unlinkAgentThread(threadId: string) {
               <button class="ghost danger" @click="deleteProgress(p.id)">删除</button>
             </div>
             <p v-if="p.body" class="progress-body">{{ p.body }}</p>
-            <div v-if="p.attachments?.length" class="row" style="flex-wrap: wrap">
-              <a
-                v-for="a in p.attachments"
+            <div v-if="p.attachments?.length" class="stack" style="gap: 10px">
+              <!-- Inline Live HTML Visualizations -->
+              <div
+                v-for="a in p.attachments.filter((x) => isHtmlAttachment(x))"
                 :key="a.id"
-                :href="attachmentAccessURL(a.download_url)"
-                target="_blank"
-                rel="noopener"
-                class="att-chip"
+                class="html-viz-card stack"
               >
-                <img
-                  v-if="a.mime_type.startsWith('image/')"
+                <div class="row html-viz-bar">
+                  <div class="row" style="gap: 8px; min-width: 0">
+                    <span class="badge" style="color: var(--accent-primary)">HTML 可视化</span>
+                    <strong class="viz-filename">{{ a.filename }}</strong>
+                  </div>
+                  <div class="row" style="gap: 6px; flex-wrap: wrap">
+                    <button class="ghost" style="padding: 3px 8px; font-size: 12px" @click="toggleHtmlPreview(a.id)">
+                      {{ collapsedHtmlPreviews[a.id] ? '展开预览' : '收起预览' }}
+                    </button>
+                    <button class="ghost" style="padding: 3px 8px; font-size: 12px" @click="lightboxAttachment = a">
+                      放大查看
+                    </button>
+                    <a
+                      :href="attachmentAccessURL(a.download_url)"
+                      target="_blank"
+                      rel="noopener"
+                      class="viz-link-btn"
+                    >
+                      新标签打开 ↗
+                    </a>
+                    <a
+                      :href="attachmentAccessURL(a.download_url, true)"
+                      :download="a.filename"
+                      class="viz-link-btn"
+                    >
+                      下载
+                    </a>
+                  </div>
+                </div>
+                <iframe
+                  v-if="!collapsedHtmlPreviews[a.id]"
+                  class="html-viz-frame"
                   :src="attachmentAccessURL(a.download_url)"
-                  :alt="a.filename"
-                  class="att-thumb"
+                  :title="a.filename"
+                  sandbox="allow-scripts allow-popups"
+                  loading="lazy"
                 />
-                <span>{{ a.filename }}</span>
-              </a>
+              </div>
+
+              <!-- Image & Other Attachments -->
+              <div
+                v-if="p.attachments.some((x) => !isHtmlAttachment(x))"
+                class="row"
+                style="flex-wrap: wrap; gap: 8px"
+              >
+                <template
+                  v-for="a in p.attachments.filter((x) => !isHtmlAttachment(x))"
+                  :key="a.id"
+                >
+                  <button
+                    v-if="isImageAttachment(a) || isPdfAttachment(a)"
+                    type="button"
+                    class="att-chip"
+                    @click="lightboxAttachment = a"
+                  >
+                    <img
+                      v-if="isImageAttachment(a)"
+                      :src="attachmentAccessURL(a.download_url)"
+                      :alt="a.filename"
+                      class="att-thumb"
+                    />
+                    <span>{{ a.filename }}</span>
+                  </button>
+                  <a
+                    v-else
+                    :href="attachmentAccessURL(a.download_url, true)"
+                    :download="a.filename"
+                    class="att-chip"
+                  >
+                    <span>{{ a.filename }}</span>
+                  </a>
+                </template>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="detail.progress.length > DEFAULT_SECTION_LIMIT" class="load-more-bar row">
+            <span class="muted" style="font-size: 12px">
+              已显示 {{ visibleProgress.length }} / {{ detail.progress.length }} 条进展
+            </span>
+            <div class="row" style="gap: 8px">
+              <button
+                v-if="detail.progress.length > progressLimit"
+                @click="progressLimit += LOAD_MORE_STEP"
+              >
+                查看更多（+{{ Math.min(LOAD_MORE_STEP, detail.progress.length - progressLimit) }}）
+              </button>
+              <button
+                v-if="progressLimit > DEFAULT_SECTION_LIMIT"
+                class="ghost"
+                @click="progressLimit = DEFAULT_SECTION_LIMIT"
+              >
+                收起
+              </button>
             </div>
           </div>
         </div>
@@ -690,7 +954,11 @@ async function unlinkAgentThread(threadId: string) {
         <div class="card stack">
           <div class="row" style="justify-content: space-between; flex-wrap: wrap">
             <strong>关联仓库分支与 Git 提交 ({{ detail.commits.length }})</strong>
-            <div class="row">
+            <div class="row" style="flex-wrap: wrap">
+              <button class="primary" @click="openBindRepoModal">+ 绑定分支</button>
+              <button v-if="detail.repos.length" :disabled="preparingBranches" @click="previewPrepareTaskBranches">
+                一键切齐分支
+              </button>
               <button @click="loadCommitCandidates">绑定本地提交</button>
               <button v-if="gitlabConns.length" @click="openRemoteCommits">
                 {{ showRemoteCommits ? '收起远端拉取' : '拉取远端提交 (GitLab/GitHub)' }}
@@ -712,12 +980,22 @@ async function unlinkAgentThread(threadId: string) {
               </button>
             </div>
             <div class="grid-3">
-              <select v-model="remoteForm.connection_id">
+              <select
+                v-model="remoteForm.connection_id"
+                @change="loadRemoteProjectOptions(remoteForm.connection_id)"
+              >
                 <option v-for="c in gitlabConns" :key="c.id" :value="c.id">
                   [{{ c.driver }}] {{ c.name }}
                 </option>
               </select>
-              <input v-model="remoteForm.project" placeholder="仓库路径，如 owner/repo 或 group/repo" />
+              <input
+                v-model="remoteForm.project"
+                list="remote-repo-suggestions"
+                placeholder="仓库路径，如 owner/repo（支持直接输入仓库名或 URL）"
+              />
+              <datalist id="remote-repo-suggestions">
+                <option v-for="p in remoteProjectOptions" :key="p" :value="p" />
+              </datalist>
               <div class="row">
                 <input v-model="remoteForm.branch" placeholder="远端分支名（支持已删分支 MR/PR 回退）" />
                 <button
@@ -743,13 +1021,21 @@ async function unlinkAgentThread(threadId: string) {
             </label>
           </div>
 
-          <div class="grid-3">
-            <input v-model="repoForm.repo_name" placeholder="仓库名（可留空自动取目录名）" />
-            <input v-model="repoForm.repo_path" placeholder="本机 Git 仓库绝对路径" />
-            <div class="row">
-              <input v-model="repoForm.branch_name" placeholder="分支名" />
-              <button @click="bindRepo" style="white-space: nowrap">绑定分支</button>
+          <div v-if="preparePreviewJob" class="candidates-box stack">
+            <div class="row" style="justify-content: space-between; flex-wrap: wrap">
+              <strong>确认执行：{{ preparePreviewJob.description }}</strong>
+              <div class="row">
+                <button class="primary" :disabled="preparingBranches" @click="confirmPrepareTaskBranches">
+                  {{ preparingBranches ? '执行中…' : '确认切齐分支' }}
+                </button>
+                <button class="ghost" @click="preparePreviewJob = null">取消</button>
+              </div>
             </div>
+            <pre class="prepare-code">{{ preparePreviewJob.commands.join('\n') }}</pre>
+          </div>
+
+          <div v-if="detail.repos.length === 0 && detail.commits.length === 0" class="muted" style="font-size: 12.5px">
+            暂未绑定仓库分支或提交，点击右上角「+ 绑定分支」关联代码分支。
           </div>
 
           <div v-if="detail.repos.length" class="row" style="flex-wrap: wrap">
@@ -757,11 +1043,6 @@ async function unlinkAgentThread(threadId: string) {
               {{ r.repo_name }} @ {{ r.branch_name }}
               <button class="ghost" style="padding: 0 4px" @click="unbindRepo(r.id)">×</button>
             </span>
-          </div>
-
-          <div v-if="reconcileResult" class="notice-banner">
-            扫描 {{ reconcileResult.scanned_branches }} 条分支，归并
-            {{ reconcileResult.replaced.length }} 条被 rebase 替代的提交。
           </div>
 
           <div v-if="showCandidates" class="candidates-box stack">
@@ -791,12 +1072,33 @@ async function unlinkAgentThread(threadId: string) {
             </label>
           </div>
 
-          <div v-for="c in detail.commits" :key="c.id" class="row commit-row">
+          <div v-for="c in visibleCommits" :key="c.id" class="row commit-row">
             <code>{{ c.sha.slice(0, 8) }}</code>
             <span style="flex: 1">{{ c.title }}</span>
             <span class="badge">{{ c.repo_name }}</span>
             <span class="muted" style="font-size: 11px">{{ c.source }}</span>
             <button class="ghost danger" @click="unbindCommit(c.id)">解绑</button>
+          </div>
+
+          <div v-if="detail.commits.length > DEFAULT_SECTION_LIMIT" class="load-more-bar row">
+            <span class="muted" style="font-size: 12px">
+              已显示 {{ visibleCommits.length }} / {{ detail.commits.length }} 条提交
+            </span>
+            <div class="row" style="gap: 8px">
+              <button
+                v-if="detail.commits.length > commitsLimit"
+                @click="commitsLimit += LOAD_MORE_STEP"
+              >
+                查看更多（+{{ Math.min(LOAD_MORE_STEP, detail.commits.length - commitsLimit) }}）
+              </button>
+              <button
+                v-if="commitsLimit > DEFAULT_SECTION_LIMIT"
+                class="ghost"
+                @click="commitsLimit = DEFAULT_SECTION_LIMIT"
+              >
+                收起
+              </button>
+            </div>
           </div>
         </div>
 
@@ -808,7 +1110,7 @@ async function unlinkAgentThread(threadId: string) {
           <div v-if="!detail.agent_threads || detail.agent_threads.length === 0" class="muted" style="font-size: 12px">
             暂未关联 Agent 对话索引。
           </div>
-          <div v-for="at in detail.agent_threads || []" :key="at.id" class="commit-row stack" style="gap: 4px">
+          <div v-for="at in visibleAgentThreads" :key="at.id" class="commit-row stack" style="gap: 4px">
             <div class="row" style="justify-content: space-between; flex-wrap: wrap">
               <div class="row" style="gap: 6px">
                 <span class="badge">{{ at.source }}</span>
@@ -819,6 +1121,27 @@ async function unlinkAgentThread(threadId: string) {
             </div>
             <div v-if="at.summary" class="muted" style="font-size: 12px; white-space: pre-wrap">{{ at.summary }}</div>
           </div>
+
+          <div v-if="(detail.agent_threads?.length || 0) > DEFAULT_SECTION_LIMIT" class="load-more-bar row">
+            <span class="muted" style="font-size: 12px">
+              已显示 {{ visibleAgentThreads.length }} / {{ detail.agent_threads?.length || 0 }} 条对话
+            </span>
+            <div class="row" style="gap: 8px">
+              <button
+                v-if="(detail.agent_threads?.length || 0) > threadsLimit"
+                @click="threadsLimit += LOAD_MORE_STEP"
+              >
+                查看更多（+{{ Math.min(LOAD_MORE_STEP, (detail.agent_threads?.length || 0) - threadsLimit) }}）
+              </button>
+              <button
+                v-if="threadsLimit > DEFAULT_SECTION_LIMIT"
+                class="ghost"
+                @click="threadsLimit = DEFAULT_SECTION_LIMIT"
+              >
+                收起
+              </button>
+            </div>
+          </div>
         </div>
       </template>
 
@@ -826,43 +1149,304 @@ async function unlinkAgentThread(threadId: string) {
         请从左侧选择任务或新建任务。
       </div>
     </section>
+
+    <!-- Modal 1: Task Configuration Dialog -->
+    <div
+      v-if="showTaskMetaModal && detail"
+      class="form-modal-backdrop"
+      @click.self="showTaskMetaModal = false"
+    >
+      <div class="form-modal stack">
+        <div class="row form-modal-head">
+          <strong>任务配置 · {{ detail.task.title }}</strong>
+          <button class="ghost" @click="showTaskMetaModal = false">关闭</button>
+        </div>
+        <div class="form-modal-body stack" style="gap: 14px">
+          <div class="grid-3">
+            <label class="field">
+              <span>优先级</span>
+              <select v-model="taskMetaDraft.priority">
+                <option value="low">低优先级</option>
+                <option value="medium">中优先级</option>
+                <option value="high">高优先级</option>
+                <option value="urgent">紧急</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>截止日期</span>
+              <input v-model="taskMetaDraft.due_date" type="date" />
+            </label>
+            <label class="field">
+              <span>标签</span>
+              <input v-model="taskMetaDraft.tagsText" placeholder="逗号分隔" />
+            </label>
+          </div>
+
+          <label class="field">
+            <span>任务描述</span>
+            <textarea
+              v-model="taskMetaDraft.description"
+              rows="4"
+              placeholder="补充任务背景、目标或验收条件"
+            ></textarea>
+          </label>
+
+          <div class="grid-3">
+            <label class="field">
+              <span>下一步行动</span>
+              <input v-model="taskMetaDraft.next_action" placeholder="下一步计划" />
+            </label>
+            <label class="field">
+              <span>阻塞项</span>
+              <input v-model="taskMetaDraft.blocker" placeholder="无" />
+            </label>
+            <label class="field">
+              <span>恢复条件</span>
+              <input v-model="taskMetaDraft.resume_condition" placeholder="解除阻塞条件" />
+            </label>
+          </div>
+        </div>
+        <div class="row form-modal-foot">
+          <button class="ghost" @click="showTaskMetaModal = false">取消</button>
+          <button class="primary" :disabled="savingTaskMeta" @click="saveTaskMetaModal">
+            {{ savingTaskMeta ? '保存中…' : '保存配置' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modal 2: Record Progress & Attachments Dialog -->
+    <div
+      v-if="showProgressModal && detail"
+      class="form-modal-backdrop"
+      @click.self="showProgressModal = false"
+    >
+      <div class="form-modal stack" @paste="onPasteProgress">
+        <div class="row form-modal-head">
+          <strong>记录工作进展与证据附件</strong>
+          <button class="ghost" @click="showProgressModal = false">关闭</button>
+        </div>
+        <div class="form-modal-body stack" style="gap: 12px">
+          <div class="grid-2">
+            <label class="field">
+              <span>进展标题</span>
+              <input v-model="progressForm.title" placeholder="留空默认取正文首行" />
+            </label>
+            <label class="field">
+              <span>发生日期</span>
+              <input v-model="progressForm.occurred_on" type="date" />
+            </label>
+          </div>
+          <label class="field">
+            <span>进展正文</span>
+            <textarea
+              v-model="progressForm.body"
+              rows="5"
+              placeholder="记录进展正文，支持直接 Ctrl/Cmd+V 粘贴截图作为附件…"
+            ></textarea>
+          </label>
+          <div class="stack" style="gap: 8px">
+            <div class="row" style="gap: 10px; flex-wrap: wrap">
+              <label class="file-btn">
+                选择附件（图片/HTML/文件）
+                <input type="file" multiple hidden @change="onFileSelect" />
+              </label>
+              <span v-if="pendingFiles.length" class="muted" style="font-size: 12.5px">
+                待上传 {{ pendingFiles.length }} 个文件
+              </span>
+            </div>
+            <div v-if="pendingFiles.length" class="row" style="flex-wrap: wrap; gap: 6px">
+              <span v-for="(f, idx) in pendingFiles" :key="`${f.name}-${idx}`" class="badge">
+                {{ f.name }}
+                <button
+                  type="button"
+                  class="ghost"
+                  style="padding: 0 4px; font-size: 12px"
+                  @click="removePendingFile(idx)"
+                >
+                  ×
+                </button>
+              </span>
+            </div>
+          </div>
+        </div>
+        <div class="row form-modal-foot">
+          <button class="ghost" @click="showProgressModal = false">取消</button>
+          <button class="primary" :disabled="savingProgress" @click="submitProgress">
+            {{ savingProgress ? '保存中…' : '保存进展' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modal 3: Bind Repository & Branch Dialog -->
+    <div
+      v-if="showBindRepoModal && detail"
+      class="form-modal-backdrop"
+      @click.self="showBindRepoModal = false"
+    >
+      <div class="form-modal stack">
+        <div class="row form-modal-head">
+          <strong>绑定关联仓库与分支</strong>
+          <button class="ghost" @click="showBindRepoModal = false">关闭</button>
+        </div>
+        <div class="form-modal-body stack" style="gap: 12px">
+          <label v-if="workspaceRepos.length" class="field">
+            <span>从「项目与分支」目录快速选择仓库（免手填路径）</span>
+            <select v-model="selectedCatalogRepoId" @change="applyCatalogRepo">
+              <option value="">选择已有仓库…</option>
+              <option v-for="wr in workspaceRepos" :key="wr.id" :value="wr.id">
+                {{ wr.name }} ({{ wr.branch || 'HEAD' }}) · {{ wr.workstation_name || wr.workstation_id }}
+              </option>
+            </select>
+          </label>
+          <label class="field">
+            <span>仓库名称</span>
+            <input v-model="repoForm.repo_name" placeholder="例如：group/repo 或项目名" />
+          </label>
+          <label class="field">
+            <span>本机仓库路径（可选，仅本地扫描用）</span>
+            <input v-model="repoForm.repo_path" placeholder="例如：/Users/you/workspace/repo" />
+          </label>
+          <label class="field">
+            <span>分支名称</span>
+            <input
+              v-model="repoForm.branch_name"
+              list="task-catalog-branches"
+              placeholder="输入或选择分支名"
+              @keyup.enter="bindRepo"
+            />
+            <datalist id="task-catalog-branches">
+              <option v-for="b in catalogBranchOptions" :key="b" :value="b" />
+            </datalist>
+          </label>
+        </div>
+        <div class="row form-modal-foot">
+          <button class="ghost" @click="showBindRepoModal = false">取消</button>
+          <button class="primary" :disabled="savingBindRepo || !repoForm.branch_name.trim()" @click="bindRepo">
+            {{ savingBindRepo ? '保存中…' : '保存绑定' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Fullscreen Lightbox Modal for HTML / Image / PDF Attachments -->
+    <div
+      v-if="lightboxAttachment"
+      class="viz-modal-backdrop"
+      @click.self="lightboxAttachment = null"
+    >
+      <div class="viz-modal stack">
+        <div class="row viz-modal-head">
+          <div class="row" style="gap: 8px; min-width: 0">
+            <span class="badge">
+              {{
+                isHtmlAttachment(lightboxAttachment)
+                  ? 'HTML 可视化'
+                  : isImageAttachment(lightboxAttachment)
+                    ? '图片预览'
+                    : '文档预览'
+              }}
+            </span>
+            <strong class="viz-filename">{{ lightboxAttachment.filename }}</strong>
+          </div>
+          <div class="row" style="gap: 8px">
+            <a
+              :href="attachmentAccessURL(lightboxAttachment.download_url)"
+              target="_blank"
+              rel="noopener"
+              class="viz-link-btn"
+            >
+              新标签打开 ↗
+            </a>
+            <a
+              :href="attachmentAccessURL(lightboxAttachment.download_url, true)"
+              :download="lightboxAttachment.filename"
+              class="viz-link-btn"
+            >
+              下载
+            </a>
+            <button @click="lightboxAttachment = null">关闭</button>
+          </div>
+        </div>
+        <div class="viz-modal-body">
+          <iframe
+            v-if="isHtmlAttachment(lightboxAttachment)"
+            class="viz-modal-iframe"
+            :src="attachmentAccessURL(lightboxAttachment.download_url)"
+            :title="lightboxAttachment.filename"
+            sandbox="allow-scripts allow-popups"
+          />
+          <iframe
+            v-else-if="isPdfAttachment(lightboxAttachment)"
+            class="viz-modal-iframe"
+            :src="attachmentAccessURL(lightboxAttachment.download_url)"
+            :title="lightboxAttachment.filename"
+          />
+          <img
+            v-else-if="isImageAttachment(lightboxAttachment)"
+            class="viz-modal-img"
+            :src="attachmentAccessURL(lightboxAttachment.download_url)"
+            :alt="lightboxAttachment.filename"
+          />
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
 <style scoped>
 .tasks-layout {
   display: grid;
-  grid-template-columns: 340px 1fr;
-  gap: 14px;
+  grid-template-columns: 350px 1fr;
+  gap: 24px;
   align-items: start;
+}
+.list-col {
+  position: sticky;
+  top: 82px;
+  max-height: calc(100vh - 106px);
+  display: flex;
+  flex-direction: column;
+}
+.task-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
 }
 .new-task-box,
 .progress-editor,
 .candidates-box {
-  background: rgba(7, 11, 20, 0.45);
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
-  padding: 10px;
+  background: var(--bg-surface);
+  border: none;
+  border-radius: 10px;
+  padding: 14px 16px;
 }
 .task-item {
-  border: 1px solid var(--border-subtle);
+  border: none;
+  border-bottom: 1px solid var(--hairline);
   border-radius: 8px;
-  padding: 10px;
+  padding: 12px 12px;
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
+  transition: background 0.14s ease;
 }
-.task-item:hover,
+.task-item:hover {
+  background: var(--bg-subtle);
+}
 .task-item.selected {
-  border-color: var(--accent-cyan);
-  background: rgba(56, 189, 248, 0.08);
+  background: var(--bg-active);
 }
 .task-title {
   font-weight: 500;
+  font-size: 14px;
+  color: var(--text-primary);
 }
 .title-input {
-  font-size: 17px;
+  font-size: 22px;
   font-weight: 600;
   background: transparent;
   border-color: transparent;
@@ -871,54 +1455,63 @@ async function unlinkAgentThread(threadId: string) {
 }
 .title-input:hover,
 .title-input:focus {
-  background: rgba(7, 11, 20, 0.72);
-  border-color: var(--accent-cyan);
+  background: var(--bg-input);
+  border-color: var(--hairline-strong);
 }
 .grid-2 {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 10px;
+  gap: 14px;
 }
 .grid-3 {
   display: grid;
-  grid-template-columns: 160px 1fr 1fr;
-  gap: 8px;
+  grid-template-columns: 180px 1fr 1fr;
+  gap: 12px;
 }
 .field {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
 }
 .field span {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text-secondary);
 }
 .progress-item {
-  border-top: 1px solid var(--border-subtle);
-  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+  padding-top: 14px;
 }
 .progress-body {
   margin: 0;
   white-space: pre-wrap;
-  color: #cbd5e1;
+  color: var(--text-secondary);
+  line-height: 1.65;
 }
 .file-btn {
-  display: inline-block;
-  border: 1px dashed var(--border-strong);
-  border-radius: 7px;
-  padding: 5px 10px;
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg-elevated);
+  border-radius: 8px;
+  padding: 7px 12px;
   cursor: pointer;
-  font-size: 12px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.file-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
 }
 .att-chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 8px;
-  border: 1px solid var(--border-subtle);
+  padding: 4px 10px;
+  background: var(--bg-subtle);
   border-radius: 6px;
-  color: var(--accent-cyan);
+  color: var(--accent-link);
   text-decoration: none;
+  font-size: 13px;
+  cursor: pointer;
 }
 .att-thumb {
   width: 32px;
@@ -926,23 +1519,179 @@ async function unlinkAgentThread(threadId: string) {
   object-fit: cover;
   border-radius: 4px;
 }
+.task-meta-summary {
+  padding-top: 2px;
+}
+.task-desc-preview {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+}
+.form-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 190;
+  background: rgba(0, 0, 0, 0.58);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.form-modal {
+  width: 100%;
+  max-width: 720px;
+  max-height: 88vh;
+  background: var(--bg-panel);
+  border: 1px solid var(--hairline-strong);
+  border-radius: 12px;
+  overflow: hidden;
+  gap: 0;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.42);
+}
+.form-modal-head {
+  justify-content: space-between;
+  padding: 14px 18px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--hairline);
+}
+.form-modal-body {
+  padding: 18px;
+  overflow-y: auto;
+}
+.form-modal-foot {
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 18px;
+  background: var(--bg-elevated);
+  border-top: 1px solid var(--hairline);
+}
+.html-viz-card {
+  gap: 0;
+  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+.html-viz-bar {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--hairline);
+}
+.viz-filename {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.viz-link-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--accent-link);
+  text-decoration: none;
+}
+.viz-link-btn:hover {
+  background: var(--bg-subtle);
+}
+.html-viz-frame {
+  width: 100%;
+  height: 460px;
+  min-height: 240px;
+  resize: vertical;
+  border: none;
+  display: block;
+  background: #ffffff;
+}
+.viz-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: rgba(0, 0, 0, 0.68);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+.viz-modal {
+  width: 92vw;
+  height: 88vh;
+  max-width: 1480px;
+  background: var(--bg-panel);
+  border: 1px solid var(--hairline-strong);
+  border-radius: 12px;
+  overflow: hidden;
+  gap: 0;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+}
+.viz-modal-head {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 12px 16px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--hairline);
+}
+.viz-modal-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-canvas);
+  overflow: auto;
+}
+.viz-modal-iframe {
+  width: 100%;
+  height: 100%;
+  border: none;
+  background: #ffffff;
+}
+.viz-modal-img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
 .cand-row,
 .commit-row {
-  padding: 5px 0;
-  border-top: 1px solid var(--border-subtle);
+  padding: 8px 0;
+  border-top: 1px solid var(--hairline);
 }
-.notice-banner {
-  background: rgba(52, 211, 153, 0.12);
-  border: 1px solid rgba(52, 211, 153, 0.35);
-  color: #a7f3d0;
+.load-more-bar {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+.prepare-code {
+  margin: 0;
+  padding: 10px 12px;
   border-radius: 8px;
-  padding: 8px 12px;
+  background: var(--bg-code);
+  color: var(--text-code);
+  border: 1px solid var(--hairline);
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 @media (max-width: 960px) {
   .tasks-layout,
   .grid-2,
   .grid-3 {
     grid-template-columns: 1fr;
+  }
+  .list-col {
+    position: static;
+    max-height: none;
   }
 }
 </style>

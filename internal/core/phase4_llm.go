@@ -333,6 +333,78 @@ func (s *Service) GenerateWithLLM(ctx context.Context, scenario, explicitProfile
 	return "", domain.LLMProfile{}, lastErr
 }
 
+// ChatWithToolsLLM invokes a multi-turn tool-calling capable LLM provider along
+// the configured scenario route (explicit -> primary -> fallback).
+func (s *Service) ChatWithToolsLLM(
+	ctx context.Context,
+	scenario, explicitProfileID string,
+	messages []components.ChatMessage,
+	tools []components.ToolDefinition,
+	opts components.GenerateOptions,
+) (components.ChatResponse, domain.LLMProfile, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return components.ChatResponse{}, domain.LLMProfile{}, err
+	}
+	candidates := make([]string, 0, 3)
+	if id := strings.TrimSpace(explicitProfileID); id != "" {
+		candidates = append(candidates, id)
+	}
+	if routes, err := store.ListLLMRoutes(ctx); err == nil {
+		for _, r := range routes {
+			if r.Scenario == scenario {
+				if r.ProfileID != "" && r.ProfileID != explicitProfileID {
+					candidates = append(candidates, r.ProfileID)
+				}
+				if r.FallbackProfileID != "" && r.FallbackProfileID != r.ProfileID && r.FallbackProfileID != explicitProfileID {
+					candidates = append(candidates, r.FallbackProfileID)
+				}
+				break
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return components.ChatResponse{}, domain.LLMProfile{}, fmt.Errorf("%w: 场景 %q 尚未绑定可用模型", ErrValidation, scenario)
+	}
+
+	var lastErr error
+	for _, pid := range candidates {
+		p, err := store.GetLLMProfile(ctx, pid)
+		if err != nil || !p.Enabled {
+			continue
+		}
+		prov, err := s.buildLLMProvider(p)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		tcProv, ok := prov.(components.ToolCallingLLMProvider)
+		if !ok {
+			lastErr = fmt.Errorf("模型 %q (%s) 不支持原生 Tool Calling", p.Name, p.Driver)
+			continue
+		}
+		resp, err := tcProv.ChatWithTools(ctx, messages, tools, opts)
+		if err == nil {
+			if p.LastError != "" {
+				_, _ = store.UpdateLLMProfile(ctx, p.ID, func(cur *domain.LLMProfile) error {
+					cur.LastError = ""
+					return nil
+				})
+			}
+			return resp, p, nil
+		}
+		lastErr = err
+		_, _ = store.UpdateLLMProfile(ctx, p.ID, func(cur *domain.LLMProfile) error {
+			cur.LastError = err.Error()
+			return nil
+		})
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("场景 %q 绑定的模型均未启用或不支持 Tool Calling", scenario)
+	}
+	return components.ChatResponse{}, domain.LLMProfile{}, lastErr
+}
+
 func (s *Service) buildLLMProvider(p domain.LLMProfile) (components.LLMProvider, error) {
 	sec := ""
 	if p.SecretRef != "" && s.secretStore != nil {

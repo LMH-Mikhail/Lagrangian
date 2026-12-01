@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import type { KnowledgeGraph, KnowledgeGraphNode } from '../types/models'
+import { useTheme } from '../utils/theme'
+
+const { isDark } = useTheme()
 
 const props = defineProps<{
   graph: KnowledgeGraph | null
@@ -352,6 +355,7 @@ function drawFrame() {
   if (!canvas) return
   const ctx = canvas.getContext('2d')
   if (!ctx) return
+  const dark = isDark.value
 
   ctx.save()
   ctx.scale(dpr, dpr)
@@ -365,8 +369,13 @@ function drawFrame() {
     height / 2,
     Math.max(width, height) * 0.65,
   )
-  bg.addColorStop(0, 'rgba(30, 41, 59, 0.28)')
-  bg.addColorStop(1, 'rgba(7, 11, 20, 0.08)')
+  if (dark) {
+    bg.addColorStop(0, 'rgba(30, 41, 59, 0.28)')
+    bg.addColorStop(1, 'rgba(7, 11, 20, 0.08)')
+  } else {
+    bg.addColorStop(0, 'rgba(219, 234, 254, 0.35)')
+    bg.addColorStop(1, 'rgba(243, 245, 248, 0.1)')
+  }
   ctx.fillStyle = bg
   ctx.fillRect(0, 0, width, height)
 
@@ -379,6 +388,7 @@ function drawFrame() {
 
   // 1. Draw delicate edges
   const baseLineW = Math.min(1.4, Math.max(0.45, 0.8 / cam.scale))
+  const edgeBaseRGB = dark ? '148, 163, 184' : '71, 85, 105'
   for (let i = 0; i < simEdges.length; i++) {
     const e = simEdges[i]
     const a = simNodes[e.sourceIdx]
@@ -386,14 +396,14 @@ function drawFrame() {
     const isHighlight = focusIdx >= 0 && (e.sourceIdx === focusIdx || e.targetIdx === focusIdx)
     if (focusIdx >= 0) {
       if (!isHighlight) {
-        ctx.strokeStyle = `rgba(148, 163, 184, ${Math.min(0.04, edgeOpacity.value * 0.2)})`
+        ctx.strokeStyle = `rgba(${edgeBaseRGB}, ${Math.min(0.06, edgeOpacity.value * 0.22)})`
         ctx.lineWidth = baseLineW * 0.7
       } else {
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.85)'
+        ctx.strokeStyle = dark ? 'rgba(56, 189, 248, 0.85)' : 'rgba(2, 132, 199, 0.85)'
         ctx.lineWidth = Math.min(2.2, 1.4 / cam.scale)
       }
     } else {
-      ctx.strokeStyle = `rgba(148, 163, 184, ${edgeOpacity.value})`
+      ctx.strokeStyle = `rgba(${edgeBaseRGB}, ${dark ? edgeOpacity.value : Math.min(0.6, edgeOpacity.value * 1.15)})`
       ctx.lineWidth = baseLineW
     }
     ctx.beginPath()
@@ -413,9 +423,9 @@ function drawFrame() {
     const dimmed = focusIdx >= 0 && !isFocus && !isNeighbor
 
     const r = node.radius * sizeScale
-    const baseColor = colorByGroup.value ? node.color : '#94a3b8'
+    const baseColor = colorByGroup.value ? node.color : dark ? '#94a3b8' : '#64748b'
 
-    ctx.globalAlpha = dimmed ? 0.14 : 0.94
+    ctx.globalAlpha = dimmed ? 0.16 : 0.94
     if (isFocus || isActiveDoc) {
       ctx.beginPath()
       ctx.arc(node.x, node.y, r + 4 / cam.scale, 0, Math.PI * 2)
@@ -425,11 +435,11 @@ function drawFrame() {
 
     ctx.beginPath()
     ctx.arc(node.x, node.y, r, 0, Math.PI * 2)
-    ctx.fillStyle = isFocus ? '#38bdf8' : isActiveDoc ? '#f59e0b' : baseColor
+    ctx.fillStyle = isFocus ? (dark ? '#38bdf8' : '#0284c7') : isActiveDoc ? '#f59e0b' : baseColor
     ctx.fill()
 
     if (isActiveDoc || isFocus) {
-      ctx.strokeStyle = '#f8fafc'
+      ctx.strokeStyle = dark ? '#f8fafc' : '#0f172a'
       ctx.lineWidth = 1.3 / cam.scale
       ctx.stroke()
     }
@@ -464,7 +474,14 @@ function drawFrame() {
 
     if (!shouldShow) continue
     const r = node.radius * sizeScale
-    ctx.fillStyle = isFocus || isActiveDoc ? '#f8fafc' : 'rgba(226, 232, 240, 0.86)'
+    ctx.fillStyle =
+      isFocus || isActiveDoc
+        ? dark
+          ? '#f8fafc'
+          : '#0f172a'
+        : dark
+          ? 'rgba(226, 232, 240, 0.86)'
+          : 'rgba(30, 41, 59, 0.88)'
     const label = node.title.length > 20 ? node.title.slice(0, 19) + '…' : node.title
     ctx.fillText(label, node.x, node.y + r + 3 / cam.scale)
   }
@@ -626,7 +643,7 @@ onBeforeUnmount(() => {
 
 watch(() => props.graph, rebuildSimulation)
 watch([filterQuery, showOrphans, activeGroupFilter], rebuildSimulation)
-watch([colorByGroup, nodeSizeScale, edgeOpacity, showAllLabels, () => props.activeDocPath], drawFrame)
+watch([colorByGroup, nodeSizeScale, edgeOpacity, showAllLabels, () => props.activeDocPath, isDark], drawFrame)
 watch(
   () => [forces.center, forces.repel, forces.linkDist, forces.linkStrength],
   () => reheat(0.75),
@@ -787,7 +804,7 @@ watch(
   height: 660px;
   border-radius: 10px;
   border: 1px solid var(--border-subtle);
-  background: #070b14;
+  background: var(--bg-canvas);
   overflow: hidden;
   position: relative;
 }
@@ -826,11 +843,11 @@ watch(
   pointer-events: none;
 }
 .hud-btn {
-  padding: 4px 9px;
-  font-size: 12px;
-  background: rgba(15, 23, 42, 0.85);
-  border: 1px solid var(--border-subtle);
-  backdrop-filter: blur(6px);
+  padding: 5px 10px;
+  font-size: 13px;
+  background: var(--overlay-surface-soft);
+  border: 1px solid var(--hairline);
+  backdrop-filter: blur(8px);
 }
 .graph-panel-wrap {
   position: absolute;
@@ -843,10 +860,10 @@ watch(
   z-index: 4;
 }
 .graph-panel {
-  background: rgba(15, 23, 42, 0.92);
-  border: 1px solid var(--border-strong);
+  background: var(--overlay-surface);
+  border: 1px solid var(--hairline);
   border-radius: 10px;
-  padding: 8px;
+  padding: 10px;
   backdrop-filter: blur(10px);
   max-height: 550px;
   overflow-y: auto;
@@ -868,7 +885,7 @@ watch(
   padding: 4px 2px;
   font-size: 12px;
   font-weight: 600;
-  color: #e2e8f0;
+  color: var(--text-primary);
 }
 .sec-body {
   padding: 6px 2px 2px;
@@ -885,15 +902,14 @@ watch(
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 6px;
+  padding: 5px 8px;
   font-size: 12px;
   text-align: left;
-  background: rgba(7, 11, 20, 0.5);
-  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  border: none;
 }
 .group-chip.active {
-  border-color: var(--accent-cyan);
-  background: rgba(56, 189, 248, 0.14);
+  background: var(--bg-active-strong);
 }
 .group-name {
   flex: 1;
@@ -905,23 +921,23 @@ watch(
   display: flex;
   flex-direction: column;
   gap: 3px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-secondary);
 }
 .graph-tooltip {
   position: absolute;
   pointer-events: none;
-  background: rgba(15, 23, 42, 0.96);
-  border: 1px solid var(--accent-cyan);
+  background: var(--overlay-surface);
+  border: 1px solid var(--hairline-strong);
   border-radius: 8px;
-  padding: 8px 10px;
+  padding: 8px 12px;
   max-width: 240px;
   z-index: 6;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--overlay-shadow);
 }
 .tooltip-title {
   font-weight: 600;
   font-size: 13px;
-  color: #f8fafc;
+  color: var(--text-primary);
 }
 </style>

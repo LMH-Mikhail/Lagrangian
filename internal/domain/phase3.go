@@ -127,23 +127,32 @@ type PushedGitCommit struct {
 }
 
 type WorkstationSyncPayload struct {
-	Workstation     WorkstationNode          `json:"workstation"`
-	InitialSources  []WorkstationAgentSource `json:"initial_sources,omitempty"`
-	OverrideSources bool                     `json:"override_sources,omitempty"`
-	Threads         []PushedAgentThread      `json:"threads,omitempty"`
-	Repos           []PushedGitRepo          `json:"repos,omitempty"`
+	Workstation         WorkstationNode          `json:"workstation"`
+	InitialSources      []WorkstationAgentSource `json:"initial_sources,omitempty"`
+	OverrideSources     bool                     `json:"override_sources,omitempty"`
+	Threads             []PushedAgentThread      `json:"threads,omitempty"`
+	Repos               []PushedGitRepo          `json:"repos,omitempty"`
+	WorkspaceRepos      []WorkspaceRepo          `json:"workspace_repos,omitempty"`
+	WorkspaceCatalogSet bool                     `json:"workspace_catalog_set,omitempty"`
+	InitialScanRoots    []string                 `json:"initial_scan_roots,omitempty"`
+	InitialScanDepth    int                      `json:"initial_scan_depth,omitempty"`
 }
 
 type WorkstationSyncResult struct {
-	Workstation       WorkstationNode          `json:"workstation"`
-	EffectiveSources  []WorkstationAgentSource `json:"effective_sources"`
-	ThreadsSynced     int                      `json:"threads_synced"`
-	EvidenceSynced    int                      `json:"evidence_synced"`
-	ReposProcessed    int                      `json:"repos_processed"`
-	CommitsSynced     int                      `json:"commits_synced"`
-	CommitsReconciled int                      `json:"commits_reconciled"`
-	SyncedAt          time.Time                `json:"synced_at"`
-	Warnings          []string                 `json:"warnings,omitempty"`
+	Workstation             WorkstationNode          `json:"workstation"`
+	EffectiveSources        []WorkstationAgentSource `json:"effective_sources"`
+	EffectiveWorkspaceRoots []string                 `json:"effective_workspace_roots,omitempty"`
+	EffectiveScanDepth      int                      `json:"effective_scan_depth,omitempty"`
+	EffectiveExcludeNames   []string                 `json:"effective_exclude_names,omitempty"`
+	ThreadsSynced           int                      `json:"threads_synced"`
+	EvidenceSynced          int                      `json:"evidence_synced"`
+	ReposProcessed          int                      `json:"repos_processed"`
+	WorkspaceReposSynced    int                      `json:"workspace_repos_synced"`
+	CommitsSynced           int                      `json:"commits_synced"`
+	CommitsReconciled       int                      `json:"commits_reconciled"`
+	PendingBranchJobs       int                      `json:"pending_branch_jobs"`
+	SyncedAt                time.Time                `json:"synced_at"`
+	Warnings                []string                 `json:"warnings,omitempty"`
 }
 
 // MCPClient represents an independent API token credential scoped exclusively

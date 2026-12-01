@@ -1,11 +1,15 @@
 import type {
+  AgentRunner,
   AgentThread,
   AgentThreadDetail,
   AppConfig,
   Attachment,
+  AutoRun,
+  AutoRunDetail,
   BotInboundResult,
   BotInstance,
   BotRoute,
+  BranchActionJob,
   CommitCandidate,
   CommitLink,
   ComponentStatus,
@@ -31,16 +35,23 @@ import type {
   OutboxFlushResult,
   OutboxMessage,
   ProgressEntry,
+  ProjectSetting,
   ReconcileResult,
   RemoteLink,
   RepoBinding,
+  RepoSource,
+  RepoSourceMode,
   ReportConfig,
   ReportSnapshot,
+  SyncRepoSourceResult,
   Task,
   TaskDetail,
+  WorkflowTemplate,
+  WorkspaceRepo,
   WorkstationAgentSource,
   WorkstationSummary,
   WorkstationSyncResult,
+  WorkstationWorkspaceConfig,
 } from '../types/models'
 
 const TOKEN_STORAGE_KEY = 'lagrangian_api_token'
@@ -67,11 +78,18 @@ export function saveToken(token: string): void {
   }
 }
 
-export function attachmentAccessURL(downloadURL: string): string {
+export function attachmentAccessURL(downloadURL: string, forceDownload = false): string {
+  const params: string[] = []
   const token = getSavedToken()
-  if (!token) return downloadURL
+  if (token) {
+    params.push(`token=${encodeURIComponent(token)}`)
+  }
+  if (forceDownload) {
+    params.push('download=1')
+  }
+  if (params.length === 0) return downloadURL
   const sep = downloadURL.includes('?') ? '&' : '?'
-  return `${downloadURL}${sep}token=${encodeURIComponent(token)}`
+  return `${downloadURL}${sep}${params.join('&')}`
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -120,6 +138,7 @@ export const api = {
       git?: AppConfig['git']
       slots?: AppConfig['components']['code_hosts']
       mcp?: AppConfig['components']['mcp']
+      runner?: AppConfig['components']['runner']
     },
   ) =>
     request<AppConfig>(`/api/v1/config/components/${encodeURIComponent(kind)}`, {
@@ -176,7 +195,13 @@ export const api = {
 
   bindRepo: (
     taskId: string,
-    body: { repo_name: string; repo_path: string; branch_name: string; remote_url?: string },
+    body: {
+      workstation_id?: string
+      repo_name: string
+      repo_path: string
+      branch_name: string
+      remote_url?: string
+    },
   ) =>
     request<RepoBinding>(`/api/v1/tasks/${taskId}/repos`, {
       method: 'POST',
@@ -707,4 +732,198 @@ export const api = {
     request<{ deleted: boolean }>(`/api/v1/bots/outbox/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+
+  // --- Phase 4.5: 7x24 Autonomous Task Runner & Customizable Workflow Templates ---
+  listWorkflowTemplates: () =>
+    request<{ templates: WorkflowTemplate[] }>('/api/v1/runner/templates'),
+  createWorkflowTemplate: (body: Record<string, unknown>) =>
+    request<WorkflowTemplate>('/api/v1/runner/templates', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateWorkflowTemplate: (id: string, body: Record<string, unknown>) =>
+    request<WorkflowTemplate>(`/api/v1/runner/templates/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteWorkflowTemplate: (id: string) =>
+    request<{ deleted: boolean }>(`/api/v1/runner/templates/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  resetWorkflowTemplate: (id: string) =>
+    request<WorkflowTemplate>(`/api/v1/runner/templates/${encodeURIComponent(id)}/reset`, {
+      method: 'POST',
+    }),
+
+  listAgentRunners: () =>
+    request<{ runners: AgentRunner[] }>('/api/v1/runner/agents'),
+  createAgentRunner: (body: Record<string, unknown>) =>
+    request<AgentRunner>('/api/v1/runner/agents', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateAgentRunner: (id: string, body: Record<string, unknown>) =>
+    request<AgentRunner>(`/api/v1/runner/agents/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteAgentRunner: (id: string) =>
+    request<{ deleted: boolean }>(`/api/v1/runner/agents/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  listAutoRuns: (params?: { task_id?: string; status?: string; limit?: number }) => {
+    const qs = new URLSearchParams()
+    if (params?.task_id) qs.set('task_id', params.task_id)
+    if (params?.status) qs.set('status', params.status)
+    if (params?.limit) qs.set('limit', String(params.limit))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{ runs: AutoRun[] }>(`/api/v1/runner/runs${suffix}`)
+  },
+  enqueueAutoRun: (body: Record<string, unknown>) =>
+    request<AutoRunDetail>('/api/v1/runner/runs', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getAutoRun: (id: string) =>
+    request<AutoRunDetail>(`/api/v1/runner/runs/${encodeURIComponent(id)}`),
+  startAutoRun: (id: string, sync = false) =>
+    request<AutoRunDetail | { started: boolean; run_id: string }>(
+      `/api/v1/runner/runs/${encodeURIComponent(id)}/start${sync ? '?sync=1' : ''}`,
+      { method: 'POST' },
+    ),
+  cancelAutoRun: (id: string) =>
+    request<AutoRun>(`/api/v1/runner/runs/${encodeURIComponent(id)}/cancel`, {
+      method: 'POST',
+    }),
+  cleanupRunWorktree: (id: string) =>
+    request<AutoRun>(`/api/v1/runner/runs/${encodeURIComponent(id)}/cleanup-worktree`, {
+      method: 'POST',
+    }),
+
+  // --- Workspace Git Repository Catalog & Branch Management ---
+  listRepoSources: () => request<{ sources: RepoSource[] }>('/api/v1/repos/sources'),
+  createRepoSource: (body: {
+    name: string
+    mode: RepoSourceMode
+    workstation_id?: string
+    connection_id?: string
+    roots?: string[]
+    max_depth?: number
+    exclude_names?: string[]
+    search_filter?: string
+    selected_projects?: string[]
+    enabled?: boolean
+  }) =>
+    request<RepoSource>('/api/v1/repos/sources', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateRepoSource: (
+    id: string,
+    body: Partial<{
+      name: string
+      mode: RepoSourceMode
+      workstation_id: string
+      connection_id: string
+      roots: string[]
+      max_depth: number
+      exclude_names: string[]
+      search_filter: string
+      selected_projects: string[]
+      enabled: boolean
+    }>,
+  ) =>
+    request<RepoSource>(`/api/v1/repos/sources/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteRepoSource: (id: string) =>
+    request<{ deleted: boolean }>(`/api/v1/repos/sources/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  syncRepoSource: (id: string) =>
+    request<SyncRepoSourceResult>(`/api/v1/repos/sources/${encodeURIComponent(id)}/sync`, {
+      method: 'POST',
+    }),
+
+  listWorkspaceRepos: (params?: {
+    workstation_id?: string
+    source_mode?: string
+    source_id?: string
+    dirty?: 'true' | 'false' | ''
+    q?: string
+    branch?: string
+  }) => {
+    const qs = new URLSearchParams()
+    if (params?.workstation_id) qs.set('workstation_id', params.workstation_id)
+    if (params?.source_mode) qs.set('source_mode', params.source_mode)
+    if (params?.source_id) qs.set('source_id', params.source_id)
+    if (params?.dirty) qs.set('dirty', params.dirty)
+    if (params?.q) qs.set('q', params.q)
+    if (params?.branch) qs.set('branch', params.branch)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{ repos: WorkspaceRepo[] }>(`/api/v1/repos${suffix}`)
+  },
+  listProjectSettings: () =>
+    request<{ settings: ProjectSetting[] }>('/api/v1/repos/project-settings'),
+  setProjectDefaultBranch: (projectName: string, defaultBranch: string) =>
+    request<ProjectSetting>('/api/v1/repos/project-settings', {
+      method: 'PUT',
+      body: JSON.stringify({ project_name: projectName, default_branch: defaultBranch }),
+    }),
+  scanLocalWorkspaceRepos: (body: {
+    workstation_id?: string
+    roots?: string[]
+    max_depth?: number
+    exclude_names?: string[]
+  }) =>
+    request<{ workstation_id: string; scanned_count: number; dirty_count: number }>(
+      '/api/v1/repos/scan/local',
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+  getWorkstationWorkspaceConfig: (workstationId: string) =>
+    request<WorkstationWorkspaceConfig>(
+      `/api/v1/workstations/${encodeURIComponent(workstationId)}/workspace-config`,
+    ),
+  saveWorkstationWorkspaceConfig: (
+    workstationId: string,
+    body: { roots: string[]; max_depth?: number; exclude_names?: string[] },
+  ) =>
+    request<WorkstationWorkspaceConfig>(
+      `/api/v1/workstations/${encodeURIComponent(workstationId)}/workspace-config`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(body),
+      },
+    ),
+  previewBranchAction: (body: {
+    workstation_id?: string
+    repo_path?: string
+    operation: 'fetch' | 'switch_existing' | 'create_branch' | 'prepare_task'
+    target_branch?: string
+    base_ref?: string
+    push_remote?: boolean
+    task_id?: string
+  }) =>
+    request<BranchActionJob>('/api/v1/repos/actions/preview', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  executeBranchAction: (jobId: string) =>
+    request<BranchActionJob>(`/api/v1/repos/actions/${encodeURIComponent(jobId)}/execute`, {
+      method: 'POST',
+    }),
+  listBranchActionJobs: (workstationId?: string, limit = 25) => {
+    const qs = new URLSearchParams()
+    if (workstationId) qs.set('workstation_id', workstationId)
+    if (limit) qs.set('limit', String(limit))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{ jobs: BranchActionJob[] }>(`/api/v1/repos/actions${suffix}`)
+  },
+  getBranchActionJob: (jobId: string) =>
+    request<BranchActionJob>(`/api/v1/repos/actions/${encodeURIComponent(jobId)}`),
 }

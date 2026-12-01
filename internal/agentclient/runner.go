@@ -23,6 +23,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/components/agentsource/antigravity"
 	"github.com/lagrangian-dev/lagrangian/internal/components/agentsource/codex"
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
+	"github.com/lagrangian-dev/lagrangian/internal/gitops"
 )
 
 const AgentVersion = "0.3.0"
@@ -76,6 +77,9 @@ type Config struct {
 	EnableAnti           bool           `yaml:"enable_antigravity" json:"enable_antigravity"`
 	OverrideSources      bool           `yaml:"override_sources" json:"override_sources"`
 	RepoPaths            []string       `yaml:"repos" json:"repos"`
+	WorkspaceRoots       []string       `yaml:"workspace_roots" json:"workspace_roots"`
+	ScanDepth            int            `yaml:"scan_depth" json:"scan_depth"`
+	ExcludeNames         []string       `yaml:"exclude_names" json:"exclude_names"`
 	MaxThreads           int            `yaml:"max_threads" json:"max_threads"`
 	Interval             time.Duration  `yaml:"interval" json:"interval"`
 }
@@ -385,6 +389,29 @@ func SyncOnceWithDetail(ctx context.Context, cfg Config, httpClient *http.Client
 	payload, stats, scanWarnings := BuildPayloadWithSources(ctx, cfg, activeSources, initialSources)
 	warnings := append(preWarnings, scanWarnings...)
 
+	// Workspace Git repository catalog scan (server-authoritative roots with CLI/YAML initial fallback)
+	effectiveRoots := cfg.WorkspaceRoots
+	effectiveDepth := cfg.ScanDepth
+	if effectiveDepth <= 0 {
+		effectiveDepth = 5
+	}
+	effectiveExcludes := cfg.ExcludeNames
+	if wsCfg, hasRemoteRoots, werr := FetchRemoteWorkspaceConfig(ctx, cfg, httpClient); werr == nil && hasRemoteRoots {
+		effectiveRoots = wsCfg.Roots
+		if wsCfg.MaxDepth > 0 {
+			effectiveDepth = wsCfg.MaxDepth
+		}
+		if len(wsCfg.ExcludeNames) > 0 {
+			effectiveExcludes = wsCfg.ExcludeNames
+		}
+	}
+	payload.InitialScanRoots = cfg.WorkspaceRoots
+	payload.InitialScanDepth = effectiveDepth
+	if len(effectiveRoots) > 0 {
+		payload.WorkspaceRepos = gitops.ScanWorkspace(ctx, cfg.WorkstationID, effectiveRoots, effectiveDepth, effectiveExcludes)
+		payload.WorkspaceCatalogSet = true
+	}
+
 	// Push threads in clean batches (15 per request) so large full-transcript syncs
 	// never hit HTTP payload limits or timeouts.
 	const batchSize = 15
@@ -441,6 +468,10 @@ func SyncOnceWithDetail(ctx context.Context, cfg Config, httpClient *http.Client
 				bp.InitialSources = payload.InitialSources
 				bp.OverrideSources = payload.OverrideSources
 				bp.Repos = payload.Repos
+				bp.WorkspaceRepos = payload.WorkspaceRepos
+				bp.WorkspaceCatalogSet = payload.WorkspaceCatalogSet
+				bp.InitialScanRoots = payload.InitialScanRoots
+				bp.InitialScanDepth = payload.InitialScanDepth
 			}
 			r, err := sendBatch(bp)
 			if err != nil {
@@ -448,12 +479,17 @@ func SyncOnceWithDetail(ctx context.Context, cfg Config, httpClient *http.Client
 			}
 			aggResult.Workstation = r.Workstation
 			aggResult.EffectiveSources = r.EffectiveSources
+			aggResult.EffectiveWorkspaceRoots = r.EffectiveWorkspaceRoots
+			aggResult.EffectiveScanDepth = r.EffectiveScanDepth
+			aggResult.EffectiveExcludeNames = r.EffectiveExcludeNames
 			aggResult.SyncedAt = r.SyncedAt
 			aggResult.ThreadsSynced += r.ThreadsSynced
 			aggResult.EvidenceSynced += r.EvidenceSynced
 			aggResult.ReposProcessed += r.ReposProcessed
+			aggResult.WorkspaceReposSynced += r.WorkspaceReposSynced
 			aggResult.CommitsSynced += r.CommitsSynced
 			aggResult.CommitsReconciled += r.CommitsReconciled
+			aggResult.PendingBranchJobs = r.PendingBranchJobs
 			aggResult.Warnings = append(aggResult.Warnings, r.Warnings...)
 		}
 	}

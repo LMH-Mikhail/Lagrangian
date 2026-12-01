@@ -151,6 +151,15 @@ type BotInboundResult struct {
 	Handled bool   `json:"handled"`
 }
 
+type BotChatMessage struct {
+	ID        string    `json:"id"`
+	BotID     string    `json:"bot_id"`
+	SenderID  string    `json:"sender_id"`
+	Role      string    `json:"role"` // "user" | "assistant"
+	Content   string    `json:"content"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
 type OutboxFlushResult struct {
 	Processed int `json:"processed"`
 	Sent      int `json:"sent"`

@@ -1,4 +1,4 @@
-# Lagrangian
+# <img src="Logo.svg" alt="Lagrangian Logo" width="36" height="36" align="absmiddle" /> Lagrangian
 
 **Lagrangian** 是一个基于 **Go + Vue 3 + TypeScript** 的通用个人工程工作台，采用“稳定内核 + 可插拔组件 + 外部化 YAML 配置”架构，与特定公司、项目、硬件设备和操作系统解耦。
 
@@ -21,6 +21,7 @@
 
 ```text
 Lagrangian/
+├── Logo.svg                        # 项目品牌 Logo 矢量源文件
 ├── README.md                       # 本说明文档
 ├── DESIGN.md                       # 完整架构图、ER 模型与分阶段总体设计方案
 ├── Makefile                        # 构建、测试、开发联调、Linux/macOS/Windows 交叉编译

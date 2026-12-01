@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os/exec"
 	"strings"
@@ -100,12 +101,14 @@ func (p *openAICompatProvider) Generate(ctx context.Context, prompt string, opts
 	if temp <= 0 {
 		temp = p.profile.Temperature
 	}
-	maxTokens := opts.MaxTokens
-	if maxTokens <= 0 {
-		maxTokens = p.profile.MaxTokens
+	maxTokens := p.profile.MaxTokens
+	if opts.MaxTokens > 0 {
+		if opts.MaxTokens <= 256 || opts.MaxTokens > maxTokens {
+			maxTokens = opts.MaxTokens
+		}
 	}
 	if maxTokens <= 0 {
-		maxTokens = 2048
+		maxTokens = 4096
 	}
 
 	msgs := make([]map[string]string, 0, 2)
@@ -147,10 +150,17 @@ func (p *openAICompatProvider) Generate(ctx context.Context, prompt string, opts
 
 	var decoded struct {
 		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
 			} `json:"message"`
 		} `json:"choices"`
+		Usage struct {
+			PromptTokens     int `json:"prompt_tokens"`
+			CompletionTokens int `json:"completion_tokens"`
+			TotalTokens      int `json:"total_tokens"`
+		} `json:"usage"`
 		Error *struct {
 			Message string `json:"message"`
 		} `json:"error"`
@@ -164,7 +174,206 @@ func (p *openAICompatProvider) Generate(ctx context.Context, prompt string, opts
 	if len(decoded.Choices) == 0 {
 		return "", errors.New("模型返回空 choices")
 	}
-	return strings.TrimSpace(decoded.Choices[0].Message.Content), nil
+	ch0 := decoded.Choices[0]
+	content := strings.TrimSpace(ch0.Message.Content)
+	log.Printf(
+		"[llm/openai_compat] profile=%s model=%s max_tokens=%d finish_reason=%q content_bytes=%d reasoning_bytes=%d usage=(prompt=%d, completion=%d, total=%d)",
+		p.profile.Name,
+		model,
+		maxTokens,
+		ch0.FinishReason,
+		len(content),
+		len(ch0.Message.ReasoningContent),
+		decoded.Usage.PromptTokens,
+		decoded.Usage.CompletionTokens,
+		decoded.Usage.TotalTokens,
+	)
+	return content, nil
+}
+
+func (p *openAICompatProvider) ChatWithTools(ctx context.Context, messages []components.ChatMessage, tools []components.ToolDefinition, opts components.GenerateOptions) (components.ChatResponse, error) {
+	base := strings.TrimRight(strings.TrimSpace(p.profile.BaseURL), "/")
+	if base == "" {
+		return components.ChatResponse{}, errors.New("openai_compat 缺少 base_url")
+	}
+	endpoint := base + "/chat/completions"
+	if !strings.HasSuffix(base, "/v1") && !strings.Contains(base, "/chat/completions") {
+		endpoint = base + "/v1/chat/completions"
+	} else if strings.HasSuffix(base, "/chat/completions") {
+		endpoint = base
+	}
+
+	model := strings.TrimSpace(opts.Model)
+	if model == "" {
+		model = strings.TrimSpace(p.profile.Model)
+	}
+	if model == "" {
+		return components.ChatResponse{}, errors.New("未指定模型名称 model")
+	}
+	temp := opts.Temperature
+	if temp <= 0 {
+		temp = p.profile.Temperature
+	}
+	maxTokens := p.profile.MaxTokens
+	if opts.MaxTokens > 0 {
+		if opts.MaxTokens <= 256 || opts.MaxTokens > maxTokens {
+			maxTokens = opts.MaxTokens
+		}
+	}
+	if maxTokens <= 0 {
+		maxTokens = 4096
+	}
+
+	wireMsgs := make([]map[string]any, 0, len(messages)+1)
+	if sys := strings.TrimSpace(opts.System); sys != "" {
+		wireMsgs = append(wireMsgs, map[string]any{"role": "system", "content": sys})
+	}
+	for _, m := range messages {
+		entry := map[string]any{"role": m.Role}
+		if m.Content != "" || len(m.ToolCalls) == 0 {
+			entry["content"] = m.Content
+		}
+		if m.ToolCallID != "" {
+			entry["tool_call_id"] = m.ToolCallID
+		}
+		if m.ToolName != "" {
+			entry["name"] = m.ToolName
+		}
+		if len(m.ToolCalls) > 0 {
+			tcs := make([]map[string]any, 0, len(m.ToolCalls))
+			for _, tc := range m.ToolCalls {
+				args := strings.TrimSpace(tc.Arguments)
+				if args == "" {
+					args = "{}"
+				}
+				tcs = append(tcs, map[string]any{
+					"id":   tc.ID,
+					"type": "function",
+					"function": map[string]any{
+						"name":      tc.Name,
+						"arguments": args,
+					},
+				})
+			}
+			entry["tool_calls"] = tcs
+		}
+		wireMsgs = append(wireMsgs, entry)
+	}
+
+	payload := map[string]any{
+		"model":       model,
+		"messages":    wireMsgs,
+		"temperature": temp,
+		"max_tokens":  maxTokens,
+		"stream":      false,
+	}
+	if len(tools) > 0 {
+		wireTools := make([]map[string]any, 0, len(tools))
+		for _, t := range tools {
+			params := t.Parameters
+			if params == nil {
+				params = map[string]any{"type": "object", "properties": map[string]any{}}
+			}
+			wireTools = append(wireTools, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        t.Name,
+					"description": t.Description,
+					"parameters":  params,
+				},
+			})
+		}
+		payload["tools"] = wireTools
+		payload["tool_choice"] = "auto"
+	}
+
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return components.ChatResponse{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return components.ChatResponse{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if p.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+p.apiKey)
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return components.ChatResponse{}, fmt.Errorf("请求 OpenAI 兼容接口失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode >= 300 {
+		return components.ChatResponse{}, fmt.Errorf("OpenAI 兼容接口返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+
+	var decoded struct {
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+				ToolCalls        []struct {
+					ID       string `json:"id"`
+					Type     string `json:"type"`
+					Function struct {
+						Name      string `json:"name"`
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+		Usage struct {
+			PromptTokens     int `json:"prompt_tokens"`
+			CompletionTokens int `json:"completion_tokens"`
+			TotalTokens      int `json:"total_tokens"`
+		} `json:"usage"`
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return components.ChatResponse{}, fmt.Errorf("解析 OpenAI 兼容响应失败: %w", err)
+	}
+	if decoded.Error != nil && decoded.Error.Message != "" {
+		return components.ChatResponse{}, errors.New(decoded.Error.Message)
+	}
+	if len(decoded.Choices) == 0 {
+		return components.ChatResponse{}, errors.New("模型返回空 choices")
+	}
+	ch0 := decoded.Choices[0]
+	out := components.ChatResponse{
+		Content:      strings.TrimSpace(ch0.Message.Content),
+		FinishReason: ch0.FinishReason,
+	}
+	for i, tc := range ch0.Message.ToolCalls {
+		id := strings.TrimSpace(tc.ID)
+		if id == "" {
+			id = fmt.Sprintf("call_%d", i+1)
+		}
+		out.ToolCalls = append(out.ToolCalls, components.ToolCall{
+			ID:        id,
+			Name:      strings.TrimSpace(tc.Function.Name),
+			Arguments: tc.Function.Arguments,
+		})
+	}
+	log.Printf(
+		"[llm/openai_compat/tools] profile=%s model=%s max_tokens=%d finish_reason=%q tool_calls=%d content_bytes=%d reasoning_bytes=%d usage=(prompt=%d, completion=%d, total=%d)",
+		p.profile.Name,
+		model,
+		maxTokens,
+		ch0.FinishReason,
+		len(out.ToolCalls),
+		len(out.Content),
+		len(ch0.Message.ReasoningContent),
+		decoded.Usage.PromptTokens,
+		decoded.Usage.CompletionTokens,
+		decoded.Usage.TotalTokens,
+	)
+	return out, nil
 }
 
 // --- 2. Ollama Provider ---
@@ -274,6 +483,139 @@ func (p *ollamaProvider) Generate(ctx context.Context, prompt string, opts compo
 		return "", errors.New("Ollama 返回空内容")
 	}
 	return text, nil
+}
+
+func (p *ollamaProvider) ChatWithTools(ctx context.Context, messages []components.ChatMessage, tools []components.ToolDefinition, opts components.GenerateOptions) (components.ChatResponse, error) {
+	base := strings.TrimRight(strings.TrimSpace(p.profile.BaseURL), "/")
+	if base == "" {
+		base = "http://127.0.0.1:11434"
+	}
+	model := strings.TrimSpace(opts.Model)
+	if model == "" {
+		model = strings.TrimSpace(p.profile.Model)
+	}
+	if model == "" {
+		return components.ChatResponse{}, errors.New("未指定 Ollama 模型名称")
+	}
+	wireMsgs := make([]map[string]any, 0, len(messages)+1)
+	if sys := strings.TrimSpace(opts.System); sys != "" {
+		wireMsgs = append(wireMsgs, map[string]any{"role": "system", "content": sys})
+	}
+	for _, m := range messages {
+		entry := map[string]any{"role": m.Role, "content": m.Content}
+		if len(m.ToolCalls) > 0 {
+			tcs := make([]map[string]any, 0, len(m.ToolCalls))
+			for _, tc := range m.ToolCalls {
+				var argObj any = map[string]any{}
+				if strings.TrimSpace(tc.Arguments) != "" {
+					_ = json.Unmarshal([]byte(tc.Arguments), &argObj)
+				}
+				tcs = append(tcs, map[string]any{
+					"function": map[string]any{
+						"name":      tc.Name,
+						"arguments": argObj,
+					},
+				})
+			}
+			entry["tool_calls"] = tcs
+		}
+		wireMsgs = append(wireMsgs, entry)
+	}
+	temp := opts.Temperature
+	if temp <= 0 {
+		temp = p.profile.Temperature
+	}
+	payload := map[string]any{
+		"model":    model,
+		"messages": wireMsgs,
+		"stream":   false,
+		"think":    false,
+		"options": map[string]any{
+			"temperature": temp,
+		},
+	}
+	maxTokens := p.profile.MaxTokens
+	if opts.MaxTokens > maxTokens {
+		maxTokens = opts.MaxTokens
+	}
+	if maxTokens > 0 {
+		payload["options"].(map[string]any)["num_predict"] = maxTokens
+	}
+	if len(tools) > 0 {
+		wireTools := make([]map[string]any, 0, len(tools))
+		for _, t := range tools {
+			params := t.Parameters
+			if params == nil {
+				params = map[string]any{"type": "object", "properties": map[string]any{}}
+			}
+			wireTools = append(wireTools, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        t.Name,
+					"description": t.Description,
+					"parameters":  params,
+				},
+			})
+		}
+		payload["tools"] = wireTools
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return components.ChatResponse{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/chat", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return components.ChatResponse{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if p.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+p.apiKey)
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return components.ChatResponse{}, fmt.Errorf("请求 Ollama 接口失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode >= 300 {
+		return components.ChatResponse{}, fmt.Errorf("Ollama 返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var decoded struct {
+		Message struct {
+			Content   string `json:"content"`
+			ToolCalls []struct {
+				Function struct {
+					Name      string          `json:"name"`
+					Arguments json.RawMessage `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
+		} `json:"message"`
+		DoneReason string `json:"done_reason"`
+		Error      string `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return components.ChatResponse{}, fmt.Errorf("解析 Ollama 响应失败: %w", err)
+	}
+	if decoded.Error != "" {
+		return components.ChatResponse{}, errors.New(decoded.Error)
+	}
+	out := components.ChatResponse{
+		Content:      strings.TrimSpace(decoded.Message.Content),
+		FinishReason: decoded.DoneReason,
+	}
+	for i, tc := range decoded.Message.ToolCalls {
+		args := strings.TrimSpace(string(tc.Function.Arguments))
+		if args == "" {
+			args = "{}"
+		}
+		out.ToolCalls = append(out.ToolCalls, components.ToolCall{
+			ID:        fmt.Sprintf("ollama_call_%d", i+1),
+			Name:      strings.TrimSpace(tc.Function.Name),
+			Arguments: args,
+		})
+	}
+	return out, nil
 }
 
 // --- 3. Local CLI Command Provider ---

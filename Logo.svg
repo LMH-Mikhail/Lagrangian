@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="212 212 600 600" width="512" height="512" fill="none">
+  <defs>
+    <!-- Main architectural L gradient: rich cobalt blue to luminous ice-blue -->
+    <linearGradient id="lagrangian-l-grad" x1="358" y1="260" x2="720" y2="681" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3578F6" />
+      <stop offset="48%" stop-color="#2970F4" />
+      <stop offset="76%" stop-color="#58A1F8" />
+      <stop offset="100%" stop-color="#9CD7FA" />
+    </linearGradient>
+
+    <!-- Upper-back orbital arc gradient (right of L stem -> Lagrange dot): cobalt to indigo-violet -->
+    <linearGradient id="lagrangian-arc-back" x1="468" y1="382" x2="695" y2="245" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3F6CF0" />
+      <stop offset="55%" stop-color="#5D64E8" />
+      <stop offset="100%" stop-color="#766DED" />
+    </linearGradient>
+
+    <!-- Front continuous sweeping orbital arc gradient (left of L -> bottom -> right -> dot) -->
+    <linearGradient id="lagrangian-arc-front" x1="250" y1="730" x2="765" y2="335" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E66F8" />
+      <stop offset="34%" stop-color="#3382F6" />
+      <stop offset="68%" stop-color="#9AD7FA" />
+      <stop offset="100%" stop-color="#8B9AF4" />
+    </linearGradient>
+
+    <!-- Luminous Lagrange equilibrium sphere radial gradient -->
+    <radialGradient id="lagrangian-dot-grad" cx="56%" cy="38%" r="62%" fx="58%" fy="34%">
+      <stop offset="0%" stop-color="#66C2FF" />
+      <stop offset="42%" stop-color="#2D7FF9" />
+      <stop offset="82%" stop-color="#1A5CEB" />
+      <stop offset="100%" stop-color="#1449C7" />
+    </radialGradient>
+
+    <!-- Exact chamfered architectural "L" path -->
+    <path
+      id="lagrangian-l-shape"
+      d="M 358 244 L 451 337 L 451 588 L 672 588 L 720 636 L 720 681 L 406 681 L 358 633 Z"
+    />
+
+    <!-- Mask for L: cleanly knocks out where the front orbital sweep crosses over the L base -->
+    <mask id="lagrangian-l-mask">
+      <rect x="212" y="212" width="600" height="600" fill="#ffffff" />
+      <g transform="rotate(-45 512 512)">
+        <path
+          d="M -318 0 A 318 134 0 0 0 318 0"
+          transform="translate(512 512)"
+          fill="none"
+          stroke="#000000"
+          stroke-width="84"
+          stroke-linecap="butt"
+        />
+      </g>
+    </mask>
+
+    <!-- Mask for upper-back orbital arc ONLY (strictly right of L stem x >= 470, upper half, knocked out by dot) -->
+    <mask id="lagrangian-back-arc-mask">
+      <rect x="212" y="212" width="600" height="600" fill="#000000" />
+      <rect x="470" y="212" width="342" height="300" fill="#ffffff" />
+      <!-- Keep only upper-back half of tilted ellipse -->
+      <g transform="rotate(-45 512 512)">
+        <rect x="150" y="512" width="724" height="360" fill="#000000" />
+      </g>
+      <!-- Negative-space halo around Lagrange focal dot -->
+      <circle cx="733" cy="292" r="61" fill="#000000" />
+    </mask>
+
+    <!-- Mask for continuous front orbital sweep (left entry x <= 339 -> bottom curve -> right rise -> dot) -->
+    <mask id="lagrangian-front-arc-mask">
+      <rect x="212" y="212" width="600" height="600" fill="#ffffff" />
+      <!-- Exclude upper-back arc region (right of L stem in upper half of tilted ellipse) -->
+      <g transform="rotate(-45 512 512)">
+        <rect x="465" y="160" width="405" height="352" fill="#000000" />
+      </g>
+      <!-- Clean vertical negative-space cut before left face of L stem -->
+      <rect x="339" y="220" width="131" height="360" fill="#000000" />
+      <!-- Negative-space halo around Lagrange focal dot -->
+      <circle cx="733" cy="292" r="61" fill="#000000" />
+    </mask>
+  </defs>
+
+  <!-- 1. Back orbital arc (emerges right of L stem, arcs up to Lagrange dot) -->
+  <g mask="url(#lagrangian-back-arc-mask)">
+    <ellipse
+      cx="512"
+      cy="512"
+      rx="318"
+      ry="134"
+      transform="rotate(-45 512 512)"
+      stroke="url(#lagrangian-arc-back)"
+      stroke-width="46"
+    />
+  </g>
+
+  <!-- 2. Chamfered Architectural "L" (cleanly cut by front orbital arc) -->
+  <use href="#lagrangian-l-shape" fill="url(#lagrangian-l-grad)" mask="url(#lagrangian-l-mask)" />
+
+  <!-- 3. Continuous Front Sweeping Orbital Arc -->
+  <g mask="url(#lagrangian-front-arc-mask)">
+    <ellipse
+      cx="512"
+      cy="512"
+      rx="318"
+      ry="134"
+      transform="rotate(-45 512 512)"
+      stroke="url(#lagrangian-arc-front)"
+      stroke-width="46"
+    />
+  </g>
+
+  <!-- 4. Luminous Lagrange Equilibrium Focal Node -->
+  <circle cx="733" cy="292" r="41.5" fill="url(#lagrangian-dot-grad)" />
+</svg>

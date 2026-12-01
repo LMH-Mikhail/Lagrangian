@@ -762,7 +762,12 @@ type JiraIssueWithFollowup struct {
 	Reason     string `json:"reason"`
 }
 
-func (s *Service) JiraSearchIssues(ctx context.Context, connID string, q components.IssueQuery) ([]JiraIssueWithFollowup, error) {
+// IssueWithFollowup enriches a generic IssueTracker item with local follow-up metadata.
+type IssueWithFollowup = JiraIssueWithFollowup
+
+// SearchIssues queries any enabled issue_tracker component connection through
+// the generic components.IssueTracker contract.
+func (s *Service) SearchIssues(ctx context.Context, connID string, q components.IssueQuery) ([]IssueWithFollowup, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
 		return nil, err
@@ -771,8 +776,8 @@ func (s *Service) JiraSearchIssues(ctx context.Context, connID string, q compone
 	if err != nil {
 		return nil, err
 	}
-	if conn.Driver != "jira" {
-		return nil, fmt.Errorf("%w: 该连接不是 Jira 实例", ErrValidation)
+	if conn.Kind != "issue_tracker" {
+		return nil, fmt.Errorf("%w: 该连接不是外部工单系统实例", ErrValidation)
 	}
 	// Apply configurable default inspection status whitelist if caller did not specify statuses.
 	if len(q.Statuses) == 0 {
@@ -783,15 +788,21 @@ func (s *Service) JiraSearchIssues(ctx context.Context, connID string, q compone
 	}
 
 	sec, _ := s.resolveSecret(conn.SecretRef)
-	client := jira.New(jira.Config{
-		ID:       conn.ID,
-		Name:     conn.Name,
-		BaseURL:  conn.BaseURL,
-		AuthType: conn.AuthType,
-		Username: conn.Username,
-		Secret:   sec,
-	})
-	issues, err := client.SearchIssues(ctx, q)
+	var tracker components.IssueTracker
+	switch conn.Driver {
+	case "jira":
+		tracker = jira.New(jira.Config{
+			ID:       conn.ID,
+			Name:     conn.Name,
+			BaseURL:  conn.BaseURL,
+			AuthType: conn.AuthType,
+			Username: conn.Username,
+			Secret:   sec,
+		})
+	default:
+		return nil, fmt.Errorf("%w: 不支持的工单系统驱动 %q", ErrValidation, conn.Driver)
+	}
+	issues, err := tracker.SearchIssues(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -805,7 +816,7 @@ func (s *Service) JiraSearchIssues(ctx context.Context, connID string, q compone
 		byKey[f.IssueKey] = f
 	}
 
-	out := make([]JiraIssueWithFollowup, 0, len(issues))
+	out := make([]IssueWithFollowup, 0, len(issues))
 	for _, item := range issues {
 		localState := "active"
 		reason := ""
@@ -813,13 +824,17 @@ func (s *Service) JiraSearchIssues(ctx context.Context, connID string, q compone
 			localState = f.LocalState
 			reason = f.Reason
 		}
-		out = append(out, JiraIssueWithFollowup{
+		out = append(out, IssueWithFollowup{
 			IssueItem:  item,
 			LocalState: localState,
 			Reason:     reason,
 		})
 	}
 	return out, nil
+}
+
+func (s *Service) JiraSearchIssues(ctx context.Context, connID string, q components.IssueQuery) ([]JiraIssueWithFollowup, error) {
+	return s.SearchIssues(ctx, connID, q)
 }
 
 type SetFollowupInput struct {

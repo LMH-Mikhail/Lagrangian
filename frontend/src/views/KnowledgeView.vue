@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api/client'
+import FloatingToast from '../components/FloatingToast.vue'
 import KnowledgeGraphView from '../components/KnowledgeGraphView.vue'
 import type {
   KnowledgeBase,
@@ -10,7 +11,10 @@ import type {
   KnowledgeSearchHit,
 } from '../types/models'
 import { renderKnowledgeMarkdown, resolveWikiTarget } from '../utils/markdown'
-import { useAutoDismiss } from '../utils/autoDismiss'
+
+const props = defineProps<{
+  initialKbId?: string
+}>()
 
 const emit = defineEmits<{
   (e: 'changed'): void
@@ -73,8 +77,6 @@ const syncing = ref(false)
 const saving = ref(false)
 const errMsg = ref('')
 const noticeMsg = ref('')
-useAutoDismiss(errMsg, 3000)
-useAutoDismiss(noticeMsg, 3000)
 
 const activeKB = computed(() =>
   bases.value.find((kb) => kb.id === selectedKBId.value) || null,
@@ -322,6 +324,16 @@ async function onMarkdownClick(ev: MouseEvent) {
   }
 }
 
+watch(
+  () => props.initialKbId,
+  async (nextId) => {
+    if (nextId && bases.value.some((b) => b.id === nextId) && selectedKBId.value !== nextId) {
+      selectedKBId.value = nextId
+      await Promise.all([loadDocs(nextId), loadGraph(nextId)])
+    }
+  },
+)
+
 onMounted(loadBases)
 
 async function loadBases() {
@@ -330,7 +342,10 @@ async function loadBases() {
     const res = await api.listKnowledgeBases()
     bases.value = res.knowledge_bases
     if (bases.value.length > 0) {
-      if (!selectedKBId.value || !bases.value.some((b) => b.id === selectedKBId.value)) {
+      const wantId = (props.initialKbId || '').trim()
+      if (wantId && bases.value.some((b) => b.id === wantId)) {
+        selectedKBId.value = wantId
+      } else if (!selectedKBId.value || !bases.value.some((b) => b.id === selectedKBId.value)) {
         selectedKBId.value = bases.value[0].id
       }
       await Promise.all([loadDocs(selectedKBId.value), loadGraph(selectedKBId.value)])
@@ -437,7 +452,7 @@ async function saveCurrentDoc() {
     noticeMsg.value =
       activeKB.value.source_type === 'remote_git'
         ? `已保存「${saved.doc.rel_path}」，自动提交并推送到远端 Git 仓库，索引与图谱已更新。`
-        : `已保存「${saved.doc.rel_path}」并实时更新 FTS5 索引与关系图谱。`
+        : `已保存「${saved.doc.rel_path}」并实时更新全文索引与关系图谱。`
   } catch (err) {
     errMsg.value = err instanceof Error ? err.message : '保存文档失败'
   } finally {
@@ -532,7 +547,7 @@ function clearSearch() {
     <div class="card stack">
       <div class="row" style="justify-content: space-between; flex-wrap: wrap">
         <div>
-          <h2 style="margin: 0; font-size: 16px">通用多知识库与 FTS5 全文检索</h2>
+          <h2 style="margin: 0; font-size: 16px">知识库与全文检索</h2>
           <span class="muted">
             统一检索所有本地与远端 Git 知识库；支持 Markdown 排版阅读、Frontmatter 属性卡、大纲 TOC、[[双链]] 跳转与每库独立关系图谱。
           </span>
@@ -594,14 +609,18 @@ function clearSearch() {
       </div>
     </div>
 
-    <div v-if="errMsg" class="error-banner">{{ errMsg }}</div>
-    <div v-if="noticeMsg" class="card" style="border-color: var(--accent-emerald)">{{ noticeMsg }}</div>
+    <FloatingToast
+      :error="errMsg"
+      :notice="noticeMsg"
+      @clear-error="errMsg = ''"
+      @clear-notice="noticeMsg = ''"
+    />
 
     <!-- Empty State -->
     <div v-if="bases.length === 0" class="card stack" style="align-items: center; padding: 48px 16px">
       <p class="muted" style="margin: 0">尚未挂载任何知识库。</p>
       <button class="primary" @click="emit('open-settings')">
-        前往「配置与组件 → 通用知识库」添加本地目录或远端 Git 仓库
+        前往「接入与设置 → 知识库」添加本地目录或远端 Git 仓库
       </button>
     </div>
 
@@ -944,36 +963,36 @@ function clearSearch() {
 }
 .mode-switch {
   display: inline-flex;
-  border: 1px solid var(--border-subtle);
-  border-radius: 7px;
+  border: none;
+  border-radius: 8px;
   overflow: hidden;
-  background: rgba(7, 11, 20, 0.55);
+  background: var(--bg-surface);
 }
 .mode-switch button {
   border: none;
   border-radius: 0;
-  padding: 4px 10px;
-  font-size: 12px;
+  padding: 5px 12px;
+  font-size: 13px;
   background: transparent;
 }
 .mode-switch button.active {
-  background: rgba(56, 189, 248, 0.22);
-  color: #f8fafc;
+  background: var(--bg-active-strong);
+  color: var(--text-primary);
 }
 .search-panel {
-  border-top: 1px solid var(--border-subtle);
-  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+  padding-top: 12px;
 }
 .hit-row {
-  border: 1px solid var(--border-subtle);
+  border: none;
+  border-bottom: 1px solid var(--hairline);
   border-radius: 8px;
-  padding: 9px 11px;
+  padding: 10px 12px;
   cursor: pointer;
-  background: rgba(7, 11, 20, 0.45);
+  background: var(--bg-surface);
 }
 .hit-row:hover {
-  border-color: var(--accent-cyan);
-  background: rgba(56, 189, 248, 0.08);
+  background: var(--bg-active);
 }
 .tree-tool-btn {
   padding: 4px 7px;
@@ -1001,11 +1020,11 @@ function clearSearch() {
   line-height: 1.35;
 }
 .dir-row {
-  color: #e2e8f0;
+  color: var(--text-primary);
   font-weight: 500;
 }
 .dir-row:hover {
-  background: rgba(148, 163, 184, 0.1);
+  background: var(--bg-subtle);
 }
 .caret {
   width: 12px;
@@ -1025,7 +1044,7 @@ function clearSearch() {
   margin-left: auto;
   padding: 0 5px;
   border-radius: 999px;
-  background: rgba(148, 163, 184, 0.12);
+  background: var(--bg-subtle);
   flex-shrink: 0;
 }
 .dir-add-btn {
@@ -1040,16 +1059,17 @@ function clearSearch() {
   color: var(--accent-cyan);
 }
 .file-row {
-  color: #cbd5e1;
+  color: var(--text-secondary);
   border: 1px solid transparent;
 }
 .file-row:hover {
-  background: rgba(56, 189, 248, 0.08);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
 }
 .file-row.selected {
   border-color: var(--accent-cyan);
-  background: rgba(56, 189, 248, 0.14);
-  color: #f8fafc;
+  background: var(--bg-active);
+  color: var(--text-primary);
 }
 .file-dot {
   width: 5px;
@@ -1116,29 +1136,29 @@ function clearSearch() {
   border: none;
   padding: 3px 6px;
   font-size: 12px;
-  color: #94a3b8;
+  color: var(--text-secondary);
   border-radius: 5px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .toc-item:hover {
-  background: rgba(56, 189, 248, 0.1);
-  color: #f8fafc;
+  background: var(--bg-active);
+  color: var(--text-primary);
 }
 
 /* Frontmatter Properties Card */
 .fm-card {
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
-  background: rgba(7, 11, 20, 0.55);
-  padding: 8px 12px;
+  border: none;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  padding: 12px 14px;
 }
 .fm-head {
   background: transparent;
   border: none;
   padding: 0;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text-secondary);
   cursor: pointer;
@@ -1146,46 +1166,46 @@ function clearSearch() {
 .fm-grid {
   display: grid;
   grid-template-columns: 120px 1fr;
-  gap: 6px 12px;
-  margin-top: 8px;
-  font-size: 12px;
+  gap: 8px 14px;
+  margin-top: 10px;
+  font-size: 13px;
 }
 .fm-key {
-  color: var(--text-secondary);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
 }
 .fm-val {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
-  color: #e2e8f0;
+  gap: 6px;
+  color: var(--text-primary);
   word-break: break-all;
 }
 .fm-pill {
-  font-size: 11px;
-  padding: 1px 7px;
+  font-size: 12px;
+  padding: 2px 9px;
   border-radius: 999px;
-  background: rgba(56, 189, 248, 0.14);
-  border: 1px solid rgba(56, 189, 248, 0.3);
-  color: #7dd3fc;
+  background: var(--bg-active);
+  border: none;
+  color: var(--accent-cyan);
 }
 
 /* Backlinks Card */
 .backlinks-card {
-  border-top: 1px solid var(--border-subtle);
-  padding-top: 12px;
-  margin-top: 12px;
+  border-top: 1px solid var(--hairline);
+  padding-top: 14px;
+  margin-top: 14px;
 }
 .backlink-chip {
-  font-size: 12px;
-  padding: 4px 10px;
+  font-size: 13px;
+  padding: 5px 12px;
   border-radius: 6px;
-  background: rgba(56, 189, 248, 0.08);
-  border: 1px solid rgba(56, 189, 248, 0.25);
-  color: var(--accent-cyan);
+  background: var(--bg-active);
+  border: none;
+  color: var(--accent-link);
 }
 .backlink-chip:hover {
-  background: rgba(56, 189, 248, 0.18);
+  background: var(--bg-active-strong);
 }
 
 /* Split Editor + Live Preview */
@@ -1202,15 +1222,15 @@ function clearSearch() {
 .split-preview {
   height: 100%;
   overflow-y: auto;
-  padding: 12px 14px;
+  padding: 14px 18px;
   border-radius: 8px;
-  border: 1px solid var(--border-subtle);
-  background: rgba(7, 11, 20, 0.42);
+  border: none;
+  background: var(--bg-surface);
 }
 
-/* Rendered Markdown Typography (Obsidian-inspired dark prose) */
+/* Rendered Markdown Typography (Adaptive Light / Dark Prose) */
 .md-prose {
-  color: #dbe4f0;
+  color: var(--prose-body);
   font-size: 14px;
   line-height: 1.72;
   word-break: break-word;
@@ -1219,7 +1239,7 @@ function clearSearch() {
 .md-prose :deep(h2),
 .md-prose :deep(h3),
 .md-prose :deep(h4) {
-  color: #f8fafc;
+  color: var(--prose-heading);
   margin: 1.2em 0 0.55em;
   line-height: 1.35;
   scroll-margin-top: 12px;
@@ -1231,7 +1251,7 @@ function clearSearch() {
 }
 .md-prose :deep(h2) {
   font-size: 1.22em;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  border-bottom: 1px solid var(--border-subtle);
   padding-bottom: 4px;
 }
 .md-prose :deep(h3) {
@@ -1252,23 +1272,23 @@ function clearSearch() {
   margin: 0.8em 0;
   padding: 6px 12px;
   border-left: 3px solid var(--accent-cyan);
-  background: rgba(56, 189, 248, 0.06);
-  color: #cbd5e1;
+  background: var(--prose-quote-bg);
+  color: var(--prose-quote-text);
   border-radius: 0 6px 6px 0;
 }
 .md-prose :deep(code) {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 0.88em;
   padding: 1px 5px;
   border-radius: 4px;
-  background: rgba(148, 163, 184, 0.14);
-  color: #e2e8f0;
+  background: var(--code-inline-bg);
+  color: var(--text-code);
 }
 .md-prose :deep(pre) {
-  background: #060a12;
-  border: 1px solid var(--border-subtle);
+  background: var(--bg-code);
+  border: 1px solid var(--hairline);
   border-radius: 8px;
-  padding: 12px 14px;
+  padding: 14px 16px;
   overflow-x: auto;
   margin: 0.8em 0;
 }
@@ -1291,8 +1311,8 @@ function clearSearch() {
   text-align: left;
 }
 .md-prose :deep(th) {
-  background: rgba(30, 41, 59, 0.65);
-  color: #f8fafc;
+  background: var(--prose-table-head-bg);
+  color: var(--prose-heading);
   font-weight: 600;
 }
 .md-prose :deep(hr) {
@@ -1308,20 +1328,20 @@ function clearSearch() {
   text-decoration: underline;
 }
 .md-prose :deep(a.wiki-link) {
-  color: #7dd3fc;
-  background: rgba(56, 189, 248, 0.1);
+  color: var(--prose-wiki-color);
+  background: var(--prose-wiki-bg);
   padding: 0 4px;
   border-radius: 4px;
-  border-bottom: 1px dashed rgba(56, 189, 248, 0.55);
+  border-bottom: 1px dashed var(--prose-wiki-border);
 }
 .md-prose :deep(a.wiki-link:hover) {
-  background: rgba(56, 189, 248, 0.2);
+  background: var(--prose-wiki-bg-hover);
   text-decoration: none;
 }
 .md-prose :deep(a.wiki-link.unresolved) {
-  color: #94a3b8;
-  background: rgba(148, 163, 184, 0.1);
-  border-bottom-color: rgba(148, 163, 184, 0.4);
+  color: var(--text-muted);
+  background: var(--bg-subtle);
+  border-bottom-color: var(--hairline-strong);
 }
 .md-editor {
   width: 100%;
@@ -1332,15 +1352,15 @@ function clearSearch() {
 }
 .md-readonly {
   margin: 0;
-  padding: 14px;
+  padding: 16px;
   border-radius: 8px;
-  border: 1px solid var(--border-subtle);
-  background: rgba(7, 11, 20, 0.55);
+  border: none;
+  background: var(--bg-surface);
   white-space: pre-wrap;
   word-break: break-word;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 13px;
-  line-height: 1.6;
+  line-height: 1.65;
   max-height: 640px;
   overflow-y: auto;
 }

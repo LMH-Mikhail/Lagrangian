@@ -1,30 +1,28 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api/client'
-import { useAutoDismiss } from '../utils/autoDismiss'
+import FloatingToast from '../components/FloatingToast.vue'
 import type {
-  GitLabMR,
-  GitLabProject,
   IntegrationConnection,
   JiraIssueWithFollowup,
   Task,
 } from '../types/models'
+
+const props = defineProps<{
+  initialConnectionId?: string
+  initialIssueKey?: string
+}>()
 
 const emit = defineEmits<{
   (e: 'changed'): void
   (e: 'open-settings'): void
 }>()
 
-type SubTab = 'jira' | 'gitlab'
-
-const subTab = ref<SubTab>('jira')
 const connections = ref<IntegrationConnection[]>([])
 const tasks = ref<Task[]>([])
 const loading = ref(false)
 const errMsg = ref('')
 const noticeMsg = ref('')
-useAutoDismiss(errMsg, 3000)
-useAutoDismiss(noticeMsg, 3000)
 
 // Jira state
 const selectedJiraId = ref('')
@@ -37,26 +35,10 @@ const jiraFilter = reactive({
 const jiraIssues = ref<JiraIssueWithFollowup[]>([])
 const localStateFilter = ref('')
 const followupDrafts = reactive<Record<string, { state: string; reason: string }>>({})
-
-// GitLab state
-const selectedGitLabId = ref('')
-const gitlabFilter = reactive({
-  project: '',
-  scope: 'all',
-  state: 'opened',
-  q: '',
-})
-const gitlabProjects = ref<GitLabProject[]>([])
-const gitlabMRs = ref<GitLabMR[]>([])
-
-// Task linking selection per remote key
 const linkTaskMap = reactive<Record<string, string>>({})
 
 const jiraConns = computed(() =>
   connections.value.filter((c) => c.kind === 'issue_tracker' && c.enabled),
-)
-const gitlabConns = computed(() =>
-  connections.value.filter((c) => c.kind === 'code_host' && c.enabled),
 )
 
 const activeJiraConn = computed(() =>
@@ -75,25 +57,45 @@ const localStateMeta: Record<string, { label: string; color: string }> = {
   verified: { label: '已验收', color: 'var(--accent-emerald)' },
 }
 
+watch(
+  () => [props.initialConnectionId, props.initialIssueKey],
+  async ([connId, issueKey]) => {
+    if (connId && jiraConns.value.some((c) => c.id === connId)) {
+      selectedJiraId.value = connId
+    }
+    if (issueKey && selectedJiraId.value) {
+      jiraFilter.q = issueKey
+      jiraFilter.onlyMe = false
+      await queryJira()
+    }
+  },
+)
+
 onMounted(loadInit)
 
 async function loadInit() {
   errMsg.value = ''
   try {
     const [connRes, taskRes] = await Promise.all([
-      api.listConnections(),
+      api.listConnections('issue_tracker'),
       api.listTasks({ include_archived: false }),
     ])
     connections.value = connRes.connections
     tasks.value = taskRes.tasks
-    if (!selectedJiraId.value && jiraConns.value.length > 0) {
+    const wantConn = (props.initialConnectionId || '').trim()
+    if (wantConn && jiraConns.value.some((c) => c.id === wantConn)) {
+      selectedJiraId.value = wantConn
+    } else if (!selectedJiraId.value && jiraConns.value.length > 0) {
       selectedJiraId.value = jiraConns.value[0].id
     }
-    if (!selectedGitLabId.value && gitlabConns.value.length > 0) {
-      selectedGitLabId.value = gitlabConns.value[0].id
+    const wantIssue = (props.initialIssueKey || '').trim()
+    if (wantIssue && selectedJiraId.value) {
+      jiraFilter.q = wantIssue
+      jiraFilter.onlyMe = false
+      await queryJira()
     }
   } catch (err) {
-    errMsg.value = err instanceof Error ? err.message : '加载集成中心初始化数据失败'
+    errMsg.value = err instanceof Error ? err.message : '加载外部工单初始化数据失败'
   }
 }
 
@@ -119,9 +121,9 @@ async function queryJira() {
         linkTaskMap[item.key] = tasks.value[0].id
       }
     }
-    noticeMsg.value = `查询完成，返回 ${res.issues.length} 条 Jira 工单。`
+    noticeMsg.value = `查询完成，返回 ${res.issues.length} 条工单。`
   } catch (err) {
-    errMsg.value = err instanceof Error ? err.message : '查询 Jira 工单失败'
+    errMsg.value = err instanceof Error ? err.message : '查询工单失败'
   } finally {
     loading.value = false
   }
@@ -144,7 +146,7 @@ async function saveFollowup(issue: JiraIssueWithFollowup) {
     })
     issue.local_state = saved.local_state
     issue.reason = saved.reason
-    noticeMsg.value = `已更新 ${issue.key} 本地跟踪状态为「${localStateMeta[saved.local_state]?.label || saved.local_state}」（不回写远端 Jira）。`
+    noticeMsg.value = `已更新 ${issue.key} 本地跟踪状态为「${localStateMeta[saved.local_state]?.label || saved.local_state}」（不回写远端系统）。`
   } catch (err) {
     errMsg.value = err instanceof Error ? err.message : '保存本地跟踪状态失败'
   }
@@ -174,108 +176,42 @@ async function linkJiraIssue(issue: JiraIssueWithFollowup) {
     errMsg.value = err instanceof Error ? err.message : '关联工单失败'
   }
 }
-
-async function loadGitLabProjects() {
-  if (!selectedGitLabId.value) return
-  errMsg.value = ''
-  try {
-    const res = await api.gitlabProjects(selectedGitLabId.value, gitlabFilter.project.trim())
-    gitlabProjects.value = res.projects
-    noticeMsg.value = `已加载 ${res.projects.length} 个可见 GitLab 项目。`
-  } catch (err) {
-    errMsg.value = err instanceof Error ? err.message : '加载 GitLab 项目列表失败'
-  }
-}
-
-async function queryGitLabMRs() {
-  if (!selectedGitLabId.value) return
-  loading.value = true
-  errMsg.value = ''
-  noticeMsg.value = ''
-  try {
-    const res = await api.gitlabMRs(selectedGitLabId.value, {
-      project: gitlabFilter.project.trim(),
-      scope: gitlabFilter.scope,
-      state: gitlabFilter.state,
-      q: gitlabFilter.q.trim(),
-    })
-    gitlabMRs.value = res.merge_requests
-    for (const mr of res.merge_requests) {
-      const k = `mr:${mr.id}`
-      if (!linkTaskMap[k] && tasks.value.length > 0) {
-        linkTaskMap[k] = tasks.value[0].id
-      }
-    }
-    noticeMsg.value = `查询完成，返回 ${res.merge_requests.length} 条 Merge Request。`
-  } catch (err) {
-    errMsg.value = err instanceof Error ? err.message : '查询 GitLab MR 失败'
-  } finally {
-    loading.value = false
-  }
-}
-
-async function linkMR(mr: GitLabMR) {
-  const k = `mr:${mr.id}`
-  const taskId = linkTaskMap[k]
-  if (!selectedGitLabId.value || !taskId) {
-    errMsg.value = '请先选择要关联的目标任务。'
-    return
-  }
-  errMsg.value = ''
-  noticeMsg.value = ''
-  const remoteKey = mr.id.includes('#') || mr.id.includes('!') ? mr.id : `!${mr.id}`
-  try {
-    await api.linkRemote(taskId, {
-      connection_id: selectedGitLabId.value,
-      remote_kind: 'merge_request',
-      remote_key: remoteKey,
-      title: mr.title,
-      remote_state: mr.state,
-      web_url: mr.web_url,
-    })
-    emit('changed')
-    const target = tasks.value.find((t) => t.id === taskId)
-    noticeMsg.value = `已将 ${remoteKey} 关联到任务「${target?.title || taskId}」。`
-  } catch (err) {
-    errMsg.value = err instanceof Error ? err.message : '关联 MR / PR 失败'
-  }
-}
 </script>
 
 <template>
   <div class="stack">
     <div class="card row" style="justify-content: space-between; flex-wrap: wrap">
       <div>
-        <h2 style="margin: 0; font-size: 16px">外部平台集成中心</h2>
+        <div class="row" style="gap: 8px; flex-wrap: wrap">
+          <h2 style="margin: 0; font-size: 16px">工单跟踪</h2>
+          <span class="badge tabular">已连接 {{ jiraConns.length }} 个系统</span>
+        </div>
         <span class="muted">
-          基于可插拔 CodeHost (GitLab) 与 IssueTracker (Jira) 连接实时检索工单与 MR，支持本地搁置跟踪与任务关联。
+          查看指派给你的外部工单，标记跟踪/搁置/待复测状态，并关联到对应任务。
         </span>
       </div>
       <div class="row">
-        <button :class="{ primary: subTab === 'jira' }" @click="subTab = 'jira'">
-          Jira 工单 ({{ jiraConns.length }})
-        </button>
-        <button :class="{ primary: subTab === 'gitlab' }" @click="subTab = 'gitlab'">
-          代码托管 MR / PR ({{ gitlabConns.length }})
-        </button>
-        <button class="ghost" @click="emit('open-settings')">管理连接</button>
+        <button class="ghost" @click="emit('open-settings')">管理工单系统</button>
       </div>
     </div>
 
-    <div v-if="errMsg" class="error-banner">{{ errMsg }}</div>
-    <div v-if="noticeMsg" class="card" style="border-color: var(--accent-emerald)">{{ noticeMsg }}</div>
+    <FloatingToast
+      :error="errMsg"
+      :notice="noticeMsg"
+      @clear-error="errMsg = ''"
+      @clear-notice="noticeMsg = ''"
+    />
 
-    <!-- Jira Issues Sub-tab -->
-    <section v-if="subTab === 'jira'" class="card stack">
+    <section class="card stack">
       <div v-if="jiraConns.length === 0" class="stack" style="align-items: center; padding: 32px 12px">
-        <p class="muted" style="margin: 0">尚未配置已启用的 Jira 连接实例。</p>
-        <button class="primary" @click="emit('open-settings')">前往「配置与组件 → 工单系统」添加 Jira 连接</button>
+        <p class="muted" style="margin: 0">尚未连接外部工单系统。</p>
+        <button class="primary" @click="emit('open-settings')">前往「接入与设置 → 工单系统」添加连接</button>
       </div>
 
       <template v-else>
         <div class="filter-grid">
           <label class="field">
-            <span>Jira 实例</span>
+            <span>工单系统</span>
             <select v-model="selectedJiraId">
               <option v-for="c in jiraConns" :key="c.id" :value="c.id">
                 {{ c.name }} ({{ c.base_url }})
@@ -283,22 +219,22 @@ async function linkMR(mr: GitLabMR) {
             </select>
           </label>
           <label class="field">
-            <span>项目键（留空用连接默认）</span>
+            <span>项目 Key（可选）</span>
             <input
               v-model="jiraFilter.project"
-              :placeholder="activeJiraConn?.options?.default_project || '如 PROJ'"
+              :placeholder="activeJiraConn?.options?.default_project || '留空不限项目'"
             />
           </label>
           <label class="field">
-            <span>状态白名单覆盖（逗号分隔）</span>
+            <span>状态筛选（可选，逗号分隔）</span>
             <input
               v-model="jiraFilter.statuses"
-              :placeholder="activeJiraConn?.options?.inspection_statuses || '留空沿用连接白名单，多个用逗号分隔'"
+              :placeholder="activeJiraConn?.options?.inspection_statuses || '留空使用默认筛选'"
             />
           </label>
           <label class="field">
             <span>关键词 / 工单号</span>
-            <input v-model="jiraFilter.q" placeholder="搜索摘要或工单号…" @keyup.enter="queryJira" />
+            <input v-model="jiraFilter.q" placeholder="搜索标题或工单号…" @keyup.enter="queryJira" />
           </label>
         </div>
 
@@ -306,7 +242,7 @@ async function linkMR(mr: GitLabMR) {
           <div class="row" style="flex-wrap: wrap">
             <label class="row" style="cursor: pointer">
               <input v-model="jiraFilter.onlyMe" type="checkbox" style="width: auto" />
-              <span>仅看指派给我 (currentUser)</span>
+              <span>仅看指派给我</span>
             </label>
             <span class="muted">| 本地状态筛选：</span>
             <button
@@ -326,12 +262,12 @@ async function linkMR(mr: GitLabMR) {
             </button>
           </div>
           <button class="primary" :disabled="loading" @click="queryJira">
-            {{ loading ? '查询中…' : '查询 Jira 工单' }}
+            {{ loading ? '查询中…' : '查询工单' }}
           </button>
         </div>
 
         <div v-if="filteredJiraIssues.length === 0" class="muted" style="text-align: center; padding: 24px 0">
-          暂无工单结果，请调整筛选条件后点击「查询 Jira 工单」。
+          暂无工单结果，请调整筛选条件后点击「查询工单」。
         </div>
 
         <div v-for="issue in filteredJiraIssues" :key="issue.key" class="item-card stack">
@@ -376,7 +312,7 @@ async function linkMR(mr: GitLabMR) {
               <input
                 v-if="followupDrafts[issue.key]"
                 v-model="followupDrafts[issue.key].reason"
-                placeholder="本地备注 / 搁置原因（仅本地留存，不回写 Jira）"
+                placeholder="本地备注 / 搁置原因（仅本地留存，不回写远端）"
                 style="flex: 1; min-width: 180px"
               />
               <button @click="saveFollowup(issue)">保存本地状态</button>
@@ -391,107 +327,6 @@ async function linkMR(mr: GitLabMR) {
                 关联到任务
               </button>
             </div>
-          </div>
-        </div>
-      </template>
-    </section>
-
-    <!-- CodeHost (GitLab / GitHub) MR / PR Sub-tab -->
-    <section v-else class="card stack">
-      <div v-if="gitlabConns.length === 0" class="stack" style="align-items: center; padding: 32px 12px">
-        <p class="muted" style="margin: 0">尚未配置已启用的 GitLab / GitHub 连接实例。</p>
-        <button class="primary" @click="emit('open-settings')">前往「配置与组件 → Git 与代码托管」添加连接</button>
-      </div>
-
-      <template v-else>
-        <div class="filter-grid">
-          <label class="field">
-            <span>代码托管实例</span>
-            <select v-model="selectedGitLabId">
-              <option v-for="c in gitlabConns" :key="c.id" :value="c.id">
-                [{{ c.driver }}] {{ c.name }} ({{ c.base_url }})
-              </option>
-            </select>
-          </label>
-          <label class="field">
-            <span>仓库路径（可选，如 owner/repo 或 group/repo）</span>
-            <input
-              v-model="gitlabFilter.project"
-              list="gitlab-projects-datalist"
-              placeholder="留空查与我相关的全部 MR / PR"
-            />
-            <datalist id="gitlab-projects-datalist">
-              <option
-                v-for="p in gitlabProjects"
-                :key="p.id"
-                :value="p.path_with_namespace"
-              />
-            </datalist>
-          </label>
-          <label class="field">
-            <span>范围 / 状态</span>
-            <div class="row">
-              <select v-model="gitlabFilter.scope">
-                <option value="all">全部范围</option>
-                <option value="assigned_to_me">指派给我</option>
-                <option value="created_by_me">由我创建</option>
-              </select>
-              <select v-model="gitlabFilter.state">
-                <option value="opened">opened / open</option>
-                <option value="merged">merged</option>
-                <option value="closed">closed</option>
-                <option value="all">all</option>
-              </select>
-            </div>
-          </label>
-          <label class="field">
-            <span>关键词</span>
-            <input v-model="gitlabFilter.q" placeholder="搜索 MR / PR 标题…" @keyup.enter="queryGitLabMRs" />
-          </label>
-        </div>
-
-        <div class="row" style="justify-content: flex-end">
-          <button class="ghost" @click="loadGitLabProjects">载入仓库建议</button>
-          <button class="primary" :disabled="loading" @click="queryGitLabMRs">
-            {{ loading ? '查询中…' : '查询 MR / PR' }}
-          </button>
-        </div>
-
-        <div v-if="gitlabMRs.length === 0" class="muted" style="text-align: center; padding: 24px 0">
-          暂无 MR / PR 结果，请点击「查询 MR / PR」。
-        </div>
-
-        <div v-for="mr in gitlabMRs" :key="mr.id" class="item-card stack">
-          <div class="row" style="justify-content: space-between; flex-wrap: wrap">
-            <div class="row" style="flex-wrap: wrap">
-              <a
-                v-if="mr.web_url"
-                :href="mr.web_url"
-                target="_blank"
-                rel="noopener"
-                class="remote-key"
-              >
-                {{ mr.id.includes('#') || mr.id.includes('!') ? mr.id : `!${mr.id}` }}
-              </a>
-              <code v-else>{{ mr.id.includes('#') || mr.id.includes('!') ? mr.id : `!${mr.id}` }}</code>
-              <strong>{{ mr.title }}</strong>
-            </div>
-            <div class="row">
-              <span class="badge">{{ mr.state }}</span>
-              <span v-if="mr.source_branch || mr.target_branch" class="badge">
-                <code>{{ mr.source_branch }}</code> → <code>{{ mr.target_branch }}</code>
-              </span>
-            </div>
-          </div>
-
-          <div class="row" style="justify-content: flex-end; flex-wrap: wrap">
-            <select v-model="linkTaskMap[`mr:${mr.id}`]" style="width: 220px">
-              <option value="" disabled>选择目标任务…</option>
-              <option v-for="t in tasks" :key="t.id" :value="t.id">{{ t.title }}</option>
-            </select>
-            <button class="primary" :disabled="!tasks.length" @click="linkMR(mr)">
-              关联到任务
-            </button>
           </div>
         </div>
       </template>
@@ -515,15 +350,16 @@ async function linkMR(mr: GitLabMR) {
   color: var(--text-secondary);
 }
 .item-card {
-  border: 1px solid var(--border-subtle);
+  border: none;
+  border-bottom: 1px solid var(--hairline);
   border-radius: 8px;
-  padding: 12px;
-  background: rgba(7, 11, 20, 0.45);
+  padding: 14px 16px;
+  background: var(--bg-surface);
 }
 .remote-key {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-mono);
   font-weight: 600;
-  color: var(--accent-cyan);
+  color: var(--accent-link);
   text-decoration: none;
 }
 .remote-key:hover {
@@ -535,8 +371,8 @@ async function linkMR(mr: GitLabMR) {
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
-  border-top: 1px solid var(--border-subtle);
-  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+  padding-top: 12px;
 }
 @media (max-width: 960px) {
   .filter-grid {
