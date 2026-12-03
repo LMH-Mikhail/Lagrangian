@@ -131,6 +131,7 @@ const runnerForm = ref({
   workstation_id: '',
   command_template: CODEX_PRESETS.workspace_net as string,
   timeout_sec: 1800,
+  max_concurrent: '' as string | number,
   enabled: true,
 })
 
@@ -270,6 +271,7 @@ function editRunner(r: AgentRunner) {
     workstation_id: r.workstation_id,
     command_template: r.command_template,
     timeout_sec: r.timeout_sec,
+    max_concurrent: r.max_concurrent && r.max_concurrent > 0 ? r.max_concurrent : '',
     enabled: r.enabled,
   }
   codexTier.value = r.driver === 'codex_cli' ? detectCodexTier(r.command_template) : 'custom'
@@ -287,6 +289,7 @@ function resetRunnerForm() {
     workstation_id: '',
     command_template: CODEX_PRESETS.workspace_net,
     timeout_sec: 1800,
+    max_concurrent: '',
     enabled: true,
   }
 }
@@ -300,6 +303,11 @@ async function saveRunner() {
   okMsg.value = ''
   errMsg.value = ''
   try {
+    const rawConc = runnerForm.value.max_concurrent
+    const parsedConc =
+      rawConc === '' || rawConc === null || rawConc === undefined
+        ? 0
+        : Math.max(0, Math.floor(Number(rawConc) || 0))
     const payload = {
       name: runnerForm.value.name.trim(),
       driver: runnerForm.value.driver,
@@ -310,6 +318,7 @@ async function saveRunner() {
           : '',
       command_template: runnerForm.value.command_template.trim(),
       timeout_sec: Number(runnerForm.value.timeout_sec) || 1800,
+      max_concurrent: parsedConc,
       enabled: runnerForm.value.enabled,
     }
     let savedId = editingRunnerId.value
@@ -492,7 +501,12 @@ async function deleteRunner(r: AgentRunner) {
           </div>
         </div>
         <div class="muted" style="font-size: 12px; margin-top: 4px">
-          超时：{{ r.timeout_sec }} 秒 · 命令：<code>{{ r.command_template }}</code>
+          并发：{{
+            r.max_concurrent && r.max_concurrent > 0
+              ? `单执行器上限 ${r.max_concurrent}`
+              : `跟随全局（${runnerCfg.max_concurrent}）`
+          }}
+          · 超时：{{ r.timeout_sec }} 秒 · 命令：<code>{{ r.command_template }}</code>
         </div>
 
         <div v-if="healthMap[r.id]" class="health-panel">
@@ -576,6 +590,16 @@ async function deleteRunner(r: AgentRunner) {
             <label class="field">
               <span>单次任务超时（秒）</span>
               <input v-model.number="runnerForm.timeout_sec" type="number" min="30" />
+            </label>
+            <label class="field">
+              <span>单执行器并发上限（留空或 0 跟随全局）</span>
+              <input
+                v-model="runnerForm.max_concurrent"
+                type="number"
+                min="0"
+                max="16"
+                :placeholder="`跟随全局（当前 ${runnerCfg.max_concurrent}）`"
+              />
             </label>
 
             <div v-if="runnerForm.driver === 'codex_cli'" class="field span-2">

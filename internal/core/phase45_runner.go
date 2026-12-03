@@ -280,8 +280,8 @@ func (s *Service) CreateAgentRunner(ctx context.Context, in AgentRunnerInput) (d
 	if in.TimeoutSec != nil && *in.TimeoutSec > 0 {
 		timeout = *in.TimeoutSec
 	}
-	maxConc := 1
-	if in.MaxConcurrent != nil && *in.MaxConcurrent > 0 {
+	maxConc := 0
+	if in.MaxConcurrent != nil && *in.MaxConcurrent >= 0 {
 		maxConc = *in.MaxConcurrent
 	}
 	enabled := true
@@ -305,7 +305,7 @@ func (s *Service) UpdateAgentRunner(ctx context.Context, id string, in AgentRunn
 	if err != nil {
 		return domain.AgentRunner{}, err
 	}
-	return store.UpdateAgentRunner(ctx, strings.TrimSpace(id), func(r *domain.AgentRunner) error {
+	updated, err := store.UpdateAgentRunner(ctx, strings.TrimSpace(id), func(r *domain.AgentRunner) error {
 		if n := strings.TrimSpace(in.Name); n != "" {
 			r.Name = n
 		}
@@ -324,7 +324,7 @@ func (s *Service) UpdateAgentRunner(ctx context.Context, id string, in AgentRunn
 		if in.TimeoutSec != nil && *in.TimeoutSec > 0 {
 			r.TimeoutSec = *in.TimeoutSec
 		}
-		if in.MaxConcurrent != nil && *in.MaxConcurrent > 0 {
+		if in.MaxConcurrent != nil && *in.MaxConcurrent >= 0 {
 			r.MaxConcurrent = *in.MaxConcurrent
 		}
 		if in.Enabled != nil {
@@ -332,6 +332,10 @@ func (s *Service) UpdateAgentRunner(ctx context.Context, id string, in AgentRunn
 		}
 		return nil
 	})
+	if err == nil && s.schedulerCtx != nil {
+		go s.dispatchLocalAutoRuns(s.schedulerCtx, time.Now())
+	}
+	return updated, err
 }
 
 func (s *Service) DeleteAgentRunner(ctx context.Context, id string) error {
@@ -977,7 +981,7 @@ func (s *Service) ExecuteAutoRunNow(ctx context.Context, runID string) (domain.A
 // ClaimNextRemoteRun lets a remote lagrangian-agent worker atomically claim the
 // next eligible queued run assigned to its workstation.
 func (s *Service) ClaimNextRemoteRun(ctx context.Context, workstationID, runnerID string) (*domain.ClaimedAutoRun, error) {
-	store, _, err := s.requireStore()
+	store, cfg, err := s.requireStore()
 	if err != nil {
 		return nil, err
 	}
@@ -985,8 +989,12 @@ func (s *Service) ClaimNextRemoteRun(ctx context.Context, workstationID, runnerI
 	if wsID == "" {
 		return nil, fmt.Errorf("%w: workstation_id 不能为空", ErrValidation)
 	}
+	wsLimit := cfg.Components.Runner.MaxConcurrent
+	if wsLimit < 2 {
+		wsLimit = 2
+	}
 	active, _ := store.CountActiveAutoRuns(ctx, "remote_worker", wsID)
-	if active >= 2 {
+	if active >= wsLimit {
 		return nil, nil
 	}
 	queued, err := store.ListAutoRuns(ctx, "", "queued", 50)
@@ -1008,10 +1016,10 @@ func (s *Service) ClaimNextRemoteRun(ctx context.Context, workstationID, runnerI
 		}
 		if r.RunnerID != "" {
 			if agRunner, rerr := store.GetAgentRunner(ctx, r.RunnerID); rerr == nil {
-				rMax := agRunner.MaxConcurrent
-				if rMax <= 0 {
-					rMax = 1
+				if !agRunner.Enabled {
+					continue
 				}
+				rMax := effectiveRunnerMaxConcurrent(agRunner.MaxConcurrent, cfg.Components.Runner.MaxConcurrent)
 				if rActive, cerr := store.CountActiveAutoRunsByRunner(ctx, r.RunnerID); cerr == nil && rActive >= rMax {
 					continue
 				}
@@ -1607,11 +1615,18 @@ func (s *Service) dispatchLocalAutoRuns(ctx context.Context, now time.Time) {
 		if r.RunnerID != "" {
 			rLimit, ok := runnerLimitCache[r.RunnerID]
 			if !ok {
-				rLimit = 1
-				if agRunner, rerr := store.GetAgentRunner(ctx, r.RunnerID); rerr == nil && agRunner.MaxConcurrent > 0 {
-					rLimit = agRunner.MaxConcurrent
+				rLimit = maxConc
+				if agRunner, rerr := store.GetAgentRunner(ctx, r.RunnerID); rerr == nil {
+					if !agRunner.Enabled {
+						rLimit = 0
+					} else {
+						rLimit = effectiveRunnerMaxConcurrent(agRunner.MaxConcurrent, maxConc)
+					}
 				}
 				runnerLimitCache[r.RunnerID] = rLimit
+			}
+			if rLimit <= 0 {
+				continue
 			}
 			rActive, ok := runnerActiveCache[r.RunnerID]
 			if !ok {
@@ -1675,9 +1690,12 @@ func (s *Service) tryDispatchResumedLocalRun(ctx context.Context, now time.Time,
 		return
 	}
 	if r.RunnerID != "" {
-		rLimit := 1
-		if agRunner, rerr := store.GetAgentRunner(ctx, r.RunnerID); rerr == nil && agRunner.MaxConcurrent > 0 {
-			rLimit = agRunner.MaxConcurrent
+		rLimit := maxConc
+		if agRunner, rerr := store.GetAgentRunner(ctx, r.RunnerID); rerr == nil {
+			if !agRunner.Enabled {
+				return
+			}
+			rLimit = effectiveRunnerMaxConcurrent(agRunner.MaxConcurrent, maxConc)
 		}
 		if rActive, err := store.CountActiveAutoRunsByRunner(ctx, r.RunnerID); err != nil || rActive >= rLimit {
 			return
@@ -1854,6 +1872,18 @@ func isSerialBatchRun(r domain.AutoRun) bool {
 		return false
 	}
 	return !strings.EqualFold(strings.TrimSpace(r.Contract.BatchMode), "parallel")
+}
+
+// effectiveRunnerMaxConcurrent returns a runner's effective concurrency cap.
+// runnerMax <= 0 inherits globalMax (at least 1).
+func effectiveRunnerMaxConcurrent(runnerMax, globalMax int) int {
+	if globalMax <= 0 {
+		globalMax = 1
+	}
+	if runnerMax > 0 {
+		return runnerMax
+	}
+	return globalMax
 }
 
 func normalizeBatchMode(raw string) string {

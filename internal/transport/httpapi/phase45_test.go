@@ -2526,4 +2526,32 @@ func TestPhase45BatchSerialIsolationAndRunnerMaxConcurrent(t *testing.T) {
 	if claimParBlocked.Claimed != nil {
 		t.Fatalf("expected runner max_concurrent=1 to block parallel batch claim while runner busy, got %s", claimParBlocked.Claimed.Run.ID)
 	}
+
+	// 4. Raising global max_concurrent=3 and setting runner max_concurrent=0 (follow global) unblocks parallel batch claim
+	cfgUpd := doAuthedJSON(t, srv, token, http.MethodPut, "/api/v1/config/components/auto_runner", map[string]any{
+		"runner": map[string]any{
+			"enabled":        true,
+			"max_concurrent": 3,
+		},
+	})
+	if cfgUpd.Code != http.StatusOK {
+		t.Fatalf("update global max_concurrent failed: %d %s", cfgUpd.Code, cfgUpd.Body.String())
+	}
+	runnerUpd := doAuthedJSON(t, srv, token, http.MethodPatch, "/api/v1/runner/agents/"+ag.ID, map[string]any{
+		"max_concurrent": 0,
+	})
+	if runnerUpd.Code != http.StatusOK {
+		t.Fatalf("update runner max_concurrent=0 failed: %d %s", runnerUpd.Code, runnerUpd.Body.String())
+	}
+	claimParAllowedRR := doAuthedJSON(t, srv, token, http.MethodPost, "/api/v1/runner/claim", map[string]any{
+		"workstation_id": "ws-batch-1",
+		"runner_id":      ag.ID,
+	})
+	var claimParAllowed struct {
+		Claimed *domain.ClaimedAutoRun `json:"claimed"`
+	}
+	_ = json.Unmarshal(claimParAllowedRR.Body.Bytes(), &claimParAllowed)
+	if claimParAllowed.Claimed == nil || claimParAllowed.Claimed.Run.ID != parRes.Runs[0].Run.ID {
+		t.Fatalf("expected runner max_concurrent=0 (inherit global 3) to allow parallel batch claim, got %+v", claimParAllowed.Claimed)
+	}
 }

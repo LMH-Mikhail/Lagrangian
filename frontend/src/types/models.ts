@@ -738,6 +738,7 @@ export interface AgentRunner {
   command_template: string
   extra_env?: Record<string, string>
   timeout_sec: number
+  max_concurrent?: number
   enabled: boolean
   last_status: string
   last_error: string

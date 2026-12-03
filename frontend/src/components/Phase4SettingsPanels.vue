@@ -703,7 +703,7 @@ async function runInboundTest() {
                 <select v-model="llmForm.driver">
                   <option value="openai_compat">OpenAI 兼容接口（推荐，支持主流云端与内网模型）</option>
                   <option value="ollama">本地 / 局域网 Ollama</option>
-                  <option value="cli_command">命令行模型工具（如 claude / codex）</option>
+                  <option value="cli_command">命令行模型工具（如 agy / gemini / claude / codex）</option>
                 </select>
               </label>
             </div>
@@ -728,8 +728,11 @@ async function runInboundTest() {
             </div>
             <div v-else class="grid-2">
               <label class="field">
-                <span>命令行模板（支持 &#123;&#123;prompt&#125;&#125; / &#123;&#123;model&#125;&#125;）</span>
-                <input v-model="llmForm.command_template" placeholder="例如：claude -p &#123;&#123;prompt&#125;&#125;" />
+                <span>命令行模板（支持 &#123;&#123;prompt&#125;&#125; / &#123;&#123;model&#125;&#125;，未写则通过 stdin 传入）</span>
+                <input
+                  v-model="llmForm.command_template"
+                  placeholder="例如：agy -p &quot;&#123;&#123;prompt&#125;&#125;&quot; --disable-slash-commands --output-format text"
+                />
               </label>
               <label class="field">
                 <span>模型标识（可选）</span>

@@ -104,3 +104,70 @@ func TestOpenAICompatReasoningExhaustionReturnsErrorWhenRetryAlsoEmpty(t *testin
 		t.Fatalf("expected 2 attempts (initial + 1 retry), got %d", calls)
 	}
 }
+
+func TestCLIProviderChatWithTools_ProtocolAndFallbacks(t *testing.T) {
+	tools := []components.ToolDefinition{
+		{
+			Name:        "query_tasks",
+			Description: "查询任务列表",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"status": map[string]any{"type": "string"},
+				},
+			},
+		},
+	}
+
+	// 1. Verify cliProvider implements ToolCallingLLMProvider and parses fenced JSON tool calls via real shell command
+	p, err := NewProvider(domain.LLMProfile{
+		Name:            "CLI-Tool-Test",
+		Driver:          "cli_command",
+		CommandTemplate: "sh -c 'cat >/dev/null; printf \"\\`\\`\\`json\\n{\\\"tool_calls\\\":[{\\\"name\\\":\\\"query_tasks\\\",\\\"arguments\\\":{\\\"status\\\":\\\"in_progress\\\"}}]}\\n\\`\\`\\`\"'",
+		TimeoutSec:      10,
+	}, "")
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	tcProv, ok := p.(components.ToolCallingLLMProvider)
+	if !ok {
+		t.Fatalf("expected cliProvider to implement ToolCallingLLMProvider")
+	}
+
+	resp, err := tcProv.ChatWithTools(context.Background(), []components.ChatMessage{
+		{Role: "system", Content: "你是工作台助手"},
+		{Role: "user", Content: "查一下进行中的任务"},
+	}, tools, components.GenerateOptions{})
+	if err != nil {
+		t.Fatalf("ChatWithTools failed: %v", err)
+	}
+	if resp.FinishReason != "tool_calls" || len(resp.ToolCalls) != 1 {
+		t.Fatalf("expected 1 tool call, got %+v", resp)
+	}
+	if resp.ToolCalls[0].Name != "query_tasks" || resp.ToolCalls[0].Arguments != `{"status":"in_progress"}` {
+		t.Fatalf("unexpected tool call: %+v", resp.ToolCalls[0])
+	}
+
+	// 2. Verify agy --output-format json envelope unwrapping (structured_output & response)
+	agyEnvelope := `{"conversation_id":"c1","status":"SUCCESS","response":"{\"tool_calls\":[{\"name\":\"query_tasks\",\"arguments\":\"{\\\"status\\\":\\\"queued\\\"}\"}]}"}`
+	parsedAgy := parseCLIToolChatResponse(agyEnvelope, tools)
+	if len(parsedAgy.ToolCalls) != 1 || parsedAgy.ToolCalls[0].Name != "query_tasks" || parsedAgy.ToolCalls[0].Arguments != `{"status":"queued"}` {
+		t.Fatalf("failed to unwrap agy json envelope: %+v", parsedAgy)
+	}
+
+	// 3. Verify final content JSON response after tool result
+	finalResp := parseCLIToolChatResponse(`{"content":"当前共有 2 条进行中任务。"}`, tools)
+	if finalResp.FinishReason != "stop" || len(finalResp.ToolCalls) != 0 || finalResp.Content != "当前共有 2 条进行中任务。" {
+		t.Fatalf("unexpected final content parse: %+v", finalResp)
+	}
+
+	// 4. Verify unknown tool names are rejected and plain-text replies fall back cleanly
+	hallucinated := parseCLIToolChatResponse(`{"tool_calls":[{"name":"delete_everything","arguments":{}}]}`, tools)
+	if len(hallucinated.ToolCalls) != 0 {
+		t.Fatalf("expected unknown tool name filtered out, got %+v", hallucinated.ToolCalls)
+	}
+	plain := parseCLIToolChatResponse("你好，目前没有待办任务。", tools)
+	if plain.FinishReason != "stop" || plain.Content != "你好，目前没有待办任务。" {
+		t.Fatalf("expected plain text fallback, got %+v", plain)
+	}
+}

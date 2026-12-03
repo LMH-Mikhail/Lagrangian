@@ -1768,6 +1768,17 @@ function toggleStepRawMode(key: string) {
   stepRawMode.value[key] = !stepRawMode.value[key]
 }
 
+type BatchCounts = {
+  succeeded: number
+  running: number
+  waiting: number
+  failed: number
+  needsReview: number
+  queued: number
+  canceled: number
+  total: number
+}
+
 type QueueEntry =
   | {
       kind: 'batch'
@@ -1776,6 +1787,8 @@ type QueueEntry =
       mode: 'serial' | 'parallel'
       runs: AutoRun[]
       queuedCount: number
+      isActive: boolean
+      counts: BatchCounts
       statusLabel: string
       statusClass: string
       summaryText: string
@@ -1890,6 +1903,46 @@ function summarizeBatchRuns(list: AutoRun[], mode: 'serial' | 'parallel'): strin
   return parts.join(' · ')
 }
 
+function countBatchRuns(list: AutoRun[]): BatchCounts {
+  const c: BatchCounts = {
+    succeeded: 0,
+    running: 0,
+    waiting: 0,
+    failed: 0,
+    needsReview: 0,
+    queued: 0,
+    canceled: 0,
+    total: list.length,
+  }
+  for (const r of list) {
+    switch (r.status) {
+      case 'succeeded':
+        c.succeeded++
+        break
+      case 'running':
+      case 'claimed':
+        c.running++
+        break
+      case 'waiting_input':
+        c.waiting++
+        break
+      case 'failed':
+        c.failed++
+        break
+      case 'needs_review':
+        c.needsReview++
+        break
+      case 'queued':
+        c.queued++
+        break
+      case 'canceled':
+        c.canceled++
+        break
+    }
+  }
+  return c
+}
+
 const groupedRunQueue = computed<QueueEntry[]>(() => {
   const entries: QueueEntry[] = []
   const batchMap = new Map<string, Extract<QueueEntry, { kind: 'batch' }>>()
@@ -1908,6 +1961,17 @@ const groupedRunQueue = computed<QueueEntry[]>(() => {
         mode: r.contract?.batch_mode === 'parallel' ? 'parallel' : 'serial',
         runs: [],
         queuedCount: 0,
+        isActive: false,
+        counts: {
+          succeeded: 0,
+          running: 0,
+          waiting: 0,
+          failed: 0,
+          needsReview: 0,
+          queued: 0,
+          canceled: 0,
+          total: 0,
+        },
         statusLabel: '',
         statusClass: 'st-muted',
         summaryText: '',
@@ -1921,6 +1985,8 @@ const groupedRunQueue = computed<QueueEntry[]>(() => {
   }
   for (const grp of batchMap.values()) {
     grp.title = resolveBatchTitle(grp.runs)
+    grp.counts = countBatchRuns(grp.runs)
+    grp.isActive = grp.counts.running > 0 || grp.counts.waiting > 0 || grp.counts.queued > 0
     const agg = aggregateBatchStatus(grp.runs)
     grp.statusLabel = agg.label
     grp.statusClass = agg.cssClass
@@ -1929,8 +1995,36 @@ const groupedRunQueue = computed<QueueEntry[]>(() => {
   return entries
 })
 
-function toggleBatchCollapse(batchId: string) {
-  collapsedBatches.value[batchId] = !collapsedBatches.value[batchId]
+function batchContainsSelected(entry: Extract<QueueEntry, { kind: 'batch' }>): boolean {
+  return entry.runs.some((r) => r.id === selectedRunId.value)
+}
+
+function isBatchCollapsed(entry: Extract<QueueEntry, { kind: 'batch' }>): boolean {
+  const manual = collapsedBatches.value[entry.batchId]
+  if (manual !== undefined) return manual
+  if (batchContainsSelected(entry)) return false
+  return !entry.isActive
+}
+
+function toggleBatchCollapse(entry: Extract<QueueEntry, { kind: 'batch' }>) {
+  collapsedBatches.value[entry.batchId] = !isBatchCollapsed(entry)
+}
+
+function statusDotClass(status: string): string {
+  switch (status) {
+    case 'running':
+    case 'claimed':
+      return 'dot-run'
+    case 'succeeded':
+      return 'dot-ok'
+    case 'waiting_input':
+    case 'needs_review':
+      return 'dot-warn'
+    case 'failed':
+      return 'dot-err'
+    default:
+      return 'dot-muted'
+  }
 }
 
 function repoWorkBranches(rt: RunRepoTarget): string[] {
@@ -2981,35 +3075,89 @@ function fmtTime(raw?: string): string {
             暂无执行记录，点击「+ 提交任务」发起
           </div>
 
-          <div v-else class="queue-list stack" style="gap: 8px">
+          <div v-else class="queue-list">
             <template v-for="entry in groupedRunQueue" :key="entry.kind === 'batch' ? 'b:' + entry.batchId : entry.run.id">
               <!-- Parent Task Group Card (Split Sub-Runs) -->
-              <div v-if="entry.kind === 'batch'" class="batch-group">
+              <div
+                v-if="entry.kind === 'batch'"
+                class="batch-group"
+                :class="{
+                  'is-live': entry.isActive,
+                  'has-selected': batchContainsSelected(entry),
+                  'is-collapsed': isBatchCollapsed(entry),
+                }"
+              >
                 <div
-                  class="batch-group-head"
+                  class="batch-group-header"
                   :title="`${entry.title}（${entry.summaryText}）`"
-                  @click="toggleBatchCollapse(entry.batchId)"
+                  @click="toggleBatchCollapse(entry)"
                 >
-                  <div class="batch-group-head-left">
-                    <span class="batch-caret">{{ collapsedBatches[entry.batchId] ? '▸' : '▾' }}</span>
-                    <strong class="batch-group-title">{{ entry.title }}</strong>
+                  <div class="batch-group-head">
+                    <div class="batch-group-head-left">
+                      <span class="batch-caret" :class="{ open: !isBatchCollapsed(entry) }" aria-hidden="true">
+                        <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                          <path
+                            d="M6 3.75L10.25 8L6 12.25"
+                            stroke="currentColor"
+                            stroke-width="1.6"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                          />
+                        </svg>
+                      </span>
+                      <strong class="batch-group-title">{{ entry.title }}</strong>
+                    </div>
+                    <span class="pill queue-pill" :class="entry.statusClass">{{ entry.statusLabel }}</span>
                   </div>
-                  <span class="pill" :class="entry.statusClass">{{ entry.statusLabel }}</span>
-                </div>
-                <div class="batch-group-sub muted">
-                  <span class="run-meta-trunc">{{ entry.summaryText }}</span>
-                  <button
-                    v-if="entry.queuedCount > 0"
-                    type="button"
-                    class="ghost danger batch-cancel-mini"
-                    :disabled="batchCancelBusy"
-                    @click.stop="cancelBatchQueued(entry.batchId, entry.queuedCount)"
+
+                  <div class="batch-group-sub muted">
+                    <span class="run-meta-trunc">{{ entry.summaryText }}</span>
+                    <button
+                      v-if="entry.queuedCount > 0"
+                      type="button"
+                      class="batch-cancel-link"
+                      :disabled="batchCancelBusy"
+                      @click.stop="cancelBatchQueued(entry.batchId, entry.queuedCount)"
+                    >
+                      取消排队({{ entry.queuedCount }})
+                    </button>
+                    <span v-else class="run-meta-time">{{ fmtTime(entry.createdAt) }}</span>
+                  </div>
+
+                  <div
+                    v-if="entry.counts.total > 0"
+                    class="batch-progress-bar"
+                    :title="entry.summaryText"
                   >
-                    取消排队({{ entry.queuedCount }})
-                  </button>
-                  <span v-else class="run-meta-time">{{ fmtTime(entry.createdAt) }}</span>
+                    <span
+                      v-if="entry.counts.succeeded > 0"
+                      class="bp-seg bp-ok"
+                      :style="{ flexGrow: entry.counts.succeeded }"
+                    />
+                    <span
+                      v-if="entry.counts.running > 0"
+                      class="bp-seg bp-run"
+                      :style="{ flexGrow: entry.counts.running }"
+                    />
+                    <span
+                      v-if="entry.counts.waiting + entry.counts.needsReview > 0"
+                      class="bp-seg bp-warn"
+                      :style="{ flexGrow: entry.counts.waiting + entry.counts.needsReview }"
+                    />
+                    <span
+                      v-if="entry.counts.failed > 0"
+                      class="bp-seg bp-err"
+                      :style="{ flexGrow: entry.counts.failed }"
+                    />
+                    <span
+                      v-if="entry.counts.queued + entry.counts.canceled > 0"
+                      class="bp-seg bp-muted"
+                      :style="{ flexGrow: entry.counts.queued + entry.counts.canceled }"
+                    />
+                  </div>
                 </div>
-                <div v-if="!collapsedBatches[entry.batchId]" class="batch-group-items">
+
+                <div v-if="!isBatchCollapsed(entry)" class="batch-group-items">
                   <div
                     v-for="r in entry.runs"
                     :key="r.id"
@@ -3018,15 +3166,17 @@ function fmtTime(raw?: string): string {
                     :title="`${resolveBatchChildMeta(r).key ? resolveBatchChildMeta(r).key + ' ' : ''}${resolveBatchChildMeta(r).title}`"
                     @click="selectRun(r.id)"
                   >
-                    <div class="run-item-head">
-                      <div class="child-title-wrap">
-                        <span v-if="resolveBatchChildMeta(r).key" class="badge child-key-badge">
+                    <div class="child-top-row">
+                      <div class="child-id-group">
+                        <span class="status-dot" :class="statusDotClass(r.status)" />
+                        <span v-if="resolveBatchChildMeta(r).key" class="child-key-tag">
                           {{ resolveBatchChildMeta(r).key }}
                         </span>
-                        <span class="child-item-title">{{ resolveBatchChildMeta(r).title }}</span>
+                        <span v-else class="child-key-tag child-key-fallback">{{ r.id.slice(0, 10) }}</span>
                       </div>
-                      <span class="pill" :class="statusClass(r.status)">{{ statusLabel(r.status) }}</span>
+                      <span class="pill queue-pill" :class="statusClass(r.status)">{{ statusLabel(r.status) }}</span>
                     </div>
+                    <div class="child-item-title">{{ resolveBatchChildMeta(r).title }}</div>
                   </div>
                 </div>
               </div>
@@ -3034,14 +3184,19 @@ function fmtTime(raw?: string): string {
               <!-- Standalone Run Card -->
               <div
                 v-else
-                class="run-item"
+                class="run-item run-item-standalone"
                 :class="{ active: entry.run.id === selectedRunId }"
                 :title="`${runDisplayTitle(entry.run)} · ${runTemplateLabel(entry.run.template_id)}`"
                 @click="selectRun(entry.run.id)"
               >
                 <div class="run-item-head">
-                  <strong class="run-item-title">{{ runDisplayTitle(entry.run) }}</strong>
-                  <span class="pill" :class="statusClass(entry.run.status)">{{ statusLabel(entry.run.status) }}</span>
+                  <div class="run-title-wrap">
+                    <span class="status-dot" :class="statusDotClass(entry.run.status)" />
+                    <strong class="run-item-title">{{ runDisplayTitle(entry.run) }}</strong>
+                  </div>
+                  <span class="pill queue-pill" :class="statusClass(entry.run.status)">
+                    {{ statusLabel(entry.run.status) }}
+                  </span>
                 </div>
                 <div class="run-item-meta muted">
                   <span
@@ -3758,36 +3913,61 @@ function fmtTime(raw?: string): string {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 14px;
+  padding: 14px 12px;
 }
 .queue-header {
   justify-content: space-between;
   gap: 8px;
   flex: 0 0 auto;
-  padding-bottom: 8px;
+  padding: 0 2px 10px;
   border-bottom: 1px solid var(--hairline);
 }
 .queue-list {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  padding-right: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: 3px;
+}
+.queue-pill {
+  font-size: 11px;
+  padding: 1px 7px;
+  line-height: 1.5;
 }
 .batch-group {
+  flex: 0 0 auto;
   border-radius: 10px;
-  border: 1px solid var(--hairline-strong);
-  border-left: 3px solid var(--accent-primary);
+  border: 1px solid var(--hairline);
   background: var(--bg-surface);
   overflow: hidden;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+.batch-group:hover {
+  border-color: var(--hairline-strong);
+}
+.batch-group.is-live,
+.batch-group.has-selected {
+  border-color: color-mix(in srgb, var(--accent-primary) 34%, var(--hairline));
+}
+.batch-group-header {
+  padding: 10px 10px 9px;
+  cursor: pointer;
+  user-select: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: background 0.14s ease;
+}
+.batch-group-header:hover {
+  background: var(--bg-subtle);
 }
 .batch-group-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
-  padding: 10px 10px 4px;
-  cursor: pointer;
-  user-select: none;
 }
 .batch-group-head-left {
   display: flex;
@@ -3797,68 +3977,152 @@ function fmtTime(raw?: string): string {
   flex: 1 1 auto;
 }
 .batch-caret {
-  font-size: 11px;
-  color: var(--text-secondary);
-  width: 10px;
-  margin-top: 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 18px;
+  color: var(--text-muted);
   flex: 0 0 auto;
+  transition: transform 0.16s ease, color 0.16s ease;
+}
+.batch-caret.open {
+  transform: rotate(90deg);
+  color: var(--text-secondary);
 }
 .batch-group-title {
   flex: 1 1 auto;
   min-width: 0;
   font-size: 13px;
+  font-weight: 600;
   line-height: 1.38;
+  color: var(--text-primary);
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
   word-break: break-word;
 }
-.batch-badge {
-  background: color-mix(in srgb, var(--accent-primary) 12%, var(--bg-panel));
-  color: var(--accent-primary);
-  border: 1px solid color-mix(in srgb, var(--accent-primary) 30%, transparent);
-  white-space: nowrap;
-}
-.batch-cancel-mini {
-  padding: 1px 7px;
-  font-size: 11px;
-  white-space: nowrap;
-  flex: 0 0 auto;
-}
 .batch-group-sub {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  padding: 0 10px 8px 26px;
+  gap: 8px;
+  padding-left: 22px;
   font-size: 11px;
   line-height: 1.35;
+}
+.batch-cancel-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent-rose);
+  white-space: nowrap;
+  flex: 0 0 auto;
+  cursor: pointer;
+  opacity: 0.86;
+  transition: opacity 0.14s ease;
+}
+.batch-cancel-link:hover {
+  background: transparent;
+  opacity: 1;
+  text-decoration: underline;
+}
+.batch-cancel-link:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.batch-progress-bar {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  height: 3px;
+  margin-left: 22px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--bg-subtle);
+}
+.bp-seg {
+  min-width: 4px;
+  border-radius: 999px;
+}
+.bp-ok {
+  background: var(--accent-emerald);
+}
+.bp-run {
+  background: var(--accent-primary);
+}
+.bp-warn {
+  background: var(--accent-amber);
+}
+.bp-err {
+  background: var(--accent-rose);
+}
+.bp-muted {
+  background: color-mix(in srgb, var(--text-muted) 28%, transparent);
 }
 .batch-group-items {
   display: flex;
   flex-direction: column;
   border-top: 1px solid var(--hairline);
   background: var(--bg-panel);
+  padding: 4px 0;
 }
-.child-title-wrap {
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: 0 0 auto;
+}
+.dot-run {
+  background: var(--accent-primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-primary) 22%, transparent);
+}
+.dot-ok {
+  background: var(--accent-emerald);
+}
+.dot-warn {
+  background: var(--accent-amber);
+}
+.dot-err {
+  background: var(--accent-rose);
+}
+.dot-muted {
+  background: color-mix(in srgb, var(--text-muted) 48%, transparent);
+}
+.child-top-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.child-id-group {
+  display: flex;
+  align-items: center;
   gap: 6px;
-  flex: 1 1 auto;
   min-width: 0;
 }
-.child-key-badge {
+.child-key-tag {
+  font-family: var(--font-mono);
   font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
   padding: 1px 6px;
+  border-radius: 5px;
   white-space: nowrap;
-  flex: 0 0 auto;
-  margin-top: 1px;
+  letter-spacing: 0.01em;
+}
+.child-key-fallback {
+  font-weight: 500;
 }
 .child-item-title {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-size: 12px;
+  margin-top: 4px;
+  padding-left: 13px;
+  font-size: 12.5px;
   line-height: 1.4;
   color: var(--text-primary);
   display: -webkit-box;
@@ -3873,30 +4137,63 @@ function fmtTime(raw?: string): string {
   gap: 16px;
 }
 .run-item {
-  border: 1px solid transparent;
-  border-bottom: 1px solid var(--hairline);
-  border-radius: 8px;
-  padding: 10px 10px;
+  flex: 0 0 auto;
   cursor: pointer;
   background: transparent;
-  transition: background 0.14s ease, border-color 0.14s ease;
+  transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.run-item-standalone {
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  padding: 10px 11px;
+  background: var(--bg-panel);
+}
+.run-item-standalone:hover {
+  background: var(--bg-surface);
+  border-color: var(--hairline-strong);
+}
+.run-item-standalone.active {
+  background: var(--bg-active);
+  border-color: color-mix(in srgb, var(--accent-primary) 42%, var(--hairline));
+  box-shadow: inset 3px 0 0 var(--accent-primary);
 }
 .run-item-nested {
-  border-radius: 0;
-  border-left: none;
-  border-right: none;
-  border-top: none;
-  padding: 9px 10px 9px 12px;
+  position: relative;
+  margin: 1px 6px;
+  padding: 8px 9px 8px 12px;
+  border-radius: 7px;
+  border: 1px solid transparent;
 }
-.run-item-nested:last-child {
-  border-bottom: none;
+.run-item-nested::before {
+  content: '';
+  position: absolute;
+  left: 4px;
+  top: 6px;
+  bottom: 6px;
+  width: 1.5px;
+  border-radius: 2px;
+  background: var(--hairline);
 }
-.run-item:hover {
+.run-item-nested:hover {
   background: var(--bg-subtle);
 }
-.run-item.active {
+.run-item-nested.active {
   background: var(--bg-active);
-  border-color: color-mix(in srgb, var(--accent-primary) 28%, transparent);
+  border-color: color-mix(in srgb, var(--accent-primary) 26%, transparent);
+}
+.run-item-nested.active::before {
+  width: 3px;
+  left: 3px;
+  top: 4px;
+  bottom: 4px;
+  background: var(--accent-primary);
+}
+.run-item-nested.active .child-key-tag {
+  color: var(--accent-primary);
+  background: color-mix(in srgb, var(--accent-primary) 14%, transparent);
+}
+.run-item-nested.active .child-item-title {
+  font-weight: 500;
 }
 .run-item-head {
   display: flex;
@@ -3904,10 +4201,21 @@ function fmtTime(raw?: string): string {
   justify-content: space-between;
   gap: 8px;
 }
+.run-title-wrap {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.run-title-wrap .status-dot {
+  margin-top: 5px;
+}
 .run-item-title {
   flex: 1 1 auto;
   min-width: 0;
   font-size: 13px;
+  font-weight: 600;
   line-height: 1.38;
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -3920,6 +4228,7 @@ function fmtTime(raw?: string): string {
   align-items: center;
   gap: 6px;
   margin-top: 6px;
+  padding-left: 14px;
   font-size: 11px;
   min-width: 0;
 }

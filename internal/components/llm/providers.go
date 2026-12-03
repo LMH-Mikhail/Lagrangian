@@ -728,6 +728,309 @@ func (p *cliProvider) Generate(ctx context.Context, prompt string, opts componen
 	return out, nil
 }
 
+var _ components.ToolCallingLLMProvider = (*cliProvider)(nil)
+
+func (p *cliProvider) ChatWithTools(
+	ctx context.Context,
+	messages []components.ChatMessage,
+	tools []components.ToolDefinition,
+	opts components.GenerateOptions,
+) (components.ChatResponse, error) {
+	prompt := buildCLIToolChatPrompt(messages, tools, opts.System)
+	raw, err := p.Generate(ctx, prompt, components.GenerateOptions{
+		Model:       opts.Model,
+		Temperature: opts.Temperature,
+		MaxTokens:   opts.MaxTokens,
+	})
+	if err != nil {
+		return components.ChatResponse{}, err
+	}
+	resp := parseCLIToolChatResponse(raw, tools)
+	model := strings.TrimSpace(opts.Model)
+	if model == "" {
+		model = strings.TrimSpace(p.profile.Model)
+	}
+	log.Printf(
+		"[llm/cli_command/tools] profile=%s model=%s finish_reason=%q tool_calls=%d content_bytes=%d",
+		p.profile.Name,
+		model,
+		resp.FinishReason,
+		len(resp.ToolCalls),
+		len(resp.Content),
+	)
+	return resp, nil
+}
+
+func buildCLIToolChatPrompt(messages []components.ChatMessage, tools []components.ToolDefinition, extraSystem string) string {
+	var b strings.Builder
+
+	var sysParts []string
+	if s := strings.TrimSpace(extraSystem); s != "" {
+		sysParts = append(sysParts, s)
+	}
+	for _, m := range messages {
+		if strings.EqualFold(strings.TrimSpace(m.Role), "system") {
+			if c := strings.TrimSpace(m.Content); c != "" {
+				sysParts = append(sysParts, c)
+			}
+		}
+	}
+	if len(sysParts) > 0 {
+		b.WriteString("# 系统指令\n")
+		b.WriteString(strings.Join(sysParts, "\n\n"))
+		b.WriteString("\n\n")
+	}
+
+	if len(tools) > 0 {
+		b.WriteString("# 工具调用协议（严格遵守）\n")
+		b.WriteString("你正在作为 Lagrangian 机器人的推理大脑运行。严禁自行调用你所在 CLI 的任何本地文件、终端或联网工具，只允许通过下方 JSON 协议请求 Lagrangian 执行工具，或直接返回最终答复。\n")
+		b.WriteString("请仅输出**单个合法 JSON 对象**（不要输出多余解释）：\n")
+		b.WriteString("1. 当需要调用一个或多个工具时，输出：\n")
+		b.WriteString(`{"tool_calls":[{"name":"工具名","arguments":{...}}]}` + "\n")
+		b.WriteString("2. 当信息已足够、可以直接回复用户时，输出：\n")
+		b.WriteString(`{"content":"给用户的最终 Markdown 回复"}` + "\n\n")
+		b.WriteString("## 可用工具列表\n")
+		if rawTools, err := json.Marshal(tools); err == nil {
+			b.Write(rawTools)
+			b.WriteString("\n\n")
+		}
+	}
+
+	b.WriteString("# 对话与工具执行记录\n")
+	for _, m := range messages {
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		if role == "system" {
+			continue
+		}
+		switch role {
+		case "user":
+			b.WriteString("[USER]\n")
+			b.WriteString(strings.TrimSpace(m.Content))
+			b.WriteString("\n\n")
+		case "assistant":
+			b.WriteString("[ASSISTANT]\n")
+			if c := strings.TrimSpace(m.Content); c != "" {
+				b.WriteString(c)
+				b.WriteString("\n")
+			}
+			if len(m.ToolCalls) > 0 {
+				if rawCalls, err := json.Marshal(m.ToolCalls); err == nil {
+					b.WriteString("tool_calls: ")
+					b.Write(rawCalls)
+					b.WriteString("\n")
+				}
+			}
+			b.WriteString("\n")
+		case "tool":
+			name := strings.TrimSpace(m.ToolName)
+			if name == "" {
+				name = "unknown_tool"
+			}
+			b.WriteString(fmt.Sprintf("[TOOL_RESULT name=%s call_id=%s]\n", name, strings.TrimSpace(m.ToolCallID)))
+			b.WriteString(strings.TrimSpace(m.Content))
+			b.WriteString("\n\n")
+		default:
+			if c := strings.TrimSpace(m.Content); c != "" {
+				b.WriteString("[" + strings.ToUpper(role) + "]\n")
+				b.WriteString(c)
+				b.WriteString("\n\n")
+			}
+		}
+	}
+
+	if len(tools) > 0 {
+		b.WriteString("请根据以上记录输出下一步的单个 JSON 对象：")
+	}
+	return b.String()
+}
+
+type cliToolCallWire struct {
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+
+type cliToolChatEnvelope struct {
+	Content          string            `json:"content"`
+	Response         string            `json:"response"`
+	StructuredOutput json.RawMessage   `json:"structured_output"`
+	ToolCalls        []cliToolCallWire `json:"tool_calls"`
+	// Shorthand single tool call fields
+	Tool      string          `json:"tool"`
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+
+func parseCLIToolChatResponse(raw string, tools []components.ToolDefinition) components.ChatResponse {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return components.ChatResponse{FinishReason: "stop"}
+	}
+
+	allowed := make(map[string]bool, len(tools))
+	for _, t := range tools {
+		if n := strings.TrimSpace(t.Name); n != "" {
+			allowed[n] = true
+		}
+	}
+
+	// 1. Unwrap CLI JSON envelopes such as `agy --output-format json` (`{"response":"...","structured_output":{...}}`)
+	if resp, ok := tryParseCLIJSONPayload(trimmed, allowed, len(tools) > 0); ok {
+		return resp
+	}
+
+	// 2. Try fenced ```json ... ``` blocks
+	for _, candidate := range extractJSONCodeBlocks(trimmed) {
+		if resp, ok := tryParseCLIJSONPayload(candidate, allowed, len(tools) > 0); ok {
+			return resp
+		}
+	}
+
+	// 3. Try outermost {...} JSON object embedded in text
+	if start := strings.Index(trimmed, "{"); start >= 0 {
+		if end := strings.LastIndex(trimmed, "}"); end > start {
+			if resp, ok := tryParseCLIJSONPayload(trimmed[start:end+1], allowed, len(tools) > 0); ok {
+				return resp
+			}
+		}
+	}
+
+	// 4. Plain-text fallback when model replied directly without JSON wrapper
+	return components.ChatResponse{
+		Content:      trimmed,
+		FinishReason: "stop",
+	}
+}
+
+func tryParseCLIJSONPayload(rawJSON string, allowed map[string]bool, hasTools bool) (components.ChatResponse, bool) {
+	var env cliToolChatEnvelope
+	if err := json.Unmarshal([]byte(strings.TrimSpace(rawJSON)), &env); err != nil {
+		return components.ChatResponse{}, false
+	}
+
+	// Handle `agy --output-format json` envelope wrapping structured_output or response string
+	if len(env.StructuredOutput) > 0 && string(bytes.TrimSpace(env.StructuredOutput)) != "null" {
+		if inner, ok := tryParseCLIJSONPayload(string(env.StructuredOutput), allowed, hasTools); ok {
+			return inner, true
+		}
+	}
+	if strings.TrimSpace(env.Response) != "" && len(env.ToolCalls) == 0 && strings.TrimSpace(env.Content) == "" && strings.TrimSpace(env.Tool) == "" && strings.TrimSpace(env.Name) == "" {
+		respText := strings.TrimSpace(env.Response)
+		if inner, ok := tryParseCLIJSONPayload(respText, allowed, hasTools); ok {
+			return inner, true
+		}
+		for _, cand := range extractJSONCodeBlocks(respText) {
+			if inner, ok := tryParseCLIJSONPayload(cand, allowed, hasTools); ok {
+				return inner, true
+			}
+		}
+		return components.ChatResponse{
+			Content:      respText,
+			FinishReason: "stop",
+		}, true
+	}
+
+	var rawCalls []cliToolCallWire
+	if len(env.ToolCalls) > 0 {
+		rawCalls = env.ToolCalls
+	} else if singleName := strings.TrimSpace(firstNonEmptyString(env.Tool, env.Name)); singleName != "" && hasTools {
+		rawCalls = []cliToolCallWire{{
+			Name:      singleName,
+			Arguments: env.Arguments,
+		}}
+	}
+
+	var parsedCalls []components.ToolCall
+	for i, tc := range rawCalls {
+		name := strings.TrimSpace(tc.Name)
+		if name == "" {
+			continue
+		}
+		if hasTools && len(allowed) > 0 && !allowed[name] {
+			continue
+		}
+		id := strings.TrimSpace(tc.ID)
+		if id == "" {
+			id = fmt.Sprintf("cli_call_%d", i+1)
+		}
+		parsedCalls = append(parsedCalls, components.ToolCall{
+			ID:        id,
+			Name:      name,
+			Arguments: normalizeCLIToolArgs(tc.Arguments),
+		})
+	}
+	if len(parsedCalls) > 0 {
+		return components.ChatResponse{
+			Content:      strings.TrimSpace(env.Content),
+			ToolCalls:    parsedCalls,
+			FinishReason: "tool_calls",
+		}, true
+	}
+	if content := strings.TrimSpace(env.Content); content != "" {
+		return components.ChatResponse{
+			Content:      content,
+			FinishReason: "stop",
+		}, true
+	}
+	return components.ChatResponse{}, false
+}
+
+func normalizeCLIToolArgs(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "{}"
+	}
+	// If arguments is encoded as a JSON string ("{\"k\":\"v\"}"), unwrap it.
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
+			s = strings.TrimSpace(s)
+			if s == "" {
+				return "{}"
+			}
+			return s
+		}
+	}
+	return string(trimmed)
+}
+
+func extractJSONCodeBlocks(text string) []string {
+	var blocks []string
+	rest := text
+	for {
+		idx := strings.Index(rest, "```")
+		if idx < 0 {
+			break
+		}
+		rest = rest[idx+3:]
+		nl := strings.IndexByte(rest, '\n')
+		if nl < 0 {
+			break
+		}
+		lang := strings.ToLower(strings.TrimSpace(rest[:nl]))
+		rest = rest[nl+1:]
+		end := strings.Index(rest, "```")
+		if end < 0 {
+			break
+		}
+		body := strings.TrimSpace(rest[:end])
+		rest = rest[end+3:]
+		if (lang == "" || lang == "json") && strings.HasPrefix(body, "{") {
+			blocks = append(blocks, body)
+		}
+	}
+	return blocks
+}
+
+func firstNonEmptyString(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
 // splitCommandArgs splits a command template respecting single and double quotes.
 func splitCommandArgs(raw string) []string {
 	var out []string
