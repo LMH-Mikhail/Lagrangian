@@ -705,7 +705,15 @@ func (ws *workspaceSet) deliverChanges(ctx context.Context, templateID, goal, po
 				return "", logBuf.String(), fmt.Errorf("仓库 %s git add 失败: %w", r.RepoName, gerr)
 			}
 			commitMsg := fmt.Sprintf("ai(%s): %s", templateID, truncateLine(goal, 72))
-			if _, gerr := runGit(ctx, r.WorkDir, "commit", "-m", commitMsg); gerr != nil {
+			commitArgs := []string{}
+			if name, err := runGit(ctx, r.WorkDir, "config", "user.name"); err != nil || strings.TrimSpace(name) == "" {
+				commitArgs = append(commitArgs, "-c", "user.name=Lagrangian Runner")
+			}
+			if email, err := runGit(ctx, r.WorkDir, "config", "user.email"); err != nil || strings.TrimSpace(email) == "" {
+				commitArgs = append(commitArgs, "-c", "user.email=runner@lagrangian.local")
+			}
+			commitArgs = append(commitArgs, "commit", "-m", commitMsg)
+			if _, gerr := runGit(ctx, r.WorkDir, commitArgs...); gerr != nil {
 				return "", logBuf.String(), fmt.Errorf("仓库 %s git commit 失败: %w", r.RepoName, gerr)
 			}
 		}
