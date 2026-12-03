@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/lagrangian-dev/lagrangian/internal/agentclient"
+	"github.com/lagrangian-dev/lagrangian/internal/version"
 	"gopkg.in/yaml.v3"
 )
 
@@ -50,8 +51,14 @@ func main() {
 		workerInterval  = flag.String("worker-interval", "15s", "远端自主执行任务轮询间隔（启用 --worker 时生效）")
 		runnerID        = flag.String("runner-id", "", "可选：仅认领指定执行器 ID 的自主执行任务")
 		worktreeDir     = flag.String("worktree-dir", "", "可选：远端执行隔离 git worktree 根目录（默认 ~/.lagrangian/worktrees）")
+		showVersion     = flag.Bool("version", false, "打印版本信息并退出")
 	)
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(version.String("lagrangian-agent"))
+		return
+	}
 
 	visited := map[string]bool{}
 	flag.Visit(func(f *flag.Flag) {

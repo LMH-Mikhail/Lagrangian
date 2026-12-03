@@ -11,6 +11,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -21,18 +22,25 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/platform/paths"
 	"github.com/lagrangian-dev/lagrangian/internal/platform/secrets"
 	"github.com/lagrangian-dev/lagrangian/internal/transport/mcp"
+	"github.com/lagrangian-dev/lagrangian/internal/version"
 )
 
 func main() {
 	log.SetOutput(os.Stderr)
 
 	var (
-		serverURL  = flag.String("server", os.Getenv("LAGRANGIAN_SERVER"), "远端 Lagrangian 服务端地址（设置后以跨机 stdio 桥接模式运行）")
-		token      = flag.String("token", os.Getenv("LAGRANGIAN_TOKEN"), "远端服务端 Bearer Token")
-		homeDir    = flag.String("home", "", "本机直连模式下的 Lagrangian 主目录")
-		configFile = flag.String("config", "", "本机直连模式下的配置文件路径")
+		serverURL   = flag.String("server", os.Getenv("LAGRANGIAN_SERVER"), "远端 Lagrangian 服务端地址（设置后以跨机 stdio 桥接模式运行）")
+		token       = flag.String("token", os.Getenv("LAGRANGIAN_TOKEN"), "远端服务端 Bearer Token")
+		homeDir     = flag.String("home", "", "本机直连模式下的 Lagrangian 主目录")
+		configFile  = flag.String("config", "", "本机直连模式下的配置文件路径")
+		showVersion = flag.Bool("version", false, "打印版本信息并退出")
 	)
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(version.String("lagrangian-mcp"))
+		return
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

@@ -1,0 +1,273 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '已有 Git Tag（例如 v1.0.1），用于重跑或补发产物'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify & Build Frontend
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
+      build_time: ${{ steps.meta.outputs.build_time }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Resolve target tag
+        id: resolve
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid tag format: $TAG (expected vX.Y.Z or vX.Y.Z-pre)"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout target tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.resolve.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Collect build metadata
+        id: meta
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          COMMIT="$(git rev-parse --short HEAD)"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          VERSION="${TAG#v}"
+          PRERELEASE="false"
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "build_time=$BUILD_TIME" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Frontend typecheck & build
+        run: |
+          pnpm --dir frontend install --frozen-lockfile
+          pnpm --dir frontend typecheck
+          pnpm --dir frontend build
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Go vet & race tests
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Upload built frontend dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          retention-days: 1
+
+  release-binaries:
+    name: Build Binaries & Publish GitHub Release
+    needs: [verify]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.verify.outputs.tag }}
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Download built frontend dist
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: internal/transport/httpapi/webdist/dist
+
+      - name: Build multi-platform archives & checksums
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          COMMIT: ${{ needs.verify.outputs.commit }}
+          BUILD_TIME: ${{ needs.verify.outputs.build_time }}
+        run: |
+          set -euo pipefail
+          touch internal/transport/httpapi/webdist/dist/.gitkeep
+
+          VERSION_PKG="github.com/lagrangian-dev/lagrangian/internal/version"
+          LDFLAGS="-s -w -X ${VERSION_PKG}.Version=${TAG} -X ${VERSION_PKG}.Commit=${COMMIT} -X ${VERSION_PKG}.BuildTime=${BUILD_TIME}"
+
+          mkdir -p release-assets stage
+
+          TARGETS=(
+            "linux amd64 tar.gz"
+            "linux arm64 tar.gz"
+            "darwin amd64 tar.gz"
+            "darwin arm64 tar.gz"
+            "windows amd64 zip"
+          )
+
+          for entry in "${TARGETS[@]}"; do
+            read -r GOOS GOARCH FORMAT <<< "$entry"
+            EXT=""
+            if [ "$GOOS" = "windows" ]; then
+              EXT=".exe"
+            fi
+
+            PKG_NAME="lagrangian_${TAG}_${GOOS}_${GOARCH}"
+            PKG_DIR="stage/${PKG_NAME}"
+            rm -rf "$PKG_DIR"
+            mkdir -p "${PKG_DIR}/configs"
+
+            echo "==> Building ${GOOS}/${GOARCH}..."
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags "$LDFLAGS" -o "${PKG_DIR}/lagrangian-server${EXT}" ./cmd/lagrangian-server
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags "$LDFLAGS" -o "${PKG_DIR}/lagrangian-agent${EXT}" ./cmd/lagrangian-agent
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags "$LDFLAGS" -o "${PKG_DIR}/lagrangian-mcp${EXT}" ./cmd/lagrangian-mcp
+
+            cp README.md "${PKG_DIR}/"
+            cp configs/config.example.yaml "${PKG_DIR}/configs/"
+            if [ "$GOOS" = "linux" ]; then
+              mkdir -p "${PKG_DIR}/packaging/linux"
+              cp packaging/linux/lagrangian-server.service "${PKG_DIR}/packaging/linux/"
+            fi
+
+            if [ "$GOOS" = "linux" ] && [ "$GOARCH" = "amd64" ] && [ -f internal/version/version.go ]; then
+              "${PKG_DIR}/lagrangian-server" --version
+              "${PKG_DIR}/lagrangian-agent" --version
+              "${PKG_DIR}/lagrangian-mcp" --version
+            fi
+
+            if [ "$FORMAT" = "tar.gz" ]; then
+              tar -C stage -czf "release-assets/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+            else
+              (cd stage && zip -qr "../release-assets/${PKG_NAME}.zip" "${PKG_NAME}")
+            fi
+          done
+
+          (cd release-assets && sha256sum *.tar.gz *.zip > SHA256SUMS.txt)
+          ls -lh release-assets
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading assets with --clobber..."
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            ARGS=(release create "$TAG" release-assets/* --title "$TAG" --generate-notes)
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              ARGS+=(--prerelease)
+            fi
+            gh "${ARGS[@]}"
+          fi
+
+  release-docker:
+    name: Build & Push GHCR Docker Image
+    needs: [verify]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.verify.outputs.tag }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image metadata
+        id: docker_meta
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+        run: |
+          IMAGE="ghcr.io/$(echo "$REPO" | tr '[:upper:]' '[:lower:]')"
+          MAJOR_MINOR="$(echo "$VERSION" | awk -F. '{print $1 "." $2}')"
+          {
+            echo "tags<<EOF"
+            echo "${IMAGE}:${TAG}"
+            echo "${IMAGE}:${VERSION}"
+            if [ "$IS_PRERELEASE" = "false" ]; then
+              echo "${IMAGE}:${MAJOR_MINOR}"
+              echo "${IMAGE}:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/linux/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.docker_meta.outputs.tags }}
+          build-args: |
+            VERSION=${{ needs.verify.outputs.tag }}
+            COMMIT=${{ needs.verify.outputs.commit }}
+            BUILD_TIME=${{ needs.verify.outputs.build_time }}
+          labels: |
+            org.opencontainers.image.title=Lagrangian
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.verify.outputs.tag }}
+            org.opencontainers.image.revision=${{ needs.verify.outputs.commit }}
+            org.opencontainers.image.created=${{ needs.verify.outputs.build_time }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
