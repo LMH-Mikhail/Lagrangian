@@ -80,6 +80,8 @@ type MergeRequest struct {
 type IssueTracker interface {
 	Component
 	SearchIssues(ctx context.Context, query IssueQuery) ([]IssueItem, error)
+	GetIssueDetail(ctx context.Context, key string) (IssueDetail, error)
+	DownloadAttachment(ctx context.Context, contentURL string, maxBytes int64) ([]byte, string, error)
 }
 
 type IssueQuery struct {
@@ -96,6 +98,30 @@ type IssueItem struct {
 	Status   string `json:"status"`
 	Assignee string `json:"assignee"`
 	WebURL   string `json:"web_url"`
+}
+
+type IssueComment struct {
+	Author    string `json:"author"`
+	Body      string `json:"body"`
+	CreatedAt string `json:"created_at,omitempty"`
+}
+
+type IssueAttachment struct {
+	ID         string `json:"id,omitempty"`
+	Filename   string `json:"filename"`
+	MimeType   string `json:"mime_type,omitempty"`
+	SizeBytes  int64  `json:"size_bytes,omitempty"`
+	ContentURL string `json:"content_url,omitempty"`
+}
+
+type IssueDetail struct {
+	IssueItem
+	ConnectionID string            `json:"connection_id,omitempty"`
+	Priority     string            `json:"priority,omitempty"`
+	Reporter     string            `json:"reporter,omitempty"`
+	Description  string            `json:"description,omitempty"`
+	Comments     []IssueComment    `json:"comments,omitempty"`
+	Attachments  []IssueAttachment `json:"attachments,omitempty"`
 }
 
 // BotChannel abstracts multi-instance IM bot connectors (WeCom, Feishu, Slack, etc.).

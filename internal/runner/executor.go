@@ -8,6 +8,7 @@ package runner
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -16,39 +17,310 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
 type StageUpdateFunc func(stage domain.AutoRunStage)
+type WorkspaceReadyFunc func(workBranch, worktreePath string, repos []domain.RunRepoTarget)
 type ReviewFunc func(ctx context.Context, contract domain.RunContract, diffSummary, diffBody, outputMD string) (passed bool, reviewMD string)
+type DetectDecisionFunc func(ctx context.Context, stageName, output string) (*domain.PendingDecisionPrompt, bool)
 
 type ExecuteOptions struct {
-	Run             domain.AutoRun
-	Template        domain.WorkflowTemplate
-	Runner          domain.AgentRunner
-	ExtraContext    string
-	WorktreeBaseDir string
-	OnStage         StageUpdateFunc
-	OnReview        ReviewFunc
+	Run               domain.AutoRun
+	Template          domain.WorkflowTemplate
+	Runner            domain.AgentRunner
+	ExtraContext      string
+	StagedFiles       []domain.RunStagedFile
+	WorktreeBaseDir   string
+	ResumeFromSeq     int
+	ResumeTranscript  string
+	ResolvedDecisions []domain.AutoRunDecision
+	OnStage           StageUpdateFunc
+	OnWorkspaceReady  WorkspaceReadyFunc
+	OnReview          ReviewFunc
+	OnDetectDecision  DetectDecisionFunc
 }
 
 type ExecuteOutcome struct {
-	Status        string                `json:"status"` // "succeeded" | "needs_review" | "failed" | "canceled"
-	CurrentStage  string                `json:"current_stage"`
-	WorkBranch    string                `json:"work_branch"`
-	WorktreePath  string                `json:"worktree_path"`
-	FixRoundsUsed int                   `json:"fix_rounds_used"`
-	CommitSHA     string                `json:"commit_sha"`
-	DiffSummary   string                `json:"diff_summary"`
-	DiffFiles     int                   `json:"diff_files"`
-	DiffLines     int                   `json:"diff_lines"`
-	OutputMD      string                `json:"output_md"`
-	ReviewMD      string                `json:"review_md"`
-	ReviewPassed  bool                  `json:"review_passed"`
-	ErrorMsg      string                `json:"error_msg"`
-	Stages        []domain.AutoRunStage `json:"stages"`
+	Status          string                        `json:"status"` // "succeeded" | "needs_review" | "waiting_input" | "failed" | "canceled"
+	CurrentStage    string                        `json:"current_stage"`
+	WorkBranch      string                        `json:"work_branch"`
+	WorktreePath    string                        `json:"worktree_path"`
+	FixRoundsUsed   int                           `json:"fix_rounds_used"`
+	CommitSHA       string                        `json:"commit_sha"`
+	DiffSummary     string                        `json:"diff_summary"`
+	DiffFiles       int                           `json:"diff_files"`
+	DiffLines       int                           `json:"diff_lines"`
+	OutputMD        string                        `json:"output_md"`
+	ReviewMD        string                        `json:"review_md"`
+	ReviewPassed    bool                          `json:"review_passed"`
+	ErrorMsg        string                        `json:"error_msg"`
+	PendingDecision *domain.PendingDecisionPrompt `json:"pending_decision,omitempty"`
+	RepoResults     []domain.RunRepoTarget        `json:"repo_results,omitempty"`
+	Stages          []domain.AutoRunStage         `json:"stages"`
+}
+
+const decisionProtocolPrompt = `
+[人工决策与挂起协议]
+当前处于无人值守自动执行环境（单步受超时约束，且用户可能处于静默时段无法立即回复）。
+严禁在终端阻塞等待输入，也不要只用普通对话提问而继续后续步骤或盲目猜测。
+凡遇到需要人工确认、授权审批、方案取舍、外部环境确认或补充关键信息时，请先简要总结已完成的工作进展，随后在回复末尾严格按以下格式输出并立刻结束本次执行；系统将自动挂起任务（停止超时计时、保留当前工作区现场并释放并发槽位），等待用户通过机器人回复后自动唤醒续跑：
+[[NEED_DECISION]]
+问题：<简洁明确地描述需要用户决策的问题>
+选项：
+- <候选方案 A（可选）>
+- <候选方案 B（可选）>
+[[/NEED_DECISION]]`
+
+// ParseDecisionRequest detects a real structured [[NEED_DECISION]]...[[/NEED_DECISION]]
+// block inside an AI step's output, skipping echoed prompt-template placeholders
+// (e.g. CLIs like `codex exec` that echo the input prompt to stderr/stdout).
+func ParseDecisionRequest(output string) (*domain.PendingDecisionPrompt, bool) {
+	const startTag = "[[NEED_DECISION]]"
+	const endTag = "[[/NEED_DECISION]]"
+	const placeholderHint = "<简洁明确地描述需要用户决策的问题>"
+
+	var lastValid *domain.PendingDecisionPrompt
+	cursor := 0
+	for {
+		rel := strings.Index(output[cursor:], startTag)
+		if rel < 0 {
+			break
+		}
+		blockStart := cursor + rel + len(startTag)
+		rest := output[blockStart:]
+		endIdx := strings.Index(rest, endTag)
+		block := rest
+		if endIdx >= 0 {
+			block = rest[:endIdx]
+			cursor = blockStart + endIdx + len(endTag)
+		} else {
+			cursor = len(output)
+		}
+		if strings.Contains(block, placeholderHint) {
+			continue
+		}
+		var questionLines []string
+		var options []string
+		inOptions := false
+		for _, rawLine := range strings.Split(block, "\n") {
+			line := strings.TrimSpace(rawLine)
+			if line == "" {
+				continue
+			}
+			if strings.HasPrefix(line, "选项：") || strings.HasPrefix(line, "选项:") || strings.EqualFold(line, "options:") {
+				inOptions = true
+				tail := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(line, "选项："), "选项:"))
+				if tail != "" && !strings.EqualFold(tail, "options:") {
+					options = append(options, tail)
+				}
+				continue
+			}
+			if strings.HasPrefix(line, "问题：") || strings.HasPrefix(line, "问题:") || strings.HasPrefix(strings.ToLower(line), "question:") {
+				inOptions = false
+				q := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(line, "问题："), "问题:"))
+				if strings.HasPrefix(strings.ToLower(q), "question:") {
+					q = strings.TrimSpace(q[len("question:"):])
+				}
+				if q != "" {
+					questionLines = append(questionLines, q)
+				}
+				continue
+			}
+			if inOptions || strings.HasPrefix(line, "- ") || strings.HasPrefix(line, "* ") {
+				opt := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(line, "- "), "* "))
+				if opt != "" {
+					options = append(options, opt)
+				}
+				continue
+			}
+			questionLines = append(questionLines, line)
+		}
+		qText := strings.TrimSpace(strings.Join(questionLines, "\n"))
+		if qText == "" {
+			qText = strings.TrimSpace(block)
+		}
+		if qText != "" && !strings.Contains(qText, placeholderHint) {
+			lastValid = &domain.PendingDecisionPrompt{
+				Question: qText,
+				Options:  options,
+			}
+		}
+	}
+	if lastValid == nil {
+		return nil, false
+	}
+	return lastValid, true
+}
+
+// stripEchoedProtocol removes echoed [人工决策与挂起协议] prompt template sections
+// before running semantic fallback detection on AI output.
+func stripEchoedProtocol(output string) string {
+	const placeholderHint = "<简洁明确地描述需要用户决策的问题>"
+	idx := strings.LastIndex(output, placeholderHint)
+	if idx >= 0 {
+		rest := output[idx+len(placeholderHint):]
+		if endIdx := strings.Index(rest, "[[/NEED_DECISION]]"); endIdx >= 0 {
+			return strings.TrimSpace(rest[endIdx+len("[[/NEED_DECISION]]"):])
+		}
+	}
+	return strings.TrimSpace(output)
+}
+
+// LooksLikePendingConfirmation performs a fast deterministic pre-check on the
+// trailing section of an AI output to see whether it appears to pause and ask
+// the human for confirmation, choice, or missing information (excluding polite
+// closing offers after a completed task).
+func LooksLikePendingConfirmation(output string) (string, bool) {
+	cleaned := stripEchoedProtocol(output)
+	if cleaned == "" {
+		return "", false
+	}
+	runes := []rune(cleaned)
+	tail := cleaned
+	if len(runes) > 900 {
+		tail = string(runes[len(runes)-900:])
+	}
+	lowerTail := strings.ToLower(tail)
+
+	// Exclude common polite post-completion sign-offs unless a stronger blocker also appears
+	politeClosings := []string{
+		"如有问题请随时", "如有需要请随时", "如需进一步帮助", "如有其他问题",
+		"如有任何问题", "随时告诉我", "if you have any questions", "feel free to ask",
+		"let me know if you need anything else",
+	}
+	strippedPolite := lowerTail
+	for _, p := range politeClosings {
+		strippedPolite = strings.ReplaceAll(strippedPolite, p, "")
+	}
+
+	confirmCues := []string{
+		"请确认", "请你确认", "需要你确认", "需要人工确认", "等待确认", "等待你的确认",
+		"请告知", "请你告知", "请回复", "请你回复", "请提供", "请你提供", "能否提供",
+		"请选择", "请你选择", "请指示", "是否继续", "是否允许", "确认后再", "答复后再",
+		"请拍板", "需要你决定", "需要人工决策", "无法继续", "阻塞等待",
+		"please confirm", "need your confirmation", "waiting for your", "before proceeding",
+		"which option would you", "please specify", "please provide", "should i proceed",
+	}
+	for _, cue := range confirmCues {
+		if strings.Contains(strippedPolite, cue) {
+			return strings.TrimSpace(tail), true
+		}
+	}
+	return "", false
+}
+
+// ExtractFallbackQuestion extracts a concise user-facing question from the tail
+// of an AI response when no LLM classifier is available.
+func ExtractFallbackQuestion(tail string) string {
+	lines := strings.Split(strings.TrimSpace(tail), "\n")
+	var picked []string
+	for i := len(lines) - 1; i >= 0 && len(picked) < 4; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" || strings.HasPrefix(line, "```") {
+			continue
+		}
+		picked = append([]string{line}, picked...)
+	}
+	q := strings.TrimSpace(strings.Join(picked, "\n"))
+	if q == "" {
+		q = "AI 执行过程中请求人工确认，请查看执行日志后回复处理意见。"
+	}
+	return truncateText(q, 500)
+}
+
+func detectDecisionFromOutput(ctx context.Context, opts ExecuteOptions, stageName, output string) (*domain.PendingDecisionPrompt, bool) {
+	if dec, ok := ParseDecisionRequest(output); ok {
+		return dec, true
+	}
+	tail, maybe := LooksLikePendingConfirmation(output)
+	if !maybe {
+		return nil, false
+	}
+	if opts.OnDetectDecision != nil {
+		return opts.OnDetectDecision(ctx, stageName, tail)
+	}
+	// Strong deterministic fallback when no LLM classifier is injected (e.g. remote agent)
+	lowerTail := strings.ToLower(tail)
+	strongCues := []string{
+		"需要人工确认", "需要人工决策", "等待你的确认", "等待确认",
+		"确认后再继续", "答复后再继续", "是否继续？", "是否继续?",
+		"please confirm before", "waiting for your confirmation", "should i proceed",
+	}
+	for _, cue := range strongCues {
+		if strings.Contains(lowerTail, cue) {
+			return &domain.PendingDecisionPrompt{
+				Question: ExtractFallbackQuestion(tail),
+			}, true
+		}
+	}
+	return nil, false
+}
+
+func formatResolvedDecisions(decisions []domain.AutoRunDecision) string {
+	if len(decisions) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n# 人工已确认的决策（请严格遵循以下用户决定继续执行）\n")
+	for _, d := range decisions {
+		if d.Status != "answered" || strings.TrimSpace(d.Answer) == "" {
+			continue
+		}
+		b.WriteString(fmt.Sprintf("- [%s] 阶段「%s」\n  - 提问：%s\n  - 用户决策：%s\n",
+			d.ShortCode, d.StageName, d.Question, d.Answer))
+	}
+	return b.String()
+}
+
+// CustomStepStageKeys returns deterministic, unique stage names for a custom
+// composable step list so storage upserts and UI display align 1-to-1.
+func CustomStepStageKeys(steps []domain.WorkflowStep) []string {
+	out := make([]string, 0, len(steps))
+	for i, st := range steps {
+		name := strings.TrimSpace(st.Name)
+		if name == "" {
+			name = strings.TrimSpace(st.ID)
+		}
+		if name == "" {
+			name = st.Kind
+		}
+		out = append(out, fmt.Sprintf("%d. %s", i+1, name))
+	}
+	return out
+}
+
+// CustomStepStageKeysForMode returns deterministic stage keys matching the
+// selected custom-step execution mode ("per_step" or "single_session").
+// Both modes expose each real enabled workflow step so users can track live
+// progress and inspect per-step outcomes directly.
+func CustomStepStageKeysForMode(steps []domain.WorkflowStep, mode string) []string {
+	if !strings.EqualFold(strings.TrimSpace(mode), "single_session") {
+		return CustomStepStageKeys(steps)
+	}
+	execSteps, postSteps := singleSessionStepPartitions(steps)
+	if len(execSteps) == 0 && len(postSteps) == 0 {
+		return []string{"1. 单次会话连续执行"}
+	}
+	keys := make([]string, 0, len(execSteps)+len(postSteps))
+	seq := 1
+	for _, st := range execSteps {
+		keys = append(keys, formatCustomStageKey(seq, st))
+		seq++
+	}
+	if len(execSteps) == 0 {
+		keys = append(keys, "1. 单次会话连续执行")
+		seq = 2
+	}
+	for _, st := range postSteps {
+		keys = append(keys, formatCustomStageKey(seq, st))
+		seq++
+	}
+	return keys
 }
 
 // Execute runs the full configured stage pipeline for a single AutoRun.
@@ -65,6 +337,30 @@ func Execute(ctx context.Context, opts ExecuteOptions) ExecuteOutcome {
 	}
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 	defer cancel()
+
+	// Materialize staged attachments into an isolated temp directory outside the git worktree
+	var stagedDir string
+	if len(opts.StagedFiles) > 0 {
+		dir, summary := materializeStagedFiles(opts.Run.ID, opts.StagedFiles)
+		stagedDir = dir
+		if summary != "" {
+			if strings.TrimSpace(opts.ExtraContext) != "" {
+				opts.ExtraContext = strings.TrimSpace(opts.ExtraContext) + "\n\n" + summary
+			} else {
+				opts.ExtraContext = summary
+			}
+		}
+	}
+	cleanupStaged := func(out ExecuteOutcome) ExecuteOutcome {
+		if stagedDir != "" && out.Status != "waiting_input" {
+			_ = os.RemoveAll(stagedDir)
+		}
+		return out
+	}
+
+	if len(c.Steps) > 0 {
+		return cleanupStaged(executeCustomSteps(runCtx, timeoutSec, c, opts))
+	}
 
 	stages := c.Stages
 	if len(stages) == 0 {
@@ -128,14 +424,22 @@ func Execute(ctx context.Context, opts ExecuteOptions) ExecuteOutcome {
 		return outcome
 	}
 
-	repoPath := strings.TrimSpace(opts.Run.RepoPath)
-	workDir := repoPath
-	baselineStatus := ""
+	ws := initWorkspaceSet(runCtx, opts, c)
+	defer ws.cleanupTemp()
+	workDir := ws.RootDir
 	var contextDoc strings.Builder
 	var lastAgentOut string
 	var lastDiffBody string
 
-	for _, stage := range stages {
+	if resolvedBlock := formatResolvedDecisions(opts.ResolvedDecisions); resolvedBlock != "" {
+		contextDoc.WriteString(resolvedBlock + "\n")
+	}
+
+	for stageIdx, stage := range stages {
+		if opts.ResumeFromSeq > 0 && stageIdx < opts.ResumeFromSeq {
+			outcome.Stages[stageIdx].Status = "passed"
+			continue
+		}
 		if runCtx.Err() != nil {
 			return failRun(stage, "执行上下文已取消或超时", "")
 		}
@@ -164,14 +468,7 @@ func Execute(ctx context.Context, opts ExecuteOptions) ExecuteOutcome {
 			if opts.ExtraContext != "" {
 				contextDoc.WriteString("\n" + opts.ExtraContext + "\n")
 			}
-			if repoPath != "" {
-				if stOut, err := runGit(runCtx, repoPath, "status", "--porcelain"); err == nil {
-					baselineStatus = stOut
-				}
-				if headOut, err := runGit(runCtx, repoPath, "rev-parse", "--short", "HEAD"); err == nil {
-					contextDoc.WriteString("- 基准提交: " + headOut + "\n")
-				}
-			}
+			contextDoc.WriteString(ws.describeForPrompt(runCtx))
 			now := time.Now().UTC()
 			emit(stage, "passed", "上下文采集完成", contextDoc.String(), &stStart, &now)
 
@@ -180,41 +477,22 @@ func Execute(ctx context.Context, opts ExecuteOptions) ExecuteOutcome {
 				return failRun(stage, "任务契约缺少明确目标 (goal)", "")
 			}
 			if c.WorkspaceMode == "worktree" {
-				if repoPath == "" {
-					return failRun(stage, "worktree 模式必须提供有效的本地 Git 仓库路径 repo_path", "")
-				}
-				branch := strings.TrimSpace(outcome.WorkBranch)
-				if branch == "" {
-					branch = "ai/" + sanitizeBranchPart(opts.Run.ID)
-				}
-				if IsProtectedBranch(branch) {
-					return failRun(stage, fmt.Sprintf("禁止在受保护分支 %q 上执行自主修改", branch), "")
-				}
-				baseBranch := strings.TrimSpace(opts.Run.BaseBranch)
-				if baseBranch == "" {
-					b, err := runGit(runCtx, repoPath, "rev-parse", "--abbrev-ref", "HEAD")
-					if err != nil {
-						return failRun(stage, "无法解析仓库当前分支", err.Error())
-					}
-					baseBranch = b
-				}
-				wtBase := strings.TrimSpace(opts.WorktreeBaseDir)
-				if wtBase == "" {
-					wtBase = filepath.Join(os.TempDir(), "lagrangian-worktrees")
-				}
-				if err := os.MkdirAll(wtBase, 0o755); err != nil {
-					return failRun(stage, "创建 worktree 根目录失败", err.Error())
-				}
-				wtPath := filepath.Join(wtBase, sanitizeBranchPart(opts.Run.ID))
-				_ = os.RemoveAll(wtPath)
-				if _, err := runGit(runCtx, repoPath, "worktree", "add", "-b", branch, wtPath, baseBranch); err != nil {
-					return failRun(stage, "创建隔离 git worktree 失败: "+err.Error(), err.Error())
+				branch, wtPath, msg, werr := ws.prepareWorktrees(runCtx, opts, outcome.WorkBranch)
+				if werr != nil {
+					return failRun(stage, werr.Error(), werr.Error())
 				}
 				outcome.WorkBranch = branch
 				outcome.WorktreePath = wtPath
-				workDir = wtPath
+				outcome.RepoResults = ws.toRepoTargets()
+				workDir = ws.RootDir
+				if opts.OnWorkspaceReady != nil {
+					opts.OnWorkspaceReady(branch, wtPath, outcome.RepoResults)
+				}
+				if ws.IsMulti {
+					contextDoc.WriteString(ws.describeForPrompt(runCtx))
+				}
 				now := time.Now().UTC()
-				emit(stage, "passed", fmt.Sprintf("已创建隔离分支 %s (%s)", branch, wtPath), "", &stStart, &now)
+				emit(stage, "passed", msg, "", &stStart, &now)
 			} else {
 				now := time.Now().UTC()
 				emit(stage, "passed", "只读模式契约校验通过（不创建写分支）", "", &stStart, &now)
@@ -240,11 +518,24 @@ func Execute(ctx context.Context, opts ExecuteOptions) ExecuteOutcome {
 			emit(stage, "passed", "已确认复现用例稳定失败（非 0 退出），允许进入修复阶段", cmdOut, &stStart, &now)
 
 		case "execute":
-			execPrompt := fmt.Sprintf("%s\n\n%s\n\n[阶段指令：execute]\n请按契约完成本阶段任务并输出简明中文结果摘要。",
-				c.PromptTemplate, contextDoc.String())
-			out, err := invokeAgentCLI(runCtx, opts.Runner, workDir, execPrompt)
+			execPrompt := fmt.Sprintf("%s\n\n%s\n\n[阶段指令：execute]\n请按契约完成本阶段任务并输出简明中文结果摘要。\n%s",
+				c.PromptTemplate, contextDoc.String(), decisionProtocolPrompt)
+			out, err := invokeAgentCLIStream(runCtx, opts.Runner, workDir, execPrompt, func(live string) {
+				emit(stage, "running", fmt.Sprintf("Agent 执行中（实时日志 %d 字符）…", len([]rune(live))), truncateTail(live, 12000), &stStart, nil)
+			})
 			if err != nil {
 				return failRun(stage, "调用编码 Agent 执行失败: "+err.Error(), out)
+			}
+			if dec, needsDec := detectDecisionFromOutput(runCtx, opts, stage, out); needsDec {
+				dec.StageSeq = stageIdx
+				dec.StageName = stage
+				dec.Transcript = truncateText(strings.TrimSpace(out), 8000)
+				now := time.Now().UTC()
+				emit(stage, "waiting_input", "等待人工决策："+truncateLine(dec.Question, 60), out, &stStart, &now)
+				outcome.Status = "waiting_input"
+				outcome.OutputMD = strings.TrimSpace(out)
+				outcome.PendingDecision = dec
+				return outcome
 			}
 			lastAgentOut = strings.TrimSpace(out)
 			outcome.OutputMD = lastAgentOut
@@ -252,10 +543,11 @@ func Execute(ctx context.Context, opts ExecuteOptions) ExecuteOutcome {
 			emit(stage, "passed", fmt.Sprintf("Agent 执行完成（输出 %d 字符）", len([]rune(lastAgentOut))), lastAgentOut, &stStart, &now)
 
 		case "scope_guard":
-			ok, summary, diffFiles, diffLines, diffBody := evaluateScopeGuard(runCtx, workDir, c, baselineStatus)
+			ok, summary, diffFiles, diffLines, diffBody := ws.evaluateScopeGuard(runCtx, c)
 			outcome.DiffFiles = diffFiles
 			outcome.DiffLines = diffLines
 			outcome.DiffSummary = summary
+			outcome.RepoResults = ws.toRepoTargets()
 			lastDiffBody = diffBody
 			if !ok {
 				return failRun(stage, "范围守卫拦截："+summary, diffBody)
@@ -304,8 +596,9 @@ func Execute(ctx context.Context, opts ExecuteOptions) ExecuteOutcome {
 					return failRun(stage, fmt.Sprintf("第 %d 轮自动修复调用 Agent 失败: %v", round+1, fixErr), verifyLog.String())
 				}
 				// Re-check scope guard after auto-fix to ensure fix didn't violate boundaries!
-				scOK, scSum, df, dl, db := evaluateScopeGuard(runCtx, workDir, c, baselineStatus)
+				scOK, scSum, df, dl, db := ws.evaluateScopeGuard(runCtx, c)
 				outcome.DiffFiles, outcome.DiffLines, outcome.DiffSummary, lastDiffBody = df, dl, scSum, db
+				outcome.RepoResults = ws.toRepoTargets()
 				if !scOK {
 					return failRun(stage, "自动修复触发范围守卫越界拦截："+scSum, verifyLog.String())
 				}
@@ -344,42 +637,27 @@ func Execute(ctx context.Context, opts ExecuteOptions) ExecuteOutcome {
 				continue
 			}
 
-			// Stage & commit inside isolated worktree branch (never touch protected branch)
-			if IsProtectedBranch(outcome.WorkBranch) {
-				return failRun(stage, "安全红线拦截：拒绝向受保护分支提交", "")
-			}
-			statusOut, _ := runGit(runCtx, workDir, "status", "--porcelain")
-			var deliverLog strings.Builder
-			if strings.TrimSpace(statusOut) != "" {
-				if _, err := runGit(runCtx, workDir, "add", "-A"); err != nil {
-					return failRun(stage, "git add 失败: "+err.Error(), "")
-				}
-				commitMsg := fmt.Sprintf("ai(%s): %s", opts.Template.ID, truncateLine(c.Goal, 72))
-				if _, err := runGit(runCtx, workDir, "commit", "-m", commitMsg); err != nil {
-					return failRun(stage, "git commit 失败: "+err.Error(), err.Error())
-				}
-				sha, _ := runGit(runCtx, workDir, "rev-parse", "HEAD")
-				outcome.CommitSHA = strings.TrimSpace(sha)
-				deliverLog.WriteString(fmt.Sprintf("已提交至隔离分支 %s (%s)\n", outcome.WorkBranch, outcome.CommitSHA))
-			} else {
-				deliverLog.WriteString("工作区无新增文件改动，跳过提交\n")
-			}
-
 			policy := strings.TrimSpace(opts.Run.DeliveryPolicy)
 			if policy == "" {
 				policy = opts.Template.DeliveryPolicy
 			}
-			// Only push isolated branch when explicitly enabled AND independent review passed
-			if (policy == "auto_push_branch" || policy == "auto_create_draft_mr") && outcome.CommitSHA != "" && (outcome.ReviewPassed || outcome.ReviewMD == "") {
-				if IsProtectedBranch(outcome.WorkBranch) {
-					return failRun(stage, "安全红线拦截：禁止推送受保护分支", "")
-				}
-				pushOut, err := runGit(runCtx, workDir, "push", "-u", "origin", outcome.WorkBranch)
-				if err != nil {
-					return failRun(stage, "推送隔离分支失败: "+err.Error(), pushOut)
-				}
-				deliverLog.WriteString("已推送隔离分支 origin/" + outcome.WorkBranch + "\n")
+			primarySHA, deliverLog, derr := ws.deliverChanges(runCtx, opts.Template.ID, c.Goal, policy, outcome.ReviewPassed, outcome.ReviewMD)
+			if derr != nil {
+				return failRun(stage, derr.Error(), deliverLog)
 			}
+			syncBr, syncSHA, syncDiff := ws.syncRepoStates(runCtx)
+			if syncBr != "" {
+				outcome.WorkBranch = syncBr
+			}
+			if primarySHA != "" {
+				outcome.CommitSHA = primarySHA
+			} else if syncSHA != "" {
+				outcome.CommitSHA = syncSHA
+			}
+			if strings.TrimSpace(outcome.DiffSummary) == "" && syncDiff != "" {
+				outcome.DiffSummary = syncDiff
+			}
+			outcome.RepoResults = ws.toRepoTargets()
 
 			now := time.Now().UTC()
 			if outcome.ReviewMD != "" && !outcome.ReviewPassed {
@@ -387,12 +665,818 @@ func Execute(ctx context.Context, opts ExecuteOptions) ExecuteOutcome {
 			} else {
 				outcome.Status = "succeeded"
 			}
-			emit(stage, "passed", strings.TrimSpace(deliverLog.String()), deliverLog.String(), &stStart, &now)
+			emit(stage, "passed", deliverLog, deliverLog, &stStart, &now)
 		}
 	}
 
 	if outcome.Status == "running" {
 		outcome.Status = "succeeded"
+	}
+	return cleanupStaged(outcome)
+}
+
+func executeCustomSteps(runCtx context.Context, timeoutSec int, c domain.RunContract, opts ExecuteOptions) ExecuteOutcome {
+	if strings.EqualFold(strings.TrimSpace(c.StepExecutionMode), "single_session") {
+		return executeCustomSingleSession(runCtx, timeoutSec, c, opts)
+	}
+	if len(c.Edges) > 0 {
+		return executeCustomGraph(runCtx, timeoutSec, c, opts)
+	}
+	stageKeys := CustomStepStageKeys(c.Steps)
+	outcome := ExecuteOutcome{
+		Status:       "running",
+		WorkBranch:   opts.Run.WorkBranch,
+		WorktreePath: opts.Run.WorktreePath,
+		Stages:       make([]domain.AutoRunStage, 0, len(stageKeys)),
+	}
+	for i, key := range stageKeys {
+		outcome.Stages = append(outcome.Stages, domain.AutoRunStage{
+			RunID:  opts.Run.ID,
+			Seq:    i + 1,
+			Stage:  key,
+			Status: "pending",
+		})
+	}
+
+	emit := func(idx int, status, summary, logText string, start, fin *time.Time) {
+		if idx < 0 || idx >= len(outcome.Stages) {
+			return
+		}
+		st := outcome.Stages[idx]
+		st.Status = status
+		st.Summary = summary
+		if logText != "" {
+			st.OutputLog = truncateText(logText, 12000)
+		}
+		if start != nil {
+			st.StartedAt = start
+		}
+		if fin != nil {
+			st.FinishedAt = fin
+		}
+		outcome.Stages[idx] = st
+		outcome.CurrentStage = st.Stage
+		if opts.OnStage != nil {
+			opts.OnStage(st)
+		}
+	}
+
+	failRun := func(idx int, summary, logText string) ExecuteOutcome {
+		now := time.Now().UTC()
+		emit(idx, "failed", summary, logText, nil, &now)
+		outcome.Status = "failed"
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			outcome.ErrorMsg = fmt.Sprintf("执行超时（上限 %ds）：%s", timeoutSec, summary)
+		} else if errors.Is(runCtx.Err(), context.Canceled) {
+			outcome.Status = "canceled"
+			outcome.ErrorMsg = "任务已手动取消"
+		} else {
+			outcome.ErrorMsg = summary
+		}
+		return outcome
+	}
+
+	ws := initWorkspaceSet(runCtx, opts, c)
+	defer ws.cleanupTemp()
+	workDir := ws.RootDir
+
+	// Prepare or reuse isolated worktree(s) automatically when template runs in worktree mode
+	if c.WorkspaceMode == "worktree" && len(ws.Repos) > 0 {
+		branch, wtPath, _, werr := ws.prepareWorktrees(runCtx, opts, outcome.WorkBranch)
+		if werr != nil {
+			return failRun(0, werr.Error(), werr.Error())
+		}
+		outcome.WorkBranch = branch
+		outcome.WorktreePath = wtPath
+		outcome.RepoResults = ws.toRepoTargets()
+		workDir = ws.RootDir
+		if opts.OnWorkspaceReady != nil {
+			opts.OnWorkspaceReady(branch, wtPath, outcome.RepoResults)
+		}
+	}
+
+	var contextDoc strings.Builder
+	contextDoc.WriteString("# 自定义工作流执行上下文\n")
+	contextDoc.WriteString("- 场景模板: " + opts.Template.Name + " (" + opts.Template.ID + ")\n")
+	contextDoc.WriteString("- 工作区模式: " + c.WorkspaceMode + "\n")
+	if strings.TrimSpace(c.Goal) != "" {
+		contextDoc.WriteString("- 任务目标: " + c.Goal + "\n")
+	}
+	if strings.TrimSpace(c.AcceptanceCriteria) != "" {
+		contextDoc.WriteString("- 验收标准: " + c.AcceptanceCriteria + "\n")
+	}
+	if len(c.ReferenceAnchors) > 0 {
+		contextDoc.WriteString("- 参考锚点:\n")
+		for _, a := range c.ReferenceAnchors {
+			contextDoc.WriteString("  - " + a + "\n")
+		}
+	}
+	if opts.ExtraContext != "" {
+		contextDoc.WriteString("\n" + opts.ExtraContext + "\n")
+	}
+	contextDoc.WriteString(ws.describeForPrompt(runCtx))
+
+	if resolvedBlock := formatResolvedDecisions(opts.ResolvedDecisions); resolvedBlock != "" {
+		contextDoc.WriteString(resolvedBlock + "\n")
+	}
+
+	var stepTranscript strings.Builder
+	if strings.TrimSpace(opts.ResumeTranscript) != "" {
+		stepTranscript.WriteString(strings.TrimSpace(opts.ResumeTranscript) + "\n\n")
+	}
+	var lastDiffBody string
+	hadSoftFailure := false
+
+	appendTranscript := func(stageTitle, status, body string) {
+		stepTranscript.WriteString(fmt.Sprintf("## %s [%s]\n", stageTitle, status))
+		if strings.TrimSpace(body) != "" {
+			stepTranscript.WriteString(truncateText(strings.TrimSpace(body), 4000) + "\n\n")
+		} else {
+			stepTranscript.WriteString("(无输出)\n\n")
+		}
+	}
+
+	for i, step := range c.Steps {
+		if opts.ResumeFromSeq > 0 && i < opts.ResumeFromSeq {
+			outcome.Stages[i].Status = "passed"
+			continue
+		}
+		if runCtx.Err() != nil {
+			return failRun(i, "执行上下文已取消或超时", stepTranscript.String())
+		}
+		stageTitle := stageKeys[i]
+		if !step.Enabled {
+			now := time.Now().UTC()
+			emit(i, "skipped", "该步骤已关闭，跳过", "", &now, &now)
+			continue
+		}
+
+		stStart := time.Now().UTC()
+		emit(i, "running", "执行中…", "", &stStart, nil)
+
+		stepCtx := runCtx
+		var stepCancel context.CancelFunc
+		if step.TimeoutSec > 0 {
+			stepCtx, stepCancel = context.WithTimeout(runCtx, time.Duration(step.TimeoutSec)*time.Second)
+		}
+
+		onFailure := strings.ToLower(strings.TrimSpace(step.OnFailure))
+		if onFailure == "" {
+			onFailure = "abort"
+		}
+
+		handleStepFailure := func(summary, logText string) (abort bool) {
+			appendTranscript(stageTitle, "FAILED", summary+"\n"+logText)
+			if onFailure == "continue" {
+				hadSoftFailure = true
+				now := time.Now().UTC()
+				emit(i, "failed", summary+"（已记录并继续下一步）", logText, &stStart, &now)
+				return false
+			}
+			return true
+		}
+
+		switch strings.ToLower(strings.TrimSpace(step.Kind)) {
+		case "agent_prompt":
+			var promptBuf strings.Builder
+			if strings.TrimSpace(c.PromptTemplate) != "" {
+				promptBuf.WriteString(strings.TrimSpace(c.PromptTemplate) + "\n\n")
+			}
+			promptBuf.WriteString(contextDoc.String() + "\n")
+			if stepTranscript.Len() > 0 {
+				promptBuf.WriteString("# 前序步骤执行结果\n" + truncateText(stepTranscript.String(), 8000) + "\n")
+			}
+			promptBuf.WriteString(fmt.Sprintf("[当前步骤：%s]\n", stageTitle))
+			if strings.TrimSpace(step.Prompt) != "" {
+				promptBuf.WriteString(strings.TrimSpace(step.Prompt))
+			} else {
+				promptBuf.WriteString("请结合上下文和前序步骤输出完成本步骤，并输出清晰简明的中文结论。")
+			}
+			promptBuf.WriteString("\n" + decisionProtocolPrompt)
+			out, err := invokeAgentCLIStream(stepCtx, opts.Runner, workDir, promptBuf.String(), func(live string) {
+				emit(i, "running", fmt.Sprintf("AI 执行中（实时日志 %d 字符）…", len([]rune(live))), truncateTail(live, 12000), &stStart, nil)
+			})
+			if stepCancel != nil {
+				stepCancel()
+			}
+			if err != nil {
+				if handleStepFailure("AI 执行失败: "+err.Error(), out) {
+					return failRun(i, "AI 执行失败: "+err.Error(), out)
+				}
+				continue
+			}
+			if dec, needsDec := detectDecisionFromOutput(runCtx, opts, stageTitle, out); needsDec {
+				dec.StageSeq = i
+				dec.StageName = stageTitle
+				dec.Transcript = stepTranscript.String()
+				now := time.Now().UTC()
+				emit(i, "waiting_input", "等待人工决策："+truncateLine(dec.Question, 60), out, &stStart, &now)
+				outcome.Status = "waiting_input"
+				outcome.OutputMD = strings.TrimSpace(out)
+				outcome.PendingDecision = dec
+				return outcome
+			}
+			trimmedOut := strings.TrimSpace(out)
+			outcome.OutputMD = trimmedOut
+			// Optional attached verification commands on an agent_prompt step
+			if len(step.Commands) > 0 {
+				var cmdLog strings.Builder
+				cmdLog.WriteString(trimmedOut + "\n\n--- 附加校验命令 ---\n")
+				maxRetries := 0
+				if onFailure == "retry_with_agent" {
+					maxRetries = step.MaxRetries
+					if maxRetries <= 0 {
+						maxRetries = 1
+					}
+				}
+				passed := false
+				var failedCmd, failedOut string
+				for round := 0; round <= maxRetries; round++ {
+					allOK := true
+					for _, cmdStr := range step.Commands {
+						cOut, cErr := runShellCommand(stepCtx, workDir, cmdStr)
+						cmdLog.WriteString(fmt.Sprintf("$ %s\n%s\n", cmdStr, truncateText(cOut, 3000)))
+						if cErr != nil {
+							allOK = false
+							failedCmd = cmdStr
+							failedOut = cOut
+							break
+						}
+					}
+					if allOK {
+						passed = true
+						break
+					}
+					if round >= maxRetries {
+						break
+					}
+					outcome.FixRoundsUsed++
+					retryPrompt := fmt.Sprintf("%s\n\n[步骤 %s 附加命令失败，第 %d/%d 轮重试]\n命令 `%s` 返回失败：\n```\n%s\n```\n请根据报错调整后继续完成该步骤。",
+						promptBuf.String(), stageTitle, round+1, maxRetries, failedCmd, truncateText(failedOut, 3000))
+					rOut, rErr := invokeAgentCLI(stepCtx, opts.Runner, workDir, retryPrompt)
+					cmdLog.WriteString(fmt.Sprintf("\n--- AI 重试第 %d 轮 ---\n%s\n", round+1, truncateText(rOut, 2000)))
+					if rErr != nil {
+						failedOut = rErr.Error() + "\n" + rOut
+						break
+					}
+					outcome.OutputMD = strings.TrimSpace(rOut)
+				}
+				if !passed {
+					if handleStepFailure("附加校验命令失败: "+failedCmd, cmdLog.String()) {
+						return failRun(i, "附加校验命令失败: "+failedCmd, cmdLog.String())
+					}
+					continue
+				}
+				appendTranscript(stageTitle, "PASSED", cmdLog.String())
+				now := time.Now().UTC()
+				emit(i, "passed", fmt.Sprintf("AI 执行及 %d 条附加命令全部通过", len(step.Commands)), cmdLog.String(), &stStart, &now)
+				continue
+			}
+			appendTranscript(stageTitle, "PASSED", trimmedOut)
+			now := time.Now().UTC()
+			emit(i, "passed", fmt.Sprintf("AI 执行完成（输出 %d 字符）", len([]rune(trimmedOut))), trimmedOut, &stStart, &now)
+
+		case "shell_cmd":
+			cmds := step.Commands
+			if len(cmds) == 0 && len(c.VerifyCommands) > 0 {
+				cmds = c.VerifyCommands
+			}
+			if len(cmds) == 0 {
+				if stepCancel != nil {
+					stepCancel()
+				}
+				now := time.Now().UTC()
+				emit(i, "skipped", "未配置 Shell 命令，跳过", "", &stStart, &now)
+				continue
+			}
+			maxRounds := 0
+			if onFailure == "retry_with_agent" {
+				maxRounds = step.MaxRetries
+				if maxRounds <= 0 {
+					maxRounds = 1
+				}
+			}
+			var cmdLog strings.Builder
+			passed := false
+			var lastFailedCmd, lastFailedOut string
+			for round := 0; round <= maxRounds; round++ {
+				allOK := true
+				for _, cmdStr := range cmds {
+					out, err := runShellCommand(stepCtx, workDir, cmdStr)
+					cmdLog.WriteString(fmt.Sprintf("$ %s\n%s\n", cmdStr, truncateText(out, 3000)))
+					if err != nil {
+						allOK = false
+						lastFailedCmd = cmdStr
+						lastFailedOut = out
+						break
+					}
+				}
+				if allOK {
+					passed = true
+					break
+				}
+				if round >= maxRounds {
+					break
+				}
+				outcome.FixRoundsUsed++
+				fixPrompt := fmt.Sprintf("%s\n\n%s\n\n[步骤 %s 自动诊断与修复 %d/%d]\n命令 `%s` 执行失败，输出如下：\n```\n%s\n```\n请分析原因并尝试修复或给出排查结果。",
+					c.PromptTemplate, contextDoc.String(), stageTitle, round+1, maxRounds, lastFailedCmd, truncateText(lastFailedOut, 4000))
+				fixOut, fixErr := invokeAgentCLI(stepCtx, opts.Runner, workDir, fixPrompt)
+				cmdLog.WriteString(fmt.Sprintf("\n--- AI 重试修复第 %d 轮 ---\n%s\n", round+1, truncateText(fixOut, 2000)))
+				if fixErr != nil {
+					lastFailedOut = fixErr.Error() + "\n" + fixOut
+					break
+				}
+				if c.WorkspaceMode == "worktree" && len(ws.Repos) > 0 {
+					scOK, scSum, df, dl, db := ws.evaluateScopeGuard(stepCtx, c)
+					outcome.DiffFiles, outcome.DiffLines, outcome.DiffSummary, lastDiffBody = df, dl, scSum, db
+					outcome.RepoResults = ws.toRepoTargets()
+					if !scOK {
+						if stepCancel != nil {
+							stepCancel()
+						}
+						return failRun(i, "自动修复触发范围守卫越界拦截："+scSum, cmdLog.String())
+					}
+				}
+			}
+			if stepCancel != nil {
+				stepCancel()
+			}
+			if !passed {
+				failMsg := fmt.Sprintf("命令失败：%s", lastFailedCmd)
+				if handleStepFailure(failMsg, cmdLog.String()) {
+					return failRun(i, failMsg, cmdLog.String())
+				}
+				continue
+			}
+			appendTranscript(stageTitle, "PASSED", cmdLog.String())
+			now := time.Now().UTC()
+			emit(i, "passed", fmt.Sprintf("全部 %d 条命令执行通过", len(cmds)), cmdLog.String(), &stStart, &now)
+
+		case "llm_review":
+			if opts.OnReview == nil {
+				if stepCancel != nil {
+					stepCancel()
+				}
+				outcome.ReviewPassed = true
+				now := time.Now().UTC()
+				emit(i, "skipped", "未注入大模型审校器，跳过", "", &stStart, &now)
+				continue
+			}
+			reviewContract := c
+			if strings.TrimSpace(step.Prompt) != "" {
+				if strings.TrimSpace(reviewContract.AcceptanceCriteria) != "" {
+					reviewContract.AcceptanceCriteria += "\n\n[审校/汇总要求]\n" + strings.TrimSpace(step.Prompt)
+				} else {
+					reviewContract.AcceptanceCriteria = strings.TrimSpace(step.Prompt)
+				}
+			}
+			reviewInput := stepTranscript.String()
+			if strings.TrimSpace(reviewInput) == "" {
+				reviewInput = outcome.OutputMD
+			}
+			revOK, revMD := opts.OnReview(stepCtx, reviewContract, outcome.DiffSummary, lastDiffBody, reviewInput)
+			if stepCancel != nil {
+				stepCancel()
+			}
+			outcome.ReviewPassed = revOK
+			outcome.ReviewMD = revMD
+			if strings.TrimSpace(outcome.OutputMD) == "" && strings.TrimSpace(revMD) != "" {
+				outcome.OutputMD = revMD
+			}
+			appendTranscript(stageTitle, func() string {
+				if revOK {
+					return "PASSED"
+				}
+				return "NEEDS_REVIEW"
+			}(), revMD)
+			now := time.Now().UTC()
+			if revOK {
+				emit(i, "passed", "大模型汇总/审校通过", revMD, &stStart, &now)
+			} else if onFailure == "abort" {
+				return failRun(i, "大模型审校未通过", revMD)
+			} else {
+				hadSoftFailure = true
+				emit(i, "failed", "大模型审校标记需人工复核", revMD, &stStart, &now)
+			}
+
+		case "scope_guard":
+			ok, summary, diffFiles, diffLines, diffBody := ws.evaluateScopeGuard(stepCtx, c)
+			if stepCancel != nil {
+				stepCancel()
+			}
+			outcome.DiffFiles = diffFiles
+			outcome.DiffLines = diffLines
+			outcome.DiffSummary = summary
+			outcome.RepoResults = ws.toRepoTargets()
+			lastDiffBody = diffBody
+			if !ok {
+				if handleStepFailure("范围守卫拦截："+summary, diffBody) {
+					return failRun(i, "范围守卫拦截："+summary, diffBody)
+				}
+				continue
+			}
+			appendTranscript(stageTitle, "PASSED", summary)
+			now := time.Now().UTC()
+			emit(i, "passed", summary, diffBody, &stStart, &now)
+
+		case "deliver":
+			if c.WorkspaceMode == "readonly" {
+				if stepCancel != nil {
+					stepCancel()
+				}
+				now := time.Now().UTC()
+				emit(i, "passed", "只读执行结论已归档（零代码改动）", "", &stStart, &now)
+				continue
+			}
+			policy := strings.TrimSpace(step.DeliveryPolicy)
+			if policy == "" {
+				policy = strings.TrimSpace(opts.Run.DeliveryPolicy)
+			}
+			if policy == "" {
+				policy = opts.Template.DeliveryPolicy
+			}
+			primarySHA, deliverLog, derr := ws.deliverChanges(stepCtx, opts.Template.ID, c.Goal, policy, outcome.ReviewPassed, outcome.ReviewMD)
+			if stepCancel != nil {
+				stepCancel()
+			}
+			if derr != nil {
+				return failRun(i, derr.Error(), deliverLog)
+			}
+			outcome.CommitSHA = primarySHA
+			outcome.RepoResults = ws.toRepoTargets()
+			now := time.Now().UTC()
+			emit(i, "passed", deliverLog, deliverLog, &stStart, &now)
+
+		default:
+			if stepCancel != nil {
+				stepCancel()
+			}
+			now := time.Now().UTC()
+			emit(i, "skipped", fmt.Sprintf("未识别的步骤类型 %q，跳过", step.Kind), "", &stStart, &now)
+		}
+	}
+
+	if c.WorkspaceMode == "worktree" && len(ws.Repos) > 0 {
+		syncBr, syncSHA, syncDiff := ws.syncRepoStates(runCtx)
+		if syncBr != "" {
+			outcome.WorkBranch = syncBr
+		}
+		if outcome.CommitSHA == "" && syncSHA != "" {
+			outcome.CommitSHA = syncSHA
+		}
+		if strings.TrimSpace(outcome.DiffSummary) == "" && syncDiff != "" {
+			outcome.DiffSummary = syncDiff
+		}
+		outcome.RepoResults = ws.toRepoTargets()
+	}
+	if strings.TrimSpace(outcome.OutputMD) == "" && stepTranscript.Len() > 0 {
+		outcome.OutputMD = strings.TrimSpace(stepTranscript.String())
+	}
+	if outcome.Status == "running" {
+		if hadSoftFailure || (outcome.ReviewMD != "" && !outcome.ReviewPassed) {
+			outcome.Status = "needs_review"
+		} else {
+			outcome.Status = "succeeded"
+		}
+	}
+	return outcome
+}
+
+// executeCustomSingleSession compiles all enabled custom workflow steps into a
+// single ordered SOP prompt executed inside one continuous AI session, then
+// runs any explicit post-session gates (scope_guard / llm_review / deliver).
+func executeCustomSingleSession(runCtx context.Context, timeoutSec int, c domain.RunContract, opts ExecuteOptions) ExecuteOutcome {
+	stageKeys := CustomStepStageKeysForMode(c.Steps, "single_session")
+	outcome := ExecuteOutcome{
+		Status:       "running",
+		WorkBranch:   opts.Run.WorkBranch,
+		WorktreePath: opts.Run.WorktreePath,
+		Stages:       make([]domain.AutoRunStage, 0, len(stageKeys)),
+	}
+	for i, key := range stageKeys {
+		outcome.Stages = append(outcome.Stages, domain.AutoRunStage{
+			RunID:  opts.Run.ID,
+			Seq:    i + 1,
+			Stage:  key,
+			Status: "pending",
+		})
+	}
+
+	emit := func(idx int, status, summary, logText string, start, fin *time.Time) {
+		if idx < 0 || idx >= len(outcome.Stages) {
+			return
+		}
+		st := outcome.Stages[idx]
+		st.Status = status
+		st.Summary = summary
+		if logText != "" {
+			st.OutputLog = truncateText(logText, 12000)
+		}
+		if start != nil {
+			st.StartedAt = start
+		}
+		if fin != nil {
+			st.FinishedAt = fin
+		}
+		outcome.Stages[idx] = st
+		outcome.CurrentStage = st.Stage
+		if opts.OnStage != nil {
+			opts.OnStage(st)
+		}
+	}
+
+	failRun := func(idx int, summary, logText string) ExecuteOutcome {
+		now := time.Now().UTC()
+		emit(idx, "failed", summary, logText, nil, &now)
+		outcome.Status = "failed"
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			outcome.ErrorMsg = fmt.Sprintf("执行超时（上限 %ds）：%s", timeoutSec, summary)
+		} else if errors.Is(runCtx.Err(), context.Canceled) {
+			outcome.Status = "canceled"
+			outcome.ErrorMsg = "任务已手动取消"
+		} else {
+			outcome.ErrorMsg = summary
+		}
+		return outcome
+	}
+
+	ws := initWorkspaceSet(runCtx, opts, c)
+	defer ws.cleanupTemp()
+	workDir := ws.RootDir
+	if c.WorkspaceMode == "worktree" && len(ws.Repos) > 0 {
+		branch, wtPath, _, werr := ws.prepareWorktrees(runCtx, opts, outcome.WorkBranch)
+		if werr != nil {
+			return failRun(0, werr.Error(), werr.Error())
+		}
+		outcome.WorkBranch = branch
+		outcome.WorktreePath = wtPath
+		outcome.RepoResults = ws.toRepoTargets()
+		workDir = ws.RootDir
+		if opts.OnWorkspaceReady != nil {
+			opts.OnWorkspaceReady(branch, wtPath, outcome.RepoResults)
+		}
+	}
+
+	var sop strings.Builder
+	if strings.TrimSpace(c.PromptTemplate) != "" {
+		sop.WriteString(strings.TrimSpace(c.PromptTemplate) + "\n\n")
+	}
+	sop.WriteString("# 工作流执行上下文\n")
+	sop.WriteString("- 模板: " + opts.Template.Name + " (" + opts.Template.ID + ")\n")
+	sop.WriteString("- 工作区模式: " + c.WorkspaceMode + "\n")
+	if strings.TrimSpace(c.Goal) != "" {
+		sop.WriteString("- 任务目标: " + c.Goal + "\n")
+	}
+	if strings.TrimSpace(c.AcceptanceCriteria) != "" {
+		sop.WriteString("- 验收标准: " + c.AcceptanceCriteria + "\n")
+	}
+	if opts.ExtraContext != "" {
+		sop.WriteString("\n" + opts.ExtraContext + "\n")
+	}
+	sop.WriteString(ws.describeForPrompt(runCtx))
+
+	if strings.TrimSpace(opts.ResumeTranscript) != "" {
+		sop.WriteString("\n# 挂起前已执行的进展快照（请基于以下已完成工作继续推进，勿重复已完成操作）\n")
+		sop.WriteString(truncateText(strings.TrimSpace(opts.ResumeTranscript), 8000) + "\n")
+	}
+
+	if resolvedBlock := formatResolvedDecisions(opts.ResolvedDecisions); resolvedBlock != "" {
+		sop.WriteString(resolvedBlock + "\n")
+	}
+
+	execSteps, postSteps := singleSessionStepPartitions(c.Steps)
+	stepNum := len(execSteps)
+	if len(c.Edges) > 0 {
+		graphSOP, ps, n := buildGraphSOPSection(c.Steps, c.Edges)
+		sop.WriteString(graphSOP)
+		postSteps = ps
+		stepNum = n
+	} else {
+		sop.WriteString("\n# 请在本次会话中严格按以下流程步骤依次连续执行，并在最终结果中逐项汇报每一步的执行结果\n")
+		for idx, st := range execSteps {
+			sop.WriteString(fmt.Sprintf("\n## 步骤 %d：%s\n", idx+1, st.Name))
+			if strings.TrimSpace(st.Prompt) != "" {
+				sop.WriteString(strings.TrimSpace(st.Prompt) + "\n")
+			}
+			if len(st.Commands) > 0 {
+				sop.WriteString("需执行的命令：\n```bash\n" + strings.Join(st.Commands, "\n") + "\n```\n")
+			}
+			if st.OnFailure == "continue" {
+				sop.WriteString("（本步若出现异常，记录事实后继续执行后续步骤，不要中途放弃。）\n")
+			}
+		}
+	}
+	if stepNum > 0 {
+		sop.WriteString("\n" + stepProgressProtocolPrompt)
+	}
+	sop.WriteString("\n" + decisionProtocolPrompt)
+
+	execCount := len(execSteps)
+	if execCount == 0 {
+		execCount = 1
+	}
+
+	stStart := time.Now().UTC()
+	activeIdx := 0
+	stepStartTimes := make([]*time.Time, execCount)
+	stepStartTimes[0] = &stStart
+	emit(0, "running", "正在执行中…", "", &stStart, nil)
+
+	out, err := invokeAgentCLIStream(runCtx, opts.Runner, workDir, sop.String(), func(live string) {
+		nowTick := time.Now().UTC()
+		prog := parseStepMarkers(live, execCount)
+		liveTail := truncateTail(live, 12000)
+
+		// Update any steps explicitly completed via [[STEP_DONE:k:status]]
+		for k, doneRes := range prog.Done {
+			idx := k - 1
+			if idx < 0 || idx >= execCount {
+				continue
+			}
+			stStartRef := stepStartTimes[idx]
+			if stStartRef == nil {
+				tCopy := nowTick
+				stepStartTimes[idx] = &tCopy
+				stStartRef = &tCopy
+			}
+			sum := doneRes.Summary
+			if sum == "" {
+				sum = "已完成"
+			}
+			if outcome.Stages[idx].Status != doneRes.Status || outcome.Stages[idx].Summary != sum {
+				emit(idx, doneRes.Status, sum, "", stStartRef, &nowTick)
+			}
+		}
+
+		// Advance active step index when [[STEP_START:k]] or [[STEP_DONE:k]] moves forward
+		if prog.CurrentActive >= 1 && prog.CurrentActive <= execCount {
+			nextIdx := prog.CurrentActive - 1
+			for prev := 0; prev < nextIdx; prev++ {
+				if outcome.Stages[prev].Status == "running" || outcome.Stages[prev].Status == "pending" {
+					pStart := stepStartTimes[prev]
+					if pStart == nil {
+						tCopy := nowTick
+						stepStartTimes[prev] = &tCopy
+						pStart = &tCopy
+					}
+					emit(prev, "passed", "已完成，已进入后续步骤", "", pStart, &nowTick)
+				}
+			}
+			activeIdx = nextIdx
+		}
+		if stepStartTimes[activeIdx] == nil {
+			tCopy := nowTick
+			stepStartTimes[activeIdx] = &tCopy
+		}
+		if outcome.Stages[activeIdx].Status != "passed" && outcome.Stages[activeIdx].Status != "failed" && outcome.Stages[activeIdx].Status != "skipped" {
+			emit(activeIdx, "running", fmt.Sprintf("执行中（实时日志 %d 字符）…", len([]rune(live))), liveTail, stepStartTimes[activeIdx], nil)
+		}
+	})
+	if err != nil {
+		return failRun(activeIdx, "单次会话执行失败: "+err.Error(), out)
+	}
+	if dec, needsDec := detectDecisionFromOutput(runCtx, opts, stageKeys[activeIdx], out); needsDec {
+		dec.StageSeq = activeIdx
+		dec.StageName = stageKeys[activeIdx]
+		dec.Transcript = truncateText(stripStepMarkers(strings.TrimSpace(out)), 8000)
+		now := time.Now().UTC()
+		emit(activeIdx, "waiting_input", "等待人工决策："+truncateLine(dec.Question, 60), stripStepMarkers(out), stepStartTimes[activeIdx], &now)
+		outcome.Status = "waiting_input"
+		outcome.OutputMD = stripStepMarkers(strings.TrimSpace(out))
+		outcome.PendingDecision = dec
+		return outcome
+	}
+
+	finalProg := parseStepMarkers(out, execCount)
+	outcome.OutputMD = stripStepMarkers(strings.TrimSpace(out))
+	extracted := extractStepSectionsFromMarkdown(outcome.OutputMD, execCount)
+	now := time.Now().UTC()
+	for i := 0; i < execCount; i++ {
+		k := i + 1
+		stStatus := "passed"
+		stSummary := ""
+		stLog := ""
+		if doneRes, ok := finalProg.Done[k]; ok {
+			stStatus = doneRes.Status
+			stSummary = doneRes.Summary
+		}
+		if sec, ok := extracted[k]; ok {
+			if stSummary == "" {
+				stSummary = sec.Summary
+			}
+			if sec.Body != "" {
+				stLog = sec.Body
+			}
+		}
+		if stSummary == "" {
+			if execCount == 1 {
+				stSummary = firstSubstantiveSummaryLine(outcome.OutputMD, 120)
+			}
+			if stSummary == "" {
+				stSummary = "已完成"
+			}
+		}
+		if stLog == "" {
+			if i == execCount-1 && outcome.OutputMD != "" {
+				stLog = outcome.OutputMD
+			} else {
+				stLog = stSummary
+			}
+		}
+		sStart := stepStartTimes[i]
+		if sStart == nil {
+			sStart = &stStart
+		}
+		emit(i, stStatus, stSummary, stLog, sStart, &now)
+	}
+
+	var lastDiffBody string
+	hadSoftFailure := false
+	for idxOffset, st := range postSteps {
+		stageIdx := execCount + idxOffset
+		pStart := time.Now().UTC()
+		emit(stageIdx, "running", "执行中…", "", &pStart, nil)
+		switch strings.ToLower(strings.TrimSpace(st.Kind)) {
+		case "scope_guard":
+			ok, summary, df, dl, db := ws.evaluateScopeGuard(runCtx, c)
+			outcome.DiffFiles, outcome.DiffLines, outcome.DiffSummary, lastDiffBody = df, dl, summary, db
+			outcome.RepoResults = ws.toRepoTargets()
+			if !ok {
+				if st.OnFailure == "continue" {
+					hadSoftFailure = true
+					fin := time.Now().UTC()
+					emit(stageIdx, "failed", "范围守卫拦截（已记录）："+summary, db, &pStart, &fin)
+					continue
+				}
+				return failRun(stageIdx, "范围守卫拦截："+summary, db)
+			}
+			fin := time.Now().UTC()
+			emit(stageIdx, "passed", summary, db, &pStart, &fin)
+		case "llm_review":
+			if opts.OnReview == nil {
+				outcome.ReviewPassed = true
+				fin := time.Now().UTC()
+				emit(stageIdx, "skipped", "未注入大模型审校器，跳过", "", &pStart, &fin)
+				continue
+			}
+			rc := c
+			if strings.TrimSpace(st.Prompt) != "" {
+				rc.AcceptanceCriteria = strings.TrimSpace(rc.AcceptanceCriteria + "\n\n" + st.Prompt)
+			}
+			revOK, revMD := opts.OnReview(runCtx, rc, outcome.DiffSummary, lastDiffBody, outcome.OutputMD)
+			outcome.ReviewPassed = revOK
+			outcome.ReviewMD = revMD
+			fin := time.Now().UTC()
+			if revOK {
+				emit(stageIdx, "passed", "独立大模型审校通过", revMD, &pStart, &fin)
+			} else {
+				hadSoftFailure = true
+				emit(stageIdx, "failed", "独立大模型审校标记需人工复核", revMD, &pStart, &fin)
+			}
+		case "deliver":
+			if c.WorkspaceMode == "readonly" {
+				fin := time.Now().UTC()
+				emit(stageIdx, "passed", "只读执行结论已归档（零代码改动）", "", &pStart, &fin)
+				continue
+			}
+			policy := strings.TrimSpace(st.DeliveryPolicy)
+			if policy == "" {
+				policy = strings.TrimSpace(opts.Run.DeliveryPolicy)
+			}
+			if policy == "" {
+				policy = opts.Template.DeliveryPolicy
+			}
+			primarySHA, deliverLog, derr := ws.deliverChanges(runCtx, opts.Template.ID, c.Goal, policy, outcome.ReviewPassed, outcome.ReviewMD)
+			if derr != nil {
+				return failRun(stageIdx, derr.Error(), deliverLog)
+			}
+			outcome.CommitSHA = primarySHA
+			outcome.RepoResults = ws.toRepoTargets()
+			fin := time.Now().UTC()
+			emit(stageIdx, "passed", deliverLog, deliverLog, &pStart, &fin)
+		}
+	}
+
+	if c.WorkspaceMode == "worktree" && len(ws.Repos) > 0 {
+		syncBr, syncSHA, syncDiff := ws.syncRepoStates(runCtx)
+		if syncBr != "" {
+			outcome.WorkBranch = syncBr
+		}
+		if outcome.CommitSHA == "" && syncSHA != "" {
+			outcome.CommitSHA = syncSHA
+		}
+		if strings.TrimSpace(outcome.DiffSummary) == "" && syncDiff != "" {
+			outcome.DiffSummary = syncDiff
+		}
+		outcome.RepoResults = ws.toRepoTargets()
+	}
+	if outcome.Status == "running" {
+		if hadSoftFailure || (outcome.ReviewMD != "" && !outcome.ReviewPassed) {
+			outcome.Status = "needs_review"
+		} else {
+			outcome.Status = "succeeded"
+		}
 	}
 	return outcome
 }
@@ -577,14 +1661,129 @@ func parseChangedFiles(porcelain string) []string {
 	return out
 }
 
+func resolveAgentCLIExec(binName string) ([]string, string) {
+	extraDirs := []string{"/opt/homebrew/bin", "/usr/local/bin"}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		extraDirs = append([]string{
+			filepath.Join(home, ".npm-global", "bin"),
+			filepath.Join(home, ".local", "bin"),
+			filepath.Join(home, "go", "bin"),
+		}, extraDirs...)
+	}
+	curPath := os.Getenv("PATH")
+	parts := strings.Split(curPath, string(os.PathListSeparator))
+	seen := map[string]bool{}
+	merged := make([]string, 0, len(parts)+len(extraDirs))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" && !seen[p] {
+			seen[p] = true
+			merged = append(merged, p)
+		}
+	}
+	for _, d := range extraDirs {
+		if d != "" && !seen[d] {
+			seen[d] = true
+			merged = append(merged, d)
+		}
+	}
+	newPath := strings.Join(merged, string(os.PathListSeparator))
+	env := make([]string, 0, len(os.Environ())+1)
+	replacedPath := false
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "PATH=") {
+			env = append(env, "PATH="+newPath)
+			replacedPath = true
+		} else {
+			env = append(env, kv)
+		}
+	}
+	if !replacedPath {
+		env = append(env, "PATH="+newPath)
+	}
+
+	resolved := binName
+	if !strings.Contains(binName, string(os.PathSeparator)) {
+		if lp, err := exec.LookPath(binName); err == nil {
+			resolved = lp
+		} else {
+			for _, d := range extraDirs {
+				cand := filepath.Join(d, binName)
+				if st, err := os.Stat(cand); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
+					resolved = cand
+					break
+				}
+			}
+		}
+	}
+	return env, resolved
+}
+
+// injectCodexSkipGitRepoCheckIfNeeded automatically adds --skip-git-repo-check
+// after `codex exec` when workDir is not itself a git repository root (such as
+// a multi-repo joint workspace parent dir or a readonly no-repo run).
+func injectCodexSkipGitRepoCheckIfNeeded(r domain.AgentRunner, binName, workDir string, args []string) []string {
+	isCodex := strings.EqualFold(r.Driver, "codex_cli") || strings.EqualFold(filepath.Base(binName), "codex")
+	if !isCodex || len(args) == 0 || args[0] != "exec" {
+		return args
+	}
+	for _, a := range args {
+		if a == "--skip-git-repo-check" {
+			return args
+		}
+	}
+	if workDir != "" {
+		if st, err := os.Stat(filepath.Join(workDir, ".git")); err == nil && st != nil {
+			return args
+		}
+	}
+	out := make([]string, 0, len(args)+1)
+	out = append(out, args[0], "--skip-git-repo-check")
+	out = append(out, args[1:]...)
+	return out
+}
+
+// ResolveAgentCLIExec enriches PATH with common user-local tool dirs and resolves binName.
+func ResolveAgentCLIExec(binName string) ([]string, string, bool) {
+	env, resolved := resolveAgentCLIExec(binName)
+	if strings.Contains(resolved, string(os.PathSeparator)) {
+		if st, err := os.Stat(resolved); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
+			return env, resolved, true
+		}
+		return env, resolved, false
+	}
+	if lp, err := exec.LookPath(resolved); err == nil {
+		return env, lp, true
+	}
+	return env, resolved, false
+}
+
+// ProbeAgentCLI runs a lightweight one-shot prompt against an AgentRunner to
+// verify live credentials & model connectivity.
+func ProbeAgentCLI(ctx context.Context, r domain.AgentRunner, workDir, prompt string) (string, error) {
+	return invokeAgentCLIStream(ctx, r, workDir, prompt, nil)
+}
+
+func truncateTail(s string, maxRunes int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= maxRunes {
+		return string(r)
+	}
+	return "…（前文已折叠，显示最新日志）…\n" + string(r[len(r)-maxRunes:])
+}
+
 func invokeAgentCLI(ctx context.Context, runner domain.AgentRunner, workDir, prompt string) (string, error) {
+	return invokeAgentCLIStream(ctx, runner, workDir, prompt, nil)
+}
+
+func invokeAgentCLIStream(ctx context.Context, runner domain.AgentRunner, workDir, prompt string, onChunk func(live string)) (string, error) {
 	tpl := strings.TrimSpace(runner.CommandTemplate)
 	if tpl == "" {
 		switch runner.Driver {
 		case "codex_cli":
-			tpl = "codex exec --cd {{workdir}} {{prompt}}"
+			tpl = "codex exec --sandbox workspace-write -c sandbox_workspace_write.network_access=true -C {worktree} \"{prompt}\""
 		case "claude_code":
-			tpl = "claude -p {{prompt}}"
+			tpl = "claude -p \"{prompt}\""
 		default:
 			return "", errors.New("AgentRunner 缺少 command_template")
 		}
@@ -625,16 +1824,37 @@ func invokeAgentCLI(ctx context.Context, runner domain.AgentRunner, workDir, pro
 		}
 		args = append(args, rep)
 	}
-	cmd := exec.CommandContext(ctx, fields[0], args...)
+	args = injectCodexSkipGitRepoCheckIfNeeded(runner, fields[0], workDir, args)
+	enrichedEnv, resolvedBin := resolveAgentCLIExec(fields[0])
+	cmd := exec.CommandContext(ctx, resolvedBin, args...)
+	cmd.Env = enrichedEnv
 	if workDir != "" {
 		cmd.Dir = workDir
 	}
 	if !usedPrompt {
 		cmd.Stdin = strings.NewReader(prompt)
 	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	var stdout, stderr, combinedBuf bytes.Buffer
+	sharedMu := &sync.Mutex{}
+	lastEmit := time.Time{}
+	emitChunk := func() {
+		if onChunk == nil {
+			return
+		}
+		sharedMu.Lock()
+		if time.Since(lastEmit) < 1500*time.Millisecond {
+			sharedMu.Unlock()
+			return
+		}
+		lastEmit = time.Now()
+		snap := strings.TrimSpace(combinedBuf.String())
+		sharedMu.Unlock()
+		if snap != "" {
+			onChunk(snap)
+		}
+	}
+	cmd.Stdout = &streamSink{mu: sharedMu, target: &stdout, combined: &combinedBuf, notify: emitChunk}
+	cmd.Stderr = &streamSink{mu: sharedMu, target: &stderr, combined: &combinedBuf, notify: emitChunk}
 	err := cmd.Run()
 	combined := strings.TrimSpace(stdout.String())
 	if stderr.Len() > 0 {
@@ -644,9 +1864,76 @@ func invokeAgentCLI(ctx context.Context, runner domain.AgentRunner, workDir, pro
 		combined += strings.TrimSpace(stderr.String())
 	}
 	if err != nil {
-		return combined, fmt.Errorf("%v: %s", err, truncateLine(combined, 240))
+		return combined, fmt.Errorf("%v: %s", err, extractCLIErrorSummary(combined, 240))
 	}
 	return strings.TrimSpace(stdout.String()), nil
+}
+
+type streamSink struct {
+	mu       *sync.Mutex
+	target   *bytes.Buffer
+	combined *bytes.Buffer
+	notify   func()
+}
+
+func (s *streamSink) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	_, _ = s.target.Write(p)
+	_, _ = s.combined.Write(p)
+	s.mu.Unlock()
+	if s.notify != nil {
+		s.notify()
+	}
+	return len(p), nil
+}
+
+// isUnifiedDiffNoiseLine identifies unified-diff content lines so
+// extractCLIErrorSummary does not misreport code lines (e.g. "+ error: ...")
+// as execution errors when a process exits due to a signal or failure.
+func isUnifiedDiffNoiseLine(rawLine string) bool {
+	if strings.HasPrefix(rawLine, "diff --git ") || strings.HasPrefix(rawLine, "@@ ") {
+		return true
+	}
+	if strings.HasPrefix(rawLine, "--- ") && strings.Contains(rawLine, "FAIL:") {
+		return false
+	}
+	if strings.HasPrefix(rawLine, "+") && !strings.HasPrefix(rawLine, "+++") {
+		return true
+	}
+	if strings.HasPrefix(rawLine, "-") && !strings.HasPrefix(rawLine, "---") {
+		return true
+	}
+	return false
+}
+
+// extractCLIErrorSummary pulls the most relevant error line from CLI output
+// (preferring trailing ERROR/fatal lines over leading deprecation warnings).
+func extractCLIErrorSummary(combined string, maxRunes int) string {
+	lines := strings.Split(strings.TrimSpace(combined), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		raw := lines[i]
+		line := strings.TrimSpace(raw)
+		if line == "" || isUnifiedDiffNoiseLine(raw) {
+			continue
+		}
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "error:") ||
+			strings.HasPrefix(lower, "fatal:") ||
+			strings.Contains(lower, "unexpected status") ||
+			strings.Contains(lower, "not found") ||
+			strings.Contains(lower, "permission denied") ||
+			strings.Contains(lower, "command not found") {
+			return truncateLine(line, maxRunes)
+		}
+	}
+	for i := len(lines) - 1; i >= 0; i-- {
+		raw := lines[i]
+		line := strings.TrimSpace(raw)
+		if line != "" && !isUnifiedDiffNoiseLine(raw) && !strings.HasPrefix(strings.ToLower(line), "warning:") {
+			return truncateLine(line, maxRunes)
+		}
+	}
+	return truncateLine(combined, maxRunes)
 }
 
 func runShellCommand(ctx context.Context, workDir, command string) (string, error) {
@@ -682,6 +1969,15 @@ func mergeContract(tpl domain.WorkflowTemplate, c domain.RunContract) domain.Run
 	}
 	if len(c.Stages) == 0 {
 		c.Stages = append([]string{}, tpl.Stages...)
+	}
+	if len(c.Steps) == 0 && len(c.Stages) == 0 && len(tpl.Steps) > 0 {
+		c.Steps = append([]domain.WorkflowStep{}, tpl.Steps...)
+		if len(c.Edges) == 0 && len(tpl.Edges) > 0 {
+			c.Edges = append([]domain.WorkflowEdge{}, tpl.Edges...)
+		}
+	}
+	if strings.TrimSpace(c.StepExecutionMode) == "" {
+		c.StepExecutionMode = tpl.StepExecutionMode
 	}
 	if strings.TrimSpace(c.PromptTemplate) == "" {
 		c.PromptTemplate = tpl.PromptTemplate
@@ -774,4 +2070,68 @@ func truncateLine(s string, max int) string {
 		return s
 	}
 	return string(r[:max]) + "…"
+}
+
+func materializeStagedFiles(runID string, files []domain.RunStagedFile) (string, string) {
+	if len(files) == 0 {
+		return "", ""
+	}
+	dir := filepath.Join(os.TempDir(), "lagrangian-ctx-"+sanitizeBranchPart(runID))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", ""
+	}
+	var b strings.Builder
+	b.WriteString("## 挂载的附件与工单文件（已落盘至隔离上下文目录，不会污染代码仓库）\n")
+	written := 0
+	for i, f := range files {
+		baseName := filepath.Base(strings.TrimSpace(f.Filename))
+		if baseName == "" || baseName == "." || baseName == "/" {
+			baseName = fmt.Sprintf("attachment-%d.bin", i+1)
+		}
+		dst := filepath.Join(dir, fmt.Sprintf("%02d_%s", i+1, baseName))
+		var raw []byte
+		var err error
+		if f.DataB64 != "" {
+			raw, err = base64.StdEncoding.DecodeString(f.DataB64)
+		} else if f.LocalPath != "" {
+			raw, err = os.ReadFile(f.LocalPath)
+		}
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		if err := os.WriteFile(dst, raw, 0o644); err != nil {
+			continue
+		}
+		written++
+		srcLabel := f.Source
+		if srcLabel == "" {
+			srcLabel = "upload"
+		}
+		b.WriteString(fmt.Sprintf("- `%s`（来源：%s，类型：%s，大小：%d 字节）\n", dst, srcLabel, f.MimeType, len(raw)))
+		if len(raw) <= 8192 && isPreviewableTextFile(baseName, f.MimeType, raw) {
+			b.WriteString("```text\n" + truncateText(strings.TrimSpace(string(raw)), 3000) + "\n```\n")
+		}
+	}
+	if written == 0 {
+		_ = os.RemoveAll(dir)
+		return "", ""
+	}
+	b.WriteString("提示：若包含截图或日志附件，请直接读取上述绝对路径文件获取完整信息。\n")
+	return dir, b.String()
+}
+
+func isPreviewableTextFile(filename, mimeType string, raw []byte) bool {
+	if !utf8.Valid(raw) {
+		return false
+	}
+	mt := strings.ToLower(strings.TrimSpace(mimeType))
+	if strings.HasPrefix(mt, "text/") || strings.Contains(mt, "json") || strings.Contains(mt, "yaml") || strings.Contains(mt, "xml") {
+		return true
+	}
+	ext := strings.ToLower(filepath.Ext(filename))
+	switch ext {
+	case ".txt", ".log", ".md", ".json", ".yaml", ".yml", ".xml", ".csv", ".sql", ".go", ".ts", ".js", ".py", ".sh", ".conf", ".ini":
+		return true
+	}
+	return false
 }

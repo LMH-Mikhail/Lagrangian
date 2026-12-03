@@ -4,6 +4,8 @@ import DOMPurify from 'dompurify'
 import { marked } from 'marked'
 import { api } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
+import SchedulePicker from '../components/SchedulePicker.vue'
+import { describeCronExpr } from '../utils/schedule'
 import type { BotInstance, LLMProfile, ReportConfig, ReportSnapshot } from '../types/models'
 
 const emit = defineEmits<{
@@ -320,16 +322,18 @@ async function copyMarkdown() {
                   </option>
                 </select>
               </label>
-              <div class="grid-2">
-                <label class="field">
-                  <span>定时生成计划（可选，5 段 Cron）</span>
-                  <input v-model="configForm.cron_expr" placeholder="例如：0 20 * * 1-5" />
-                </label>
-                <label class="field">
-                  <span>生成后自动推送机器人类型（可选）</span>
-                  <input v-model="configForm.bot_role" placeholder="report / digest（留空不自动推送）" />
-                </label>
+              <div class="stack" style="gap: 6px">
+                <span class="muted" style="font-size: 12.5px">定时生成计划（可选）</span>
+                <SchedulePicker v-model="configForm.cron_expr" />
               </div>
+              <label class="field">
+                <span>生成后自动推送机器人类型（可选）</span>
+                <select v-model="configForm.bot_role">
+                  <option value="">仅存档，不自动推送</option>
+                  <option value="report">工作报告机器人 (report)</option>
+                  <option value="digest">每日小结机器人 (digest)</option>
+                </select>
+              </label>
               <label class="row" style="cursor: pointer; font-size: 13px">
                 <input v-model="configForm.verify_facts" type="checkbox" style="width: auto" />
                 <span>开启事实核验（检查工单号与提交记录是否真实存在）</span>
@@ -389,8 +393,8 @@ async function copyMarkdown() {
                 <button class="danger" style="padding: 2px 6px; font-size: 11px" @click="removeConfig(c.id)">删除</button>
               </div>
             </div>
-            <span class="muted" style="font-size: 11px">
-              源：{{ c.sources.join(', ') }} {{ c.cron_expr ? `· Cron: ${c.cron_expr}` : '' }}
+            <span class="muted" style="font-size: 11px" :title="c.cron_expr ? `Cron: ${c.cron_expr}` : '仅手动生成'">
+              源：{{ c.sources.join(', ') }} {{ c.cron_expr ? `· 定时：${describeCronExpr(c.cron_expr)}` : '' }}
             </span>
           </div>
         </div>

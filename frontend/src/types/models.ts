@@ -53,6 +53,8 @@ export interface AppConfig {
       default_window?: string
       worktree_base_dir?: string
       notify_bot_role?: string
+      ask_window?: string
+      ask_digest_time?: string
     }
   }
 }
@@ -221,6 +223,34 @@ export interface JiraIssueWithFollowup {
   web_url: string
   local_state: 'active' | 'paused' | 'pending_retest' | 'verified' | string
   reason: string
+}
+
+export interface IssueComment {
+  author: string
+  body: string
+  created_at?: string
+}
+
+export interface IssueAttachment {
+  id?: string
+  filename: string
+  mime_type?: string
+  size_bytes?: number
+  content_url?: string
+}
+
+export interface IssueDetail {
+  key: string
+  title: string
+  status: string
+  assignee: string
+  web_url: string
+  connection_id?: string
+  priority?: string
+  reporter?: string
+  description?: string
+  comments?: IssueComment[]
+  attachments?: IssueAttachment[]
 }
 
 export interface IssueFollowup {
@@ -636,6 +666,43 @@ export interface OutboxFlushResult {
 
 // --- Phase 4.5: 7x24 Autonomous Task Runner & Customizable Workflow Templates ---
 
+export type WorkflowStepKind =
+  | 'agent_prompt'
+  | 'shell_cmd'
+  | 'llm_review'
+  | 'scope_guard'
+  | 'deliver'
+
+export type WorkflowStepFailurePolicy = 'abort' | 'continue' | 'retry_with_agent'
+
+export interface WorkflowStep {
+  id: string
+  name: string
+  kind: WorkflowStepKind
+  prompt?: string
+  commands?: string[]
+  on_failure?: WorkflowStepFailurePolicy
+  max_retries?: number
+  timeout_sec?: number
+  delivery_policy?: string
+  enabled: boolean
+}
+
+export type WorkflowEdgeKind = 'always' | 'on_success' | 'on_failure' | 'condition'
+export type WorkflowLoopLimitPolicy = 'ask_human' | 'fail'
+
+export interface WorkflowEdge {
+  id: string
+  from: string
+  to: string
+  kind?: WorkflowEdgeKind | string
+  label?: string
+  condition?: string
+  is_loop?: boolean
+  max_iterations?: number
+  on_limit?: WorkflowLoopLimitPolicy | string
+}
+
 export interface WorkflowTemplate {
   id: string
   name: string
@@ -643,6 +710,9 @@ export interface WorkflowTemplate {
   builtin: boolean
   workspace_mode: 'readonly' | 'worktree' | string
   stages: string[]
+  steps?: WorkflowStep[]
+  edges?: WorkflowEdge[]
+  step_execution_mode?: 'per_step' | 'single_session' | string
   prompt_template: string
   allowed_paths: string[]
   forbidden_paths: string[]
@@ -675,12 +745,78 @@ export interface AgentRunner {
   updated_at: string
 }
 
+export interface RunnerCheckItem {
+  id: string
+  label: string
+  status: 'ok' | 'warn' | 'error' | 'info' | string
+  detail: string
+  fix_action?: string
+  fix_label?: string
+}
+
+export interface RunnerHealthCheckResult {
+  runner_id: string
+  runner_name: string
+  ok: boolean
+  checked_at: string
+  checks: RunnerCheckItem[]
+}
+
+export interface RunPreflightResult {
+  ready: boolean
+  runner_id?: string
+  items: RunnerCheckItem[]
+}
+
+export interface RunIssueRef {
+  connection_id?: string
+  key: string
+  title?: string
+  web_url?: string
+}
+
+export interface RunKnowledgeRef {
+  kb_id: string
+  rel_path: string
+  title?: string
+}
+
+export interface RunBranchResult {
+  branch: string
+  commit_sha?: string
+  diff_summary?: string
+}
+
+export interface RunRepoTarget {
+  repo_name: string
+  repo_path: string
+  base_branch?: string
+  work_branch?: string
+  work_branches?: string[]
+  branch_results?: RunBranchResult[]
+  worktree_path?: string
+  commit_sha?: string
+  diff_summary?: string
+}
+
 export interface RunContract {
+  batch_id?: string
+  batch_title?: string
+  batch_mode?: 'serial' | 'parallel' | string
   goal: string
+  description?: string
   acceptance_criteria: string
   reference_anchors: string[]
+  issue_refs?: RunIssueRef[]
+  knowledge_refs?: RunKnowledgeRef[]
+  attachment_ids?: string[]
+  repos?: RunRepoTarget[]
   workspace_mode: string
   stages: string[]
+  steps?: WorkflowStep[]
+  edges?: WorkflowEdge[]
+  step_execution_mode?: 'per_step' | 'single_session' | string
+  prompt_template?: string
   allowed_paths: string[]
   forbidden_paths: string[]
   max_diff_files: number
@@ -708,7 +844,16 @@ export interface AutoRun {
   schedule_window: string
   scheduled_at?: string
   delivery_policy: 'local_branch_only' | 'auto_push_branch' | 'auto_create_draft_mr' | string
-  status: 'queued' | 'claimed' | 'running' | 'succeeded' | 'needs_review' | 'failed' | 'canceled' | string
+  status:
+    | 'queued'
+    | 'claimed'
+    | 'running'
+    | 'waiting_input'
+    | 'succeeded'
+    | 'needs_review'
+    | 'failed'
+    | 'canceled'
+    | string
   current_stage: string
   contract: RunContract
   fix_rounds_used: number
@@ -732,16 +877,36 @@ export interface AutoRunStage {
   run_id: string
   seq: number
   stage: string
-  status: 'pending' | 'running' | 'passed' | 'failed' | 'skipped' | string
+  status: 'pending' | 'running' | 'waiting_input' | 'passed' | 'failed' | 'skipped' | string
   summary: string
   output_log: string
   started_at?: string
   finished_at?: string
 }
 
+export interface AutoRunDecision {
+  id: string
+  short_code: string
+  run_id: string
+  task_id: string
+  task_title?: string
+  stage_seq: number
+  stage_name: string
+  question: string
+  options?: string[]
+  status: 'deferred' | 'notified' | 'answered' | 'canceled' | string
+  answer?: string
+  answered_by?: string
+  notified_at?: string
+  answered_at?: string
+  created_at: string
+  updated_at: string
+}
+
 export interface AutoRunDetail {
   run: AutoRun
   stages: AutoRunStage[]
+  decisions?: AutoRunDecision[]
 }
 
 // --- Workspace Git Repository Catalog & Branch Management ---

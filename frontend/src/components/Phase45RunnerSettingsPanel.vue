@@ -2,7 +2,76 @@
 import { onMounted, ref, watch } from 'vue'
 import { api } from '../api/client'
 import FloatingToast from './FloatingToast.vue'
-import type { AgentRunner, AppConfig, WorkstationSummary } from '../types/models'
+import { askConfirm } from '../utils/confirm'
+import type {
+  AgentRunner,
+  AppConfig,
+  RunnerCheckItem,
+  RunnerHealthCheckResult,
+  WorkstationSummary,
+} from '../types/models'
+
+const CODEX_PRESETS = {
+  workspace_only: 'codex exec --sandbox workspace-write -C {worktree} "{prompt}"',
+  workspace_net:
+    'codex exec --sandbox workspace-write -c sandbox_workspace_write.network_access=true -C {worktree} "{prompt}"',
+  full_access: 'codex exec --sandbox danger-full-access -C {worktree} "{prompt}"',
+} as const
+
+type CodexPermissionTier = 'workspace_only' | 'workspace_net' | 'full_access' | 'custom'
+
+const CODEX_TIER_OPTIONS: {
+  id: Exclude<CodexPermissionTier, 'custom'>
+  title: string
+  tag: string
+  desc: string
+}[] = [
+  {
+    id: 'workspace_only',
+    title: '仅代码目录（离线隔离）',
+    tag: '最严格',
+    desc: '只允许读写当前任务 Worktree，禁止出站网络；适合纯本地代码分析与单测修复。',
+  },
+  {
+    id: 'workspace_net',
+    title: '代码目录隔离 + 开放联网',
+    tag: '推荐默认',
+    desc: '文件写入仍限制在任务 Worktree 内，允许访问工单、接口、测试环境与拉取依赖。',
+  },
+  {
+    id: 'full_access',
+    title: '完全宿主机访问',
+    tag: '浏览器 / SSH / 推送',
+    desc: '允许调用本机无头浏览器截图、SSH 连接测试机、Git 推送及跨目录环境操作。',
+  },
+]
+
+function detectCodexTier(tpl: string): CodexPermissionTier {
+  const low = (tpl || '').toLowerCase()
+  if (low.includes('danger-full-access') || low.includes('dangerously-bypass-approvals-and-sandbox')) {
+    return 'full_access'
+  }
+  if (low.includes('network_access=true')) {
+    return 'workspace_net'
+  }
+  if (low.includes('workspace-write') || low.includes('--full-auto')) {
+    return 'workspace_only'
+  }
+  return 'custom'
+}
+
+function runnerPermissionSummary(r: AgentRunner): { text: string; tone: 'ok' | 'warn' | 'muted' } {
+  const isCodex =
+    r.driver === 'codex_cli' || (r.command_template || '').trim().toLowerCase().startsWith('codex')
+  if (!isCodex) {
+    return { text: '自定义命令', tone: 'muted' }
+  }
+  const tier = detectCodexTier(r.command_template)
+  if (tier === 'full_access') return { text: '完全宿主机访问', tone: 'ok' }
+  if (tier === 'workspace_net') return { text: '目录隔离 + 联网', tone: 'ok' }
+  if (tier === 'workspace_only') return { text: '目录隔离（断网）', tone: 'warn' }
+  return { text: '自定义命令', tone: 'muted' }
+}
 
 const props = defineProps<{
   config: AppConfig
@@ -21,12 +90,19 @@ const errMsg = ref('')
 const runners = ref<AgentRunner[]>([])
 const workstations = ref<WorkstationSummary[]>([])
 
+const healthMap = ref<Record<string, RunnerHealthCheckResult>>({})
+const checkingId = ref('')
+const probingModelId = ref('')
+const fixingKey = ref('')
+
 const runnerCfg = ref({
   enabled: props.config.components.runner?.enabled ?? true,
   max_concurrent: props.config.components.runner?.max_concurrent ?? 1,
   default_window: props.config.components.runner?.default_window || '23:00-07:00',
   worktree_base_dir: props.config.components.runner?.worktree_base_dir || '',
   notify_bot_role: props.config.components.runner?.notify_bot_role || 'report',
+  ask_window: props.config.components.runner?.ask_window || '',
+  ask_digest_time: props.config.components.runner?.ask_digest_time || '09:30',
 })
 
 watch(
@@ -39,18 +115,21 @@ watch(
       default_window: next.default_window || '23:00-07:00',
       worktree_base_dir: next.worktree_base_dir || '',
       notify_bot_role: next.notify_bot_role || 'report',
+      ask_window: next.ask_window || '',
+      ask_digest_time: next.ask_digest_time || '09:30',
     }
   },
   { deep: true },
 )
 
 const editingRunnerId = ref('')
+const codexTier = ref<CodexPermissionTier>('workspace_net')
 const runnerForm = ref({
   name: '',
   driver: 'codex_cli',
   execution_mode: 'local_runner',
   workstation_id: '',
-  command_template: 'codex exec --full-auto -C {worktree} "{prompt}"',
+  command_template: CODEX_PRESETS.workspace_net as string,
   timeout_sec: 1800,
   enabled: true,
 })
@@ -67,6 +146,59 @@ async function loadData() {
   }
 }
 
+async function checkRunner(r: AgentRunner, probeModel = false) {
+  errMsg.value = ''
+  if (probeModel) {
+    probingModelId.value = r.id
+  } else {
+    checkingId.value = r.id
+  }
+  try {
+    const res = await api.checkAgentRunner(r.id, probeModel)
+    healthMap.value = { ...healthMap.value, [r.id]: res }
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : '环境体检失败'
+  } finally {
+    if (probeModel) {
+      probingModelId.value = ''
+    } else {
+      checkingId.value = ''
+    }
+  }
+}
+
+async function fixRunner(r: AgentRunner, item: RunnerCheckItem) {
+  if (!item.fix_action) return
+  fixingKey.value = `${r.id}:${item.fix_action}`
+  errMsg.value = ''
+  okMsg.value = ''
+  try {
+    const res = await api.fixAgentRunner(r.id, item.fix_action)
+    healthMap.value = { ...healthMap.value, [r.id]: res.check }
+    await loadData()
+    emit('changed')
+    okMsg.value = `已为「${r.name}」执行：${item.fix_label || item.fix_action}`
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : '一键修复失败'
+  } finally {
+    fixingKey.value = ''
+  }
+}
+
+function checkToneColor(status: string): string {
+  if (status === 'ok') return 'var(--accent-emerald)'
+  if (status === 'warn') return 'var(--accent-amber)'
+  if (status === 'error') return 'var(--accent-rose)'
+  return 'var(--accent-sky)'
+}
+
+function checkStatusText(status: string): string {
+  if (status === 'ok') return '通过'
+  if (status === 'warn') return '建议调整'
+  if (status === 'error') return '异常'
+  return '提示'
+}
+
 async function saveRunnerConfig() {
   savingConfig.value = true
   okMsg.value = ''
@@ -79,6 +211,8 @@ async function saveRunnerConfig() {
         default_window: runnerCfg.value.default_window.trim() || '23:00-07:00',
         worktree_base_dir: runnerCfg.value.worktree_base_dir.trim(),
         notify_bot_role: runnerCfg.value.notify_bot_role.trim() || 'report',
+        ask_window: runnerCfg.value.ask_window.trim(),
+        ask_digest_time: runnerCfg.value.ask_digest_time.trim() || '09:30',
       },
     })
     emit('updated', updated)
@@ -96,11 +230,27 @@ async function saveRunnerConfig() {
 function applyDriverPreset(driver: string) {
   runnerForm.value.driver = driver
   if (driver === 'codex_cli') {
-    runnerForm.value.command_template = 'codex exec --full-auto -C {worktree} "{prompt}"'
+    codexTier.value = 'workspace_net'
+    runnerForm.value.command_template = CODEX_PRESETS.workspace_net
   } else if (driver === 'claude_code') {
     runnerForm.value.command_template = 'claude -p "{prompt}" --output-format text'
   } else {
     runnerForm.value.command_template = 'sh -c "cat {prompt_file}"'
+  }
+}
+
+function selectCodexTier(tier: Exclude<CodexPermissionTier, 'custom'>) {
+  codexTier.value = tier
+  runnerForm.value.command_template = CODEX_PRESETS[tier]
+}
+
+function onCustomTemplateInput() {
+  if (runnerForm.value.driver === 'codex_cli') {
+    const cur = runnerForm.value.command_template.trim()
+    if (cur === CODEX_PRESETS.workspace_only) codexTier.value = 'workspace_only'
+    else if (cur === CODEX_PRESETS.workspace_net) codexTier.value = 'workspace_net'
+    else if (cur === CODEX_PRESETS.full_access) codexTier.value = 'full_access'
+    else codexTier.value = 'custom'
   }
 }
 
@@ -122,18 +272,20 @@ function editRunner(r: AgentRunner) {
     timeout_sec: r.timeout_sec,
     enabled: r.enabled,
   }
+  codexTier.value = r.driver === 'codex_cli' ? detectCodexTier(r.command_template) : 'custom'
   showRunnerModal.value = true
 }
 
 function resetRunnerForm() {
   editingRunnerId.value = ''
   showRunnerModal.value = false
+  codexTier.value = 'workspace_net'
   runnerForm.value = {
     name: '',
     driver: 'codex_cli',
     execution_mode: 'local_runner',
     workstation_id: '',
-    command_template: 'codex exec --full-auto -C {worktree} "{prompt}"',
+    command_template: CODEX_PRESETS.workspace_net,
     timeout_sec: 1800,
     enabled: true,
   }
@@ -160,16 +312,22 @@ async function saveRunner() {
       timeout_sec: Number(runnerForm.value.timeout_sec) || 1800,
       enabled: runnerForm.value.enabled,
     }
+    let savedId = editingRunnerId.value
     if (editingRunnerId.value) {
       await api.updateAgentRunner(editingRunnerId.value, payload)
       okMsg.value = `已更新执行器「${payload.name}」。`
     } else {
-      await api.createAgentRunner(payload)
+      const created = await api.createAgentRunner(payload)
+      savedId = created.id
       okMsg.value = `已注册执行器「${payload.name}」。`
     }
     resetRunnerForm()
     await loadData()
     emit('changed')
+    const saved = runners.value.find((item) => item.id === savedId)
+    if (saved) {
+      void checkRunner(saved, false)
+    }
   } catch (err) {
     errMsg.value = err instanceof Error ? err.message : '保存执行器失败'
   } finally {
@@ -189,7 +347,13 @@ async function toggleRunnerEnabled(r: AgentRunner) {
 }
 
 async function deleteRunner(r: AgentRunner) {
-  if (!confirm(`确认删除执行器「${r.name}」？`)) return
+  const ok = await askConfirm({
+    title: '删除执行器',
+    message: `确认删除执行器「${r.name}」？`,
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
   errMsg.value = ''
   try {
     await api.deleteAgentRunner(r.id)
@@ -242,6 +406,20 @@ async function deleteRunner(r: AgentRunner) {
           <span>完成后通知哪类机器人</span>
           <input v-model="runnerCfg.notify_bot_role" placeholder="report" />
         </label>
+        <label class="field">
+          <span>允许机器人主动提问时段（留空全天允许）</span>
+          <input v-model="runnerCfg.ask_window" placeholder="例如 09:30-00:30（支持跨午夜）" />
+          <span class="muted" style="font-size: 11px">
+            超出该时段遇到需人工决策的问题时，任务将挂起留存并释放队列继续跑后续计划。
+          </span>
+        </label>
+        <label class="field">
+          <span>静默期留存问题次日汇总时间</span>
+          <input v-model="runnerCfg.ask_digest_time" placeholder="09:30" />
+          <span class="muted" style="font-size: 11px">
+            到达该时间且进入允许提问时段后，通过机器人一次性汇总推送所有留存问题。
+          </span>
+        </label>
       </div>
 
       <div class="row" style="justify-content: flex-end">
@@ -273,11 +451,39 @@ async function deleteRunner(r: AgentRunner) {
             <span class="badge">
               {{ r.execution_mode === 'remote_worker' ? '开发机执行：' + r.workstation_id : '本机直接执行' }}
             </span>
+            <span
+              class="badge"
+              :style="{
+                color:
+                  runnerPermissionSummary(r).tone === 'warn'
+                    ? 'var(--accent-amber)'
+                    : runnerPermissionSummary(r).tone === 'ok'
+                      ? 'var(--accent-sky)'
+                      : 'var(--text-secondary)',
+              }"
+            >
+              {{ runnerPermissionSummary(r).text }}
+            </span>
             <span class="badge" :style="{ color: r.enabled ? 'var(--accent-emerald)' : 'var(--accent-rose)' }">
               {{ r.enabled ? '已启用' : '已停用' }}
             </span>
           </div>
-          <div class="row" style="gap: 6px">
+          <div class="row" style="gap: 6px; flex-wrap: wrap">
+            <button
+              class="ghost"
+              :disabled="checkingId === r.id || probingModelId === r.id"
+              @click="checkRunner(r, false)"
+            >
+              {{ checkingId === r.id ? '体检中…' : '环境体检' }}
+            </button>
+            <button
+              v-if="r.execution_mode === 'local_runner'"
+              class="ghost"
+              :disabled="checkingId === r.id || probingModelId === r.id"
+              @click="checkRunner(r, true)"
+            >
+              {{ probingModelId === r.id ? '实测中…' : '模型实测' }}
+            </button>
             <button class="ghost" @click="toggleRunnerEnabled(r)">
               {{ r.enabled ? '停用' : '启用' }}
             </button>
@@ -286,7 +492,34 @@ async function deleteRunner(r: AgentRunner) {
           </div>
         </div>
         <div class="muted" style="font-size: 12px; margin-top: 4px">
-          命令：<code>{{ r.command_template }}</code> · 超时：{{ r.timeout_sec }} 秒
+          超时：{{ r.timeout_sec }} 秒 · 命令：<code>{{ r.command_template }}</code>
+        </div>
+
+        <div v-if="healthMap[r.id]" class="health-panel">
+          <div
+            v-for="item in healthMap[r.id].checks"
+            :key="item.id"
+            class="health-row"
+          >
+            <span class="health-dot" :style="{ background: checkToneColor(item.status) }" />
+            <div class="health-copy">
+              <div class="health-head">
+                <strong>{{ item.label }}</strong>
+                <span class="health-status" :style="{ color: checkToneColor(item.status) }">
+                  {{ checkStatusText(item.status) }}
+                </span>
+              </div>
+              <div class="muted health-detail">{{ item.detail }}</div>
+            </div>
+            <button
+              v-if="item.fix_action"
+              class="ghost health-fix-btn"
+              :disabled="fixingKey === `${r.id}:${item.fix_action}`"
+              @click="fixRunner(r, item)"
+            >
+              {{ fixingKey === `${r.id}:${item.fix_action}` ? '执行中…' : item.fix_label || '一键修复' }}
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -344,10 +577,44 @@ async function deleteRunner(r: AgentRunner) {
               <span>单次任务超时（秒）</span>
               <input v-model.number="runnerForm.timeout_sec" type="number" min="30" />
             </label>
-            <label class="field span-2">
-              <span>启动命令模板（支持占位符：{worktree} {repo} {prompt} {prompt_file}）</span>
-              <input v-model="runnerForm.command_template" />
-            </label>
+
+            <div v-if="runnerForm.driver === 'codex_cli'" class="field span-2">
+              <span>执行权限与网络策略</span>
+              <div class="tier-grid">
+                <button
+                  v-for="opt in CODEX_TIER_OPTIONS"
+                  :key="opt.id"
+                  type="button"
+                  class="tier-card"
+                  :class="{ active: codexTier === opt.id }"
+                  @click="selectCodexTier(opt.id)"
+                >
+                  <div class="tier-card-head">
+                    <strong>{{ opt.title }}</strong>
+                    <span class="tier-tag">{{ opt.tag }}</span>
+                  </div>
+                  <p class="tier-desc">{{ opt.desc }}</p>
+                </button>
+              </div>
+              <span v-if="codexTier === 'custom'" class="muted" style="font-size: 12px">
+                当前使用下方高级区中的自定义命令模板；点击上方任意策略卡可恢复为标准预设。
+              </span>
+            </div>
+
+            <div class="field span-2">
+              <details class="lg-disclosure" :open="runnerForm.driver !== 'codex_cli' || codexTier === 'custom'">
+                <summary>高级：查看或自定义原始启动命令模板</summary>
+                <div class="lg-disclosure-body" style="padding-top: 8px">
+                  <span class="muted" style="font-size: 12px">
+                    支持占位符：<code>{worktree}</code> <code>{repo}</code> <code>{prompt}</code> <code>{prompt_file}</code>
+                  </span>
+                  <input
+                    v-model="runnerForm.command_template"
+                    @input="onCustomTemplateInput"
+                  />
+                </div>
+              </details>
+            </div>
           </div>
         </div>
         <div class="lg-modal-foot">
@@ -373,6 +640,99 @@ async function deleteRunner(r: AgentRunner) {
   border-radius: 8px;
   padding: 12px 14px;
   background: var(--bg-elevated);
+}
+.health-panel {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.health-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--bg-surface);
+}
+.health-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  margin-top: 6px;
+  flex: 0 0 auto;
+}
+.health-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.health-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.health-status {
+  font-size: 12px;
+  font-weight: 500;
+}
+.health-detail {
+  font-size: 12px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+.health-fix-btn {
+  flex: 0 0 auto;
+  font-size: 12px;
+  padding: 5px 10px;
+  white-space: nowrap;
+}
+.tier-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.tier-card {
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  background: var(--bg-elevated);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.tier-card:hover {
+  border-color: var(--accent-sky);
+}
+.tier-card.active {
+  border-color: var(--accent-sky);
+  background: color-mix(in srgb, var(--accent-sky) 10%, var(--bg-elevated));
+}
+.tier-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.tier-tag {
+  font-size: 11px;
+  color: var(--accent-sky);
+}
+.tier-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
 }
 .form-grid {
   display: grid;
@@ -402,7 +762,8 @@ async function deleteRunner(r: AgentRunner) {
   overflow-x: auto;
 }
 @media (max-width: 820px) {
-  .form-grid {
+  .form-grid,
+  .tier-grid {
     grid-template-columns: 1fr;
   }
   .span-2 {

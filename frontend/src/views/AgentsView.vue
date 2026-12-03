@@ -4,6 +4,7 @@ import { marked } from 'marked'
 import { computed, onMounted, ref, watch } from 'vue'
 import { api } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
+import { askConfirm } from '../utils/confirm'
 import type {
   AgentMessage,
   AgentThread,
@@ -47,11 +48,27 @@ watch(
 )
 
 const loading = ref(false)
-const syncing = ref(false)
+const syncingNodeId = ref('')
+const showScanModal = ref(false)
+const scanSourceScope = ref<'all' | 'codex' | 'antigravity'>('all')
+const useConfigCmd = ref(false)
+const copiedNodeId = ref('')
 const binding = ref(false)
 const busyThreadId = ref('')
 const msg = ref('')
 const errMsg = ref('')
+
+const SCAN_SCOPE_OPTIONS: { key: 'all' | 'codex' | 'antigravity'; label: string }[] = [
+  { key: 'all', label: '全部（Codex + Antigravity）' },
+  { key: 'codex', label: '仅 Codex' },
+  { key: 'antigravity', label: '仅 Antigravity' },
+]
+
+const currentOrigin = computed(() =>
+  typeof window !== 'undefined' && window.location?.origin
+    ? window.location.origin
+    : 'http://127.0.0.1:19000',
+)
 
 const taskMap = computed(() => {
   const m = new Map<string, Task>()
@@ -156,35 +173,119 @@ async function selectThread(id: string) {
   }
 }
 
-async function triggerLocalSync() {
-  syncing.value = true
+async function openScanModal() {
+  showScanModal.value = true
+  try {
+    const wsRes = await api.listWorkstations()
+    workstations.value = wsRes.workstations || []
+  } catch {
+    // Keep existing workstation list if refresh fails
+  }
+}
+
+async function syncLocalNode(ws: WorkstationSummary) {
+  syncingNodeId.value = ws.id
   msg.value = ''
   errMsg.value = ''
   try {
-    const res = await api.syncLocalAgents()
+    const sources = scanSourceScope.value === 'all' ? undefined : [scanSourceScope.value]
+    const res = await api.syncLocalWorkstation(ws.id, sources)
+    const scopeLabel =
+      scanSourceScope.value === 'codex'
+        ? 'Codex'
+        : scanSourceScope.value === 'antigravity'
+          ? 'Antigravity'
+          : '全部来源'
     msg.value =
-      `本机直连扫描完成：同步 ${res.threads_synced} 条对话、${res.evidence_synced} 条证据` +
+      `节点「${ws.name}」${scopeLabel}扫描完成：同步 ${res.threads_synced} 条对话、${res.evidence_synced} 条证据` +
       (res.warnings?.length ? `（提示：${res.warnings.join('；')}）` : '。')
     await loadAll()
     emit('changed')
   } catch (err) {
     errMsg.value = err instanceof Error ? err.message : '本机扫描失败'
   } finally {
-    syncing.value = false
+    syncingNodeId.value = ''
+  }
+}
+
+function buildRemoteSyncCommand(ws: WorkstationSummary): string {
+  const sourceFlag =
+    scanSourceScope.value === 'all' ? '' : ` \\\n  --sources ${scanSourceScope.value}`
+  if (useConfigCmd.value) {
+    return `lagrangian-agent \\\n  --config ~/.lagrangian/agent.yaml${sourceFlag} \\\n  --once`
+  }
+  const safeName = (ws.name || '').replace(/"/g, '\\"')
+  const idPart = ws.id ? ` \\\n  --id "${ws.id}"` : ''
+  const namePart = safeName ? ` \\\n  --name "${safeName}"` : ''
+  return (
+    `lagrangian-agent \\\n` +
+    `  --server ${currentOrigin.value} \\\n` +
+    `  --token "<你的访问令牌>"${idPart}${namePart}${sourceFlag} \\\n` +
+    `  --once`
+  )
+}
+
+async function copyRemoteCommand(ws: WorkstationSummary) {
+  const text = buildRemoteSyncCommand(ws)
+  errMsg.value = ''
+  let ok = false
+  if (typeof navigator !== 'undefined' && navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text)
+      ok = true
+    } catch {
+      ok = false
+    }
+  }
+  if (!ok) {
+    try {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.setAttribute('readonly', '')
+      ta.style.position = 'fixed'
+      ta.style.left = '-9999px'
+      ta.style.top = '0'
+      document.body.appendChild(ta)
+      ta.focus()
+      ta.select()
+      ta.setSelectionRange(0, text.length)
+      ok = document.execCommand('copy')
+      document.body.removeChild(ta)
+    } catch {
+      ok = false
+    }
+  }
+  if (ok) {
+    copiedNodeId.value = ws.id
+    msg.value = `已复制节点「${ws.name}」的同步命令。`
+    window.setTimeout(() => {
+      if (copiedNodeId.value === ws.id) copiedNodeId.value = ''
+    }, 1800)
+  } else {
+    errMsg.value = '浏览器拦截了剪贴板权限，请手动选中命令复制。'
   }
 }
 
 async function ignoreThread(t: AgentThread) {
-  if (!confirm(`确认移除并屏蔽会话「${t.title}」？（不会删除工作机本地原文件，后续同步也不再重新导入）`)) return
+  const ok = await askConfirm({
+    title: '移除并屏蔽会话',
+    message: `确认移除并屏蔽会话「${t.title}」？\n不会删除工作机本地原文件，后续同步也不再重新导入。`,
+    confirmText: '确认移除',
+    danger: true,
+  })
+  if (!ok) return
   busyThreadId.value = t.id
   msg.value = ''
   errMsg.value = ''
   try {
+    const idx = threads.value.findIndex((item) => item.id === t.id)
+    const nextId =
+      idx >= 0 ? threads.value[idx + 1]?.id || threads.value[idx - 1]?.id || '' : ''
     await api.ignoreAgentThread(t.id)
     msg.value = `已移除并屏蔽会话「${t.title}」。`
     if (selectedId.value === t.id) {
-      selectedId.value = ''
-      detail.value = null
+      selectedId.value = nextId
+      if (!nextId) detail.value = null
     }
     await loadAll()
     emit('changed')
@@ -200,8 +301,15 @@ async function restoreThread(t: AgentThread) {
   msg.value = ''
   errMsg.value = ''
   try {
+    const idx = threads.value.findIndex((item) => item.id === t.id)
+    const nextId =
+      idx >= 0 ? threads.value[idx + 1]?.id || threads.value[idx - 1]?.id || '' : ''
     await api.restoreAgentThread(t.id)
     msg.value = `已恢复会话「${t.title}」，下次同步将重新拉取完整正文。`
+    if (selectedId.value === t.id) {
+      selectedId.value = nextId
+      if (!nextId) detail.value = null
+    }
     await loadAll()
     emit('changed')
   } catch (err) {
@@ -293,9 +401,7 @@ function formatTime(ts?: string): string {
           <button :class="{ primary: showIgnored }" @click="toggleShowIgnored">
             {{ showIgnored ? '返回正常会话' : '查看已屏蔽会话' }}
           </button>
-          <button :disabled="syncing" @click="triggerLocalSync">
-            {{ syncing ? '扫描中…' : '扫描本机对话' }}
-          </button>
+          <button @click="openScanModal">扫描节点对话</button>
           <button class="ghost" @click="emit('open-settings')">配置同步源与节点</button>
         </div>
       </div>
@@ -538,6 +644,133 @@ function formatTime(ts?: string): string {
         </div>
       </section>
     </div>
+
+    <!-- Modal: Scan Node Conversations -->
+    <div v-if="showScanModal" class="lg-modal-backdrop" @click.self="showScanModal = false">
+      <div class="lg-modal-card scan-modal">
+        <div class="lg-modal-head">
+          <div class="stack" style="gap: 2px">
+            <h3>扫描节点对话</h3>
+            <span class="muted" style="font-size: 12px">
+              选择要同步的对话来源；本机直连节点可直接扫描，远端节点提供对应终端命令一键复制。
+            </span>
+          </div>
+          <button class="ghost" @click="showScanModal = false">关闭</button>
+        </div>
+
+        <div class="lg-modal-body stack" style="gap: 14px">
+          <!-- Source Scope Selector -->
+          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 10px">
+            <div class="row" style="gap: 6px; flex-wrap: wrap; align-items: center">
+              <span class="muted" style="font-size: 12.5px">同步范围：</span>
+              <button
+                v-for="opt in SCAN_SCOPE_OPTIONS"
+                :key="opt.key"
+                type="button"
+                class="scope-pill"
+                :class="{ active: scanSourceScope === opt.key }"
+                @click="scanSourceScope = opt.key"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
+            <label
+              v-if="workstations.some((w) => w.mode !== 'local_direct')"
+              class="row"
+              style="cursor: pointer; font-size: 12px; gap: 6px"
+            >
+              <input v-model="useConfigCmd" type="checkbox" style="width: auto" />
+              <span class="muted">远端已配 agent.yaml（使用精简命令）</span>
+            </label>
+          </div>
+
+          <!-- Empty State -->
+          <div v-if="workstations.length === 0" class="sub-card stack" style="gap: 10px; text-align: center; padding: 24px">
+            <span class="muted">尚未添加任何工作节点。</span>
+            <div>
+              <button
+                class="primary"
+                @click="showScanModal = false; emit('open-settings')"
+              >
+                前往配置同步源与节点
+              </button>
+            </div>
+          </div>
+
+          <!-- Workstation Cards -->
+          <div v-else class="stack" style="gap: 10px">
+            <div v-for="ws in workstations" :key="ws.id" class="scan-node-card stack" style="gap: 10px">
+              <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+                <div class="stack" style="gap: 4px">
+                  <div class="row" style="gap: 7px; flex-wrap: wrap; align-items: center">
+                    <strong style="font-size: 14px">{{ ws.name }}</strong>
+                    <span
+                      class="badge mode-badge"
+                      :class="ws.mode === 'local_direct' ? 'mode-local' : 'mode-remote'"
+                    >
+                      {{ ws.mode === 'local_direct' ? '本机直连' : '远端代理' }}
+                    </span>
+                    <span
+                      class="badge"
+                      :style="{ color: ws.online ? 'var(--accent-emerald)' : 'var(--text-secondary)' }"
+                    >
+                      {{ ws.online ? '在线' : ws.status === 'pending' ? '未连接' : '离线' }}
+                    </span>
+                  </div>
+                  <span class="muted" style="font-size: 12px">
+                    ID：<code>{{ ws.id }}</code>
+                    <template v-if="ws.os"> · {{ ws.os }}/{{ ws.arch }}</template>
+                    · 已同步会话 {{ ws.thread_count }} 条
+                    <template v-if="ws.sources?.length">
+                      · 对话源：{{ ws.sources.map((s) => `${s.driver}${s.enabled ? '' : '(停用)'}`).join(' / ') }}
+                    </template>
+                  </span>
+                </div>
+
+                <div class="row" style="gap: 6px">
+                  <button
+                    v-if="ws.mode === 'local_direct'"
+                    class="primary"
+                    :disabled="syncingNodeId !== ''"
+                    @click="syncLocalNode(ws)"
+                  >
+                    {{ syncingNodeId === ws.id ? '同步中…' : '立即同步' }}
+                  </button>
+                  <button
+                    v-else
+                    type="button"
+                    @click="copyRemoteCommand(ws)"
+                  >
+                    {{ copiedNodeId === ws.id ? '已复制' : '复制同步命令' }}
+                  </button>
+                </div>
+              </div>
+
+              <!-- Remote Command Block -->
+              <template v-if="ws.mode !== 'local_direct'">
+                <pre class="scan-cmd-code">{{ buildRemoteSyncCommand(ws) }}</pre>
+                <span class="muted" style="font-size: 11.5px">
+                  在「{{ ws.name }}」终端执行以上命令即可触发一次{{
+                    scanSourceScope === 'codex'
+                      ? ' Codex '
+                      : scanSourceScope === 'antigravity'
+                        ? ' Antigravity '
+                        : '全量'
+                  }}同步（不影响该节点原有服务端配置）。
+                </span>
+              </template>
+            </div>
+          </div>
+        </div>
+
+        <div class="lg-modal-foot">
+          <button class="ghost" @click="showScanModal = false; emit('open-settings')">
+            管理工作节点与对话源
+          </button>
+          <button class="primary" @click="showScanModal = false">完成</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -706,6 +939,58 @@ function formatTime(ts?: string): string {
 .task-chip a {
   color: var(--accent-cyan);
   text-decoration: none;
+}
+.scan-modal {
+  max-width: 720px;
+}
+.scope-pill {
+  padding: 5px 12px;
+  font-size: 12.5px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  border: 1px solid var(--hairline);
+}
+.scope-pill:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.scope-pill.active,
+.scope-pill.active:hover {
+  background: var(--accent-primary);
+  color: var(--accent-primary-ink);
+  border-color: transparent;
+  font-weight: 600;
+}
+.scan-node-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+.mode-badge {
+  font-weight: 600;
+}
+.mode-local {
+  background: var(--ok-bg);
+  color: var(--accent-emerald);
+}
+.mode-remote {
+  background: var(--bg-active);
+  color: var(--accent-primary);
+}
+.scan-cmd-code {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  background: var(--bg-code);
+  color: var(--text-code);
+  border: 1px solid var(--hairline);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-x: auto;
+  white-space: pre;
 }
 @media (max-width: 960px) {
   .filter-bar,

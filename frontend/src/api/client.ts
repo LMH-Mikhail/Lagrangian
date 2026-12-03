@@ -5,6 +5,7 @@ import type {
   AppConfig,
   Attachment,
   AutoRun,
+  AutoRunDecision,
   AutoRunDetail,
   BotInboundResult,
   BotInstance,
@@ -18,6 +19,7 @@ import type {
   GitLabProject,
   GitLabRemoteCommit,
   IntegrationConnection,
+  IssueDetail,
   IssueFollowup,
   JiraIssueWithFollowup,
   KnowledgeBase,
@@ -43,9 +45,12 @@ import type {
   RepoSourceMode,
   ReportConfig,
   ReportSnapshot,
+  RunPreflightResult,
+  RunnerHealthCheckResult,
   SyncRepoSourceResult,
   Task,
   TaskDetail,
+  WorkflowStep,
   WorkflowTemplate,
   WorkspaceRepo,
   WorkstationAgentSource,
@@ -90,6 +95,25 @@ export function attachmentAccessURL(downloadURL: string, forceDownload = false):
   if (params.length === 0) return downloadURL
   const sep = downloadURL.includes('?') ? '&' : '?'
   return `${downloadURL}${sep}${params.join('&')}`
+}
+
+export function runFileAccessURL(runId: string, rawPath: string, forceDownload = false): string {
+  const base = `/api/v1/runner/runs/${encodeURIComponent(runId)}/file?path=${encodeURIComponent(rawPath)}`
+  return attachmentAccessURL(base, forceDownload)
+}
+
+export function repoFileAccessURL(
+  repoId: string,
+  ref: string,
+  filePath: string,
+  forceDownload = false,
+): string {
+  const qs = new URLSearchParams()
+  qs.set('repo_id', repoId)
+  if (ref) qs.set('ref', ref)
+  qs.set('path', filePath)
+  const base = `/api/v1/repos/browse/file?${qs.toString()}`
+  return attachmentAccessURL(base, forceDownload)
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -321,6 +345,14 @@ export const api = {
       `/api/v1/integrations/connections/${encodeURIComponent(connId)}/codehost/commits?${qs.toString()}`,
     )
   },
+  codeHostBranches: (connId: string, project: string, search?: string, limit?: number) => {
+    const qs = new URLSearchParams({ project })
+    if (search && search.trim()) qs.set('search', search.trim())
+    if (limit && limit > 0) qs.set('limit', String(limit))
+    return request<{ branches: string[] }>(
+      `/api/v1/integrations/connections/${encodeURIComponent(connId)}/codehost/branches?${qs.toString()}`,
+    )
+  },
   jiraIssues: (
     connId: string,
     params?: { project?: string; statuses?: string; assignee?: string; q?: string },
@@ -334,6 +366,11 @@ export const api = {
     return request<{ issues: JiraIssueWithFollowup[] }>(
       `/api/v1/integrations/connections/${encodeURIComponent(connId)}/jira/issues${suffix}`,
     )
+  },
+  getIssueDetail: (key: string, connectionId?: string) => {
+    const qs = new URLSearchParams({ key })
+    if (connectionId) qs.set('connection_id', connectionId)
+    return request<IssueDetail>(`/api/v1/integrations/issues/detail?${qs.toString()}`)
   },
 
   listFollowups: (params?: { connection_id?: string; local_state?: string }) => {
@@ -377,6 +414,17 @@ export const api = {
       `/api/v1/tasks/${encodeURIComponent(taskId)}/remote-links/${encodeURIComponent(linkId)}`,
       { method: 'DELETE' },
     ),
+  syncTaskRemoteLinks: (taskId: string, discoverMRs = true) =>
+    request<{
+      remote_links: RemoteLink[]
+      issues_updated: number
+      mrs_updated: number
+      mrs_discovered: number
+      warnings?: string[]
+    }>(`/api/v1/tasks/${encodeURIComponent(taskId)}/remote-links/sync`, {
+      method: 'POST',
+      body: JSON.stringify({ discover_mrs: discoverMRs }),
+    }),
 
   // --- Phase 2: Generic Multi-Knowledge-Base & FTS5 Search ---
   listKnowledgeBases: () =>
@@ -432,9 +480,10 @@ export const api = {
     request<{ deleted: boolean }>(`/api/v1/workstations/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
-  syncLocalWorkstation: (id: string) =>
+  syncLocalWorkstation: (id: string, sources?: string[]) =>
     request<WorkstationSyncResult>(`/api/v1/workstations/${encodeURIComponent(id)}/sync`, {
       method: 'POST',
+      body: JSON.stringify(sources && sources.length > 0 ? { sources } : {}),
     }),
   createWorkstationSource: (
     wsId: string,
@@ -771,6 +820,32 @@ export const api = {
     request<{ deleted: boolean }>(`/api/v1/runner/agents/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+  checkAgentRunner: (id: string, probeModel = false) =>
+    request<RunnerHealthCheckResult>(
+      `/api/v1/runner/agents/${encodeURIComponent(id)}/check${probeModel ? '?probe_model=1' : ''}`,
+      { method: 'POST' },
+    ),
+  fixAgentRunner: (id: string, action: string) =>
+    request<{ runner: AgentRunner; check: RunnerHealthCheckResult }>(
+      `/api/v1/runner/agents/${encodeURIComponent(id)}/fix`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ action }),
+      },
+    ),
+  preflightAutoRun: (body: {
+    runner_id?: string
+    workspace_mode?: string
+    repos?: { repo_name: string; repo_path: string; base_branch?: string }[]
+    repo_path?: string
+    goal?: string
+    description?: string
+    steps?: WorkflowStep[]
+  }) =>
+    request<RunPreflightResult>('/api/v1/runner/preflight', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 
   listAutoRuns: (params?: { task_id?: string; status?: string; limit?: number }) => {
     const qs = new URLSearchParams()
@@ -783,6 +858,21 @@ export const api = {
   enqueueAutoRun: (body: Record<string, unknown>) =>
     request<AutoRunDetail>('/api/v1/runner/runs', {
       method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  enqueueAutoRunBatch: (body: Record<string, unknown>) =>
+    request<{ batch_id: string; runs: AutoRunDetail[] }>('/api/v1/runner/runs/batch', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  cancelAutoRunBatch: (batchId: string) =>
+    request<{ batch_id: string; canceled: number }>(
+      `/api/v1/runner/batches/${encodeURIComponent(batchId)}/cancel`,
+      { method: 'POST' },
+    ),
+  updateAutoRun: (id: string, body: Record<string, unknown>) =>
+    request<AutoRunDetail>(`/api/v1/runner/runs/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
       body: JSON.stringify(body),
     }),
   getAutoRun: (id: string) =>
@@ -799,6 +889,27 @@ export const api = {
   cleanupRunWorktree: (id: string) =>
     request<AutoRun>(`/api/v1/runner/runs/${encodeURIComponent(id)}/cleanup-worktree`, {
       method: 'POST',
+    }),
+  listRunnerDecisions: (params?: { status?: string; run_id?: string; limit?: number }) => {
+    const qs = new URLSearchParams()
+    if (params?.status) qs.set('status', params.status)
+    if (params?.run_id) qs.set('run_id', params.run_id)
+    if (params?.limit) qs.set('limit', String(params.limit))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{ decisions: AutoRunDecision[] }>(`/api/v1/runner/decisions${suffix}`)
+  },
+  answerRunnerDecision: (idOrCode: string, body: { answer?: string; cancel?: boolean }) =>
+    request<{ decision: AutoRunDecision; run: AutoRunDetail }>(
+      `/api/v1/runner/decisions/${encodeURIComponent(idOrCode)}/answer`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+  flushDeferredDecisions: (force = true) =>
+    request<{ flushed: number }>('/api/v1/runner/decisions/flush-deferred', {
+      method: 'POST',
+      body: JSON.stringify({ force }),
     }),
 
   // --- Workspace Git Repository Catalog & Branch Management ---
@@ -926,4 +1037,52 @@ export const api = {
   },
   getBranchActionJob: (jobId: string) =>
     request<BranchActionJob>(`/api/v1/repos/actions/${encodeURIComponent(jobId)}`),
+  getAutoRunFileText: (runId: string, rawPath: string) =>
+    request<{
+      filename: string
+      rel_path: string
+      mime_type: string
+      is_image: boolean
+      line: number
+      content: string
+      total_lines: number
+      truncated: boolean
+    }>(
+      `/api/v1/runner/runs/${encodeURIComponent(runId)}/file?path=${encodeURIComponent(rawPath)}&format=json`,
+    ),
+  browseRepoTree: (repoId: string, ref = '', dirPath = '') => {
+    const qs = new URLSearchParams()
+    qs.set('repo_id', repoId)
+    if (ref) qs.set('ref', ref)
+    if (dirPath) qs.set('path', dirPath)
+    return request<{
+      repo_id: string
+      repo_name: string
+      ref: string
+      path: string
+      source_mode: string
+      entries: Array<{ name: string; path: string; type: 'dir' | 'file'; size?: number }>
+    }>(`/api/v1/repos/browse/tree?${qs.toString()}`)
+  },
+  browseRepoFile: (repoId: string, ref: string, filePath: string) => {
+    const qs = new URLSearchParams()
+    qs.set('repo_id', repoId)
+    if (ref) qs.set('ref', ref)
+    qs.set('path', filePath)
+    qs.set('format', 'json')
+    return request<{
+      repo_id: string
+      repo_name: string
+      ref: string
+      path: string
+      filename: string
+      mime_type: string
+      is_image: boolean
+      is_binary: boolean
+      content?: string
+      total_lines: number
+      truncated: boolean
+      size_bytes: number
+    }>(`/api/v1/repos/browse/file?${qs.toString()}`)
+  },
 }

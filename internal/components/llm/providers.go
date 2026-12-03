@@ -78,6 +78,11 @@ func (p *openAICompatProvider) Health(_ context.Context) components.Status {
 	}
 }
 
+func isEffectivelyEmptyContent(s string) bool {
+	cleaned := strings.TrimSpace(strings.Trim(s, "#*-_`> \t\r\n"))
+	return len([]rune(cleaned)) < 4
+}
+
 func (p *openAICompatProvider) Generate(ctx context.Context, prompt string, opts components.GenerateOptions) (string, error) {
 	base := strings.TrimRight(strings.TrimSpace(p.profile.BaseURL), "/")
 	if base == "" {
@@ -117,78 +122,102 @@ func (p *openAICompatProvider) Generate(ctx context.Context, prompt string, opts
 	}
 	msgs = append(msgs, map[string]string{"role": "user", "content": prompt})
 
-	bodyBytes, err := json.Marshal(map[string]any{
-		"model":       model,
-		"messages":    msgs,
-		"temperature": temp,
-		"max_tokens":  maxTokens,
-		"stream":      false,
-	})
-	if err != nil {
-		return "", err
-	}
+	curMaxTokens := maxTokens
+	for attempt := 0; attempt < 2; attempt++ {
+		bodyBytes, err := json.Marshal(map[string]any{
+			"model":       model,
+			"messages":    msgs,
+			"temperature": temp,
+			"max_tokens":  curMaxTokens,
+			"stream":      false,
+		})
+		if err != nil {
+			return "", err
+		}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if p.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+p.apiKey)
-	}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if p.apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+p.apiKey)
+		}
 
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("请求 OpenAI 兼容接口失败: %w", err)
-	}
-	defer resp.Body.Close()
+		resp, err := p.client.Do(req)
+		if err != nil {
+			return "", fmt.Errorf("请求 OpenAI 兼容接口失败: %w", err)
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
 
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if resp.StatusCode >= 300 {
-		return "", fmt.Errorf("OpenAI 兼容接口返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
-	}
+		if resp.StatusCode >= 300 {
+			return "", fmt.Errorf("OpenAI 兼容接口返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		}
 
-	var decoded struct {
-		Choices []struct {
-			FinishReason string `json:"finish_reason"`
-			Message      struct {
-				Content          string `json:"content"`
-				ReasoningContent string `json:"reasoning_content"`
-			} `json:"message"`
-		} `json:"choices"`
-		Usage struct {
-			PromptTokens     int `json:"prompt_tokens"`
-			CompletionTokens int `json:"completion_tokens"`
-			TotalTokens      int `json:"total_tokens"`
-		} `json:"usage"`
-		Error *struct {
-			Message string `json:"message"`
-		} `json:"error"`
+		var decoded struct {
+			Choices []struct {
+				FinishReason string `json:"finish_reason"`
+				Message      struct {
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
+				} `json:"message"`
+			} `json:"choices"`
+			Usage struct {
+				PromptTokens     int `json:"prompt_tokens"`
+				CompletionTokens int `json:"completion_tokens"`
+				TotalTokens      int `json:"total_tokens"`
+			} `json:"usage"`
+			Error *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			return "", fmt.Errorf("解析 OpenAI 兼容响应失败: %w", err)
+		}
+		if decoded.Error != nil && decoded.Error.Message != "" {
+			return "", errors.New(decoded.Error.Message)
+		}
+		if len(decoded.Choices) == 0 {
+			return "", errors.New("模型返回空 choices")
+		}
+		ch0 := decoded.Choices[0]
+		content := strings.TrimSpace(ch0.Message.Content)
+		log.Printf(
+			"[llm/openai_compat] profile=%s model=%s max_tokens=%d finish_reason=%q content_bytes=%d reasoning_bytes=%d usage=(prompt=%d, completion=%d, total=%d)",
+			p.profile.Name,
+			model,
+			curMaxTokens,
+			ch0.FinishReason,
+			len(content),
+			len(ch0.Message.ReasoningContent),
+			decoded.Usage.PromptTokens,
+			decoded.Usage.CompletionTokens,
+			decoded.Usage.TotalTokens,
+		)
+
+		reasoningExhausted := strings.EqualFold(ch0.FinishReason, "length") &&
+			len(ch0.Message.ReasoningContent) > 0 &&
+			isEffectivelyEmptyContent(content)
+		if reasoningExhausted {
+			if attempt == 0 && curMaxTokens < 16384 {
+				nextMax := curMaxTokens * 2
+				if nextMax < 8192 {
+					nextMax = 8192
+				}
+				if nextMax > 16384 {
+					nextMax = 16384
+				}
+				log.Printf("[llm/openai_compat] profile=%s model=%s reasoning exhausted max_tokens=%d, retrying with max_tokens=%d",
+					p.profile.Name, model, curMaxTokens, nextMax)
+				curMaxTokens = nextMax
+				continue
+			}
+			return "", fmt.Errorf("模型思考链耗尽输出上限（max_tokens=%d, reasoning=%dB），未生成有效正文", curMaxTokens, len(ch0.Message.ReasoningContent))
+		}
+		return content, nil
 	}
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		return "", fmt.Errorf("解析 OpenAI 兼容响应失败: %w", err)
-	}
-	if decoded.Error != nil && decoded.Error.Message != "" {
-		return "", errors.New(decoded.Error.Message)
-	}
-	if len(decoded.Choices) == 0 {
-		return "", errors.New("模型返回空 choices")
-	}
-	ch0 := decoded.Choices[0]
-	content := strings.TrimSpace(ch0.Message.Content)
-	log.Printf(
-		"[llm/openai_compat] profile=%s model=%s max_tokens=%d finish_reason=%q content_bytes=%d reasoning_bytes=%d usage=(prompt=%d, completion=%d, total=%d)",
-		p.profile.Name,
-		model,
-		maxTokens,
-		ch0.FinishReason,
-		len(content),
-		len(ch0.Message.ReasoningContent),
-		decoded.Usage.PromptTokens,
-		decoded.Usage.CompletionTokens,
-		decoded.Usage.TotalTokens,
-	)
-	return content, nil
+	return "", errors.New("模型未返回有效内容")
 }
 
 func (p *openAICompatProvider) ChatWithTools(ctx context.Context, messages []components.ChatMessage, tools []components.ToolDefinition, opts components.GenerateOptions) (components.ChatResponse, error) {

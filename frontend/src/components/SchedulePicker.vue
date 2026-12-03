@@ -1,0 +1,490 @@
+<script setup lang="ts">
+import { computed, reactive, ref, watch } from 'vue'
+import {
+  SCHEDULE_PRESETS,
+  WEEKDAY_OPTIONS,
+  buildCronFromSchedule,
+  describeCronExpr,
+  parseCronToSchedule,
+  previewNextRuns,
+  validateCronExpr,
+  type ScheduleMode,
+} from '../utils/schedule'
+
+const props = withDefaults(
+  defineProps<{
+    modelValue: string
+    allowManual?: boolean
+  }>(),
+  {
+    allowManual: true,
+  },
+)
+
+const emit = defineEmits<{
+  'update:modelValue': [value: string]
+}>()
+
+const state = reactive(parseCronToSchedule(props.modelValue))
+const rawInput = ref(props.modelValue || '')
+const addHourPick = ref(18)
+
+const MODE_TABS: { key: ScheduleMode; label: string }[] = [
+  ...(props.allowManual ? [{ key: 'manual' as const, label: '仅手动' }] : []),
+  { key: 'hours', label: '每隔几小时' },
+  { key: 'minutes', label: '每隔几分钟' },
+  { key: 'daily', label: '每天定时' },
+  { key: 'weekly', label: '每周定时' },
+]
+
+const HOUR_INTERVALS = [1, 2, 3, 4, 6, 8, 12]
+const MINUTE_INTERVALS = [5, 10, 15, 20, 30]
+const QUICK_MINUTES = [0, 15, 30, 45]
+const ALL_HOURS = Array.from({ length: 24 }, (_, i) => i)
+
+// Sync external modelValue changes (e.g. when switching between create & edit modals)
+watch(
+  () => props.modelValue,
+  (val) => {
+    const next = (val || '').trim()
+    if (next === rawInput.value.trim()) return
+    const parsed = parseCronToSchedule(next)
+    Object.assign(state, parsed)
+    rawInput.value = next
+  },
+)
+
+function emitFromState() {
+  const expr = buildCronFromSchedule(state)
+  rawInput.value = expr
+  emit('update:modelValue', expr)
+}
+
+function selectMode(mode: ScheduleMode) {
+  state.mode = mode
+  if (mode === 'daily' && state.hours.length === 0) state.hours = [10]
+  if (mode === 'weekly') {
+    if (state.weekdays.length === 0) state.weekdays = [5]
+    if (state.hours.length === 0) state.hours = [18]
+  }
+  emitFromState()
+}
+
+function applyPreset(cron: string) {
+  const parsed = parseCronToSchedule(cron)
+  Object.assign(state, parsed)
+  rawInput.value = cron
+  emit('update:modelValue', cron)
+}
+
+function toggleWeekday(day: number) {
+  const idx = state.weekdays.indexOf(day)
+  if (idx >= 0) {
+    if (state.weekdays.length > 1) {
+      state.weekdays.splice(idx, 1)
+    }
+  } else {
+    state.weekdays.push(day)
+  }
+  emitFromState()
+}
+
+function addHourPoint() {
+  const h = Number(addHourPick.value)
+  if (!state.hours.includes(h)) {
+    state.hours = [...state.hours, h].sort((a, b) => a - b)
+    emitFromState()
+  }
+}
+
+function removeHourPoint(h: number) {
+  if (state.hours.length <= 1) return
+  state.hours = state.hours.filter((x) => x !== h)
+  emitFromState()
+}
+
+function onWindowChange() {
+  if (state.endHour < state.startHour) {
+    state.endHour = state.startHour
+  }
+  emitFromState()
+}
+
+function onRawCronInput(val: string) {
+  rawInput.value = val
+  const trimmed = val.trim()
+  if (!trimmed) {
+    state.mode = 'manual'
+    state.rawCron = ''
+    emit('update:modelValue', '')
+    return
+  }
+  if (validateCronExpr(trimmed) === null) {
+    const parsed = parseCronToSchedule(trimmed)
+    Object.assign(state, parsed)
+  } else {
+    state.mode = 'custom'
+    state.rawCron = trimmed
+  }
+  emit('update:modelValue', trimmed)
+}
+
+const currentExpr = computed(() => (props.modelValue || '').trim())
+const validationError = computed(() => validateCronExpr(currentExpr.value))
+const summaryText = computed(() => describeCronExpr(currentExpr.value))
+const nextRuns = computed(() => previewNextRuns(currentExpr.value, 3))
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0')
+}
+</script>
+
+<template>
+  <div class="sched-box stack" style="gap: 10px">
+    <!-- Mode Tabs -->
+    <div class="sched-tabs">
+      <button
+        v-for="tab in MODE_TABS"
+        :key="tab.key"
+        type="button"
+        class="sched-tab"
+        :class="{ active: state.mode === tab.key }"
+        @click="selectMode(tab.key)"
+      >
+        {{ tab.label }}
+      </button>
+    </div>
+
+    <!-- Quick Presets -->
+    <div class="row sched-presets">
+      <span class="muted" style="font-size: 11.5px">常用预设：</span>
+      <button
+        v-for="p in SCHEDULE_PRESETS"
+        :key="p.cron"
+        type="button"
+        class="preset-chip"
+        :class="{ active: currentExpr === p.cron }"
+        @click="applyPreset(p.cron)"
+      >
+        {{ p.label }}
+      </button>
+    </div>
+
+    <!-- Mode: Manual -->
+    <div v-if="state.mode === 'manual'" class="muted" style="font-size: 12.5px">
+      不自动定时执行，仅在点击「立即执行」或在聊天中手动提问时触发。
+    </div>
+
+    <!-- Mode: Every N Hours -->
+    <div v-else-if="state.mode === 'hours'" class="stack" style="gap: 10px">
+      <div class="sched-grid">
+        <label class="field">
+          <span>执行频率</span>
+          <select v-model.number="state.intervalHours" @change="emitFromState">
+            <option v-for="n in HOUR_INTERVALS" :key="n" :value="n">
+              {{ n === 1 ? '每 1 小时' : `每隔 ${n} 小时` }}
+            </option>
+          </select>
+        </label>
+        <label class="field">
+          <span>在每小时的第几分执行</span>
+          <select v-model.number="state.minute" @change="emitFromState">
+            <option v-for="m in QUICK_MINUTES" :key="m" :value="m">
+              {{ m === 0 ? '整点 (:00)' : `:${pad2(m)}` }}
+            </option>
+          </select>
+        </label>
+        <label class="field">
+          <span>执行日期</span>
+          <select v-model="state.dayScope" @change="emitFromState">
+            <option value="workdays">仅工作日（周一至周五）</option>
+            <option value="every_day">每天（含周末）</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="row" style="gap: 10px; flex-wrap: wrap">
+        <label class="row" style="cursor: pointer; font-size: 12.5px">
+          <input v-model="state.useHourWindow" type="checkbox" style="width: auto" @change="emitFromState" />
+          <span>限定生效时段（避免夜间打扰）</span>
+        </label>
+        <template v-if="state.useHourWindow">
+          <div class="row" style="gap: 6px; font-size: 12.5px">
+            <select v-model.number="state.startHour" style="width: auto" @change="onWindowChange">
+              <option v-for="h in ALL_HOURS" :key="h" :value="h">{{ pad2(h) }}:00</option>
+            </select>
+            <span class="muted">至</span>
+            <select v-model.number="state.endHour" style="width: auto" @change="onWindowChange">
+              <option v-for="h in ALL_HOURS" :key="h" :value="h" :disabled="h < state.startHour">
+                {{ pad2(h) }}:00
+              </option>
+            </select>
+          </div>
+        </template>
+      </div>
+    </div>
+
+    <!-- Mode: Every N Minutes -->
+    <div v-else-if="state.mode === 'minutes'" class="stack" style="gap: 10px">
+      <div class="sched-grid-2">
+        <label class="field">
+          <span>执行频率</span>
+          <select v-model.number="state.intervalMinutes" @change="emitFromState">
+            <option v-for="n in MINUTE_INTERVALS" :key="n" :value="n">每隔 {{ n }} 分钟</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>执行日期</span>
+          <select v-model="state.dayScope" @change="emitFromState">
+            <option value="workdays">仅工作日（周一至周五）</option>
+            <option value="every_day">每天（含周末）</option>
+          </select>
+        </label>
+      </div>
+      <div class="row" style="gap: 10px; flex-wrap: wrap">
+        <label class="row" style="cursor: pointer; font-size: 12.5px">
+          <input v-model="state.useHourWindow" type="checkbox" style="width: auto" @change="emitFromState" />
+          <span>限定生效时段</span>
+        </label>
+        <template v-if="state.useHourWindow">
+          <div class="row" style="gap: 6px; font-size: 12.5px">
+            <select v-model.number="state.startHour" style="width: auto" @change="onWindowChange">
+              <option v-for="h in ALL_HOURS" :key="h" :value="h">{{ pad2(h) }}:00</option>
+            </select>
+            <span class="muted">至</span>
+            <select v-model.number="state.endHour" style="width: auto" @change="onWindowChange">
+              <option v-for="h in ALL_HOURS" :key="h" :value="h" :disabled="h < state.startHour">
+                {{ pad2(h) }}:59
+              </option>
+            </select>
+          </div>
+        </template>
+      </div>
+    </div>
+
+    <!-- Mode: Daily / Weekly Fixed Time -->
+    <div v-else-if="state.mode === 'daily' || state.mode === 'weekly'" class="stack" style="gap: 10px">
+      <div v-if="state.mode === 'daily'" class="row" style="gap: 8px; flex-wrap: wrap">
+        <span class="muted" style="font-size: 12.5px">执行日期：</span>
+        <button
+          type="button"
+          class="day-pill"
+          :class="{ active: state.dayScope === 'workdays' }"
+          @click="state.dayScope = 'workdays'; emitFromState()"
+        >
+          仅工作日（周一至周五）
+        </button>
+        <button
+          type="button"
+          class="day-pill"
+          :class="{ active: state.dayScope === 'every_day' }"
+          @click="state.dayScope = 'every_day'; emitFromState()"
+        >
+          每天
+        </button>
+      </div>
+
+      <div v-else class="row" style="gap: 6px; flex-wrap: wrap">
+        <span class="muted" style="font-size: 12.5px">选择星期：</span>
+        <button
+          v-for="w in WEEKDAY_OPTIONS"
+          :key="w.value"
+          type="button"
+          class="day-pill"
+          :class="{ active: state.weekdays.includes(w.value) }"
+          @click="toggleWeekday(w.value)"
+        >
+          {{ w.label }}
+        </button>
+      </div>
+
+      <div class="stack" style="gap: 6px">
+        <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+          <span class="muted" style="font-size: 12.5px">触发时间：</span>
+          <span v-for="h in state.hours" :key="h" class="time-tag">
+            {{ pad2(h) }}:{{ pad2(state.minute) }}
+            <button
+              v-if="state.hours.length > 1"
+              type="button"
+              class="time-tag-del"
+              title="移除该时间点"
+              @click="removeHourPoint(h)"
+            >
+              ×
+            </button>
+          </span>
+          <div class="row" style="gap: 4px">
+            <select v-model.number="addHourPick" style="width: auto; padding: 3px 6px; font-size: 12px">
+              <option v-for="h in ALL_HOURS" :key="h" :value="h">{{ pad2(h) }} 时</option>
+            </select>
+            <button type="button" class="ghost" style="padding: 3px 8px; font-size: 12px" @click="addHourPoint">
+              + 加时间点
+            </button>
+          </div>
+          <label class="row" style="gap: 4px; font-size: 12px; margin-left: auto">
+            <span class="muted">分钟</span>
+            <select v-model.number="state.minute" style="width: auto; padding: 3px 6px; font-size: 12px" @change="emitFromState">
+              <option v-for="m in [0, 5, 10, 15, 20, 30, 45]" :key="m" :value="m">:{{ pad2(m) }}</option>
+            </select>
+          </label>
+        </div>
+      </div>
+    </div>
+
+    <!-- Mode: Custom fallback hint -->
+    <div v-else class="muted" style="font-size: 12.5px">
+      当前为自定义 Cron 表达式，可在下方「高级」栏修改，或点击上方标签切换回可视化选择。
+    </div>
+
+    <!-- Live Summary & Upcoming Runs -->
+    <div class="sched-summary" :class="{ invalid: !!validationError }">
+      <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 6px">
+        <strong style="font-size: 13px">{{ validationError ? validationError : summaryText }}</strong>
+        <code v-if="currentExpr && !validationError" class="sched-cron-badge">{{ currentExpr }}</code>
+      </div>
+      <div v-if="nextRuns.length > 0" class="muted" style="font-size: 11.5px; margin-top: 3px">
+        最近执行：{{ nextRuns.join(' · ') }}
+      </div>
+    </div>
+
+    <!-- Collapsible Advanced Cron Input -->
+    <details class="lg-disclosure" :open="state.mode === 'custom' || !!validationError">
+      <summary>高级：查看或手写 5 段 Cron 表达式</summary>
+      <div class="lg-disclosure-body">
+        <label class="field">
+          <span>Cron 表达式（分 时 日 月 周，留空表示仅手动触发）</span>
+          <input
+            :value="rawInput"
+            placeholder="例如：0 10-18/2 * * 1-5"
+            @input="onRawCronInput(($event.target as HTMLInputElement).value)"
+          />
+        </label>
+      </div>
+    </details>
+  </div>
+</template>
+
+<style scoped>
+.sched-box {
+  background: var(--bg-elevated);
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+.sched-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.sched-tab {
+  padding: 5px 11px;
+  font-size: 12.5px;
+  border-radius: 7px;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  border: 1px solid var(--hairline);
+}
+.sched-tab:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.sched-tab.active,
+.sched-tab.active:hover {
+  background: var(--accent-primary);
+  color: var(--accent-primary-ink);
+  border-color: transparent;
+  font-weight: 600;
+}
+.sched-presets {
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.preset-chip {
+  padding: 3px 9px;
+  font-size: 11.5px;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  border: 1px solid var(--hairline);
+}
+.preset-chip:hover,
+.preset-chip.active {
+  border-color: var(--accent-primary);
+  color: var(--accent-primary);
+  background: var(--bg-active);
+}
+.sched-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+.sched-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 10px;
+}
+.day-pill {
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: 7px;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  border: 1px solid var(--hairline);
+}
+.day-pill:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.day-pill.active,
+.day-pill.active:hover {
+  background: var(--bg-active-strong);
+  color: var(--accent-primary);
+  border-color: var(--accent-primary);
+  font-weight: 600;
+}
+.time-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  background: var(--bg-active);
+  color: var(--accent-primary);
+}
+.time-tag-del {
+  padding: 0 2px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+.sched-summary {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border-left: 3px solid var(--accent-primary);
+}
+.sched-summary.invalid {
+  border-left-color: var(--accent-rose);
+  color: var(--accent-rose);
+}
+.sched-cron-badge {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--code-inline-bg);
+  color: var(--text-code);
+}
+@media (max-width: 720px) {
+  .sched-grid,
+  .sched-grid-2 {
+    grid-template-columns: 1fr;
+  }
+}
+</style>

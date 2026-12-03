@@ -11,6 +11,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
+	"sort"
 	"strings"
 	"time"
 
@@ -122,9 +124,85 @@ func (c *Client) ListProjects(ctx context.Context, search string, limit int) ([]
 	return out, nil
 }
 
+
 // ListMergeRequests implements components.CodeHost with default scope.
 func (c *Client) ListMergeRequests(ctx context.Context, project, state string) ([]components.MergeRequest, error) {
 	return c.QueryMergeRequests(ctx, project, "all", state, "", 20)
+}
+
+// resolveProjectIdentifier normalizes a GitLab project input:
+// - Full HTTP/SSH URL (e.g. https://gitlab.example.com/group/repo.git or /-/tree/...) -> "group/repo"
+// - Numeric ID or "group/repo" -> kept as-is
+// - Bare short repo name (e.g. "q-fnd") -> resolved via /api/v4/projects search to "group/repo".
+func (c *Client) resolveProjectIdentifier(ctx context.Context, raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	// SSH URL: git@host:group/repo.git
+	if strings.HasPrefix(s, "git@") {
+		if idx := strings.Index(s, ":"); idx >= 0 {
+			s = strings.TrimSpace(s[idx+1:])
+		}
+	} else if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
+		if u, err := url.Parse(s); err == nil && u.Path != "" {
+			s = strings.TrimPrefix(u.Path, "/")
+		}
+	}
+	if cut := strings.Index(s, "/-/"); cut >= 0 {
+		s = s[:cut]
+	}
+	s = strings.Trim(strings.TrimSuffix(s, ".git"), "/")
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "/") {
+		return s
+	}
+	allDigits := true
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return s
+	}
+
+	matchFrom := func(projects []Project) string {
+		for _, p := range projects {
+			pwn := strings.TrimSpace(p.PathWithNamespace)
+			if pwn == "" {
+				continue
+			}
+			if strings.EqualFold(path.Base(pwn), s) || strings.EqualFold(strings.TrimSpace(p.Name), s) {
+				return pwn
+			}
+		}
+		if len(projects) == 1 && strings.TrimSpace(projects[0].PathWithNamespace) != "" {
+			return strings.TrimSpace(projects[0].PathWithNamespace)
+		}
+		return ""
+	}
+
+	if projects, err := c.ListProjects(ctx, s, 20); err == nil {
+		if hit := matchFrom(projects); hit != "" {
+			return hit
+		}
+	}
+	// Fallback without membership=true for visible group/internal repos
+	q := url.Values{}
+	q.Set("simple", "true")
+	q.Set("search", s)
+	q.Set("per_page", "20")
+	var allProjects []Project
+	if err := c.getJSON(ctx, "/api/v4/projects", q, &allProjects); err == nil {
+		if hit := matchFrom(allProjects); hit != "" {
+			return hit
+		}
+	}
+	return s
 }
 
 // QueryMergeRequests queries merge requests globally or for a specific project path/ID.
@@ -146,7 +224,7 @@ func (c *Client) QueryMergeRequests(ctx context.Context, project, scope, state, 
 	q.Set("per_page", fmt.Sprintf("%d", limit))
 
 	endpoint := "/api/v4/merge_requests"
-	if p := strings.TrimSpace(project); p != "" {
+	if p := c.resolveProjectIdentifier(ctx, project); p != "" {
 		endpoint = "/api/v4/projects/" + url.PathEscape(p) + "/merge_requests"
 	}
 
@@ -187,10 +265,12 @@ func (c *Client) QueryMergeRequests(ctx context.Context, project, scope, state, 
 	return out, nil
 }
 
+
 // ListRemoteCommits reads commits for a remote branch, falling back to merged MRs
 // with the same source branch if the remote branch was already deleted after merge.
 func (c *Client) ListRemoteCommits(ctx context.Context, project, branch string, authors []string) ([]components.RemoteCommit, error) {
-	projEsc := url.PathEscape(strings.TrimSpace(project))
+	resolved := c.resolveProjectIdentifier(ctx, project)
+	projEsc := url.PathEscape(resolved)
 	if projEsc == "" {
 		return nil, fmt.Errorf("GitLab 项目路径或 ID 不能为空")
 	}
@@ -257,6 +337,7 @@ func (c *Client) ListRemoteCommits(ctx context.Context, project, branch string, 
 	}
 	return out, nil
 }
+
 
 // ExchangePasswordToken exchanges GitLab username + password for an OAuth2
 // access/refresh token pair via POST /oauth/token (grant_type=password).
@@ -378,18 +459,41 @@ type BranchInfo struct {
 	CommitSubject string
 }
 
-// ListBranches returns up to limit branches for a GitLab project path or ID.
+type BranchQueryOptions struct {
+	Limit  int    // max branches to fetch (default 100, clamped 1..1000)
+	Sort   string // "updated_desc" (default) | "name_asc"
+	Search string // optional fuzzy search keyword passed to GitLab API
+}
+
+// ListBranches returns up to limit branches sorted by most recently updated first.
 func (c *Client) ListBranches(ctx context.Context, project string, limit int) ([]BranchInfo, error) {
-	project = strings.TrimSpace(project)
+	return c.QueryBranches(ctx, project, BranchQueryOptions{
+		Limit: limit,
+		Sort:  "updated_desc",
+	})
+}
+
+// QueryBranches fetches GitLab branches with configurable limit (paginated when > 100),
+// sort order ("updated_desc" or "name_asc"), and optional server-side fuzzy search.
+func (c *Client) QueryBranches(ctx context.Context, project string, opts BranchQueryOptions) ([]BranchInfo, error) {
+	project = c.resolveProjectIdentifier(ctx, project)
 	if project == "" {
 		return nil, fmt.Errorf("GitLab 项目路径不能为空")
 	}
-	if limit <= 0 || limit > 100 {
+	limit := opts.Limit
+	if limit <= 0 {
 		limit = 100
 	}
-	q := url.Values{}
-	q.Set("per_page", fmt.Sprintf("%d", limit))
-	var raw []struct {
+	if limit > 1000 {
+		limit = 1000
+	}
+	sortMode := strings.ToLower(strings.TrimSpace(opts.Sort))
+	if sortMode != "name_asc" {
+		sortMode = "updated_desc"
+	}
+	search := strings.TrimSpace(opts.Search)
+
+	type rawBranch struct {
 		Name    string `json:"name"`
 		Default bool   `json:"default"`
 		Commit  struct {
@@ -398,22 +502,72 @@ func (c *Client) ListBranches(ctx context.Context, project string, limit int) ([
 			CommittedDate string `json:"committed_date"`
 		} `json:"commit"`
 	}
-	path := fmt.Sprintf("/api/v4/projects/%s/repository/branches", url.PathEscape(project))
-	if err := c.getJSON(ctx, path, q, &raw); err != nil {
-		return nil, err
+
+	apiPath := fmt.Sprintf("/api/v4/projects/%s/repository/branches", url.PathEscape(project))
+	out := make([]BranchInfo, 0, min(limit, 100))
+	seen := make(map[string]bool, min(limit, 100))
+	for page := 1; len(out) < limit && page <= 10; page++ {
+		remaining := limit - len(out)
+		perPage := 100
+		if remaining < perPage {
+			perPage = remaining
+		}
+		q := url.Values{}
+		q.Set("per_page", fmt.Sprintf("%d", perPage))
+		q.Set("page", fmt.Sprintf("%d", page))
+		if sortMode == "updated_desc" {
+			q.Set("sort", "updated_desc")
+		}
+		if search != "" {
+			q.Set("search", search)
+		}
+		var raw []rawBranch
+		if err := c.getJSON(ctx, apiPath, q, &raw); err != nil {
+			if page == 1 {
+				return nil, err
+			}
+			break
+		}
+		for _, b := range raw {
+			if b.Name == "" || seen[b.Name] {
+				continue
+			}
+			seen[b.Name] = true
+			out = append(out, BranchInfo{
+				Name:          b.Name,
+				Default:       b.Default,
+				CommitSHA:     b.Commit.ID,
+				CommitDate:    b.Commit.CommittedDate,
+				CommitSubject: b.Commit.Title,
+			})
+			if len(out) >= limit {
+				break
+			}
+		}
+		if len(raw) < perPage {
+			break
+		}
 	}
-	out := make([]BranchInfo, 0, len(raw))
-	for _, b := range raw {
-		out = append(out, BranchInfo{
-			Name:          b.Name,
-			Default:       b.Default,
-			CommitSHA:     b.Commit.ID,
-			CommitDate:    b.Commit.CommittedDate,
-			CommitSubject: b.Commit.Title,
+
+	if sortMode == "name_asc" {
+		sort.SliceStable(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	} else {
+		sort.SliceStable(out, func(i, j int) bool {
+			ti, ei := time.Parse(time.RFC3339, out[i].CommitDate)
+			tj, ej := time.Parse(time.RFC3339, out[j].CommitDate)
+			if ei == nil && ej == nil {
+				if !ti.Equal(tj) {
+					return ti.After(tj)
+				}
+			} else if out[i].CommitDate != out[j].CommitDate {
+				return out[i].CommitDate > out[j].CommitDate
+			}
+			return out[i].Name < out[j].Name
 		})
 	}
 	return out, nil
 }
+
 
 // CreateBranch creates a new remote branch directly on GitLab via REST API v4.
 func (c *Client) CreateBranch(ctx context.Context, project, newBranch, baseRef string) (BranchInfo, error) {
@@ -511,4 +665,240 @@ func matchesAuthor(name, email string, aliases []string) bool {
 		}
 	}
 	return false
+}
+
+
+// ListMergeRequestsByBranch lists all GitLab MRs (opened/merged/closed) whose
+// source_branch matches branchName for the given project (supports short name,
+// group/project path, or full URL).
+func (c *Client) ListMergeRequestsByBranch(ctx context.Context, project, branchName string) ([]components.MergeRequest, error) {
+	br := strings.TrimSpace(branchName)
+	if br == "" {
+		return nil, nil
+	}
+	q := url.Values{}
+	q.Set("source_branch", br)
+	q.Set("state", "all")
+	q.Set("order_by", "updated_at")
+	q.Set("per_page", "20")
+
+	resolved := c.resolveProjectIdentifier(ctx, project)
+	endpoint := "/api/v4/merge_requests"
+	if resolved != "" {
+		endpoint = "/api/v4/projects/" + url.PathEscape(resolved) + "/merge_requests"
+	} else {
+		q.Set("scope", "all")
+	}
+
+	var raw []struct {
+		IID          int    `json:"iid"`
+		Title        string `json:"title"`
+		State        string `json:"state"`
+		SourceBranch string `json:"source_branch"`
+		TargetBranch string `json:"target_branch"`
+		WebURL       string `json:"web_url"`
+		References   struct {
+			Full string `json:"full"`
+		} `json:"references"`
+	}
+	if err := c.getJSON(ctx, endpoint, q, &raw); err != nil {
+		return nil, err
+	}
+	out := make([]components.MergeRequest, 0, len(raw))
+	for _, mr := range raw {
+		id := mr.References.Full
+		if id == "" {
+			if resolved != "" {
+				id = fmt.Sprintf("%s!%d", resolved, mr.IID)
+			} else {
+				id = fmt.Sprintf("!%d", mr.IID)
+			}
+		}
+		out = append(out, components.MergeRequest{
+			ID:           id,
+			Title:        mr.Title,
+			State:        mr.State,
+			SourceBranch: mr.SourceBranch,
+			TargetBranch: mr.TargetBranch,
+			WebURL:       mr.WebURL,
+		})
+	}
+	return out, nil
+}
+
+// GetMergeRequestByKeyOrURL fetches a single GitLab MR by its remote_key
+// (e.g. "cloud/q-fnd!123") or web_url (".../cloud/q-fnd/-/merge_requests/123").
+func (c *Client) GetMergeRequestByKeyOrURL(ctx context.Context, remoteKey, webURL string) (*components.MergeRequest, error) {
+	proj, iid := parseGitLabMRRef(remoteKey, webURL)
+	if proj == "" || iid == "" {
+		return nil, fmt.Errorf("无法解析 GitLab MR 项目与编号 (%q)", remoteKey)
+	}
+	resolved := c.resolveProjectIdentifier(ctx, proj)
+	if resolved == "" {
+		resolved = proj
+	}
+	var raw struct {
+		IID          int    `json:"iid"`
+		Title        string `json:"title"`
+		State        string `json:"state"`
+		SourceBranch string `json:"source_branch"`
+		TargetBranch string `json:"target_branch"`
+		WebURL       string `json:"web_url"`
+		References   struct {
+			Full string `json:"full"`
+		} `json:"references"`
+	}
+	endpoint := fmt.Sprintf("/api/v4/projects/%s/merge_requests/%s", url.PathEscape(resolved), url.PathEscape(iid))
+	if err := c.getJSON(ctx, endpoint, nil, &raw); err != nil {
+		return nil, err
+	}
+	id := raw.References.Full
+	if id == "" {
+		id = fmt.Sprintf("%s!%d", resolved, raw.IID)
+	}
+	return &components.MergeRequest{
+		ID:           id,
+		Title:        raw.Title,
+		State:        raw.State,
+		SourceBranch: raw.SourceBranch,
+		TargetBranch: raw.TargetBranch,
+		WebURL:       raw.WebURL,
+	}, nil
+}
+
+func parseGitLabMRRef(remoteKey, webURL string) (project, iid string) {
+	if u := strings.TrimSpace(webURL); u != "" {
+		if parsed, err := url.Parse(u); err == nil {
+			p := strings.Trim(parsed.Path, "/")
+			if idx := strings.Index(p, "/-/merge_requests/"); idx > 0 {
+				proj := p[:idx]
+				rest := p[idx+len("/-/merge_requests/"):]
+				if slash := strings.Index(rest, "/"); slash > 0 {
+					rest = rest[:slash]
+				}
+				if proj != "" && rest != "" {
+					return proj, rest
+				}
+			}
+		}
+	}
+	k := strings.TrimSpace(remoteKey)
+	if idx := strings.LastIndex(k, "!"); idx > 0 {
+		return strings.TrimSpace(k[:idx]), strings.TrimSpace(k[idx+1:])
+	}
+	return "", ""
+}
+
+type TreeEntry struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+	Type string `json:"type"` // "dir" | "file"
+	Mode string `json:"mode,omitempty"`
+}
+
+func (c *Client) ListTree(ctx context.Context, project, ref, dirPath string) ([]TreeEntry, error) {
+	projID := c.resolveProjectIdentifier(ctx, project)
+	if projID == "" {
+		return nil, fmt.Errorf("未指定 GitLab 仓库路径")
+	}
+	cleanDir := strings.Trim(strings.TrimSpace(dirPath), "/")
+	out := make([]TreeEntry, 0, 64)
+	for page := 1; page <= 5; page++ {
+		q := url.Values{}
+		q.Set("per_page", "100")
+		q.Set("page", fmt.Sprintf("%d", page))
+		if strings.TrimSpace(ref) != "" {
+			q.Set("ref", strings.TrimSpace(ref))
+		}
+		if cleanDir != "" {
+			q.Set("path", cleanDir)
+		}
+		var raw []struct {
+			Name string `json:"name"`
+			Path string `json:"path"`
+			Type string `json:"type"`
+			Mode string `json:"mode"`
+		}
+		apiPath := "/api/v4/projects/" + url.PathEscape(projID) + "/repository/tree"
+		if err := c.getJSON(ctx, apiPath, q, &raw); err != nil {
+			return nil, err
+		}
+		for _, item := range raw {
+			typ := "file"
+			if item.Type == "tree" {
+				typ = "dir"
+			}
+			out = append(out, TreeEntry{
+				Name: item.Name,
+				Path: item.Path,
+				Type: typ,
+				Mode: item.Mode,
+			})
+		}
+		if len(raw) < 100 {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (c *Client) GetFileRaw(ctx context.Context, project, ref, filePath string, maxBytes int64) ([]byte, bool, error) {
+	if c.cfg.BaseURL == "" {
+		return nil, false, fmt.Errorf("GitLab base_url 未配置")
+	}
+	projID := c.resolveProjectIdentifier(ctx, project)
+	if projID == "" {
+		return nil, false, fmt.Errorf("未指定 GitLab 仓库路径")
+	}
+	cleanFile := strings.Trim(strings.TrimSpace(filePath), "/")
+	if cleanFile == "" {
+		return nil, false, fmt.Errorf("文件路径不能为空")
+	}
+	if maxBytes <= 0 {
+		maxBytes = 2 << 20
+	}
+	q := url.Values{}
+	if strings.TrimSpace(ref) != "" {
+		q.Set("ref", strings.TrimSpace(ref))
+	}
+	u := c.cfg.BaseURL + "/api/v4/projects/" + url.PathEscape(projID) + "/repository/files/" + url.PathEscape(cleanFile) + "/raw"
+	if len(q) > 0 {
+		u += "?" + q.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	if c.cfg.Secret != "" {
+		if strings.EqualFold(c.cfg.AuthType, "oauth_password") {
+			req.Header.Set("Authorization", "Bearer "+c.cfg.Secret)
+		} else {
+			req.Header.Set("PRIVATE-TOKEN", c.cfg.Secret)
+		}
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, false, fmt.Errorf("GitLab 读取文件网络失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, false, fmt.Errorf("GitLab 认证或权限失败 (HTTP %d)", resp.StatusCode)
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, false, fmt.Errorf("远端文件不存在: %s", cleanFile)
+	}
+	if resp.StatusCode >= 400 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, false, fmt.Errorf("GitLab 读取文件失败 (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+	buf, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	truncated := int64(len(buf)) > maxBytes
+	if truncated {
+		buf = buf[:maxBytes]
+	}
+	return buf, truncated, nil
 }

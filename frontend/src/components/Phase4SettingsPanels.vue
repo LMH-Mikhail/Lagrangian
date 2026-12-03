@@ -2,6 +2,8 @@
 import { onMounted, reactive, ref } from 'vue'
 import { api } from '../api/client'
 import FloatingToast from './FloatingToast.vue'
+import SchedulePicker from './SchedulePicker.vue'
+import { describeCronExpr, validateCronExpr } from '../utils/schedule'
 import type {
   AgentRunner,
   BotInstance,
@@ -105,6 +107,7 @@ const llmForm = reactive({
 
 const editingBotId = ref('')
 const showBotModal = ref(false)
+const editingRouteId = ref('')
 const showRouteModal = ref(false)
 const botForm = reactive({
   name: '',
@@ -451,9 +454,61 @@ async function removeBot(b: BotInstance) {
   msg.value = `已删除机器人「${b.name}」。`
 }
 
-async function addBotRoute() {
+function roleForEventKind(kind: string): string {
+  if (kind === 'nightly_digest') return 'digest'
+  if (kind === 'report') return 'report'
+  return 'inspection'
+}
+
+function resetRouteForm() {
+  editingRouteId.value = ''
+  routeForm.name = ''
+  routeForm.bot_id = ''
+  routeForm.role = 'inspection'
+  routeForm.event_kind = 'inspection'
+  routeForm.cron_expr = '0 10-18/2 * * 1-5'
+  routeForm.issue_assignee = 'me'
+  routeForm.issue_exclude_done = true
+  routeForm.project = ''
+  routeForm.issue_statuses = ''
+  routeForm.mr_scope = 'assigned_to_me,created_by_me'
+}
+
+function openCreateRoute() {
+  resetRouteForm()
+  showRouteModal.value = true
+}
+
+function startEditRoute(r: BotRoute) {
+  editingRouteId.value = r.id
+  routeForm.name = r.name || ''
+  routeForm.bot_id = r.bot_id || ''
+  routeForm.role = r.role || roleForEventKind(r.event_kind)
+  routeForm.event_kind = r.event_kind || 'inspection'
+  routeForm.cron_expr = r.cron_expr || ''
+  const f = r.filter || {}
+  routeForm.issue_assignee = f.issue_assignee || 'me'
+  routeForm.issue_exclude_done = f.issue_exclude_done !== 'false'
+  routeForm.project = f.project || ''
+  routeForm.issue_statuses = f.issue_statuses || ''
+  routeForm.mr_scope = f.mr_scope || 'assigned_to_me,created_by_me'
+  showRouteModal.value = true
+}
+
+function cancelEditRoute() {
+  showRouteModal.value = false
+  resetRouteForm()
+}
+
+async function saveBotRoute() {
   if (!routeForm.name.trim()) {
-    errMsg.value = '请填写定时路由名称。'
+    errMsg.value = '请填写定时推送规则名称。'
+    return
+  }
+  const cronTrimmed = routeForm.cron_expr.trim()
+  const cronErr = validateCronExpr(cronTrimmed)
+  if (cronErr) {
+    errMsg.value = `执行时间表有误：${cronErr}`
     return
   }
   busy.value = true
@@ -466,21 +521,27 @@ async function addBotRoute() {
       if (routeForm.issue_statuses.trim()) filter.issue_statuses = routeForm.issue_statuses.trim()
       if (routeForm.mr_scope.trim()) filter.mr_scope = routeForm.mr_scope.trim()
     }
-    await api.createBotRoute({
+    const payload = {
       name: routeForm.name.trim(),
       bot_id: routeForm.bot_id,
-      role: routeForm.role,
+      role: roleForEventKind(routeForm.event_kind),
       event_kind: routeForm.event_kind,
-      cron_expr: routeForm.cron_expr.trim(),
+      cron_expr: cronTrimmed,
       filter,
       enabled: true,
-    })
-    routeForm.name = ''
+    }
+    if (editingRouteId.value) {
+      await api.updateBotRoute(editingRouteId.value, payload)
+      msg.value = `定时推送规则「${payload.name}」已更新。`
+    } else {
+      await api.createBotRoute(payload)
+      msg.value = `定时推送规则「${payload.name}」已创建。`
+    }
     showRouteModal.value = false
+    resetRouteForm()
     await loadData()
-    msg.value = '定时推送规则已创建。'
   } catch (err) {
-    errMsg.value = err instanceof Error ? err.message : '创建路由失败'
+    errMsg.value = err instanceof Error ? err.message : '保存定时规则失败'
   } finally {
     busy.value = false
   }
@@ -503,7 +564,7 @@ async function triggerRoute(r: BotRoute) {
     const res = await api.triggerBotRoute(r.id)
     await loadData()
     emit('changed')
-    msg.value = `路由「${r.name}」已触发，入队 ${res.queued} 条 Outbox 消息。`
+    msg.value = `规则「${r.name}」已触发，入队 ${res.queued} 条待发送消息。`
   } catch (err) {
     errMsg.value = err instanceof Error ? err.message : '触发失败'
   } finally {
@@ -743,7 +804,7 @@ async function runInboundTest() {
             <strong>定时推送规则 ({{ botRoutes.length }})</strong>
             <span class="muted" style="font-size: 12px">按时间表自动执行巡检、晚间小结或工作报告，并推送至指定机器人。</span>
           </div>
-          <button class="primary" @click="showRouteModal = true">+ 添加定时规则</button>
+          <button class="primary" @click="openCreateRoute">+ 添加定时规则</button>
         </div>
         <div v-if="botRoutes.length === 0" class="muted" style="font-size: 13px; padding: 8px 0">
           暂无定时推送规则。不添加时机器人仍支持随时在聊天中手动触发对话与巡检。
@@ -751,12 +812,13 @@ async function runInboundTest() {
         <div v-for="r in botRoutes" :key="r.id" class="item-row row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
           <div class="stack" style="gap: 2px">
             <strong>{{ r.name }}</strong>
-            <span class="muted" style="font-size: 12px">
-              类型：{{ eventKindLabel(r.event_kind) }} · 计划：<code>{{ r.cron_expr || '仅手动触发' }}</code>
+            <span class="muted" style="font-size: 12px" :title="r.cron_expr ? `Cron: ${r.cron_expr}` : '仅手动触发'">
+              类型：{{ eventKindLabel(r.event_kind) }} · 计划：<strong>{{ describeCronExpr(r.cron_expr) }}</strong>
               <template v-if="formatRouteFilter(r)"> · 范围：{{ formatRouteFilter(r) }}</template>
             </span>
           </div>
           <div class="row" style="gap: 6px">
+            <button :disabled="busy" @click="startEditRoute(r)">编辑</button>
             <button :disabled="busy" @click="triggerRoute(r)">立即执行</button>
             <button class="danger" @click="removeRoute(r)">删除</button>
           </div>
@@ -940,12 +1002,12 @@ async function runInboundTest() {
         </div>
       </div>
 
-      <!-- Modal: Add Bot Cron Route -->
-      <div v-if="showRouteModal" class="lg-modal-backdrop" @click.self="showRouteModal = false">
+      <!-- Modal: Add / Edit Bot Cron Route -->
+      <div v-if="showRouteModal" class="lg-modal-backdrop" @click.self="cancelEditRoute">
         <div class="lg-modal-card">
           <div class="lg-modal-head">
-            <h3>添加定时推送规则</h3>
-            <button class="ghost" @click="showRouteModal = false">关闭</button>
+            <h3>{{ editingRouteId ? '编辑定时推送规则' : '添加定时推送规则' }}</h3>
+            <button class="ghost" @click="cancelEditRoute">关闭</button>
           </div>
           <div class="lg-modal-body">
             <div class="grid-2">
@@ -963,18 +1025,18 @@ async function runInboundTest() {
                 </select>
               </label>
             </div>
-            <div class="grid-2">
-              <label class="field">
-                <span>执行时间表（5 段 Cron，如 0 10 * * 1-5 表示工作日 10:00）</span>
-                <input v-model="routeForm.cron_expr" placeholder="0 10 * * 1-5" />
-              </label>
-              <label class="field">
-                <span>发送到哪个机器人</span>
-                <select v-model="routeForm.bot_id">
-                  <option value="">自动发送到匹配该功能的机器人</option>
-                  <option v-for="b in bots" :key="b.id" :value="b.id">仅发送至：{{ b.name }}</option>
-                </select>
-              </label>
+
+            <label class="field">
+              <span>发送到哪个机器人</span>
+              <select v-model="routeForm.bot_id">
+                <option value="">自动发送到匹配该功能的机器人</option>
+                <option v-for="b in bots" :key="b.id" :value="b.id">仅发送至：{{ b.name }}</option>
+              </select>
+            </label>
+
+            <div class="stack" style="gap: 6px">
+              <span class="muted" style="font-size: 12.5px">执行时间表</span>
+              <SchedulePicker v-model="routeForm.cron_expr" />
             </div>
 
             <template v-if="routeForm.event_kind === 'inspection'">
@@ -1015,9 +1077,9 @@ async function runInboundTest() {
             </template>
           </div>
           <div class="lg-modal-foot">
-            <button class="ghost" @click="showRouteModal = false">取消</button>
-            <button class="primary" :disabled="busy" @click="addBotRoute">
-              {{ busy ? '保存中…' : '保存规则' }}
+            <button class="ghost" @click="cancelEditRoute">取消</button>
+            <button class="primary" :disabled="busy" @click="saveBotRoute">
+              {{ busy ? '保存中…' : editingRouteId ? '保存修改' : '保存规则' }}
             </button>
           </div>
         </div>

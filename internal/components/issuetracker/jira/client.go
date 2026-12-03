@@ -166,6 +166,169 @@ func (c *Client) SearchIssues(ctx context.Context, query components.IssueQuery) 
 	return items, nil
 }
 
+// GetIssueDetail fetches full description, recent comments, and attachment
+// metadata for a single Jira issue via GET /rest/api/2/issue/{key}.
+func (c *Client) GetIssueDetail(ctx context.Context, key string) (components.IssueDetail, error) {
+	cleanKey := strings.ToUpper(strings.TrimSpace(key))
+	if cleanKey == "" {
+		return components.IssueDetail{}, fmt.Errorf("工单号不能为空")
+	}
+	q := url.Values{}
+	q.Set("fields", "summary,description,status,priority,assignee,reporter,comment,attachment")
+
+	var resp struct {
+		Key    string `json:"key"`
+		Fields struct {
+			Summary     string `json:"summary"`
+			Description string `json:"description"`
+			Status      struct {
+				Name string `json:"name"`
+			} `json:"status"`
+			Priority *struct {
+				Name string `json:"name"`
+			} `json:"priority"`
+			Assignee *struct {
+				DisplayName string `json:"displayName"`
+				Name        string `json:"name"`
+			} `json:"assignee"`
+			Reporter *struct {
+				DisplayName string `json:"displayName"`
+				Name        string `json:"name"`
+			} `json:"reporter"`
+			Comment *struct {
+				Comments []struct {
+					Author *struct {
+						DisplayName string `json:"displayName"`
+						Name        string `json:"name"`
+					} `json:"author"`
+					Body    string `json:"body"`
+					Created string `json:"created"`
+				} `json:"comments"`
+			} `json:"comment"`
+			Attachment []struct {
+				ID       string `json:"id"`
+				Filename string `json:"filename"`
+				MimeType string `json:"mimeType"`
+				Size     int64  `json:"size"`
+				Content  string `json:"content"`
+			} `json:"attachment"`
+		} `json:"fields"`
+	}
+
+	if err := c.getJSON(ctx, "/rest/api/2/issue/"+url.PathEscape(cleanKey), q, &resp); err != nil {
+		return components.IssueDetail{}, err
+	}
+
+	pickUser := func(u *struct {
+		DisplayName string `json:"displayName"`
+		Name        string `json:"name"`
+	}) string {
+		if u == nil {
+			return ""
+		}
+		if strings.TrimSpace(u.DisplayName) != "" {
+			return strings.TrimSpace(u.DisplayName)
+		}
+		return strings.TrimSpace(u.Name)
+	}
+
+	det := components.IssueDetail{
+		IssueItem: components.IssueItem{
+			Key:      resp.Key,
+			Title:    resp.Fields.Summary,
+			Status:   resp.Fields.Status.Name,
+			Assignee: pickUser(resp.Fields.Assignee),
+			WebURL:   c.cfg.BaseURL + "/browse/" + resp.Key,
+		},
+		ConnectionID: c.cfg.ID,
+		Reporter:     pickUser(resp.Fields.Reporter),
+		Description:  strings.TrimSpace(resp.Fields.Description),
+	}
+	if resp.Fields.Priority != nil {
+		det.Priority = strings.TrimSpace(resp.Fields.Priority.Name)
+	}
+	if resp.Fields.Comment != nil && len(resp.Fields.Comment.Comments) > 0 {
+		all := resp.Fields.Comment.Comments
+		if len(all) > 15 {
+			all = all[len(all)-15:]
+		}
+		for _, cm := range all {
+			det.Comments = append(det.Comments, components.IssueComment{
+				Author:    pickUser(cm.Author),
+				Body:      strings.TrimSpace(cm.Body),
+				CreatedAt: strings.TrimSpace(cm.Created),
+			})
+		}
+	}
+	for _, att := range resp.Fields.Attachment {
+		det.Attachments = append(det.Attachments, components.IssueAttachment{
+			ID:         att.ID,
+			Filename:   att.Filename,
+			MimeType:   att.MimeType,
+			SizeBytes:  att.Size,
+			ContentURL: att.Content,
+		})
+	}
+	return det, nil
+}
+
+// DownloadAttachment downloads a Jira attachment using the connection's auth
+// credentials, restricting requests to the configured Jira host to prevent SSRF.
+func (c *Client) DownloadAttachment(ctx context.Context, contentURL string, maxBytes int64) ([]byte, string, error) {
+	if c.cfg.BaseURL == "" {
+		return nil, "", fmt.Errorf("Jira base_url 未配置")
+	}
+	target := strings.TrimSpace(contentURL)
+	if target == "" {
+		return nil, "", fmt.Errorf("附件地址为空")
+	}
+	if strings.HasPrefix(target, "/") {
+		target = c.cfg.BaseURL + target
+	}
+	baseParsed, err := url.Parse(c.cfg.BaseURL)
+	if err != nil {
+		return nil, "", err
+	}
+	targetParsed, err := url.Parse(target)
+	if err != nil {
+		return nil, "", err
+	}
+	if !strings.EqualFold(baseParsed.Host, targetParsed.Host) {
+		return nil, "", fmt.Errorf("安全拦截：附件域名 %q 与已配置工单服务域名不匹配", targetParsed.Host)
+	}
+	if maxBytes <= 0 {
+		maxBytes = 10 << 20
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	if c.cfg.Secret != "" {
+		if strings.EqualFold(c.cfg.AuthType, "basic") {
+			cred := base64.StdEncoding.EncodeToString([]byte(c.cfg.Username + ":" + c.cfg.Secret))
+			req.Header.Set("Authorization", "Basic "+cred)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+c.cfg.Secret)
+		}
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, "", fmt.Errorf("下载工单附件失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, "", fmt.Errorf("下载工单附件失败 (HTTP %d)", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, "", err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, "", fmt.Errorf("附件体积超出上限 (%d 字节)", maxBytes)
+	}
+	return data, resp.Header.Get("Content-Type"), nil
+}
+
 // BuildJQL constructs a deterministic JQL expression from structured query filters.
 func BuildJQL(query components.IssueQuery) string {
 	var clauses []string

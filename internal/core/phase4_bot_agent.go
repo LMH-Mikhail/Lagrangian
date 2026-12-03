@@ -83,9 +83,12 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 	}
 	hasKB := len(kbs) > 0
 	allowWrite := canBotWriteTools(b)
+	allowDecisionReply := !strings.EqualFold(strings.TrimSpace(b.Options["tool_policy"]), "read_only")
+	openDecisions, _ := store.ListAutoRunDecisions(ctx, "open", "", 20)
+	pendingActions, _ := store.ListBotPendingActions(ctx, b.ID, normalizeBotSenderKey(sender), "pending", 10)
 
-	tools := buildDynamicBotTools(b, hasIssueTracker, hasCodeHost, hasKB, allowWrite)
-	sysPrompt := buildBotSystemPrompt(b, hasIssueTracker, hasCodeHost, hasKB, allowWrite)
+	tools := buildDynamicBotTools(b, hasIssueTracker, hasCodeHost, hasKB, allowWrite, allowDecisionReply)
+	sysPrompt := buildBotSystemPrompt(b, hasIssueTracker, hasCodeHost, hasKB, allowWrite, allowDecisionReply, openDecisions, pendingActions)
 
 	messages := make([]components.ChatMessage, 0, len(history)+2)
 	for _, h := range history {
@@ -109,7 +112,7 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 		MaxTokens:   4096,
 	}
 
-	const maxToolRounds = 5
+	const maxToolRounds = 8
 	usedTools := false
 	for round := 0; round < maxToolRounds; round++ {
 		resp, _, err := s.ChatWithToolsLLM(ctx, "bot", "", messages, tools, opts)
@@ -138,7 +141,7 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 			ToolCalls: resp.ToolCalls,
 		})
 		for _, tc := range resp.ToolCalls {
-			toolOut := s.executeBotTool(ctx, b, allowWrite, tc.Name, tc.Arguments)
+			toolOut := s.executeBotTool(ctx, b, sender, allowWrite, allowDecisionReply, tc.Name, tc.Arguments)
 			log.Printf("[bot_agent] bot=%s tool=%s out_bytes=%d", b.ID, tc.Name, len(toolOut))
 			messages = append(messages, components.ChatMessage{
 				Role:       "tool",
@@ -220,28 +223,49 @@ func (s *Service) runBotExternalRunner(ctx context.Context, b domain.BotInstance
 	return cliProv.Generate(ctx, bld.String(), components.GenerateOptions{})
 }
 
-func buildBotSystemPrompt(b domain.BotInstance, hasIssueTracker, hasCodeHost, hasKB, allowWrite bool) string {
+func buildBotSystemPrompt(b domain.BotInstance, hasIssueTracker, hasCodeHost, hasKB, allowWrite, allowDecisionReply bool, openDecisions []domain.AutoRunDecision, pendingActions []domain.BotPendingAction) string {
 	var parts []string
 	parts = append(parts,
-		"你是 Lagrangian 工程工作台的通用助手，通过工具获取真实实时数据后再回答问题。",
-		fmt.Sprintf("当前时间：%s。严禁编造不存在的任务、工单、MR/PR 或结论；遇到实时数据问题优先调用工具核实。", time.Now().Format("2006-01-02 15:04")),
+		"你是 Lagrangian 工程工作台的通用助手，通过工具获取真实实时数据并执行操作后再回答用户。",
+		fmt.Sprintf("当前时间：%s。严禁编造不存在的任务、工单、MR/PR、分支、运行状态或执行结果；遇到实时数据或操作需求优先调用工具处理。", time.Now().Format("2006-01-02 15:04")),
 	)
 	var caps []string
-	caps = append(caps, "任务台账查询（list_tasks / get_task_detail）")
+	caps = append(caps, "星轨总览（get_orbit_snapshot 全局态势快照）")
+	caps = append(caps, "任务台账（查询/详情；写权限下支持新建/更新/归档/删除、记进展/删进展、绑定解绑仓库分支、扫描绑定提交与 Rebase 核对、绑定解绑及一键同步外部工单与分支 MR）")
+	caps = append(caps, "自主执行（查询模板/Runner/运行队列/分步结果与最终结果、预检与 Runner 健康检查；写权限下支持单条及按工单批量入队、编辑、启动、取消运行/批次、清理 Worktree、回复待决策问题、管理模板与自动接单规则）")
+	caps = append(caps, "项目与代码（查询工作站/本地及远端仓库/仓库源/分支操作历史；写权限下支持同步仓库源、扫描本地仓、设置默认基线分支、刷新远端分支、两阶段切/建分支、管理仓库源与工作站扫描/采集源）")
 	if hasIssueTracker {
-		caps = append(caps, "外部工单查询（query_issues，默认仅查指派给当前用户且未完成的工单，可按参数切换全员/项目/状态）")
+		caps = append(caps, "外部工单（query_issues 默认仅查指派给当前用户且未完成的工单、get_issue_detail 查正文与评论、list_issue_followups / set_issue_followup 管理本地跟进状态）")
 	}
 	if hasCodeHost {
-		caps = append(caps, "代码托管 MR/PR 查询（query_merge_requests）")
+		caps = append(caps, "代码托管（query_merge_requests 查 MR/PR、query_codehost_branches 搜远端分支、query_remote_commits 查远端提交）")
 	}
-	if hasKB {
-		caps = append(caps, "知识库检索（search_knowledge）")
-	}
-	caps = append(caps, "实时巡检（run_inspection）与工作报告生成（generate_report）")
-	if allowWrite {
-		caps = append(caps, "写入操作（create_task / add_task_progress / set_issue_followup / enqueue_auto_run）")
-	}
+	caps = append(caps, "知识库（search_knowledge 检索；manage_knowledge 查库/目录/读全文/双向链接/同步/新建文档/覆写与删库）")
+	caps = append(caps, "工作报告与巡检（run_inspection 实时巡检、generate_report 按配置或自定义周期生成、manage_reports 管理配置/历史快照/推送）")
+	caps = append(caps, "AI 对话（manage_agent_threads 查/同步/忽略恢复/关联解绑任务）")
+	caps = append(caps, "系统配置（manage_system_overview / manage_integrations / manage_llm_routing / manage_bots_and_outbox 非密钥运维与路由管理）")
 	parts = append(parts, "当前实例已挂载的平台能力："+strings.Join(caps, "；")+"。")
+	parts = append(parts, "安全与消歧规则：1) 高风险写操作（删除任务/进展/知识库/报告配置与快照/连接/路由/模板/规则/源、覆写已有文档、取消运行/批次、清理 Worktree、本地切/建分支、停用组件/连接/模型）工具只生成预览与确认编号 C#，必须将预览内容清晰展示给用户，等待用户明确确认后再调用 confirm_pending_action 执行；2) 禁止通过对话接收或修改明文密钥/Token/API Key，且禁止停用或删除当前响应机器人自身；3) 当工具返回 needs_disambiguation=true 时，列出候选项请用户选择，不得自行猜选。")
+	if len(openDecisions) > 0 && allowDecisionReply {
+		var dlines []string
+		dlines = append(dlines, "当前存在等待用户决策的挂起工作流（若用户自然语言答复了其中一项或多项决策，请逐条调用 answer_run_decision 提交，切勿只口头回复而不调用工具）：")
+		for _, d := range openDecisions {
+			line := fmt.Sprintf("- [%s] 任务「%s」步骤「%s」：%s", d.ShortCode, d.TaskTitle, d.StageName, truncateRunes(d.Question, 160))
+			if len(d.Options) > 0 {
+				line += "（选项：" + strings.Join(d.Options, " / ") + "）"
+			}
+			dlines = append(dlines, line)
+		}
+		parts = append(parts, strings.Join(dlines, "\n"))
+	}
+	if len(pendingActions) > 0 && allowWrite {
+		var alines []string
+		alines = append(alines, "当前会话存在等待用户二次确认的高风险操作（若用户明确回复确认或取消，请立即调用 confirm_pending_action 或 cancel_pending_action，切勿只口头确认）：")
+		for _, a := range pendingActions {
+			alines = append(alines, fmt.Sprintf("- [%s] %s（到期：%s）", a.ShortCode, a.TargetSummary, a.ExpiresAt.Local().Format("15:04")))
+		}
+		parts = append(parts, strings.Join(alines, "\n"))
+	}
 	parts = append(parts, "回答要求：简洁、准确、客观，输出适合企业微信阅读的 Markdown；若用户询问上一轮巡检或追问某条记录，请结合会话历史并调用工具查证。")
 	if custom := strings.TrimSpace(b.Options["system_prompt"]); custom != "" {
 		parts = append(parts, "\n用户自定义机器人规则与偏好：\n"+custom)
@@ -249,7 +273,7 @@ func buildBotSystemPrompt(b domain.BotInstance, hasIssueTracker, hasCodeHost, ha
 	return strings.Join(parts, "\n")
 }
 
-func buildDynamicBotTools(b domain.BotInstance, hasIssueTracker, hasCodeHost, hasKB, allowWrite bool) []components.ToolDefinition {
+func buildDynamicBotTools(b domain.BotInstance, hasIssueTracker, hasCodeHost, hasKB, allowWrite, allowDecisionReply bool) []components.ToolDefinition {
 	tools := []components.ToolDefinition{
 		{
 			Name:        "list_tasks",
@@ -290,14 +314,45 @@ func buildDynamicBotTools(b domain.BotInstance, hasIssueTracker, hasCodeHost, ha
 		},
 		{
 			Name:        "generate_report",
-			Description: "生成工作日报或周报汇总。",
+			Description: "按预设报告配置、快捷周期（daily/weekly/monthly）或自定义起止日期生成工作报告快照，并可选择立即推送到指定职责的机器人。",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"period": map[string]any{"type": "string", "enum": []string{"daily", "weekly"}, "description": "daily 或 weekly"},
+					"period":            map[string]any{"type": "string", "enum": []string{"daily", "weekly", "monthly"}, "description": "快捷周期：daily（默认）/ weekly / monthly"},
+					"config_id":         map[string]any{"type": "string", "description": "可选工作报告配置 ID 或名称"},
+					"title":             map[string]any{"type": "string", "description": "可选自定义报告标题"},
+					"period_start":      map[string]any{"type": "string", "description": "可选自定义开始日期 YYYY-MM-DD"},
+					"period_end":        map[string]any{"type": "string", "description": "可选自定义结束日期 YYYY-MM-DD"},
+					"dispatch_bot_role": map[string]any{"type": "string", "description": "可选生成后同步推送的机器人职责角色（如 report）"},
 				},
 			},
 		},
+		{
+			Name:        "list_pending_decisions",
+			Description: "查询当前处于挂起状态、等待用户决策的工作流问题列表（包含编号 D1/D2、任务标题、步骤名称、问题和备选项）。",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"status": map[string]any{"type": "string", "description": "可选状态：open（默认，含 deferred 与 notified）/ deferred / notified / answered"},
+				},
+			},
+		},
+	}
+
+	if allowDecisionReply {
+		tools = append(tools, components.ToolDefinition{
+			Name:        "answer_run_decision",
+			Description: "提交用户对某个挂起工作流待决策问题的答复并自动唤醒工作流续跑，或取消该挂起任务。用户一次回复多条决策时应分别调用。",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"code":   map[string]any{"type": "string", "description": "决策短编号（如 D1、D2）或完整决策 ID"},
+					"answer": map[string]any{"type": "string", "description": "用户的决策结论或取消原因"},
+					"cancel": map[string]any{"type": "boolean", "description": "为 true 时取消该挂起工作流，默认 false（提交决策并恢复续跑）"},
+				},
+				"required": []string{"code", "answer"},
+			},
+		})
 	}
 
 	if hasIssueTracker {
@@ -395,26 +450,45 @@ func buildDynamicBotTools(b domain.BotInstance, hasIssueTracker, hasCodeHost, ha
 				},
 			})
 		}
-		if botHasAnyRole(b, "task_entry", "all") {
-			tools = append(tools, components.ToolDefinition{
-				Name:        "enqueue_auto_run",
-				Description: "将任务加入自主执行队列。",
+		tools = append(tools,
+			components.ToolDefinition{
+				Name:        "list_pending_actions",
+				Description: "查询当前会话尚未确认的高风险待确认操作列表（编号 C1/C2 等）。",
+				Parameters:  map[string]any{"type": "object", "properties": map[string]any{}},
+			},
+			components.ToolDefinition{
+				Name:        "confirm_pending_action",
+				Description: "在用户明确同意后，按确认编号（如 C1）执行已挂起的高风险操作。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"task_id":     map[string]any{"type": "string", "description": "任务 ID"},
-						"template_id": map[string]any{"type": "string", "description": "工作流模板 ID（如 feature / bugfix / design / test_qa）"},
+						"code": map[string]any{"type": "string", "description": "待确认编号（如 C1），若当前仅有 1 条待确认项可留空"},
 					},
-					"required": []string{"task_id"},
 				},
-			})
-		}
+			},
+			components.ToolDefinition{
+				Name:        "cancel_pending_action",
+				Description: "取消并作废已挂起的高风险待确认操作。",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"code": map[string]any{"type": "string", "description": "待确认编号（如 C1），若当前仅有 1 条待确认项可留空"},
+					},
+				},
+			},
+		)
 	}
+
+	tools = append(tools, buildBotTaskAndIssueTools(hasIssueTracker, hasCodeHost, allowWrite)...)
+	tools = append(tools, buildBotRunnerTools(b, allowWrite)...)
+	tools = append(tools, buildBotRepoTools(hasCodeHost, allowWrite)...)
+	tools = append(tools, buildBotKnowledgeReportsOrbitAgentTools(allowWrite)...)
+	tools = append(tools, buildBotSystemConfigTools(allowWrite)...)
 
 	return tools
 }
 
-func (s *Service) executeBotTool(ctx context.Context, b domain.BotInstance, allowWrite bool, name, rawArgs string) string {
+func (s *Service) executeBotTool(ctx context.Context, b domain.BotInstance, sender string, allowWrite, allowDecisionReply bool, name, rawArgs string) string {
 	store, _, err := s.requireStore()
 	if err != nil {
 		return toolErrJSON(err)
@@ -476,25 +550,47 @@ func (s *Service) executeBotTool(ctx context.Context, b domain.BotInstance, allo
 		if tid == "" {
 			return toolErrJSON(fmt.Errorf("缺少 task_id"))
 		}
-		detail, err := s.GetTaskDetail(ctx, tid)
+		task, cands, err := s.resolveBotTask(ctx, store, tid, true)
 		if err != nil {
 			return toolErrJSON(err)
 		}
-		prog := make([]map[string]any, 0, 5)
+		if len(cands) > 0 {
+			return taskCandidatesJSON(tid, cands)
+		}
+		detail, err := s.GetTaskDetail(ctx, task.ID)
+		if err != nil {
+			return toolErrJSON(err)
+		}
+		prog := make([]map[string]any, 0, 8)
 		for i, p := range detail.Progress {
-			if i >= 5 {
+			if i >= 8 {
 				break
 			}
 			prog = append(prog, map[string]any{
+				"id":    p.ID,
 				"date":  p.OccurredOn,
 				"title": p.Title,
 				"body":  truncateRunes(p.Body, 300),
+			})
+		}
+		commits := make([]map[string]any, 0, 10)
+		for i, c := range detail.Commits {
+			if i >= 10 {
+				break
+			}
+			commits = append(commits, map[string]any{
+				"id":     c.ID,
+				"repo":   c.RepoName,
+				"branch": c.BranchName,
+				"sha":    shortSHA(c.SHA),
+				"title":  c.Title,
 			})
 		}
 		return mustToolJSON(map[string]any{
 			"task":            detail.Task,
 			"recent_progress": prog,
 			"repo_bindings":   detail.Repos,
+			"commits":         commits,
 			"remote_links":    detail.RemoteLinks,
 		})
 
@@ -630,15 +726,46 @@ func (s *Service) executeBotTool(ctx context.Context, b domain.BotInstance, allo
 
 	case "generate_report":
 		period := strArg("period")
-		if period != "weekly" {
+		if period != "weekly" && period != "monthly" {
 			period = "daily"
 		}
-		start, end := resolveReportPeriod(period, "", "")
-		snap, err := s.GenerateReport(ctx, GenerateReportInput{PeriodStart: start, PeriodEnd: end})
+		start := strArg("period_start")
+		end := strArg("period_end")
+		if start == "" || end == "" {
+			start, end = resolveReportPeriod(period, start, end)
+		}
+		configID := strArg("config_id")
+		if configID != "" {
+			if cfgs, cerr := s.ListReportConfigs(ctx); cerr == nil {
+				for _, c := range cfgs {
+					if c.ID == configID || strings.EqualFold(c.Name, configID) {
+						configID = c.ID
+						break
+					}
+				}
+			}
+		}
+		dispatchRole := ""
+		if allowWrite {
+			dispatchRole = strArg("dispatch_bot_role")
+		}
+		snap, err := s.GenerateReport(ctx, GenerateReportInput{
+			ConfigID:        configID,
+			Title:           strArg("title"),
+			PeriodStart:     start,
+			PeriodEnd:       end,
+			DispatchBotRole: dispatchRole,
+		})
 		if err != nil {
 			return toolErrJSON(err)
 		}
-		return mustToolJSON(map[string]any{"title": snap.Title, "markdown": snap.RenderedMD})
+		return mustToolJSON(map[string]any{
+			"snapshot_id":  snap.ID,
+			"title":        snap.Title,
+			"period_start": snap.PeriodStart,
+			"period_end":   snap.PeriodEnd,
+			"markdown":     snap.RenderedMD,
+		})
 
 	case "create_task":
 		if !allowWrite {
@@ -730,26 +857,89 @@ func (s *Service) executeBotTool(ctx context.Context, b domain.BotInstance, allo
 		}
 		return mustToolJSON(map[string]any{"ok": true, "followup": f})
 
-	case "enqueue_auto_run":
-		if !allowWrite {
-			return toolErrJSON(fmt.Errorf("当前机器人未开启写入权限"))
+	case "list_pending_decisions":
+		st := strArg("status")
+		if st == "" {
+			st = "open"
 		}
-		tid := strArg("task_id")
-		tpl := strArg("template_id")
-		if tpl == "" {
-			tpl = "feature"
-		}
-		detail, err := s.EnqueueAutoRun(ctx, EnqueueAutoRunInput{
-			TaskID:       tid,
-			TemplateID:   tpl,
-			ScheduleMode: "immediate",
-		})
+		decs, err := s.ListAutoRunDecisions(ctx, st, "", 30)
 		if err != nil {
 			return toolErrJSON(err)
 		}
-		return mustToolJSON(map[string]any{"ok": true, "run_id": detail.Run.ID, "status": detail.Run.Status})
+		return mustToolJSON(map[string]any{"count": len(decs), "decisions": decs})
+
+	case "answer_run_decision":
+		if !allowDecisionReply {
+			return toolErrJSON(fmt.Errorf("当前机器人设置为只读模式，无法提交决策"))
+		}
+		code := strArg("code")
+		answer := strArg("answer")
+		cancel := boolArg("cancel", false)
+		if code == "" {
+			return toolErrJSON(fmt.Errorf("缺少决策编号 code（如 D1）"))
+		}
+		by := "bot:" + b.Name
+		if sender != "" {
+			by = "bot:" + b.Name + ":" + sender
+		}
+		dec, detail, err := s.AnswerAutoRunDecision(ctx, code, answer, by, cancel)
+		if err != nil {
+			return toolErrJSON(err)
+		}
+		return mustToolJSON(map[string]any{
+			"ok":          true,
+			"short_code":  dec.ShortCode,
+			"status":      dec.Status,
+			"answer":      dec.Answer,
+			"task_title":  dec.TaskTitle,
+			"run_id":      detail.Run.ID,
+			"run_status":  detail.Run.Status,
+		})
+
+	case "list_pending_actions":
+		acts, err := store.ListBotPendingActions(ctx, b.ID, normalizeBotSenderKey(sender), "pending", 20)
+		if err != nil {
+			return toolErrJSON(err)
+		}
+		return mustToolJSON(map[string]any{"count": len(acts), "pending_actions": acts})
+
+	case "confirm_pending_action":
+		if !allowWrite {
+			return toolErrJSON(fmt.Errorf("当前机器人未开启写入权限"))
+		}
+		act, replyMD, err := s.ConfirmBotPendingAction(ctx, b, sender, strArg("code"))
+		if err != nil {
+			return toolErrJSON(err)
+		}
+		return mustToolJSON(map[string]any{"ok": true, "code": act.ShortCode, "status": act.Status, "result_md": replyMD})
+
+	case "cancel_pending_action":
+		if !allowWrite {
+			return toolErrJSON(fmt.Errorf("当前机器人未开启写入权限"))
+		}
+		act, replyMD, err := s.CancelBotPendingAction(ctx, b, sender, strArg("code"))
+		if err != nil {
+			return toolErrJSON(err)
+		}
+		return mustToolJSON(map[string]any{"ok": true, "code": act.ShortCode, "status": act.Status, "result_md": replyMD})
 
 	default:
+		parsedArgs := botToolArgs{raw: args}
+		if out, handled := s.executeBotTaskAndIssueTool(ctx, store, b, sender, allowWrite, name, parsedArgs); handled {
+			return out
+		}
+		if out, handled := s.executeBotRunnerTool(ctx, store, b, sender, allowWrite, name, parsedArgs); handled {
+			return out
+		}
+		if out, handled := s.executeBotRepoTool(ctx, store, b, sender, allowWrite, name, parsedArgs); handled {
+			return out
+		}
+		if out, handled := s.executeBotKnowledgeReportsOrbitAgentTool(ctx, store, b, sender, allowWrite, name, parsedArgs); handled {
+			return out
+		}
+		if out, handled := s.executeBotSystemConfigTool(ctx, store, b, sender, allowWrite, name, parsedArgs); handled {
+			return out
+		}
 		return toolErrJSON(fmt.Errorf("未知工具 %q", name))
 	}
 }

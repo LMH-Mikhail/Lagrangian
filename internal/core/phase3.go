@@ -541,8 +541,9 @@ func (s *Service) IngestWorkstationSync(ctx context.Context, payload domain.Work
 }
 
 // SyncLocalWorkstation scans the enabled workstation_agent_sources of a specific
-// local_direct WorkstationNode on the current host.
-func (s *Service) SyncLocalWorkstation(ctx context.Context, workstationID string) (domain.WorkstationSyncResult, error) {
+// local_direct WorkstationNode on the current host. When filterDrivers is
+// non-empty (e.g. "codex" or "antigravity"), only matching drivers are scanned.
+func (s *Service) SyncLocalWorkstation(ctx context.Context, workstationID string, filterDrivers ...string) (domain.WorkstationSyncResult, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
 		return domain.WorkstationSyncResult{}, err
@@ -559,6 +560,12 @@ func (s *Service) SyncLocalWorkstation(ctx context.Context, workstationID string
 	if err != nil {
 		return domain.WorkstationSyncResult{}, err
 	}
+	driverAllow := map[string]bool{}
+	for _, fd := range filterDrivers {
+		if d := strings.ToLower(strings.TrimSpace(fd)); d != "" {
+			driverAllow[d] = true
+		}
+	}
 	var (
 		allThreads []domain.PushedAgentThread
 		warnings   []string
@@ -566,6 +573,9 @@ func (s *Service) SyncLocalWorkstation(ctx context.Context, workstationID string
 	)
 	for _, src := range sources {
 		if !src.Enabled {
+			continue
+		}
+		if len(driverAllow) > 0 && !driverAllow[strings.ToLower(strings.TrimSpace(src.Driver))] {
 			continue
 		}
 		scannedAny = true
@@ -592,6 +602,9 @@ func (s *Service) SyncLocalWorkstation(ctx context.Context, workstationID string
 		}
 	}
 	if !scannedAny {
+		if len(driverAllow) > 0 {
+			return domain.WorkstationSyncResult{}, fmt.Errorf("%w: 当前本机节点未启用所选类型的对话源，请先在「AI 对话同步」中添加或启用", ErrValidation)
+		}
 		return domain.WorkstationSyncResult{}, fmt.Errorf("%w: 当前本机节点未启用任何对话源，请先添加或启用 Codex / Antigravity 对话源", ErrValidation)
 	}
 

@@ -381,7 +381,21 @@ func SyncOnceWithDetail(ctx context.Context, cfg Config, httpClient *http.Client
 		if err != nil {
 			preWarnings = append(preWarnings, "拉取服务端节点配置失败，回退本地配置: "+err.Error())
 		} else if hasRemote {
-			activeSources = remoteSources
+			if len(cfg.SelectedDrivers) > 0 {
+				allow := make(map[string]bool, len(cfg.SelectedDrivers))
+				for _, d := range cfg.SelectedDrivers {
+					allow[strings.ToLower(strings.TrimSpace(d))] = true
+				}
+				filtered := make([]domain.WorkstationAgentSource, 0, len(remoteSources))
+				for _, rs := range remoteSources {
+					if allow[strings.ToLower(strings.TrimSpace(rs.Driver))] {
+						filtered = append(filtered, rs)
+					}
+				}
+				activeSources = filtered
+			} else {
+				activeSources = remoteSources
+			}
 			configOrigin = "server"
 		}
 	}

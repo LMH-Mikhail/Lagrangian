@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -741,6 +742,54 @@ func (s *Service) CodeHostRemoteCommits(ctx context.Context, connID, project, br
 	}
 }
 
+// CodeHostBranches searches/lists remote branches for a project on GitLab or GitHub
+// honoring the connection's branch_limit & branch_sort options (with optional override).
+func (s *Service) CodeHostBranches(ctx context.Context, connID, project, search string, limitOverride int) ([]string, error) {
+	conn, err := s.getCodeHostConn(ctx, connID)
+	if err != nil {
+		return nil, err
+	}
+	limit, sortMode := resolveCodeHostBranchPolicy(conn)
+	if limitOverride > 0 {
+		limit = limitOverride
+		if limit > 1000 {
+			limit = 1000
+		}
+	}
+	switch conn.Driver {
+	case "gitlab":
+		client, err := s.buildGitLabClient(ctx, conn)
+		if err != nil {
+			return nil, err
+		}
+		items, err := client.QueryBranches(ctx, project, gitlab.BranchQueryOptions{
+			Limit:  limit,
+			Sort:   sortMode,
+			Search: search,
+		})
+		if err != nil {
+			return nil, err
+		}
+		out := make([]string, 0, len(items))
+		for _, b := range items {
+			out = append(out, b.Name)
+		}
+		return out, nil
+	case "github":
+		items, err := s.buildGitHubClient(conn).QueryBranches(ctx, project, search, sortMode, limit)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]string, 0, len(items))
+		for _, b := range items {
+			out = append(out, b.Name)
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("%w: 不支持的代码托管驱动 %q", ErrValidation, conn.Driver)
+	}
+}
+
 // Backward-compatible GitLab-named wrappers delegating to unified CodeHost methods.
 func (s *Service) GitLabProjects(ctx context.Context, connID, search string) ([]gitlab.Project, error) {
 	return s.CodeHostProjects(ctx, connID, search)
@@ -816,8 +865,11 @@ func (s *Service) SearchIssues(ctx context.Context, connID string, q components.
 		byKey[f.IssueKey] = f
 	}
 
+	nowSync := time.Now().UTC()
 	out := make([]IssueWithFollowup, 0, len(issues))
 	for _, item := range issues {
+		// Passively keep any task remote_links for this issue up to date
+		_, _ = store.UpdateRemoteLinkStateByKey(ctx, connID, "issue", item.Key, item.Title, item.Status, item.WebURL, nowSync)
 		localState := "active"
 		reason := ""
 		if f, ok := byKey[item.Key]; ok {
@@ -835,6 +887,127 @@ func (s *Service) SearchIssues(ctx context.Context, connID string, q components.
 
 func (s *Service) JiraSearchIssues(ctx context.Context, connID string, q components.IssueQuery) ([]JiraIssueWithFollowup, error) {
 	return s.SearchIssues(ctx, connID, q)
+}
+
+func (s *Service) buildIssueTracker(conn domain.IntegrationConnection) (components.IssueTracker, error) {
+	if conn.Kind != "issue_tracker" {
+		return nil, fmt.Errorf("%w: 该连接不是外部工单系统实例", ErrValidation)
+	}
+	sec, _ := s.resolveSecret(conn.SecretRef)
+	switch conn.Driver {
+	case "jira":
+		return jira.New(jira.Config{
+			ID:       conn.ID,
+			Name:     conn.Name,
+			BaseURL:  conn.BaseURL,
+			AuthType: conn.AuthType,
+			Username: conn.Username,
+			Secret:   sec,
+		}), nil
+	default:
+		return nil, fmt.Errorf("%w: 不支持的工单系统驱动 %q", ErrValidation, conn.Driver)
+	}
+}
+
+func extractIssueKeyFromInput(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	// Support pasting full issue URLs like http://host/browse/PROJ-123 or query ?selectedIssue=PROJ-123
+	if strings.Contains(s, "://") {
+		if idx := strings.LastIndex(s, "/browse/"); idx >= 0 {
+			rest := s[idx+len("/browse/"):]
+			for _, sep := range []string{"?", "#", "/", " ", "\t", "\n"} {
+				if p := strings.Index(rest, sep); p >= 0 {
+					rest = rest[:p]
+				}
+			}
+			if rest != "" {
+				return strings.ToUpper(strings.TrimSpace(rest))
+			}
+		}
+	}
+	// Strip surrounding punctuation or trailing notes when user pastes "PROJ-123 ..."
+	fields := strings.Fields(s)
+	if len(fields) > 0 {
+		s = fields[0]
+	}
+	return strings.ToUpper(strings.Trim(s, "[]()【】,.，。"))
+}
+
+func (s *Service) resolveIssueTrackerConn(ctx context.Context, store *storage.Store, connID, rawInput string) (domain.IntegrationConnection, error) {
+	if id := strings.TrimSpace(connID); id != "" {
+		return store.GetConnection(ctx, id)
+	}
+	conns, err := store.ListConnections(ctx, "issue_tracker")
+	if err != nil {
+		return domain.IntegrationConnection{}, err
+	}
+	rawLower := strings.ToLower(strings.TrimSpace(rawInput))
+	var firstEnabled *domain.IntegrationConnection
+	for i := range conns {
+		c := conns[i]
+		if !c.Enabled {
+			continue
+		}
+		if firstEnabled == nil {
+			firstEnabled = &c
+		}
+		base := strings.TrimRight(strings.ToLower(strings.TrimSpace(c.BaseURL)), "/")
+		if base != "" && strings.Contains(rawLower, base) {
+			return c, nil
+		}
+	}
+	if firstEnabled != nil {
+		return *firstEnabled, nil
+	}
+	return domain.IntegrationConnection{}, fmt.Errorf("%w: 当前尚未启用外部工单系统连接", ErrValidation)
+}
+
+// GetIssueDetail fetches full description, comments, and attachment metadata
+// for an external issue via any enabled issue_tracker component.
+func (s *Service) GetIssueDetail(ctx context.Context, connID, keyOrURL string) (components.IssueDetail, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return components.IssueDetail{}, err
+	}
+	key := extractIssueKeyFromInput(keyOrURL)
+	if key == "" {
+		return components.IssueDetail{}, fmt.Errorf("%w: 请提供有效的工单号或工单链接", ErrValidation)
+	}
+	conn, err := s.resolveIssueTrackerConn(ctx, store, connID, keyOrURL)
+	if err != nil {
+		return components.IssueDetail{}, err
+	}
+	tracker, err := s.buildIssueTracker(conn)
+	if err != nil {
+		return components.IssueDetail{}, err
+	}
+	det, err := tracker.GetIssueDetail(ctx, key)
+	if err != nil {
+		return components.IssueDetail{}, err
+	}
+	det.ConnectionID = conn.ID
+	_, _ = store.UpdateRemoteLinkStateByKey(ctx, conn.ID, "issue", det.Key, det.Title, det.Status, det.WebURL, time.Now().UTC())
+	return det, nil
+}
+
+// DownloadIssueAttachment downloads an attachment from an enabled issue_tracker connection.
+func (s *Service) DownloadIssueAttachment(ctx context.Context, connID, contentURL string, maxBytes int64) ([]byte, string, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return nil, "", err
+	}
+	conn, err := s.resolveIssueTrackerConn(ctx, store, connID, contentURL)
+	if err != nil {
+		return nil, "", err
+	}
+	tracker, err := s.buildIssueTracker(conn)
+	if err != nil {
+		return nil, "", err
+	}
+	return tracker.DownloadAttachment(ctx, contentURL, maxBytes)
 }
 
 type SetFollowupInput struct {
@@ -863,7 +1036,7 @@ func (s *Service) SetIssueFollowup(ctx context.Context, in SetFollowupInput) (do
 		return domain.IssueFollowup{}, fmt.Errorf("%w: local_state 仅支持 active / paused / pending_retest / verified", ErrValidation)
 	}
 	now := time.Now().UTC()
-	return store.UpsertIssueFollowup(ctx, domain.IssueFollowup{
+	saved, err := store.UpsertIssueFollowup(ctx, domain.IssueFollowup{
 		ID:           uuid.NewString(),
 		ConnectionID: in.ConnectionID,
 		IssueKey:     key,
@@ -876,6 +1049,10 @@ func (s *Service) SetIssueFollowup(ctx context.Context, in SetFollowupInput) (do
 		UpdatedAt:    now,
 		CreatedAt:    now,
 	})
+	if err == nil {
+		s.invalidateOrbitIssuesCache()
+	}
+	return saved, err
 }
 
 func (s *Service) ListIssueFollowups(ctx context.Context, connID, localState string) ([]domain.IssueFollowup, error) {
@@ -932,6 +1109,300 @@ func (s *Service) UnlinkRemote(ctx context.Context, taskID, linkID string) error
 		return err
 	}
 	return store.DeleteRemoteLink(ctx, taskID, linkID)
+}
+
+type TaskRemoteSyncResult struct {
+	RemoteLinks   []domain.RemoteLink `json:"remote_links"`
+	IssuesUpdated int                 `json:"issues_updated"`
+	MRsUpdated    int                 `json:"mrs_updated"`
+	MRsDiscovered int                 `json:"mrs_discovered"`
+	Warnings      []string            `json:"warnings,omitempty"`
+}
+
+func isGenericBaseBranch(branch, repoDefault string) bool {
+	b := strings.ToLower(strings.TrimSpace(branch))
+	if b == "" || b == "head" || b == "main" || b == "master" || b == "develop" || b == "dev" {
+		return true
+	}
+	if def := strings.ToLower(strings.TrimSpace(repoDefault)); def != "" && b == def {
+		return true
+	}
+	return false
+}
+
+// SyncTaskRemoteLinks refreshes remote_state/title for all external issues and
+// MRs linked to a task, and optionally discovers and links MRs/PRs matching
+// the task's bound repository branches.
+func (s *Service) SyncTaskRemoteLinks(ctx context.Context, taskID string, discoverMRs bool) (TaskRemoteSyncResult, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return TaskRemoteSyncResult{}, err
+	}
+	if _, err := store.GetTask(ctx, taskID); err != nil {
+		return TaskRemoteSyncResult{}, err
+	}
+	links, err := store.ListRemoteLinks(ctx, taskID)
+	if err != nil {
+		return TaskRemoteSyncResult{}, err
+	}
+	repos, _ := store.ListRepoBindings(ctx, taskID)
+	allConns, _ := store.ListConnections(ctx, "")
+	connByID := map[string]domain.IntegrationConnection{}
+	var codeHostConns []domain.IntegrationConnection
+	for _, c := range allConns {
+		connByID[c.ID] = c
+		if c.Enabled && c.Kind == "code_host" {
+			codeHostConns = append(codeHostConns, c)
+		}
+	}
+
+	res := TaskRemoteSyncResult{}
+	existingMRKeys := map[string]bool{}
+	now := time.Now().UTC()
+
+	// 1. Refresh existing linked issues & MRs
+	for _, rl := range links {
+		if rl.RemoteKind == "merge_request" {
+			existingMRKeys[strings.ToUpper(rl.ConnectionID+"|"+rl.RemoteKey)] = true
+		}
+		itemCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		switch rl.RemoteKind {
+		case "issue":
+			det, derr := s.GetIssueDetail(itemCtx, rl.ConnectionID, rl.RemoteKey)
+			if derr != nil {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("刷新工单 %s 失败: %v", rl.RemoteKey, derr))
+			} else {
+				newTitle := strings.TrimSpace(det.Title)
+				if newTitle == "" {
+					newTitle = rl.Title
+				}
+				newState := strings.TrimSpace(det.Status)
+				if newState == "" {
+					newState = rl.RemoteState
+				}
+				newURL := strings.TrimSpace(det.WebURL)
+				if newURL == "" {
+					newURL = rl.WebURL
+				}
+				if _, uerr := store.UpsertRemoteLink(ctx, domain.RemoteLink{
+					ID:           rl.ID,
+					TaskID:       taskID,
+					ConnectionID: rl.ConnectionID,
+					RemoteKind:   "issue",
+					RemoteKey:    rl.RemoteKey,
+					Title:        newTitle,
+					RemoteState:  newState,
+					WebURL:       newURL,
+					SyncedAt:     now,
+					CreatedAt:    rl.CreatedAt,
+				}); uerr == nil {
+					if newState != rl.RemoteState || newTitle != rl.Title {
+						res.IssuesUpdated++
+					}
+				}
+			}
+		case "merge_request":
+			conn, ok := connByID[rl.ConnectionID]
+			if !ok || !conn.Enabled {
+				cancel()
+				continue
+			}
+			mr, merr := s.fetchSingleCodeHostMR(itemCtx, conn, rl.RemoteKey, rl.WebURL)
+			if merr != nil {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("刷新 MR %s 失败: %v", rl.RemoteKey, merr))
+			} else if mr != nil {
+				newTitle := strings.TrimSpace(mr.Title)
+				if newTitle == "" {
+					newTitle = rl.Title
+				}
+				newState := strings.TrimSpace(mr.State)
+				if newState == "" {
+					newState = rl.RemoteState
+				}
+				newURL := strings.TrimSpace(mr.WebURL)
+				if newURL == "" {
+					newURL = rl.WebURL
+				}
+				if _, uerr := store.UpsertRemoteLink(ctx, domain.RemoteLink{
+					ID:           rl.ID,
+					TaskID:       taskID,
+					ConnectionID: rl.ConnectionID,
+					RemoteKind:   "merge_request",
+					RemoteKey:    rl.RemoteKey,
+					Title:        newTitle,
+					RemoteState:  newState,
+					WebURL:       newURL,
+					SyncedAt:     now,
+					CreatedAt:    rl.CreatedAt,
+				}); uerr == nil {
+					if newState != rl.RemoteState || newTitle != rl.Title {
+						res.MRsUpdated++
+					}
+				}
+			}
+		}
+		cancel()
+	}
+
+	// 2. Discover MRs/PRs from bound repo branches
+	if discoverMRs && len(repos) > 0 && len(codeHostConns) > 0 {
+		wsRepos, _ := store.ListWorkspaceRepos(ctx, storage.WorkspaceRepoFilter{})
+		wsByName := map[string][]domain.WorkspaceRepo{}
+		for _, wr := range wsRepos {
+			k := strings.ToLower(strings.TrimSpace(wr.Name))
+			if k != "" {
+				wsByName[k] = append(wsByName[k], wr)
+			}
+		}
+		seenBranchQuery := map[string]bool{}
+		for _, rb := range repos {
+			br := strings.TrimSpace(rb.BranchName)
+			if br == "" {
+				continue
+			}
+			// Match workspace repo metadata for project path, default branch & connection
+			var matchedWR *domain.WorkspaceRepo
+			if list := wsByName[strings.ToLower(strings.TrimSpace(rb.RepoName))]; len(list) > 0 {
+				for idx := range list {
+					if list[idx].SourceMode == "remote_host" {
+						matchedWR = &list[idx]
+						break
+					}
+				}
+				if matchedWR == nil {
+					matchedWR = &list[0]
+				}
+			}
+			defaultBr := ""
+			if matchedWR != nil {
+				defaultBr = matchedWR.DefaultBranch
+			}
+			if isGenericBaseBranch(br, defaultBr) {
+				continue
+			}
+
+			// Determine candidate code_host connection(s) and project hint
+			projectHint := strings.TrimSpace(rb.RemoteURL)
+			var targetConns []domain.IntegrationConnection
+			if matchedWR != nil {
+				if matchedWR.SourceMode == "remote_host" && strings.Contains(matchedWR.RepoPath, "/") {
+					projectHint = matchedWR.RepoPath
+				} else if projectHint == "" {
+					if strings.TrimSpace(matchedWR.RemoteURL) != "" {
+						projectHint = strings.TrimSpace(matchedWR.RemoteURL)
+					} else {
+						projectHint = strings.TrimSpace(matchedWR.WebURL)
+					}
+				}
+				if matchedWR.ConnectionID != "" {
+					if c, ok := connByID[matchedWR.ConnectionID]; ok && c.Enabled && c.Kind == "code_host" {
+						targetConns = []domain.IntegrationConnection{c}
+					}
+				}
+			}
+			if projectHint == "" {
+				projectHint = strings.TrimSpace(rb.RepoName)
+			}
+			if len(targetConns) == 0 && strings.Contains(strings.ToLower(projectHint), "://") {
+				for _, c := range codeHostConns {
+					if u, err := url.Parse(c.BaseURL); err == nil && u.Host != "" && strings.Contains(strings.ToLower(projectHint), strings.ToLower(u.Host)) {
+						targetConns = []domain.IntegrationConnection{c}
+						break
+					}
+				}
+			}
+			if len(targetConns) == 0 {
+				targetConns = codeHostConns
+			}
+
+			for _, conn := range targetConns {
+				qKey := conn.ID + "|" + strings.ToLower(projectHint) + "|" + br
+				if seenBranchQuery[qKey] {
+					continue
+				}
+				seenBranchQuery[qKey] = true
+
+				itemCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				mrs, merr := s.listCodeHostMRsByBranch(itemCtx, conn, projectHint, br)
+				cancel()
+				if merr != nil {
+					continue
+				}
+				for _, mr := range mrs {
+					rk := strings.TrimSpace(mr.ID)
+					if rk == "" {
+						continue
+					}
+					if !strings.Contains(rk, "!") && !strings.Contains(rk, "#") {
+						rk = "!" + rk
+					}
+					mapKey := strings.ToUpper(conn.ID + "|" + rk)
+					isNew := !existingMRKeys[mapKey]
+					if _, uerr := store.UpsertRemoteLink(ctx, domain.RemoteLink{
+						ID:           uuid.NewString(),
+						TaskID:       taskID,
+						ConnectionID: conn.ID,
+						RemoteKind:   "merge_request",
+						RemoteKey:    rk,
+						Title:        strings.TrimSpace(mr.Title),
+						RemoteState:  strings.TrimSpace(mr.State),
+						WebURL:       strings.TrimSpace(mr.WebURL),
+						SyncedAt:     now,
+						CreatedAt:    now,
+					}); uerr == nil {
+						existingMRKeys[mapKey] = true
+						if isNew {
+							res.MRsDiscovered++
+						} else {
+							res.MRsUpdated++
+						}
+					}
+				}
+				if len(mrs) > 0 {
+					break
+				}
+			}
+		}
+	}
+
+	refreshed, err := store.ListRemoteLinks(ctx, taskID)
+	if err != nil {
+		return res, err
+	}
+	res.RemoteLinks = refreshed
+	return res, nil
+}
+
+func (s *Service) listCodeHostMRsByBranch(ctx context.Context, conn domain.IntegrationConnection, project, branch string) ([]components.MergeRequest, error) {
+	switch conn.Driver {
+	case "gitlab":
+		client, err := s.buildGitLabClient(ctx, conn)
+		if err != nil {
+			return nil, err
+		}
+		return client.ListMergeRequestsByBranch(ctx, project, branch)
+	case "github":
+		client := s.buildGitHubClient(conn)
+		return client.ListMergeRequestsByBranch(ctx, project, branch)
+	default:
+		return nil, fmt.Errorf("不支持的代码托管驱动 %q", conn.Driver)
+	}
+}
+
+func (s *Service) fetchSingleCodeHostMR(ctx context.Context, conn domain.IntegrationConnection, remoteKey, webURL string) (*components.MergeRequest, error) {
+	switch conn.Driver {
+	case "gitlab":
+		client, err := s.buildGitLabClient(ctx, conn)
+		if err != nil {
+			return nil, err
+		}
+		return client.GetMergeRequestByKeyOrURL(ctx, remoteKey, webURL)
+	case "github":
+		client := s.buildGitHubClient(conn)
+		return client.GetMergeRequestByKeyOrURL(ctx, remoteKey, webURL)
+	default:
+		return nil, fmt.Errorf("不支持的代码托管驱动 %q", conn.Driver)
+	}
 }
 
 // --- Generic Knowledge Bases (Local Dir & Remote Git + FTS5) ---

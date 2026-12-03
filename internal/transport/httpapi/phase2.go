@@ -20,17 +20,21 @@ func (s *Server) registerPhase2Routes() {
 
 	// CodeHost (GitLab / GitHub) & Jira live remote queries
 	s.mux.HandleFunc("GET /api/v1/integrations/connections/{id}/codehost/projects", s.auth(s.handleGitLabProjects))
+	s.mux.HandleFunc("GET /api/v1/integrations/connections/{id}/codehost/branches", s.auth(s.handleCodeHostBranches))
 	s.mux.HandleFunc("GET /api/v1/integrations/connections/{id}/codehost/mrs", s.auth(s.handleGitLabMRs))
 	s.mux.HandleFunc("GET /api/v1/integrations/connections/{id}/codehost/commits", s.auth(s.handleGitLabCommits))
 	s.mux.HandleFunc("GET /api/v1/integrations/connections/{id}/gitlab/projects", s.auth(s.handleGitLabProjects))
+	s.mux.HandleFunc("GET /api/v1/integrations/connections/{id}/gitlab/branches", s.auth(s.handleCodeHostBranches))
 	s.mux.HandleFunc("GET /api/v1/integrations/connections/{id}/gitlab/mrs", s.auth(s.handleGitLabMRs))
 	s.mux.HandleFunc("GET /api/v1/integrations/connections/{id}/gitlab/commits", s.auth(s.handleGitLabCommits))
 	s.mux.HandleFunc("GET /api/v1/integrations/connections/{id}/jira/issues", s.auth(s.handleJiraIssues))
+	s.mux.HandleFunc("GET /api/v1/integrations/issues/detail", s.auth(s.handleGetIssueDetail))
 
 	// Local issue followups (pause / pending_retest / verified) & task remote links
 	s.mux.HandleFunc("GET /api/v1/integrations/followups", s.auth(s.handleListFollowups))
 	s.mux.HandleFunc("PUT /api/v1/integrations/followups", s.auth(s.handleSetFollowup))
 	s.mux.HandleFunc("POST /api/v1/tasks/{id}/remote-links", s.auth(s.handleLinkRemote))
+	s.mux.HandleFunc("POST /api/v1/tasks/{id}/remote-links/sync", s.auth(s.handleSyncTaskRemoteLinks))
 	s.mux.HandleFunc("DELETE /api/v1/tasks/{id}/remote-links/{lid}", s.auth(s.handleUnlinkRemote))
 
 	// Generic multi-knowledge-base endpoints (local_dir + remote_git + FTS5 search)
@@ -153,6 +157,22 @@ func (s *Server) handleGitLabCommits(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"commits": commits})
 }
 
+func (s *Server) handleCodeHostBranches(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit := 0
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	branches, err := s.svc.CodeHostBranches(r.Context(), r.PathValue("id"), q.Get("project"), q.Get("search"), limit)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"branches": branches})
+}
+
 func (s *Server) handleJiraIssues(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	var statuses []string
@@ -174,6 +194,16 @@ func (s *Server) handleJiraIssues(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"issues": issues})
+}
+
+func (s *Server) handleGetIssueDetail(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	det, err := s.svc.GetIssueDetail(r.Context(), q.Get("connection_id"), q.Get("key"))
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, det)
 }
 
 // --- Followups & Task Remote Links ---
@@ -222,6 +252,23 @@ func (s *Server) handleUnlinkRemote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) handleSyncTaskRemoteLinks(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		DiscoverMRs *bool `json:"discover_mrs"`
+	}
+	_ = decodeJSON(r, &body)
+	discoverMRs := true
+	if body.DiscoverMRs != nil {
+		discoverMRs = *body.DiscoverMRs
+	}
+	res, err := s.svc.SyncTaskRemoteLinks(r.Context(), r.PathValue("id"), discoverMRs)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // --- Knowledge Base Handlers ---

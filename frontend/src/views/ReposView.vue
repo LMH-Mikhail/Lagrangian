@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import DOMPurify from 'dompurify'
+import { marked } from 'marked'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { api } from '../api/client'
+import { api, repoFileAccessURL } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
 import type {
   BoundTaskRef,
@@ -508,8 +510,68 @@ const selectedWorkstation = computed(() => {
   return workstations.value.find((w) => w.id === r.workstation_id) || null
 })
 
+const remoteBranchQuery = ref('')
+const remoteBranchSearchHits = ref<string[] | null>(null)
+const searchingRemoteBranches = ref(false)
+
+const visibleRemoteBranches = computed(() => {
+  const r = selectedRepo.value
+  if (!r) return []
+  if (remoteBranchSearchHits.value !== null) {
+    return remoteBranchSearchHits.value
+  }
+  const all = r.remote_branches || []
+  const q = remoteBranchQuery.value.trim().toLowerCase()
+  if (!q) return all
+  return all.filter((b) => b.toLowerCase().includes(q))
+})
+
+const bindBranchSuggestions = computed(() => {
+  const set = new Set<string>()
+  for (const b of allBranchesForSelected.value) {
+    set.add(b.value)
+  }
+  for (const b of remoteBranchSearchHits.value || []) {
+    set.add(b)
+  }
+  return Array.from(set)
+})
+
+async function searchRemoteBranchesLive() {
+  const r = selectedRepo.value
+  const q = remoteBranchQuery.value.trim()
+  if (!q) {
+    remoteBranchSearchHits.value = null
+    return
+  }
+  if (!r) return
+  const connId = matchCodeHostConnForRepo(r)
+  if (!connId) {
+    errMsg.value = '未找到该仓库对应的远端代码托管连接。'
+    return
+  }
+  searchingRemoteBranches.value = true
+  errMsg.value = ''
+  try {
+    const res = await api.codeHostBranches(connId, r.repo_path, q, 50)
+    remoteBranchSearchHits.value = (res.branches || []).filter(Boolean)
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : '搜索远端分支失败'
+  } finally {
+    searchingRemoteBranches.value = false
+  }
+}
+
+function clearRemoteBranchSearch() {
+  remoteBranchQuery.value = ''
+  remoteBranchSearchHits.value = null
+}
+
 watch(selectedRepo, (r) => {
   previewJob.value = null
+  remoteBranchQuery.value = ''
+  remoteBranchSearchHits.value = null
+  resetCodeBrowserState(r)
   if (!r) return
   bindForm.branch_name = r.branch || ''
   mainBranchDraft.value = r.default_branch || r.branch || 'main'
@@ -518,7 +580,270 @@ watch(selectedRepo, (r) => {
   createForm.base_ref = resolvePreferredBaseRef(r)
   createForm.new_branch = ''
   createForm.push_remote = false
+  if (detailViewMode.value === 'code') {
+    void loadCodeTreeDir('')
+  }
 })
+
+// --- Code Browser State ---
+type RepoDetailViewMode = 'manage' | 'code'
+interface CodeTreeEntry {
+  name: string
+  path: string
+  type: 'dir' | 'file'
+  size?: number
+}
+interface FlatCodeTreeRow {
+  name: string
+  path: string
+  type: 'dir' | 'file'
+  depth: number
+  expanded: boolean
+  loading: boolean
+}
+interface ActiveCodeFile {
+  path: string
+  filename: string
+  ref: string
+  mimeType: string
+  isImage: boolean
+  isBinary: boolean
+  content: string
+  lines: string[]
+  totalLines: number
+  truncated: boolean
+  sizeBytes: number
+}
+
+const detailViewMode = ref<RepoDetailViewMode>('manage')
+const codeBrowseRef = ref('')
+const codeTreeFilter = ref('')
+const codeTreeCache = ref<Record<string, CodeTreeEntry[]>>({})
+const codeTreeLoading = ref<Record<string, boolean>>({})
+const codeTreeError = ref('')
+const expandedCodeDirs = ref<Set<string>>(new Set())
+const activeCodeFile = ref<ActiveCodeFile | null>(null)
+const codeFileLoading = ref(false)
+const codeFileError = ref('')
+const highlightedCodeLine = ref(0)
+const codeRenderMD = ref(true)
+const copiedCode = ref(false)
+
+const codeBranchSuggestions = computed(() => {
+  const r = selectedRepo.value
+  if (!r) return [] as string[]
+  const seen = new Set<string>()
+  const out: string[] = []
+  const push = (b?: string) => {
+    const clean = (b || '').trim().replace(/^origin\//, '')
+    if (!clean || clean === 'HEAD' || seen.has(clean)) return
+    seen.add(clean)
+    out.push(clean)
+  }
+  push(r.branch)
+  push(r.default_branch)
+  for (const b of r.local_branches || []) push(b)
+  for (const b of r.remote_branches || []) push(b)
+  return out
+})
+
+const isActiveFileMarkdown = computed(() => {
+  const fn = activeCodeFile.value?.filename || ''
+  return /\.(md|markdown)$/i.test(fn)
+})
+
+const renderedCodeMarkdown = computed(() => {
+  if (!activeCodeFile.value || !isActiveFileMarkdown.value) return ''
+  const html = marked.parse(activeCodeFile.value.content || '', { gfm: true, breaks: false, async: false }) as string
+  return DOMPurify.sanitize(html, { ADD_ATTR: ['target', 'rel'] })
+})
+
+const codeFileBreadcrumbs = computed(() => {
+  const p = activeCodeFile.value?.path || ''
+  if (!p) return [] as Array<{ label: string; path: string; isFile: boolean }>
+  const parts = p.split('/').filter(Boolean)
+  let acc = ''
+  return parts.map((seg, idx) => {
+    acc = acc ? `${acc}/${seg}` : seg
+    return { label: seg, path: acc, isFile: idx === parts.length - 1 }
+  })
+})
+
+const flatCodeTreeRows = computed<FlatCodeTreeRow[]>(() => {
+  const rows: FlatCodeTreeRow[] = []
+  const filter = codeTreeFilter.value.trim().toLowerCase()
+  const walk = (dirPath: string, depth: number) => {
+    const entries = codeTreeCache.value[dirPath] || []
+    for (const item of entries) {
+      const expanded = item.type === 'dir' && expandedCodeDirs.value.has(item.path)
+      const matches = !filter || item.name.toLowerCase().includes(filter) || item.path.toLowerCase().includes(filter)
+      if (item.type === 'dir') {
+        const beforeLen = rows.length
+        rows.push({
+          name: item.name,
+          path: item.path,
+          type: 'dir',
+          depth,
+          expanded,
+          loading: !!codeTreeLoading.value[item.path],
+        })
+        if (expanded) {
+          walk(item.path, depth + 1)
+        }
+        // Hide non-matching directory when filtering if none of its loaded children matched
+        if (filter && !matches && rows.length === beforeLen + 1) {
+          rows.pop()
+        }
+      } else if (matches) {
+        rows.push({
+          name: item.name,
+          path: item.path,
+          type: 'file',
+          depth,
+          expanded: false,
+          loading: false,
+        })
+      }
+    }
+  }
+  walk('', 0)
+  return rows
+})
+
+function resetCodeBrowserState(r: WorkspaceRepo | null) {
+  codeBrowseRef.value = r ? r.branch || r.default_branch || 'main' : ''
+  codeTreeFilter.value = ''
+  codeTreeCache.value = {}
+  codeTreeLoading.value = {}
+  codeTreeError.value = ''
+  expandedCodeDirs.value = new Set()
+  activeCodeFile.value = null
+  codeFileError.value = ''
+  highlightedCodeLine.value = 0
+}
+
+function switchDetailViewMode(mode: RepoDetailViewMode) {
+  detailViewMode.value = mode
+  if (mode === 'code' && selectedRepo.value && !codeTreeCache.value['']) {
+    void loadCodeTreeDir('')
+  }
+}
+
+async function reloadCodeBrowserForRef() {
+  codeTreeCache.value = {}
+  expandedCodeDirs.value = new Set()
+  const prevPath = activeCodeFile.value?.path || ''
+  activeCodeFile.value = null
+  highlightedCodeLine.value = 0
+  await loadCodeTreeDir('')
+  if (prevPath) {
+    await openCodeFile(prevPath)
+  }
+}
+
+async function loadCodeTreeDir(dirPath: string) {
+  const r = selectedRepo.value
+  if (!r) return
+  codeTreeLoading.value = { ...codeTreeLoading.value, [dirPath]: true }
+  if (dirPath === '') {
+    codeTreeError.value = ''
+  }
+  try {
+    const res = await api.browseRepoTree(r.id, codeBrowseRef.value.trim(), dirPath)
+    if (!codeBrowseRef.value.trim() && res.ref) {
+      codeBrowseRef.value = res.ref
+    }
+    codeTreeCache.value = { ...codeTreeCache.value, [dirPath]: res.entries || [] }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '加载目录树失败'
+    if (dirPath === '') {
+      codeTreeError.value = msg
+    } else {
+      errMsg.value = msg
+    }
+  } finally {
+    const next = { ...codeTreeLoading.value }
+    delete next[dirPath]
+    codeTreeLoading.value = next
+  }
+}
+
+async function toggleCodeTreeDir(dirPath: string) {
+  const next = new Set(expandedCodeDirs.value)
+  if (next.has(dirPath)) {
+    next.delete(dirPath)
+    expandedCodeDirs.value = next
+    return
+  }
+  next.add(dirPath)
+  expandedCodeDirs.value = next
+  if (!codeTreeCache.value[dirPath]) {
+    await loadCodeTreeDir(dirPath)
+  }
+}
+
+async function openCodeFile(filePath: string) {
+  const r = selectedRepo.value
+  if (!r || !filePath) return
+  codeFileLoading.value = true
+  codeFileError.value = ''
+  highlightedCodeLine.value = 0
+  try {
+    const res = await api.browseRepoFile(r.id, codeBrowseRef.value.trim(), filePath)
+    activeCodeFile.value = {
+      path: res.path,
+      filename: res.filename,
+      ref: res.ref || codeBrowseRef.value.trim(),
+      mimeType: res.mime_type,
+      isImage: res.is_image,
+      isBinary: res.is_binary,
+      content: res.content || '',
+      lines: res.content ? res.content.split('\n') : [],
+      totalLines: res.total_lines || 0,
+      truncated: !!res.truncated,
+      sizeBytes: res.size_bytes || 0,
+    }
+  } catch (err) {
+    activeCodeFile.value = null
+    codeFileError.value = err instanceof Error ? err.message : '读取文件内容失败'
+  } finally {
+    codeFileLoading.value = false
+  }
+}
+
+async function expandBreadcrumbDir(dirPath: string) {
+  const parts = dirPath.split('/').filter(Boolean)
+  let acc = ''
+  const next = new Set(expandedCodeDirs.value)
+  for (const seg of parts) {
+    acc = acc ? `${acc}/${seg}` : seg
+    next.add(acc)
+    if (!codeTreeCache.value[acc]) {
+      await loadCodeTreeDir(acc)
+    }
+  }
+  expandedCodeDirs.value = next
+}
+
+async function copyActiveCodeContent() {
+  const text = activeCodeFile.value?.content
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    copiedCode.value = true
+    window.setTimeout(() => {
+      copiedCode.value = false
+    }, 1500)
+  } catch {
+    errMsg.value = '复制代码失败'
+  }
+}
+
+function formatBytesShort(n: number): string {
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`
+}
 
 function onMainBranchSelectChange(ev: Event) {
   const val = (ev.target as HTMLSelectElement).value
@@ -769,6 +1094,40 @@ async function bindToTask() {
     errMsg.value = err instanceof Error ? err.message : '绑定仓库到任务失败'
   } finally {
     binding.value = false
+  }
+}
+
+const fetchingRemote = ref(false)
+
+async function refreshRemoteBranchesNow() {
+  const r = selectedRepo.value
+  if (!r || fetchingRemote.value || actionBusy.value) return
+  errMsg.value = ''
+  noticeMsg.value = ''
+  fetchingRemote.value = true
+  try {
+    const preview = await api.previewBranchAction({
+      workstation_id: r.workstation_id,
+      repo_path: r.repo_path,
+      operation: 'fetch',
+    })
+    const job = await api.executeBranchAction(preview.id)
+    activeJob.value = job
+    if (job.status === 'succeeded') {
+      noticeMsg.value = `刷新完成：${job.description}`
+      await loadAll()
+      emit('changed')
+    } else if (job.status === 'failed') {
+      errMsg.value = job.error_msg || '刷新远端分支失败'
+      await loadAll()
+    } else if (job.status === 'queued' || job.status === 'running') {
+      noticeMsg.value = '已派发刷新远端分支指令至工作节点，等待 lagrangian-agent 执行…'
+      startPollingJob(job.id)
+    }
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : '刷新远端分支失败'
+  } finally {
+    fetchingRemote.value = false
   }
 }
 
@@ -1140,6 +1499,22 @@ onBeforeUnmount(stopPolling)
                 </span>
               </div>
               <div class="row" style="gap: 8px; flex-wrap: wrap">
+                <div class="detail-mode-switch" role="tablist" aria-label="仓库视图模式">
+                  <button
+                    type="button"
+                    :class="{ active: detailViewMode === 'manage' }"
+                    @click="switchDetailViewMode('manage')"
+                  >
+                    分支与管理
+                  </button>
+                  <button
+                    type="button"
+                    :class="{ active: detailViewMode === 'code' }"
+                    @click="switchDetailViewMode('code')"
+                  >
+                    代码浏览
+                  </button>
+                </div>
                 <a
                   v-if="selectedRepo.web_url || selectedGroup?.webURL"
                   :href="selectedRepo.web_url || selectedGroup?.webURL"
@@ -1162,8 +1537,14 @@ onBeforeUnmount(stopPolling)
                 >
                   查看 MR / PR
                 </button>
-                <button :disabled="actionBusy" @click="requestPreview('fetch')">
-                  {{ isSelectedRemote ? '刷新远端分支 (API)' : '刷新远端分支 (fetch)' }}
+                <button :disabled="actionBusy || fetchingRemote" @click="refreshRemoteBranchesNow">
+                  {{
+                    fetchingRemote
+                      ? '刷新中…'
+                      : isSelectedRemote
+                        ? '刷新远端分支 (API)'
+                        : '刷新远端分支 (fetch)'
+                  }}
                 </button>
               </div>
             </div>
@@ -1201,6 +1582,7 @@ onBeforeUnmount(stopPolling)
               </div>
             </div>
 
+            <template v-if="detailViewMode === 'manage'">
             <div class="meta-grid">
               <div>
                 <span class="muted">最近提交：</span>
@@ -1315,14 +1697,207 @@ onBeforeUnmount(stopPolling)
               </select>
               <input
                 v-model="bindForm.branch_name"
-                placeholder="分支名（默认当前/默认分支）"
+                list="repo-bind-branch-options"
+                placeholder="分支名（支持模糊联想，默认当前/默认分支）"
                 style="flex: 1; min-width: 140px"
               />
+              <datalist id="repo-bind-branch-options">
+                <option v-for="b in bindBranchSuggestions" :key="b" :value="b" />
+              </datalist>
               <button class="primary" :disabled="binding || !bindForm.task_id" @click="bindToTask">
                 {{ binding ? '绑定中…' : '绑定分支' }}
               </button>
             </div>
+            </template>
           </div>
+
+          <template v-if="detailViewMode === 'code'">
+            <div class="card code-browser-card stack" style="gap: 12px">
+              <div class="code-browser-toolbar">
+                <div class="row" style="gap: 6px; flex-wrap: wrap; align-items: center">
+                  <span class="muted" style="font-size: 12px; white-space: nowrap">浏览分支 / 引用</span>
+                  <input
+                    v-model="codeBrowseRef"
+                    list="code-browse-branch-list"
+                    class="code-ref-input"
+                    placeholder="分支名 / Tag / SHA"
+                    @keyup.enter="reloadCodeBrowserForRef"
+                  />
+                  <datalist id="code-browse-branch-list">
+                    <option v-for="b in codeBranchSuggestions" :key="b" :value="b" />
+                  </datalist>
+                  <button
+                    type="button"
+                    class="ghost code-sm-btn"
+                    :disabled="!!codeTreeLoading['']"
+                    @click="reloadCodeBrowserForRef"
+                  >
+                    {{ codeTreeLoading[''] ? '加载中…' : '切换/刷新' }}
+                  </button>
+                </div>
+
+                <div v-if="activeCodeFile" class="row" style="gap: 6px; flex-wrap: wrap; align-items: center">
+                  <button
+                    v-if="isActiveFileMarkdown"
+                    type="button"
+                    class="ghost code-sm-btn"
+                    @click="codeRenderMD = !codeRenderMD"
+                  >
+                    {{ codeRenderMD ? '源码视图' : '富文本渲染' }}
+                  </button>
+                  <button
+                    v-if="!activeCodeFile.isImage && !activeCodeFile.isBinary"
+                    type="button"
+                    class="ghost code-sm-btn"
+                    @click="copyActiveCodeContent"
+                  >
+                    {{ copiedCode ? '已复制' : '复制代码' }}
+                  </button>
+                  <a
+                    :href="repoFileAccessURL(selectedRepo.id, activeCodeFile.ref, activeCodeFile.path, false)"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="code-action-link"
+                  >
+                    新标签打开
+                  </a>
+                  <a
+                    :href="repoFileAccessURL(selectedRepo.id, activeCodeFile.ref, activeCodeFile.path, true)"
+                    class="code-action-link"
+                  >
+                    下载
+                  </a>
+                </div>
+              </div>
+
+              <div v-if="codeTreeError" class="banner error">{{ codeTreeError }}</div>
+
+              <div class="code-browser-split">
+                <!-- Left Directory Tree -->
+                <div class="code-tree-pane">
+                  <input
+                    v-model="codeTreeFilter"
+                    class="code-tree-filter"
+                    placeholder="过滤已展开目录/文件…"
+                  />
+                  <div v-if="codeTreeLoading[''] && flatCodeTreeRows.length === 0" class="muted" style="padding: 16px 8px; font-size: 12px">
+                    正在加载仓库目录…
+                  </div>
+                  <div v-else-if="flatCodeTreeRows.length === 0" class="muted" style="padding: 16px 8px; font-size: 12px">
+                    当前目录为空或无匹配项。
+                  </div>
+                  <div v-else class="code-tree-list">
+                    <button
+                      v-for="row in flatCodeTreeRows"
+                      :key="row.path"
+                      type="button"
+                      class="code-tree-row"
+                      :class="{
+                        'is-dir': row.type === 'dir',
+                        'is-active': row.type === 'file' && activeCodeFile?.path === row.path,
+                      }"
+                      :style="{ paddingLeft: `${8 + row.depth * 14}px` }"
+                      :title="row.path"
+                      @click="row.type === 'dir' ? toggleCodeTreeDir(row.path) : openCodeFile(row.path)"
+                    >
+                      <span class="code-tree-caret">
+                        <template v-if="row.type === 'dir'">
+                          {{ row.loading ? '…' : row.expanded ? '▾' : '▸' }}
+                        </template>
+                        <template v-else>·</template>
+                      </span>
+                      <span class="code-tree-name">{{ row.name }}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <!-- Right File Reader -->
+                <div class="code-reader-pane">
+                  <div v-if="activeCodeFile" class="code-reader-head">
+                    <div class="code-breadcrumbs">
+                      <button
+                        type="button"
+                        class="code-crumb"
+                        @click="loadCodeTreeDir('')"
+                      >
+                        {{ selectedRepo.name }}
+                      </button>
+                      <template v-for="c in codeFileBreadcrumbs" :key="c.path">
+                        <span class="muted">/</span>
+                        <button
+                          v-if="!c.isFile"
+                          type="button"
+                          class="code-crumb"
+                          @click="expandBreadcrumbDir(c.path)"
+                        >
+                          {{ c.label }}
+                        </button>
+                        <strong v-else class="code-crumb-file">{{ c.label }}</strong>
+                      </template>
+                    </div>
+                    <span class="muted" style="font-size: 11.5px; white-space: nowrap">
+                      <template v-if="!activeCodeFile.isImage && !activeCodeFile.isBinary">
+                        {{ activeCodeFile.totalLines }} 行 ·
+                      </template>
+                      {{ formatBytesShort(activeCodeFile.sizeBytes) }}
+                    </span>
+                  </div>
+
+                  <div v-if="codeFileLoading" class="muted" style="padding: 40px 16px; text-align: center">
+                    正在读取文件内容…
+                  </div>
+                  <div v-else-if="codeFileError" class="banner error" style="margin: 12px">
+                    {{ codeFileError }}
+                  </div>
+                  <div v-else-if="!activeCodeFile" class="muted" style="padding: 48px 16px; text-align: center; font-size: 13px">
+                    从左侧目录树选择文件查看源码、Markdown 文档或图片。
+                  </div>
+                  <div v-else-if="activeCodeFile.isImage" class="code-image-stage">
+                    <img
+                      :src="repoFileAccessURL(selectedRepo.id, activeCodeFile.ref, activeCodeFile.path, false)"
+                      :alt="activeCodeFile.filename"
+                    />
+                  </div>
+                  <div v-else-if="activeCodeFile.isBinary" class="muted stack" style="padding: 40px 16px; align-items: center; gap: 10px">
+                    <span>二进制文件（{{ activeCodeFile.mimeType }} · {{ formatBytesShort(activeCodeFile.sizeBytes) }}），不支持源码预览。</span>
+                    <a
+                      :href="repoFileAccessURL(selectedRepo.id, activeCodeFile.ref, activeCodeFile.path, true)"
+                      class="code-action-link"
+                    >
+                      下载文件
+                    </a>
+                  </div>
+                  <div
+                    v-else-if="isActiveFileMarkdown && codeRenderMD"
+                    class="code-md-preview"
+                    v-html="renderedCodeMarkdown"
+                  ></div>
+                  <div v-else class="repo-code-viewer">
+                    <div v-if="activeCodeFile.truncated" class="muted code-trunc-bar">
+                      文件超过 256KB，仅展示前段内容；完整文件请点击右上角「下载」。
+                    </div>
+                    <div
+                      v-for="(lineText, idx) in activeCodeFile.lines"
+                      :key="idx"
+                      class="repo-code-line"
+                      :class="{ 'is-target': highlightedCodeLine === idx + 1 }"
+                    >
+                      <button
+                        type="button"
+                        class="repo-code-no"
+                        @click="highlightedCodeLine = highlightedCodeLine === idx + 1 ? 0 : idx + 1"
+                      >
+                        {{ idx + 1 }}
+                      </button>
+                      <span class="repo-code-text">{{ lineText || ' ' }}</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </template>
+
+          <template v-else>
 
           <!-- Branch Operations Workbench (Preview + Confirm) -->
           <div class="card stack" style="gap: 14px">
@@ -1341,13 +1916,42 @@ onBeforeUnmount(stopPolling)
             <div class="ops-grid">
               <!-- Remote Mode: Remote Branch Inventory -->
               <div v-if="isSelectedRemote" class="sub-box stack" style="gap: 10px">
-                <strong style="font-size: 14px">远端分支清单 ({{ selectedRepo.remote_branches?.length || 0 }})</strong>
+                <strong style="font-size: 14px">
+                  远端分支清单 ({{ visibleRemoteBranches.length }}<template v-if="remoteBranchSearchHits !== null"> · 远端搜索</template><template v-else-if="remoteBranchQuery.trim()"> / {{ selectedRepo.remote_branches?.length || 0 }}</template>)
+                </strong>
                 <div class="muted" style="font-size: 12px">
-                  点击任意远端分支可快速填入上方「绑定到任务」输入框。
+                  默认按最近更新时间排序；点击任意远端分支可快速填入上方「绑定到任务」输入框。
+                </div>
+                <div class="row" style="gap: 6px">
+                  <input
+                    v-model="remoteBranchQuery"
+                    placeholder="输入关键词模糊过滤，回车搜远端全量分支…"
+                    style="flex: 1"
+                    @input="remoteBranchSearchHits = null"
+                    @keyup.enter="searchRemoteBranchesLive"
+                  />
+                  <button
+                    type="button"
+                    class="ghost"
+                    style="white-space: nowrap"
+                    :disabled="searchingRemoteBranches || !remoteBranchQuery.trim()"
+                    @click="searchRemoteBranchesLive"
+                  >
+                    {{ searchingRemoteBranches ? '搜索中…' : '搜远端' }}
+                  </button>
+                  <button
+                    v-if="remoteBranchQuery || remoteBranchSearchHits !== null"
+                    type="button"
+                    class="ghost"
+                    style="white-space: nowrap"
+                    @click="clearRemoteBranchSearch"
+                  >
+                    清空
+                  </button>
                 </div>
                 <div class="branch-chip-list">
                   <button
-                    v-for="rb in selectedRepo.remote_branches || []"
+                    v-for="rb in visibleRemoteBranches"
                     :key="rb"
                     type="button"
                     class="branch-chip"
@@ -1356,8 +1960,14 @@ onBeforeUnmount(stopPolling)
                   >
                     {{ rb }}
                   </button>
-                  <span v-if="!(selectedRepo.remote_branches?.length)" class="muted" style="font-size: 12px">
-                    暂无远端分支记录，点击右上角「刷新远端分支 (API)」拉取。
+                  <span v-if="!visibleRemoteBranches.length" class="muted" style="font-size: 12px">
+                    {{
+                      remoteBranchSearchHits !== null
+                        ? '远端未匹配到包含该关键词的分支。'
+                        : remoteBranchQuery.trim()
+                          ? '当前缓存清单无匹配项，可点击「搜远端」按关键词检索全部远端分支。'
+                          : '暂无远端分支记录，点击右上角「刷新远端分支 (API)」拉取。'
+                    }}
                   </span>
                 </div>
               </div>
@@ -1423,21 +2033,6 @@ onBeforeUnmount(stopPolling)
               </div>
             </div>
 
-            <!-- Command Preview & Confirm Box -->
-            <div v-if="previewJob" class="preview-box stack" style="gap: 10px">
-              <div class="row" style="justify-content: space-between">
-                <strong>确认执行：{{ previewJob.description }}</strong>
-                <span class="muted" style="font-size: 12px">目标：{{ previewJob.workstation_name || previewJob.workstation_id }}</span>
-              </div>
-              <pre class="code-box">{{ previewJob.commands.join('\n') }}</pre>
-              <div class="row" style="gap: 8px">
-                <button class="primary" :disabled="actionBusy" @click="confirmExecutePreview">
-                  {{ actionBusy ? '执行中…' : '确认执行' }}
-                </button>
-                <button class="ghost" @click="previewJob = null">取消</button>
-              </div>
-            </div>
-
             <!-- Live / Latest Active Job Output -->
             <div v-if="activeJob" class="sub-box stack" style="gap: 6px">
               <div class="row" style="justify-content: space-between">
@@ -1484,6 +2079,7 @@ onBeforeUnmount(stopPolling)
               <pre v-if="j.error_msg || j.output" class="code-box" style="max-height: 120px">{{ j.error_msg || j.output }}</pre>
             </div>
           </div>
+          </template>
         </template>
 
         <div v-else class="card muted stack" style="padding: 48px 20px; text-align: center; align-items: center; gap: 12px">
@@ -1600,6 +2196,42 @@ onBeforeUnmount(stopPolling)
         </div>
       </template>
     </section>
+
+    <!-- Centered Branch Action Preview & Confirmation Modal -->
+    <div
+      v-if="previewJob"
+      class="preview-modal-backdrop"
+      @click.self="!actionBusy && (previewJob = null)"
+    >
+      <div class="preview-modal card stack" style="gap: 14px">
+        <div class="row" style="justify-content: space-between; align-items: flex-start; gap: 12px">
+          <div class="stack" style="gap: 4px">
+            <strong style="font-size: 15px">确认执行：{{ previewJob.description }}</strong>
+            <span class="muted" style="font-size: 12px">
+              目标：{{ previewJob.workstation_name || previewJob.workstation_id }}
+            </span>
+          </div>
+          <button
+            type="button"
+            class="ghost"
+            style="padding: 2px 8px"
+            :disabled="actionBusy"
+            @click="previewJob = null"
+          >
+            关闭
+          </button>
+        </div>
+        <pre class="code-box">{{ previewJob.commands.join('\n') }}</pre>
+        <div class="row" style="justify-content: flex-end; gap: 8px">
+          <button type="button" class="ghost" :disabled="actionBusy" @click="previewJob = null">
+            取消
+          </button>
+          <button type="button" class="primary" :disabled="actionBusy" @click="confirmExecutePreview">
+            {{ actionBusy ? '执行中…' : '确认执行' }}
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -1726,11 +2358,26 @@ onBeforeUnmount(stopPolling)
 .remote-key:hover {
   text-decoration: underline;
 }
-.preview-box {
-  padding: 14px 16px;
-  border-radius: 10px;
-  background: var(--bg-active);
-  border: 1px solid var(--focus-ring);
+.preview-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(15, 23, 42, 0.42);
+  backdrop-filter: blur(2px);
+}
+.preview-modal {
+  width: min(640px, 100%);
+  max-height: 80vh;
+  overflow: auto;
+  padding: 18px 20px;
+  border-radius: 12px;
+  background: var(--bg-panel);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.24);
 }
 .field {
   display: flex;
@@ -1828,11 +2475,241 @@ onBeforeUnmount(stopPolling)
   background: rgba(139, 92, 246, 0.14);
   color: var(--accent-purple, #8b5cf6);
 }
+.detail-mode-switch {
+  display: inline-flex;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+}
+.detail-mode-switch button {
+  border: none;
+  border-radius: 0;
+  padding: 5px 12px;
+  font-size: 12.5px;
+  background: transparent;
+  color: var(--text-secondary);
+}
+.detail-mode-switch button.active {
+  background: var(--bg-active-strong);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.code-browser-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--hairline);
+}
+.code-ref-input {
+  width: 210px;
+  padding: 5px 9px;
+  font-size: 12.5px;
+  font-family: var(--font-mono);
+}
+.code-sm-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.code-action-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+  text-decoration: none;
+}
+.code-action-link:hover {
+  background: var(--bg-hover);
+}
+.code-browser-split {
+  display: grid;
+  grid-template-columns: 248px minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+.code-tree-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  padding: 8px;
+  max-height: 640px;
+  overflow: hidden;
+}
+.code-tree-filter {
+  width: 100%;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+.code-tree-list {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.code-tree-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  width: 100%;
+  gap: 6px;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 400;
+  text-align: left;
+  cursor: pointer;
+}
+.code-tree-row.is-dir {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+.code-tree-row:hover {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+.code-tree-row.is-active {
+  background: var(--bg-active);
+  color: var(--accent-primary);
+  font-weight: 600;
+}
+.code-tree-caret {
+  width: 12px;
+  flex-shrink: 0;
+  text-align: center;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.code-tree-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.code-reader-pane {
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--bg-code);
+  overflow: hidden;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  max-height: 640px;
+}
+.code-reader-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--hairline);
+}
+.code-breadcrumbs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 12px;
+  font-family: var(--font-mono);
+  min-width: 0;
+}
+.code-crumb {
+  background: transparent;
+  border: none;
+  padding: 1px 4px;
+  font-size: 12px;
+  color: var(--accent-link);
+}
+.code-crumb:hover {
+  background: var(--bg-subtle);
+}
+.code-crumb-file {
+  font-size: 12px;
+  color: var(--text-primary);
+}
+.repo-code-viewer {
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.58;
+  padding: 8px 0;
+  flex: 1 1 auto;
+}
+.code-trunc-bar {
+  padding: 6px 12px;
+  font-size: 11.5px;
+  border-bottom: 1px solid var(--hairline);
+}
+.repo-code-line {
+  display: grid;
+  grid-template-columns: 54px minmax(0, 1fr);
+  padding-right: 12px;
+}
+.repo-code-line.is-target {
+  background: var(--bg-active-strong);
+}
+.repo-code-no {
+  display: block;
+  width: 100%;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 0 12px 0 0;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+.repo-code-no:hover {
+  background: transparent;
+  color: var(--accent-primary);
+}
+.repo-code-text {
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: var(--text-code);
+}
+.code-image-stage {
+  padding: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: auto;
+}
+.code-image-stage img {
+  max-width: 100%;
+  max-height: 540px;
+  border-radius: 6px;
+}
+.code-md-preview {
+  padding: 16px 20px;
+  overflow: auto;
+  background: var(--bg-panel);
+  color: var(--prose-body);
+  font-size: 13.5px;
+  line-height: 1.65;
+}
 @media (max-width: 960px) {
   .repos-layout,
   .ops-grid,
   .meta-grid,
-  .mr-filter-grid {
+  .mr-filter-grid,
+  .code-browser-split {
     grid-template-columns: 1fr;
   }
   .list-col {

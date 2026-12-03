@@ -482,7 +482,8 @@ func (s *Service) FlushOutbox(ctx context.Context) (domain.OutboxFlushResult, er
 			}
 			continue
 		}
-		if sendErr := ch.SendMarkdown(ctx, m.Target, m.ContentMD); sendErr != nil {
+		payloadMD := ensureBotMessageHeader(m.Title, m.ContentMD)
+		if sendErr := ch.SendMarkdown(ctx, m.Target, payloadMD); sendErr != nil {
 			attempts := m.Attempts + 1
 			_ = store.MarkOutboxFailed(ctx, m.ID, attempts, m.MaxAttempts, sendErr.Error(), retryBackoff(attempts))
 			_ = store.UpdateBotHeartbeat(ctx, b.ID, "degraded", sendErr.Error())
@@ -537,7 +538,27 @@ func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText s
 
 	if text == "" {
 		res.Intent = "empty"
-		res.ReplyMD = "请输入指令或自然语言问题（快捷控制命令：`/id`、`/clear`、`/tasks`、`/inspect`、`/report`）。"
+		res.ReplyMD = "请输入指令或自然语言问题（快捷控制命令：`/help`、`/id`、`/clear`、`/tasks`、`/decisions`、`/decide`、`/confirm`、`/cancel-action`、`/inspect`、`/report`）。"
+		res.Handled = true
+		return res, nil
+	}
+
+	// 0.0 Capability help
+	if text == "/help" || text == "帮助" {
+		res.Intent = "help"
+		res.ReplyMD = strings.Join([]string{
+			"**Lagrangian 机器人对话操作能力（全模块已打通）**",
+			"- **星轨总览**：查看全局态势快照（任务/阻塞/仓库/工作站/组件状态）",
+			"- **任务台账**：查任务/详情、新建/更新/归档/删除任务、记进展/删进展、绑仓库分支、扫描并绑定提交/Rebase 核对、手动绑定或解绑工单与 MR、一键同步工单状态与分支 MR",
+			"- **自主执行**：查模板/Runner/运行队列/分步与最终结果、单条或按工单批量入队（多仓/基线/串并发/定时）、编辑/启动/取消运行与批次、清理 Worktree、预检与 Runner 健康检查、待决策回复、管理工作流模板与自动接单规则",
+			"- **项目与代码**：查工作站与仓库、同步仓库源/扫描本地仓、搜索远端分支、配置默认基线分支、刷新远端分支、预览并确认切换/创建本地分支、管理仓库源与工作站目录配置",
+			"- **工单与 MR**：查工单列表与单条工单详情、管理本地跟进状态、查 MR/PR 与远端分支提交",
+			"- **知识库**：全文检索、查库/目录/读全文/双向链接、同步知识库、新建/覆写文档、挂载或删除知识库",
+			"- **工作报告与 AI 对话**：按配置或自定义周期生成报告、管理报告配置/历史快照/推送；查/同步/忽略恢复 AI 对话并关联任务",
+			"- **系统运维（非凭据）**：查组件与配置、测试外部连接与模型、切换 LLM 路由、管理与触发机器人定时路由、刷新/重发发件箱（明文密钥与当前机器人启停受安全保护，需在白屏操作）",
+			"- **快捷指令**：`/tasks`、`/new 标题`、`/progress 任务：进展`、`/run 任务 [模板]`、`/decisions`、`/decide D1 结论`、`/confirm [C1]`、`/cancel-action [C1]`、`/inspect`、`/report`、`/clear`",
+			"高风险操作会先返回预览与编号 `C#`，回复 `/confirm C#` 或「确认」后执行。",
+		}, "\n")
 		res.Handled = true
 		return res, nil
 	}
@@ -787,6 +808,152 @@ func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText s
 				}
 				res.ReplyMD = fmt.Sprintf("已将任务 **%s** 加入自主执行队列（RunID: `%s` · 模板：`%s` · 模式：`%s` · 调度：`%s`）。",
 					target.Title, run.Run.ID, run.Run.TemplateID, run.Run.ExecutionMode, run.Run.ScheduleMode)
+				res.Handled = true
+				return res, nil
+			}
+		}
+	}
+
+	// 5.6 List / Answer / Cancel pending workflow decisions
+	if text == "/decisions" || (useChineseShortcuts && (text == "待决策" || text == "待确认" || text == "待决策问题")) {
+		res.Intent = "list_decisions"
+		decs, err := s.ListAutoRunDecisions(ctx, "open", "", 30)
+		if err != nil {
+			res.ReplyMD = fmt.Sprintf("查询待决策问题失败：%v", err)
+			res.Handled = true
+			return res, nil
+		}
+		if len(decs) == 0 {
+			res.ReplyMD = "当前没有等待人工决策的工作流问题。"
+			res.Handled = true
+			return res, nil
+		}
+		var lines []string
+		lines = append(lines, fmt.Sprintf("**当前待决策问题（共 %d 项）**", len(decs)))
+		for _, d := range decs {
+			stLabel := "已推送"
+			if d.Status == "deferred" {
+				stLabel = "静默留存中"
+			}
+			lines = append(lines, fmt.Sprintf("- **`%s`** [%s] **%s**（步骤：%s）\n  问题：%s", d.ShortCode, stLabel, d.TaskTitle, d.StageName, d.Question))
+			if len(d.Options) > 0 {
+				lines = append(lines, "  选项："+strings.Join(d.Options, " / "))
+			}
+		}
+		lines = append(lines, "\n回复 `/decide D1 你的决定` 继续执行，或 `/cancel-decision D1` 取消对应运行；也可直接用自然语言一次回复多条。")
+		res.ReplyMD = strings.Join(lines, "\n")
+		res.Handled = true
+		return res, nil
+	}
+
+	if strings.HasPrefix(text, "/decide") {
+		res.Intent = "answer_decision"
+		rest := strings.TrimSpace(strings.TrimPrefix(text, "/decide"))
+		parts := strings.SplitN(rest, " ", 2)
+		if len(parts) < 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+			res.ReplyMD = "格式示例：`/decide D1 采用方案A，兼容老接口`"
+			res.Handled = true
+			return res, nil
+		}
+		code := strings.TrimSpace(parts[0])
+		answer := strings.TrimSpace(parts[1])
+		by := "bot:" + b.Name
+		if sender != "" {
+			by = "bot:" + b.Name + ":" + sender
+		}
+		dec, detail, err := s.AnswerAutoRunDecision(ctx, code, answer, by, false)
+		if err != nil {
+			res.ReplyMD = fmt.Sprintf("提交决策失败：%v", err)
+			res.Handled = true
+			return res, nil
+		}
+		res.ReplyMD = fmt.Sprintf("已记录决策 **`%s`**（任务：**%s** · 步骤：%s）：\n- 决定：%s\n- 工作流（`%s`）已重新入队并自动从断点续跑。",
+			dec.ShortCode, dec.TaskTitle, dec.StageName, dec.Answer, detail.Run.ID)
+		res.Handled = true
+		return res, nil
+	}
+
+	if strings.HasPrefix(text, "/cancel-decision") {
+		res.Intent = "cancel_decision"
+		rest := strings.TrimSpace(strings.TrimPrefix(text, "/cancel-decision"))
+		parts := strings.SplitN(rest, " ", 2)
+		code := strings.TrimSpace(parts[0])
+		if code == "" {
+			res.ReplyMD = "格式示例：`/cancel-decision D1 [取消原因]`"
+			res.Handled = true
+			return res, nil
+		}
+		reason := "用户通过机器人取消"
+		if len(parts) > 1 && strings.TrimSpace(parts[1]) != "" {
+			reason = strings.TrimSpace(parts[1])
+		}
+		by := "bot:" + b.Name
+		if sender != "" {
+			by = "bot:" + b.Name + ":" + sender
+		}
+		dec, _, err := s.AnswerAutoRunDecision(ctx, code, reason, by, true)
+		if err != nil {
+			res.ReplyMD = fmt.Sprintf("取消待决策任务失败：%v", err)
+			res.Handled = true
+			return res, nil
+		}
+		res.ReplyMD = fmt.Sprintf("已取消待决策问题 **`%s`** 及其对应工作流任务（**%s**）。", dec.ShortCode, dec.TaskTitle)
+		res.Handled = true
+		return res, nil
+	}
+
+	// 5.7 Two-phase confirmation fast-path for high-risk bot actions (/confirm, /cancel-action)
+	if strings.HasPrefix(text, "/confirm") {
+		res.Intent = "confirm_action"
+		code := strings.TrimSpace(strings.TrimPrefix(text, "/confirm"))
+		_, replyMD, err := s.ConfirmBotPendingAction(ctx, b, sender, code)
+		if err != nil {
+			res.ReplyMD = "确认执行失败：" + err.Error()
+		} else {
+			res.ReplyMD = replyMD
+		}
+		res.Handled = true
+		return res, nil
+	}
+
+	if strings.HasPrefix(text, "/cancel-action") {
+		res.Intent = "cancel_action"
+		code := strings.TrimSpace(strings.TrimPrefix(text, "/cancel-action"))
+		_, replyMD, err := s.CancelBotPendingAction(ctx, b, sender, code)
+		if err != nil {
+			res.ReplyMD = "取消操作失败：" + err.Error()
+		} else {
+			res.ReplyMD = replyMD
+		}
+		res.Handled = true
+		return res, nil
+	}
+
+	if useChineseShortcuts {
+		if code, matched := parseChineseConfirmAction(text); matched {
+			pending, _ := store.ListBotPendingActions(ctx, b.ID, normalizeBotSenderKey(sender), "pending", 5)
+			if len(pending) > 0 || code != "" {
+				res.Intent = "confirm_action"
+				_, replyMD, err := s.ConfirmBotPendingAction(ctx, b, sender, code)
+				if err != nil {
+					res.ReplyMD = "确认执行失败：" + err.Error()
+				} else {
+					res.ReplyMD = replyMD
+				}
+				res.Handled = true
+				return res, nil
+			}
+		}
+		if code, matched := parseChineseCancelAction(text); matched {
+			pending, _ := store.ListBotPendingActions(ctx, b.ID, normalizeBotSenderKey(sender), "pending", 5)
+			if len(pending) > 0 || code != "" {
+				res.Intent = "cancel_action"
+				_, replyMD, err := s.CancelBotPendingAction(ctx, b, sender, code)
+				if err != nil {
+					res.ReplyMD = "取消操作失败：" + err.Error()
+				} else {
+					res.ReplyMD = replyMD
+				}
 				res.Handled = true
 				return res, nil
 			}
@@ -1046,7 +1213,7 @@ func (s *Service) buildInspectionMarkdown(ctx context.Context, filter map[string
 					ExcludeDone: issueExcludeDone && len(issueStatuses) == 0,
 				})
 				if qErr != nil {
-					remoteErrLines = append(remoteErrLines, fmt.Sprintf("- [%s/%s] 拉取失败：%s", conn.Driver, conn.Name, qErr.Error()))
+					remoteErrLines = append(remoteErrLines, fmt.Sprintf("- **%s**：拉取失败（%s）", conn.Name, truncateRunes(qErr.Error(), 120)))
 				} else {
 					for _, iss := range issues {
 						if iss.LocalState == "paused" || iss.LocalState == "ignored" {
@@ -1054,13 +1221,15 @@ func (s *Service) buildInspectionMarkdown(ctx context.Context, filter map[string
 							continue
 						}
 						activeRemoteIssues++
-						if len(remoteIssueLines) < 10 {
-							assigneeSuffix := ""
-							if strings.TrimSpace(iss.Assignee) != "" {
-								assigneeSuffix = " · 指派：" + strings.TrimSpace(iss.Assignee)
-							}
-							remoteIssueLines = append(remoteIssueLines, fmt.Sprintf("- [%s] `%s` %s（状态：%s%s）", conn.Name, iss.Key, iss.Title, iss.Status, assigneeSuffix))
+						keyPart := fmt.Sprintf("`%s`", iss.Key)
+						if u := strings.TrimSpace(iss.WebURL); u != "" {
+							keyPart = fmt.Sprintf("[%s](%s)", iss.Key, u)
 						}
+						statusTag := ""
+						if st := strings.TrimSpace(iss.Status); st != "" {
+							statusTag = fmt.Sprintf(" `%s`", st)
+						}
+						remoteIssueLines = append(remoteIssueLines, fmt.Sprintf("- %s %s%s", keyPart, truncateRunes(strings.TrimSpace(iss.Title), 60), statusTag))
 					}
 				}
 			}
@@ -1085,13 +1254,19 @@ func (s *Service) buildInspectionMarkdown(ctx context.Context, filter map[string
 					}
 				}
 				if len(connMRs) == 0 && firstErr != nil {
-					remoteErrLines = append(remoteErrLines, fmt.Sprintf("- [%s/%s] 拉取 MR 失败：%s", conn.Driver, conn.Name, firstErr.Error()))
+					remoteErrLines = append(remoteErrLines, fmt.Sprintf("- **%s**：拉取 MR/PR 失败（%s）", conn.Name, truncateRunes(firstErr.Error(), 120)))
 				} else {
 					for _, mr := range connMRs {
 						openRemoteMRs++
-						if len(remoteMRLines) < 10 {
-							remoteMRLines = append(remoteMRLines, fmt.Sprintf("- [%s] `%s` %s（%s）", conn.Name, mr.ID, mr.Title, mr.SourceBranch))
+						idPart := fmt.Sprintf("`%s`", mr.ID)
+						if u := strings.TrimSpace(mr.WebURL); u != "" {
+							idPart = fmt.Sprintf("[%s](%s)", mr.ID, u)
 						}
+						branchSuffix := ""
+						if br := strings.TrimSpace(mr.SourceBranch); br != "" {
+							branchSuffix = fmt.Sprintf("（`%s`）", br)
+						}
+						remoteMRLines = append(remoteMRLines, fmt.Sprintf("- %s %s%s", idPart, truncateRunes(strings.TrimSpace(mr.Title), 56), branchSuffix))
 					}
 				}
 			}
@@ -1101,44 +1276,60 @@ func (s *Service) buildInspectionMarkdown(ctx context.Context, filter map[string
 
 	var scopeTags []string
 	if queryAssignee == "me" || strings.EqualFold(queryAssignee, "currentUser()") {
-		scopeTags = append(scopeTags, "指派：仅当前账号")
+		scopeTags = append(scopeTags, "指派仅当前账号")
 	} else if queryAssignee == "" {
-		scopeTags = append(scopeTags, "指派：不限")
+		scopeTags = append(scopeTags, "指派不限")
 	} else {
-		scopeTags = append(scopeTags, "指派："+queryAssignee)
+		scopeTags = append(scopeTags, "指派 "+queryAssignee)
 	}
 	if len(issueStatuses) > 0 {
-		scopeTags = append(scopeTags, "状态："+strings.Join(issueStatuses, "/"))
+		scopeTags = append(scopeTags, "状态 "+strings.Join(issueStatuses, "/"))
 	} else if issueExcludeDone {
-		scopeTags = append(scopeTags, "状态：仅未完成")
+		scopeTags = append(scopeTags, "仅未完成")
 	}
 	if projectFilter != "" {
-		scopeTags = append(scopeTags, "项目："+projectFilter)
+		scopeTags = append(scopeTags, "项目 "+projectFilter)
 	}
 
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("**Lagrangian 例行巡检（%s）**\n", time.Now().Format("2006-01-02 15:04")))
+	b.WriteString(fmt.Sprintf("### 🧭 例行巡检 · %s\n\n", time.Now().Format("2006-01-02 15:04")))
+
+	var kpiParts []string
 	if includeTasks {
-		b.WriteString(fmt.Sprintf("- 未归档任务：%d（正常推进 %d · 阻塞 %d）\n", len(tasks), activeCount, len(blocked)))
+		if len(blocked) > 0 {
+			kpiParts = append(kpiParts, fmt.Sprintf("**任务**：%d 项（阻塞 **%d**）", len(tasks), len(blocked)))
+		} else {
+			kpiParts = append(kpiParts, fmt.Sprintf("**任务**：%d 项正常推进", activeCount))
+		}
 	}
 	if includeIssues {
-		b.WriteString(fmt.Sprintf("- 外部工单巡检（%s）：待跟进 %d 项（已过滤本地搁置/忽略 %d 项，台账共标记 %d 项）\n",
-			strings.Join(scopeTags, " · "), activeRemoteIssues, pausedRemoteIssues, paused))
+		kpiParts = append(kpiParts, fmt.Sprintf("**工单**：%d 项待跟进", activeRemoteIssues))
 	}
-	if includeMRs && openRemoteMRs > 0 {
-		b.WriteString(fmt.Sprintf("- 远端待合并 MR/PR：%d 项\n", openRemoteMRs))
+	if includeMRs {
+		kpiParts = append(kpiParts, fmt.Sprintf("**MR/PR**：%d 项待合并", openRemoteMRs))
 	}
+	if len(kpiParts) > 0 {
+		b.WriteString("> " + strings.Join(kpiParts, "　｜　") + "\n")
+	}
+	if includeIssues {
+		filterHint := strings.Join(scopeTags, " · ")
+		if pausedRemoteIssues > 0 || paused > 0 {
+			filterHint += fmt.Sprintf("（已忽略搁置 %d 项）", max(pausedRemoteIssues, paused))
+		}
+		b.WriteString("> **筛选**：" + filterHint + "\n")
+	}
+
 	if len(blocked) > 0 {
-		b.WriteString("\n**阻塞任务提醒**\n" + strings.Join(blocked, "\n") + "\n")
+		b.WriteString(fmt.Sprintf("\n**🚨 阻塞任务（%d）**\n%s\n", len(blocked), strings.Join(blocked, "\n")))
 	}
 	if len(remoteIssueLines) > 0 {
-		b.WriteString("\n**远端待跟进工单**\n" + strings.Join(remoteIssueLines, "\n") + "\n")
+		b.WriteString(fmt.Sprintf("\n**📋 待跟进工单（共 %d 项）**\n%s\n", activeRemoteIssues, strings.Join(remoteIssueLines, "\n")))
 	}
 	if len(remoteMRLines) > 0 {
-		b.WriteString("\n**远端待合并 MR / PR**\n" + strings.Join(remoteMRLines, "\n") + "\n")
+		b.WriteString(fmt.Sprintf("\n**🔀 待合并 MR / PR（共 %d 项）**\n%s\n", openRemoteMRs, strings.Join(remoteMRLines, "\n")))
 	}
 	if len(remoteErrLines) > 0 {
-		b.WriteString("\n**远端巡检异常**\n" + strings.Join(remoteErrLines, "\n") + "\n")
+		b.WriteString("\n**⚠️ 远端巡检异常**\n" + strings.Join(remoteErrLines, "\n") + "\n")
 	}
 	return "例行巡检", strings.TrimSpace(b.String())
 }

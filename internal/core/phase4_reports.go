@@ -13,23 +13,24 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
-const DefaultReportTemplate = `# {{title}}
+const DefaultReportTemplate = `### 📊 {{title}}
 
-> 统计周期：{{period}}
+> **统计周期**：{{period}}
+> **数据概览**：{{summary}}
 
-## 一、任务台账与工作进展
+**一、核心进展与任务台账**
 {{tasks}}
 
-## 二、代码提交记录
+**二、代码提交与交付**
 {{commits}}
 
-## 三、外部工单与 MR 动态
+**三、外部工单与 MR 动态**
 {{remote_links}}
 
-## 四、Agent 对话证据线索
+**四、Agent 对话线索**
 {{agent_threads}}
 
-## 五、知识库文档更新
+**五、知识库文档更新**
 {{knowledge}}
 `
 
@@ -372,9 +373,15 @@ func (s *Service) GenerateReport(ctx context.Context, in GenerateReportInput) (d
 	}
 
 	// Deterministic baseline template render
+	summaryText := fmt.Sprintf("任务 %d 项　｜　提交 %d 条　｜　外部工单/MR %d 项　｜　对话线索 %d 条",
+		evidence.TasksCount, evidence.CommitsCount, evidence.RemoteLinksCount, evidence.AgentThreadsCount)
+	if evidence.KnowledgeCount > 0 {
+		summaryText += fmt.Sprintf("　｜　知识库 %d 篇", evidence.KnowledgeCount)
+	}
 	baselineMD := tpl
 	baselineMD = strings.ReplaceAll(baselineMD, "{{title}}", title)
 	baselineMD = strings.ReplaceAll(baselineMD, "{{period}}", startDate+" ~ "+endDate)
+	baselineMD = strings.ReplaceAll(baselineMD, "{{summary}}", summaryText)
 	baselineMD = strings.ReplaceAll(baselineMD, "{{tasks}}", sections["tasks"])
 	baselineMD = strings.ReplaceAll(baselineMD, "{{commits}}", sections["commits"])
 	baselineMD = strings.ReplaceAll(baselineMD, "{{remote_links}}", sections["remote_links"])
@@ -388,12 +395,12 @@ func (s *Service) GenerateReport(ctx context.Context, in GenerateReportInput) (d
 
 	// Optional LLM synthesis strictly grounded on collected evidence
 	llmPrompt := fmt.Sprintf(
-		"请基于以下已核实的工程证据草稿，整理生成精炼、客观的 Markdown 工程报告。\n"+
+		"请基于以下已核实的工程证据草稿，整理生成精炼、客观、适合企业微信阅读的 Markdown 工程报告。\n"+
 			"严格约束：\n"+
 			"1. 只能陈述下方事实证据中存在的任务、提交哈希、工单编号、Agent 线索和知识库文档，禁止编造任何未出现的数据或编号。\n"+
-			"2. 保留原有章节结构并提炼核心结论与风险。\n"+
-			"3. 直接输出 Markdown 正文，不要在整篇报告外层包裹 ```markdown 代码块。\n\n"+
-			"--- 事实证据草稿 ---\n%s", baselineMD)
+			"2. 采用清晰卡片式排版：顶部用 `### 📊 %s` 作标题，紧接 `>` 引用块给出统计周期与核心量化概览，随后按「**核心进展**」「**代码交付**」「**风险与下一步**」分节提炼重点，跳过无记录的空白小节。\n"+
+			"3. 结论前置、条目精炼（单条不超过 2 行），不使用深层嵌套列表，不要使用原始 HTML 标签，不要在整篇报告外层包裹 ```markdown 代码块。\n\n"+
+			"--- 事实证据草稿 ---\n%s", title, baselineMD)
 
 	// Determine whether any LLM was explicitly requested or routed for "report"
 	llmExpected := llmProfileID != ""
@@ -411,14 +418,16 @@ func (s *Service) GenerateReport(ctx context.Context, in GenerateReportInput) (d
 	out, usedProfile, llmErr := s.GenerateWithLLM(ctx, "report", llmProfileID, llmPrompt, components.GenerateOptions{
 		System:      "你是严谨的个人工程台账报告助手，必须完全基于提供的事实证据输出 Markdown 报告，严禁臆测。",
 		Temperature: 0.2,
-		MaxTokens:   2048,
+		MaxTokens:   4096,
 	})
-	if llmErr == nil && strings.TrimSpace(out) != "" {
-		renderedMD = stripOuterMarkdownFence(out)
+	cleanedOut := stripOuterMarkdownFence(out)
+	substantiveOut := strings.TrimSpace(strings.Trim(cleanedOut, "#*-_`> \t\r\n"))
+	if llmErr == nil && len([]rune(substantiveOut)) >= 12 {
+		renderedMD = cleanedOut
 		usedProfileID = usedProfile.ID
 		usedModel = usedProfile.Model
 	} else if llmExpected {
-		// Explicit or scenario-routed LLM failed -> clean deterministic template fallback
+		// Explicit or scenario-routed LLM failed or returned truncated/empty body -> clean deterministic template fallback
 		status = "fallback"
 	}
 

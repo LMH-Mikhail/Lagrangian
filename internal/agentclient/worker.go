@@ -68,7 +68,7 @@ func ClaimAndExecuteOnce(ctx context.Context, cfg WorkerConfig, client *http.Cli
 	if err != nil {
 		return WorkerRunResult{}, fmt.Errorf("认领任务请求失败: %w", err)
 	}
-	rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	_ = resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		return WorkerRunResult{}, fmt.Errorf("认领任务返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rawBody)))
@@ -96,11 +96,15 @@ func ClaimAndExecuteOnce(ctx context.Context, cfg WorkerConfig, client *http.Cli
 	}
 
 	outcome := runner.Execute(ctx, runner.ExecuteOptions{
-		Run:             claimed.Run,
-		Template:        claimed.Template,
-		Runner:          claimed.Runner,
-		ExtraContext:    claimed.Context,
-		WorktreeBaseDir: wtDir,
+		Run:               claimed.Run,
+		Template:          claimed.Template,
+		Runner:            claimed.Runner,
+		ExtraContext:      claimed.Context,
+		StagedFiles:       claimed.StagedFiles,
+		WorktreeBaseDir:   wtDir,
+		ResumeFromSeq:     claimed.ResumeFromSeq,
+		ResumeTranscript:  claimed.ResumeTranscript,
+		ResolvedDecisions: claimed.ResolvedDecisions,
 	})
 
 	reportPayload, err := json.Marshal(map[string]any{

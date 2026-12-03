@@ -35,25 +35,37 @@ var (
 )
 
 const (
-	apiTokenSecretRef = "server.api_token"
-	tokenCacheTTL     = 2 * time.Second
+	apiTokenSecretRef  = "server.api_token"
+	tokenCacheTTL      = 2 * time.Second
+	orbitIssuesCacheTTL = 15 * time.Second
 )
 
+type orbitTrackedIssue struct {
+	Key          string
+	Title        string
+	RemoteState  string
+	WebURL       string
+	ConnectionID string
+}
+
 type Service struct {
-	mu            sync.RWMutex
-	layout        paths.Layout
-	configPath    string
-	cfg           config.Config
-	initialized   bool
-	store         *storage.Store
-	secretStore   secrets.Store
-	registry      *components.Registry
-	cachedToken   string
-	tokenLoadedAt time.Time
-	botHub        *bot.AIBotHub
-	schedulerCtx  context.Context
-	cronExecuted  map[string]bool
-	runCancels    map[string]context.CancelFunc
+	mu               sync.RWMutex
+	layout           paths.Layout
+	configPath       string
+	cfg              config.Config
+	initialized      bool
+	store            *storage.Store
+	secretStore      secrets.Store
+	registry         *components.Registry
+	cachedToken      string
+	tokenLoadedAt    time.Time
+	botHub           *bot.AIBotHub
+	schedulerCtx     context.Context
+	cronExecuted     map[string]bool
+	runCancels       map[string]context.CancelFunc
+	runnerDispatchMu sync.Mutex
+	orbitIssuesCache []orbitTrackedIssue
+	orbitIssuesAt    time.Time
 }
 
 func NewService(layout paths.Layout, configPath string, secretStore secrets.Store) (*Service, error) {
@@ -1170,48 +1182,98 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		})
 	}
 
-	// Ring 2: Jira Issues linked to active tasks (deduplicated by remote_key)
+	// Ring 2: Active tracked external issues (aligned with "工单跟踪": assigned to me, non-done, local_state=active)
+	// Falls back to non-terminal remote_links only when no issue_tracker connection is enabled or reachable.
 	type issueAgg struct {
-		nodeID      string
-		key         string
-		title       string
-		remoteState string
-		webURL      string
-		taskIDs     []string
-		taskSeen    map[string]bool
+		nodeID       string
+		key          string
+		title        string
+		remoteState  string
+		webURL       string
+		connectionID string
+		taskIDs      []string
+		taskSeen     map[string]bool
 	}
-	issueMap := map[string]*issueAgg{}
-	issueOrder := []string{}
+	linkedTasksByIssue := map[string][]string{}
 	for _, rl := range remoteLinks {
 		if !activeTaskIDs[rl.TaskID] || rl.RemoteKind != "issue" {
 			continue
 		}
-		key := strings.TrimSpace(rl.RemoteKey)
+		key := strings.ToUpper(strings.TrimSpace(rl.RemoteKey))
 		if key == "" {
 			continue
 		}
-		canon := strings.ToUpper(key)
-		agg, ok := issueMap[canon]
-		if !ok {
-			agg = &issueAgg{
-				nodeID:      "issue:" + key,
-				key:         key,
-				title:       rl.Title,
-				remoteState: rl.RemoteState,
-				webURL:      rl.WebURL,
-				taskSeen:    map[string]bool{},
+		linkedTasksByIssue[key] = append(linkedTasksByIssue[key], rl.TaskID)
+	}
+
+	issueMap := map[string]*issueAgg{}
+	issueOrder := []string{}
+	addLinkedTasks := func(agg *issueAgg, canon string) {
+		for _, tid := range linkedTasksByIssue[canon] {
+			if !agg.taskSeen[tid] {
+				agg.taskSeen[tid] = true
+				agg.taskIDs = append(agg.taskIDs, tid)
+				edges = append(edges, domain.OrbitEdge{
+					FromID: tid,
+					ToID:   agg.nodeID,
+					Kind:   "task_issue",
+				})
+			}
+		}
+	}
+
+	liveIssues, hasEnabledTracker, liveOK := s.loadOrbitActiveTrackedIssues(ctx, store)
+	if hasEnabledTracker && liveOK {
+		for _, item := range liveIssues {
+			key := strings.TrimSpace(item.Key)
+			if key == "" {
+				continue
+			}
+			canon := strings.ToUpper(key)
+			if _, exists := issueMap[canon]; exists {
+				continue
+			}
+			agg := &issueAgg{
+				nodeID:       "issue:" + key,
+				key:          key,
+				title:        item.Title,
+				remoteState:  item.RemoteState,
+				webURL:       item.WebURL,
+				connectionID: item.ConnectionID,
+				taskSeen:     map[string]bool{},
 			}
 			issueMap[canon] = agg
 			issueOrder = append(issueOrder, canon)
+			addLinkedTasks(agg, canon)
 		}
-		if !agg.taskSeen[rl.TaskID] {
-			agg.taskSeen[rl.TaskID] = true
-			agg.taskIDs = append(agg.taskIDs, rl.TaskID)
-			edges = append(edges, domain.OrbitEdge{
-				FromID: rl.TaskID,
-				ToID:   agg.nodeID,
-				Kind:   "task_issue",
-			})
+	} else {
+		for _, rl := range remoteLinks {
+			if !activeTaskIDs[rl.TaskID] || rl.RemoteKind != "issue" {
+				continue
+			}
+			if isTerminalIssueState(rl.RemoteState) {
+				continue
+			}
+			key := strings.TrimSpace(rl.RemoteKey)
+			if key == "" {
+				continue
+			}
+			canon := strings.ToUpper(key)
+			agg, ok := issueMap[canon]
+			if !ok {
+				agg = &issueAgg{
+					nodeID:       "issue:" + key,
+					key:          key,
+					title:        rl.Title,
+					remoteState:  rl.RemoteState,
+					webURL:       rl.WebURL,
+					connectionID: rl.ConnectionID,
+					taskSeen:     map[string]bool{},
+				}
+				issueMap[canon] = agg
+				issueOrder = append(issueOrder, canon)
+			}
+			addLinkedTasks(agg, canon)
 		}
 	}
 	sort.Strings(issueOrder)
@@ -1221,6 +1283,16 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		if len(agg.taskIDs) > 0 {
 			firstTask = agg.taskIDs[0]
 		}
+		meta := map[string]string{
+			"issue_key":   agg.key,
+			"remote_kind": "issue",
+			"web_url":     agg.webURL,
+			"task_id":     firstTask,
+			"task_ids":    strings.Join(agg.taskIDs, ","),
+		}
+		if agg.connectionID != "" {
+			meta["connection_id"] = agg.connectionID
+		}
 		nodes = append(nodes, domain.OrbitNode{
 			ID:       agg.nodeID,
 			Ring:     2,
@@ -1229,13 +1301,7 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 			Subtitle: truncateRunes(agg.title, 32),
 			Status:   agg.remoteState,
 			Color:    "#f59e0b",
-			Meta: map[string]string{
-				"issue_key":   agg.key,
-				"remote_kind": "issue",
-				"web_url":     agg.webURL,
-				"task_id":     firstTask,
-				"task_ids":    strings.Join(agg.taskIDs, ","),
-			},
+			Meta:     meta,
 		})
 	}
 
@@ -1255,8 +1321,35 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		branchSet           map[string]bool
 	}
 	projectMap := map[string]*projectAgg{}
+	aliasToCanon := map[string]string{}
+	shortOwner := map[string]string{} // short repo name -> canonKey (empty string if ambiguous across orgs)
 	projectOrder := []string{}
-	ensureProject := func(name, repoPath string) *projectAgg {
+	registerProjectAliases := func(canon, name, remoteURL, webURL string) {
+		aliasToCanon[canon] = canon
+		if nl := strings.ToLower(strings.TrimSpace(name)); nl != "" {
+			aliasToCanon[nl] = canon
+		}
+		for _, u := range []string{remoteURL, webURL} {
+			if rp := extractGitRemoteRepoPath(u); rp != "" {
+				aliasToCanon[rp] = canon
+				if sn := shortRepoName(rp); sn != "" {
+					if prev, ok := shortOwner[sn]; !ok {
+						shortOwner[sn] = canon
+					} else if prev != canon {
+						shortOwner[sn] = "" // ambiguous across different repos
+					}
+				}
+			}
+		}
+		if sn := shortRepoName(canon); sn != "" {
+			if prev, ok := shortOwner[sn]; !ok {
+				shortOwner[sn] = canon
+			} else if prev != canon {
+				shortOwner[sn] = ""
+			}
+		}
+	}
+	ensureProject := func(name, repoPath, remoteURL, webURL string) *projectAgg {
 		n := strings.TrimSpace(name)
 		if n == "" && strings.TrimSpace(repoPath) != "" {
 			n = filepath.Base(strings.TrimRight(strings.TrimSpace(repoPath), "/"))
@@ -1264,10 +1357,32 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		if n == "" {
 			return nil
 		}
-		canon := strings.ToLower(n)
-		if p, ok := projectMap[canon]; ok {
-			return p
+		candidates := []string{strings.ToLower(n)}
+		if rp := extractGitRemoteRepoPath(remoteURL); rp != "" {
+			candidates = append(candidates, rp)
 		}
+		if wp := extractGitRemoteRepoPath(webURL); wp != "" {
+			candidates = append(candidates, wp)
+		}
+		for _, c := range candidates {
+			if target, ok := aliasToCanon[c]; ok {
+				if p, exists := projectMap[target]; exists {
+					registerProjectAliases(target, n, remoteURL, webURL)
+					return p
+				}
+			}
+		}
+		// Fallback: match unambiguous short name only when the existing project shares the same remote path or lacks a conflicting namespace
+		if sn := shortRepoName(strings.ToLower(n)); sn != "" {
+			if target := shortOwner[sn]; target != "" {
+				if p, exists := projectMap[target]; exists {
+					registerProjectAliases(target, n, remoteURL, webURL)
+					return p
+				}
+			}
+		}
+
+		canon := strings.ToLower(n)
 		p := &projectAgg{
 			nodeID:              "project:" + canon,
 			canonKey:            canon,
@@ -1280,6 +1395,7 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		}
 		projectMap[canon] = p
 		projectOrder = append(projectOrder, canon)
+		registerProjectAliases(canon, n, remoteURL, webURL)
 		return p
 	}
 	addCandidateBranch := func(p *projectAgg, raw string) {
@@ -1294,7 +1410,7 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 	}
 
 	for _, wr := range workspaceRepos {
-		p := ensureProject(wr.Name, wr.RepoPath)
+		p := ensureProject(wr.Name, wr.RepoPath, wr.RemoteURL, wr.WebURL)
 		if p == nil {
 			continue
 		}
@@ -1339,7 +1455,7 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 
 	seenTaskProjEdge := map[string]bool{}
 	for _, r := range repos {
-		p := ensureProject(r.RepoName, r.RepoPath)
+		p := ensureProject(r.RepoName, r.RepoPath, r.RemoteURL, "")
 		if p == nil {
 			continue
 		}
@@ -1568,4 +1684,127 @@ func randomToken() string {
 		buf[i], buf[j] = buf[j], buf[i]
 	}
 	return "lg_" + string(buf)
+}
+
+func (s *Service) invalidateOrbitIssuesCache() {
+	s.mu.Lock()
+	s.orbitIssuesAt = time.Time{}
+	s.mu.Unlock()
+}
+
+func (s *Service) loadOrbitActiveTrackedIssues(ctx context.Context, store *storage.Store) ([]orbitTrackedIssue, bool, bool) {
+	conns, err := store.ListConnections(ctx, "issue_tracker")
+	if err != nil {
+		return nil, false, false
+	}
+	var enabled []domain.IntegrationConnection
+	for _, c := range conns {
+		if c.Enabled {
+			enabled = append(enabled, c)
+		}
+	}
+	if len(enabled) == 0 {
+		return nil, false, false
+	}
+
+	s.mu.RLock()
+	if !s.orbitIssuesAt.IsZero() && time.Since(s.orbitIssuesAt) < orbitIssuesCacheTTL {
+		cached := append([]orbitTrackedIssue(nil), s.orbitIssuesCache...)
+		s.mu.RUnlock()
+		return cached, true, true
+	}
+	stale := append([]orbitTrackedIssue(nil), s.orbitIssuesCache...)
+	hasStale := !s.orbitIssuesAt.IsZero()
+	s.mu.RUnlock()
+
+	var out []orbitTrackedIssue
+	seen := map[string]bool{}
+	anyOK := false
+	for _, conn := range enabled {
+		qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		issues, qErr := s.SearchIssues(qCtx, conn.ID, components.IssueQuery{
+			Assignee:    "me",
+			ExcludeDone: true,
+		})
+		cancel()
+		if qErr != nil {
+			continue
+		}
+		anyOK = true
+		for _, item := range issues {
+			if item.LocalState != "active" {
+				continue
+			}
+			key := strings.TrimSpace(item.Key)
+			canon := strings.ToUpper(key)
+			if key == "" || seen[canon] {
+				continue
+			}
+			seen[canon] = true
+			out = append(out, orbitTrackedIssue{
+				Key:          key,
+				Title:        item.Title,
+				RemoteState:  item.Status,
+				WebURL:       item.WebURL,
+				ConnectionID: conn.ID,
+			})
+		}
+	}
+	if anyOK {
+		s.mu.Lock()
+		s.orbitIssuesCache = append([]orbitTrackedIssue(nil), out...)
+		s.orbitIssuesAt = time.Now()
+		s.mu.Unlock()
+		return out, true, true
+	}
+	if hasStale {
+		return stale, true, true
+	}
+	return nil, true, false
+}
+
+func isTerminalIssueState(state string) bool {
+	s := strings.ToLower(strings.TrimSpace(state))
+	switch s {
+	case "done", "closed", "resolved", "verified", "rejected", "canceled", "cancelled", "won't fix", "wontfix",
+		"已完成", "完成", "已关闭", "关闭", "已解决", "验证通过", "已验收", "拒绝", "已拒绝", "已取消":
+		return true
+	default:
+		return false
+	}
+}
+
+// extractGitRemoteRepoPath normalizes HTTPS / SSH / SCP-style Git URLs into
+// lowercase "owner/repo" (or "group/subgroup/repo") paths without ".git".
+func extractGitRemoteRepoPath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.TrimSuffix(s, "/")
+	s = strings.TrimSuffix(s, ".git")
+	if idx := strings.Index(s, "://"); idx >= 0 {
+		rest := s[idx+3:]
+		slash := strings.Index(rest, "/")
+		if slash < 0 {
+			return ""
+		}
+		s = rest[slash+1:]
+	} else if colon := strings.Index(s, ":"); colon >= 0 && strings.Contains(s[:colon], "@") {
+		s = s[colon+1:]
+	}
+	s = strings.Trim(strings.ToLower(strings.TrimSpace(s)), "/")
+	if !strings.Contains(s, "/") {
+		return ""
+	}
+	return s
+}
+
+func shortRepoName(pathOrName string) string {
+	s := strings.Trim(strings.TrimSpace(pathOrName), "/")
+	s = strings.TrimSuffix(s, ".git")
+	if idx := strings.LastIndex(s, "/"); idx >= 0 {
+		s = s[idx+1:]
+	}
+	return strings.ToLower(strings.TrimSpace(s))
 }

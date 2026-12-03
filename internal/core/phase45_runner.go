@@ -2,15 +2,18 @@ package core
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/lagrangian-dev/lagrangian/internal/components"
+	"github.com/lagrangian-dev/lagrangian/internal/config"
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 	"github.com/lagrangian-dev/lagrangian/internal/runner"
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
@@ -21,12 +24,15 @@ var ErrFeatureDisabled = errors.New("feature disabled")
 // --- Workflow Templates (6 customizable built-ins + custom user templates) ---
 
 type WorkflowTemplateInput struct {
-	ID                 string   `json:"id"`
-	Name               string   `json:"name"`
-	Description        string   `json:"description"`
-	WorkspaceMode      string   `json:"workspace_mode"` // "readonly" | "worktree"
-	Stages             []string `json:"stages"`
-	PromptTemplate     string   `json:"prompt_template"`
+	ID                 string                `json:"id"`
+	Name               string                `json:"name"`
+	Description        string                `json:"description"`
+	WorkspaceMode      string                `json:"workspace_mode"` // "readonly" | "worktree"
+	Stages             []string              `json:"stages"`
+	Steps              []domain.WorkflowStep `json:"steps"`
+	Edges              []domain.WorkflowEdge `json:"edges"`
+	StepExecutionMode  string                `json:"step_execution_mode"` // "per_step" | "single_session"
+	PromptTemplate     string                `json:"prompt_template"`
 	AllowedPaths       []string `json:"allowed_paths"`
 	ForbiddenPaths     []string `json:"forbidden_paths"`
 	MaxDiffFiles       *int     `json:"max_diff_files"`
@@ -58,8 +64,13 @@ func (s *Service) CreateWorkflowTemplate(ctx context.Context, in WorkflowTemplat
 		return domain.WorkflowTemplate{}, fmt.Errorf("%w: 工作流模板名称不能为空", ErrValidation)
 	}
 	wsMode := normalizeWorkspaceMode(in.WorkspaceMode)
+	steps, stepErr := normalizeWorkflowSteps(in.Steps)
+	if stepErr != nil {
+		return domain.WorkflowTemplate{}, stepErr
+	}
+	edges := normalizeWorkflowEdges(steps, in.Edges)
 	stages := normalizeStages(in.Stages)
-	if len(stages) == 0 {
+	if len(stages) == 0 && len(steps) == 0 {
 		stages = []string{"context_gather", "plan_contract", "execute", "scope_guard", "verify_gate", "independent_review", "deliver"}
 	}
 	policy := normalizeDeliveryPolicy(in.DeliveryPolicy)
@@ -90,6 +101,9 @@ func (s *Service) CreateWorkflowTemplate(ctx context.Context, in WorkflowTemplat
 		Builtin:            false,
 		WorkspaceMode:      wsMode,
 		Stages:             stages,
+		Steps:              steps,
+		Edges:              edges,
+		StepExecutionMode:  normalizeStepExecutionMode(in.StepExecutionMode),
 		PromptTemplate:     strings.TrimSpace(in.PromptTemplate),
 		AllowedPaths:       cleanStrings(in.AllowedPaths),
 		ForbiddenPaths:     cleanStrings(in.ForbiddenPaths),
@@ -125,6 +139,21 @@ func (s *Service) UpdateWorkflowTemplate(ctx context.Context, id string, in Work
 			if len(cleaned) > 0 {
 				t.Stages = cleaned
 			}
+		}
+		if in.Steps != nil {
+			cleanedSteps, sErr := normalizeWorkflowSteps(in.Steps)
+			if sErr != nil {
+				return sErr
+			}
+			t.Steps = cleanedSteps
+		}
+		if in.Edges != nil {
+			t.Edges = normalizeWorkflowEdges(t.Steps, in.Edges)
+		} else if in.Steps != nil && len(t.Edges) > 0 {
+			t.Edges = normalizeWorkflowEdges(t.Steps, t.Edges)
+		}
+		if strings.TrimSpace(in.StepExecutionMode) != "" {
+			t.StepExecutionMode = normalizeStepExecutionMode(in.StepExecutionMode)
 		}
 		if strings.TrimSpace(in.PromptTemplate) != "" {
 			t.PromptTemplate = strings.TrimSpace(in.PromptTemplate)
@@ -185,6 +214,9 @@ func (s *Service) ResetBuiltinWorkflowTemplate(ctx context.Context, id string) (
 		t.Description = def.Description
 		t.WorkspaceMode = def.WorkspaceMode
 		t.Stages = def.Stages
+		t.Steps = def.Steps
+		t.Edges = def.Edges
+		t.StepExecutionMode = "per_step"
 		t.PromptTemplate = def.PromptTemplate
 		t.AllowedPaths = def.AllowedPaths
 		t.ForbiddenPaths = def.ForbiddenPaths
@@ -339,17 +371,213 @@ func (s *Service) EnqueueAutoRun(ctx context.Context, in EnqueueAutoRunInput) (d
 	if err != nil {
 		return domain.AutoRunDetail{}, err
 	}
+	run, initialStages, err := s.prepareAutoRunSpec(ctx, store, cfg, in)
+	if err != nil {
+		return domain.AutoRunDetail{}, err
+	}
+	return store.CreateAutoRun(ctx, run, initialStages)
+}
+
+func replaceIssuePlaceholders(raw string, ir domain.RunIssueRef) string {
+	if raw == "" {
+		return ""
+	}
+	repl := strings.NewReplacer(
+		"{issue_key}", strings.TrimSpace(ir.Key),
+		"{issue_title}", strings.TrimSpace(ir.Title),
+		"{issue_url}", strings.TrimSpace(ir.WebURL),
+	)
+	return repl.Replace(raw)
+}
+
+// EnqueueAutoRunBatch splits a shared run specification with multiple mounted
+// external issues into N isolated AutoRun records (1 per issue) sharing one batch_id.
+func (s *Service) EnqueueAutoRunBatch(ctx context.Context, in EnqueueAutoRunInput) (string, []domain.AutoRunDetail, error) {
+	store, cfg, err := s.requireStore()
+	if err != nil {
+		return "", nil, err
+	}
+	seen := make(map[string]bool, len(in.Contract.IssueRefs))
+	issues := make([]domain.RunIssueRef, 0, len(in.Contract.IssueRefs))
+	for _, ir := range in.Contract.IssueRefs {
+		k := strings.TrimSpace(ir.Key)
+		if k == "" {
+			continue
+		}
+		canon := strings.ToUpper(k)
+		if seen[canon] {
+			continue
+		}
+		seen[canon] = true
+		ir.Key = k
+		issues = append(issues, ir)
+	}
+	if len(issues) == 0 {
+		return "", nil, fmt.Errorf("%w: 请至少挂载 1 个外部工单用于按工单批量拆分入队", ErrValidation)
+	}
+
+	batchID := "batch-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8]
+	type preparedItem struct {
+		run    domain.AutoRun
+		stages []string
+	}
+	prepared := make([]preparedItem, 0, len(issues))
+
+	for _, ir := range issues {
+		itemIn := in
+		c := in.Contract
+		c.BatchID = batchID
+		c.BatchMode = normalizeBatchMode(in.Contract.BatchMode)
+		c.IssueRefs = []domain.RunIssueRef{ir}
+		if len(in.Contract.Repos) > 0 {
+			c.Repos = append([]domain.RunRepoTarget(nil), in.Contract.Repos...)
+		}
+		if len(in.Contract.KnowledgeRefs) > 0 {
+			c.KnowledgeRefs = append([]domain.RunKnowledgeRef(nil), in.Contract.KnowledgeRefs...)
+		}
+		if len(in.Contract.AttachmentIDs) > 0 {
+			c.AttachmentIDs = append([]string(nil), in.Contract.AttachmentIDs...)
+		}
+		if len(in.Contract.Edges) > 0 {
+			c.Edges = append([]domain.WorkflowEdge(nil), in.Contract.Edges...)
+		}
+		if len(in.Contract.Steps) > 0 {
+			c.Steps = make([]domain.WorkflowStep, len(in.Contract.Steps))
+			for j, st := range in.Contract.Steps {
+				stCopy := st
+				stCopy.Prompt = replaceIssuePlaceholders(st.Prompt, ir)
+				if len(st.Commands) > 0 {
+					stCopy.Commands = make([]string, len(st.Commands))
+					for k, cmd := range st.Commands {
+						stCopy.Commands[k] = replaceIssuePlaceholders(cmd, ir)
+					}
+				}
+				c.Steps[j] = stCopy
+			}
+		}
+
+		rawGoal := strings.TrimSpace(c.Goal)
+		if rawGoal == "" {
+			rawGoal = strings.TrimSpace(in.Goal)
+		}
+		if rawGoal != "" && !strings.Contains(rawGoal, "{issue_key}") && !strings.Contains(rawGoal, "{issue_title}") {
+			c.BatchTitle = rawGoal
+		} else if strings.TrimSpace(c.BatchTitle) == "" {
+			c.BatchTitle = rawGoal
+		}
+		if strings.Contains(rawGoal, "{issue_key}") || strings.Contains(rawGoal, "{issue_title}") {
+			c.Goal = replaceIssuePlaceholders(rawGoal, ir)
+		} else if rawGoal == "" {
+			c.Goal = strings.TrimSpace(ir.Key + " " + ir.Title)
+		} else {
+			c.Goal = fmt.Sprintf("[%s] %s", ir.Key, rawGoal)
+		}
+		itemIn.Goal = c.Goal
+		c.Description = replaceIssuePlaceholders(c.Description, ir)
+		c.AcceptanceCriteria = replaceIssuePlaceholders(c.AcceptanceCriteria, ir)
+		itemIn.AcceptanceCriteria = replaceIssuePlaceholders(itemIn.AcceptanceCriteria, ir)
+		c.PromptTemplate = replaceIssuePlaceholders(c.PromptTemplate, ir)
+		itemIn.Contract = c
+
+		run, initialStages, perr := s.prepareAutoRunSpec(ctx, store, cfg, itemIn)
+		if perr != nil {
+			return "", nil, perr
+		}
+		prepared = append(prepared, preparedItem{run: run, stages: initialStages})
+	}
+
+	created := make([]domain.AutoRunDetail, 0, len(prepared))
+	for _, p := range prepared {
+		det, cerr := store.CreateAutoRun(ctx, p.run, p.stages)
+		if cerr != nil {
+			return batchID, created, cerr
+		}
+		created = append(created, det)
+	}
+	return batchID, created, nil
+}
+
+// CancelAutoRunBatch cancels all still-queued AutoRuns belonging to batchID
+// without interrupting an already running or completed run.
+func (s *Service) CancelAutoRunBatch(ctx context.Context, batchID string) (int, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return 0, err
+	}
+	bid := strings.TrimSpace(batchID)
+	if bid == "" {
+		return 0, fmt.Errorf("%w: batch_id 不能为空", ErrValidation)
+	}
+	runs, err := store.ListAutoRuns(ctx, "", "queued", 200)
+	if err != nil {
+		return 0, err
+	}
+	canceled := 0
+	for _, r := range runs {
+		if strings.TrimSpace(r.Contract.BatchID) == bid {
+			if _, cerr := s.CancelAutoRun(ctx, r.ID); cerr == nil {
+				canceled++
+			}
+		}
+	}
+	return canceled, nil
+}
+
+// UpdateAutoRun edits an existing AutoRun in place (disallowed while claimed/running),
+// clears prior logs/errors, rebuilds its stages, and resets status back to queued.
+func (s *Service) UpdateAutoRun(ctx context.Context, runID string, in EnqueueAutoRunInput) (domain.AutoRunDetail, error) {
+	store, cfg, err := s.requireStore()
+	if err != nil {
+		return domain.AutoRunDetail{}, err
+	}
+	detail, err := store.GetAutoRunDetail(ctx, strings.TrimSpace(runID))
+	if err != nil {
+		return domain.AutoRunDetail{}, err
+	}
+	if detail.Run.Status == "running" || detail.Run.Status == "claimed" {
+		return domain.AutoRunDetail{}, fmt.Errorf("%w: 任务正在执行中，请先取消后再编辑", ErrValidation)
+	}
+	if strings.TrimSpace(in.TaskID) == "" {
+		in.TaskID = detail.Run.TaskID
+	}
+	run, initialStages, err := s.prepareAutoRunSpec(ctx, store, cfg, in)
+	if err != nil {
+		return domain.AutoRunDetail{}, err
+	}
+	run.ID = detail.Run.ID
+	return store.ReplaceAutoRunConfig(ctx, run, initialStages)
+}
+
+func (s *Service) prepareAutoRunSpec(ctx context.Context, store *storage.Store, cfg config.Config, in EnqueueAutoRunInput) (domain.AutoRun, []string, error) {
 	taskDetail, err := s.GetTaskDetail(ctx, strings.TrimSpace(in.TaskID))
 	if err != nil {
-		return domain.AutoRunDetail{}, err
+		return domain.AutoRun{}, nil, err
 	}
 	tplID := strings.TrimSpace(in.TemplateID)
-	if tplID == "" {
-		tplID = "feature"
-	}
-	tpl, err := store.GetWorkflowTemplate(ctx, tplID)
-	if err != nil {
-		return domain.AutoRunDetail{}, err
+	hasInlineFlow := len(in.Contract.Steps) > 0 || len(in.Contract.Stages) > 0
+	var tpl domain.WorkflowTemplate
+	if (tplID == "" || tplID == "custom") && hasInlineFlow {
+		tplID = "custom"
+		tpl = domain.WorkflowTemplate{
+			ID:                "custom",
+			Name:              "任务专属流程",
+			WorkspaceMode:     "worktree",
+			StepExecutionMode: "per_step",
+			MaxDiffFiles:      25,
+			MaxDiffLines:      1200,
+			MaxFixRounds:      2,
+			TimeoutSec:        1800,
+			DeliveryPolicy:    "local_branch_only",
+			Enabled:           true,
+		}
+	} else {
+		if tplID == "" {
+			tplID = "feature"
+		}
+		tpl, err = store.GetWorkflowTemplate(ctx, tplID)
+		if err != nil {
+			return domain.AutoRun{}, nil, err
+		}
 	}
 
 	var agRunner domain.AgentRunner
@@ -358,7 +586,7 @@ func (s *Service) EnqueueAutoRun(ctx context.Context, in EnqueueAutoRunInput) (d
 	if rid := strings.TrimSpace(in.RunnerID); rid != "" {
 		agRunner, err = store.GetAgentRunner(ctx, rid)
 		if err != nil {
-			return domain.AutoRunDetail{}, err
+			return domain.AutoRun{}, nil, err
 		}
 		execMode = agRunner.ExecutionMode
 		wsID = agRunner.WorkstationID
@@ -383,14 +611,38 @@ func (s *Service) EnqueueAutoRun(ctx context.Context, in EnqueueAutoRunInput) (d
 
 	repoPath := strings.TrimSpace(in.RepoPath)
 	baseBranch := strings.TrimSpace(in.BaseBranch)
-	if repoPath == "" && len(taskDetail.Repos) > 0 {
+
+	contract := in.Contract
+	if len(contract.Repos) > 0 {
+		seenRepo := map[string]bool{}
+		cleanRepos := make([]domain.RunRepoTarget, 0, len(contract.Repos))
+		for _, rt := range contract.Repos {
+			rp := strings.TrimSpace(rt.RepoPath)
+			if rp == "" || seenRepo[rp] {
+				continue
+			}
+			seenRepo[rp] = true
+			name := strings.TrimSpace(rt.RepoName)
+			if name == "" {
+				name = filepath.Base(strings.TrimRight(rp, "/"))
+			}
+			cleanRepos = append(cleanRepos, domain.RunRepoTarget{
+				RepoName:   name,
+				RepoPath:   rp,
+				BaseBranch: strings.TrimSpace(rt.BaseBranch),
+			})
+		}
+		contract.Repos = cleanRepos
+	}
+	if len(contract.Repos) > 0 {
+		repoPath = contract.Repos[0].RepoPath
+		baseBranch = contract.Repos[0].BaseBranch
+	} else if repoPath == "" && len(taskDetail.Repos) > 0 {
 		repoPath = taskDetail.Repos[0].RepoPath
 		if baseBranch == "" {
 			baseBranch = taskDetail.Repos[0].BranchName
 		}
 	}
-
-	contract := in.Contract
 	if strings.TrimSpace(contract.Goal) == "" && strings.TrimSpace(in.Goal) != "" {
 		contract.Goal = strings.TrimSpace(in.Goal)
 	}
@@ -424,8 +676,32 @@ func (s *Service) EnqueueAutoRun(ctx context.Context, in EnqueueAutoRunInput) (d
 	if contract.WorkspaceMode == "" {
 		contract.WorkspaceMode = tpl.WorkspaceMode
 	}
-	if len(contract.Stages) == 0 {
-		contract.Stages = tpl.Stages
+	if len(contract.Steps) > 0 {
+		normSteps, serr := normalizeWorkflowSteps(contract.Steps)
+		if serr != nil {
+			return domain.AutoRun{}, nil, serr
+		}
+		contract.Steps = normSteps
+	}
+	if len(contract.Steps) == 0 && len(contract.Stages) == 0 {
+		if len(tpl.Steps) > 0 {
+			contract.Steps = tpl.Steps
+			if len(contract.Edges) == 0 && len(tpl.Edges) > 0 {
+				contract.Edges = tpl.Edges
+			}
+		} else {
+			contract.Stages = tpl.Stages
+		}
+	}
+	if len(contract.Steps) > 0 && len(contract.Edges) > 0 {
+		contract.Edges = normalizeWorkflowEdges(contract.Steps, contract.Edges)
+	} else if len(contract.Steps) == 0 {
+		contract.Edges = nil
+	}
+	if strings.TrimSpace(contract.StepExecutionMode) == "" {
+		contract.StepExecutionMode = normalizeStepExecutionMode(tpl.StepExecutionMode)
+	} else {
+		contract.StepExecutionMode = normalizeStepExecutionMode(contract.StepExecutionMode)
 	}
 
 	schedMode := normalizeScheduleMode(in.ScheduleMode)
@@ -437,7 +713,7 @@ func (s *Service) EnqueueAutoRun(ctx context.Context, in EnqueueAutoRunInput) (d
 	if schedMode == "scheduled" && strings.TrimSpace(in.ScheduledAt) != "" {
 		parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(in.ScheduledAt))
 		if err != nil {
-			return domain.AutoRunDetail{}, fmt.Errorf("%w: scheduled_at 需为 RFC3339 时间格式", ErrValidation)
+			return domain.AutoRun{}, nil, fmt.Errorf("%w: scheduled_at 需为 RFC3339 时间格式", ErrValidation)
 		}
 		schedAt = &parsed
 	}
@@ -447,7 +723,12 @@ func (s *Service) EnqueueAutoRun(ctx context.Context, in EnqueueAutoRunInput) (d
 		deliveryPolicy = normalizeDeliveryPolicy(in.DeliveryPolicy)
 	}
 
-	return store.CreateAutoRun(ctx, domain.AutoRun{
+	initialStages := contract.Stages
+	if len(contract.Steps) > 0 {
+		initialStages = runner.CustomStepStageKeysForMode(contract.Steps, contract.StepExecutionMode)
+	}
+
+	return domain.AutoRun{
 		TaskID:         taskDetail.Task.ID,
 		TemplateID:     tpl.ID,
 		RunnerID:       agRunner.ID,
@@ -461,7 +742,56 @@ func (s *Service) EnqueueAutoRun(ctx context.Context, in EnqueueAutoRunInput) (d
 		DeliveryPolicy: deliveryPolicy,
 		Contract:       contract,
 		Status:         "queued",
-	}, contract.Stages)
+	}, initialStages, nil
+}
+
+func (s *Service) resolveRunTemplate(ctx context.Context, store *storage.Store, run domain.AutoRun) (domain.WorkflowTemplate, error) {
+	tid := strings.TrimSpace(run.TemplateID)
+	if tid != "" && tid != "custom" {
+		if tpl, err := store.GetWorkflowTemplate(ctx, tid); err == nil {
+			return tpl, nil
+		}
+	}
+	wsMode := strings.TrimSpace(run.Contract.WorkspaceMode)
+	if wsMode == "" {
+		wsMode = "worktree"
+	}
+	policy := strings.TrimSpace(run.DeliveryPolicy)
+	if policy == "" {
+		policy = "local_branch_only"
+	}
+	maxFiles := run.Contract.MaxDiffFiles
+	if maxFiles <= 0 {
+		maxFiles = 25
+	}
+	maxLines := run.Contract.MaxDiffLines
+	if maxLines <= 0 {
+		maxLines = 1200
+	}
+	timeoutSec := run.Contract.TimeoutSec
+	if timeoutSec <= 0 {
+		timeoutSec = 1800
+	}
+	return domain.WorkflowTemplate{
+		ID:                "custom",
+		Name:              "任务专属流程",
+		WorkspaceMode:     wsMode,
+		Stages:            run.Contract.Stages,
+		Steps:             run.Contract.Steps,
+		Edges:             run.Contract.Edges,
+		StepExecutionMode: normalizeStepExecutionMode(run.Contract.StepExecutionMode),
+		PromptTemplate:    run.Contract.PromptTemplate,
+		AllowedPaths:      run.Contract.AllowedPaths,
+		ForbiddenPaths:    run.Contract.ForbiddenPaths,
+		MaxDiffFiles:      maxFiles,
+		MaxDiffLines:      maxLines,
+		VerifyCommands:    run.Contract.VerifyCommands,
+		ReproduceCommand:  run.Contract.ReproduceCommand,
+		MaxFixRounds:      run.Contract.MaxFixRounds,
+		TimeoutSec:        timeoutSec,
+		DeliveryPolicy:    policy,
+		Enabled:           true,
+	}, nil
 }
 
 func (s *Service) ListAutoRuns(ctx context.Context, taskID, status string, limit int) ([]domain.AutoRun, error) {
@@ -492,7 +822,7 @@ func (s *Service) CancelAutoRun(ctx context.Context, runID string) (domain.AutoR
 		cancelFn()
 	}
 	now := time.Now().UTC()
-	return store.UpdateAutoRun(ctx, strings.TrimSpace(runID), func(r *domain.AutoRun) error {
+	updated, err := store.UpdateAutoRun(ctx, strings.TrimSpace(runID), func(r *domain.AutoRun) error {
 		if r.Status == "succeeded" || r.Status == "failed" || r.Status == "canceled" {
 			return nil
 		}
@@ -501,10 +831,14 @@ func (s *Service) CancelAutoRun(ctx context.Context, runID string) (domain.AutoR
 		r.FinishedAt = &now
 		return nil
 	})
+	if err == nil && s.schedulerCtx != nil {
+		go s.dispatchLocalAutoRuns(s.schedulerCtx, time.Now())
+	}
+	return updated, err
 }
 
 func (s *Service) CleanupRunWorktree(ctx context.Context, runID string) (domain.AutoRun, error) {
-	store, _, err := s.requireStore()
+	store, cfg, err := s.requireStore()
 	if err != nil {
 		return domain.AutoRun{}, err
 	}
@@ -512,9 +846,22 @@ func (s *Service) CleanupRunWorktree(ctx context.Context, runID string) (domain.
 	if err != nil {
 		return domain.AutoRun{}, err
 	}
+	// Preserve screenshots/artifacts before deleting the temporary worktree directory.
+	s.archiveRunArtifacts(cfg.Storage.DataDir, detail.Run)
 	if detail.Run.ExecutionMode == "local_runner" && detail.Run.WorktreePath != "" {
-		if err := runner.RemoveWorktree(ctx, detail.Run.RepoPath, detail.Run.WorktreePath); err != nil {
-			return domain.AutoRun{}, fmt.Errorf("清理 worktree 失败: %w", err)
+		if len(detail.Run.Contract.Repos) > 1 {
+			for _, rt := range detail.Run.Contract.Repos {
+				if rt.RepoPath != "" && rt.WorktreePath != "" {
+					if err := runner.RemoveWorktree(ctx, rt.RepoPath, rt.WorktreePath); err != nil {
+						return domain.AutoRun{}, fmt.Errorf("清理仓库 %s worktree 失败: %w", rt.RepoName, err)
+					}
+				}
+			}
+			_ = os.RemoveAll(detail.Run.WorktreePath)
+		} else {
+			if err := runner.RemoveWorktree(ctx, detail.Run.RepoPath, detail.Run.WorktreePath); err != nil {
+				return domain.AutoRun{}, fmt.Errorf("清理 worktree 失败: %w", err)
+			}
 		}
 	}
 	return store.UpdateAutoRun(ctx, detail.Run.ID, func(r *domain.AutoRun) error {
@@ -537,7 +884,7 @@ func (s *Service) ExecuteAutoRunNow(ctx context.Context, runID string) (domain.A
 	if detail.Run.ExecutionMode != "local_runner" {
 		return domain.AutoRunDetail{}, fmt.Errorf("%w: 该任务属于远端工作节点 (%s)，需由对应 lagrangian-agent 认领执行", ErrValidation, detail.Run.WorkstationID)
 	}
-	tpl, err := store.GetWorkflowTemplate(ctx, detail.Run.TemplateID)
+	tpl, err := s.resolveRunTemplate(ctx, store, detail.Run)
 	if err != nil {
 		return domain.AutoRunDetail{}, err
 	}
@@ -573,13 +920,28 @@ func (s *Service) ExecuteAutoRunNow(ctx context.Context, runID string) (domain.A
 		wtBase = filepath.Join(cfg.Storage.DataDir, "worktrees")
 	}
 
-	extraCtx := s.buildRunContext(runCtx, detail.Run.TaskID)
+	resolvedRun, resolveErr := s.resolveRunReposForLocalExecution(runCtx, store, cfg, detail.Run)
+	if resolveErr != nil {
+		return s.finalizeAutoRun(context.Background(), detail.Run.ID, runner.ExecuteOutcome{
+			Status:       "failed",
+			CurrentStage: "prepare_workspace",
+			ErrorMsg:     resolveErr.Error(),
+		})
+	}
+	detail.Run = resolvedRun
+
+	extraCtx, stagedFiles := s.buildRunContextAndFiles(runCtx, detail.Run, false)
+	resumeSeq, resumeTranscript, resolvedDecisions := s.loadRunResumeState(runCtx, detail.Run.ID)
 	outcome := runner.Execute(runCtx, runner.ExecuteOptions{
-		Run:             detail.Run,
-		Template:        tpl,
-		Runner:          agRunner,
-		ExtraContext:    extraCtx,
-		WorktreeBaseDir: wtBase,
+		Run:               detail.Run,
+		Template:          tpl,
+		Runner:            agRunner,
+		ExtraContext:      extraCtx,
+		StagedFiles:       stagedFiles,
+		WorktreeBaseDir:   wtBase,
+		ResumeFromSeq:     resumeSeq,
+		ResumeTranscript:  resumeTranscript,
+		ResolvedDecisions: resolvedDecisions,
 		OnStage: func(st domain.AutoRunStage) {
 			_ = store.UpsertAutoRunStage(context.Background(), st)
 			_, _ = store.UpdateAutoRun(context.Background(), detail.Run.ID, func(r *domain.AutoRun) error {
@@ -587,8 +949,25 @@ func (s *Service) ExecuteAutoRunNow(ctx context.Context, runID string) (domain.A
 				return nil
 			})
 		},
+		OnWorkspaceReady: func(workBranch, worktreePath string, repos []domain.RunRepoTarget) {
+			_, _ = store.UpdateAutoRun(context.Background(), detail.Run.ID, func(r *domain.AutoRun) error {
+				if workBranch != "" {
+					r.WorkBranch = workBranch
+				}
+				if worktreePath != "" {
+					r.WorktreePath = worktreePath
+				}
+				if len(repos) > 0 {
+					r.Contract.Repos = repos
+				}
+				return nil
+			})
+		},
 		OnReview: func(rctx context.Context, contract domain.RunContract, diffSummary, diffBody, outputMD string) (bool, string) {
 			return s.runIndependentReview(rctx, tpl.ReviewLLMProfileID, contract, diffSummary, diffBody, outputMD)
+		},
+		OnDetectDecision: func(rctx context.Context, stageName, tail string) (*domain.PendingDecisionPrompt, bool) {
+			return s.detectPendingDecisionWithLLM(rctx, stageName, tail)
 		},
 	})
 
@@ -624,8 +1003,19 @@ func (s *Service) ClaimNextRemoteRun(ctx context.Context, workstationID, runnerI
 		if runnerID != "" && r.RunnerID != "" && r.RunnerID != runnerID {
 			continue
 		}
-		if !isRunEligibleNow(r, now) {
+		if !isRunEligibleForExecution(ctx, store, r, now) {
 			continue
+		}
+		if r.RunnerID != "" {
+			if agRunner, rerr := store.GetAgentRunner(ctx, r.RunnerID); rerr == nil {
+				rMax := agRunner.MaxConcurrent
+				if rMax <= 0 {
+					rMax = 1
+				}
+				if rActive, cerr := store.CountActiveAutoRunsByRunner(ctx, r.RunnerID); cerr == nil && rActive >= rMax {
+					continue
+				}
+			}
 		}
 		started := time.Now().UTC()
 		updated, err := store.UpdateAutoRun(ctx, r.ID, func(cur *domain.AutoRun) error {
@@ -640,16 +1030,22 @@ func (s *Service) ClaimNextRemoteRun(ctx context.Context, workstationID, runnerI
 		if err != nil {
 			continue
 		}
-		tpl, _ := store.GetWorkflowTemplate(ctx, updated.TemplateID)
+		tpl, _ := s.resolveRunTemplate(ctx, store, updated)
 		var agRunner domain.AgentRunner
 		if updated.RunnerID != "" {
 			agRunner, _ = store.GetAgentRunner(ctx, updated.RunnerID)
 		}
+		resumeSeq, resumeTranscript, resolvedDecisions := s.loadRunResumeState(ctx, updated.ID)
+		remoteCtx, remoteFiles := s.buildRunContextAndFiles(ctx, updated, true)
 		return &domain.ClaimedAutoRun{
-			Run:      updated,
-			Template: tpl,
-			Runner:   agRunner,
-			Context:  s.buildRunContext(ctx, updated.TaskID),
+			Run:               updated,
+			Template:          tpl,
+			Runner:            agRunner,
+			Context:           remoteCtx,
+			StagedFiles:       remoteFiles,
+			ResumeFromSeq:     resumeSeq,
+			ResumeTranscript:  resumeTranscript,
+			ResolvedDecisions: resolvedDecisions,
 		}, nil
 	}
 	return nil, nil
@@ -677,9 +1073,24 @@ func (s *Service) ReportRemoteRun(ctx context.Context, runID string, in RemoteRu
 		st.RunID = detail.Run.ID
 		_ = store.UpsertAutoRunStage(ctx, st)
 	}
+	// Server-side semantic fallback: if remote agent exited without [[NEED_DECISION]]
+	// and without producing a commit, check whether AI actually paused asking for user confirmation.
+	if out.Status == "succeeded" && out.PendingDecision == nil && out.CommitSHA == "" && strings.TrimSpace(out.OutputMD) != "" {
+		if tail, maybe := runner.LooksLikePendingConfirmation(out.OutputMD); maybe {
+			if dec, ok := s.detectPendingDecisionWithLLM(ctx, out.CurrentStage, tail); ok && dec != nil {
+				dec.StageName = out.CurrentStage
+				if dec.StageName == "" {
+					dec.StageName = "远端执行确认"
+				}
+				dec.Transcript = truncateRunes(strings.TrimSpace(out.OutputMD), 4000)
+				out.Status = "waiting_input"
+				out.PendingDecision = dec
+			}
+		}
+	}
 	// Run server-side independent LLM review if not already performed by worker
 	if out.Status == "succeeded" && out.ReviewMD == "" {
-		tpl, _ := store.GetWorkflowTemplate(ctx, detail.Run.TemplateID)
+		tpl, _ := s.resolveRunTemplate(ctx, store, detail.Run)
 		revOK, revMD := s.runIndependentReview(ctx, tpl.ReviewLLMProfileID, detail.Run.Contract, out.DiffSummary, out.DiffSummary, out.OutputMD)
 		out.ReviewPassed = revOK
 		out.ReviewMD = revMD
@@ -695,6 +1106,74 @@ func (s *Service) finalizeAutoRun(ctx context.Context, runID string, out runner.
 	if err != nil {
 		return domain.AutoRunDetail{}, err
 	}
+
+	// Human-in-the-loop pause: preserve worktree & release concurrency slot
+	if out.Status == "waiting_input" && out.PendingDecision != nil {
+		updated, err := store.UpdateAutoRun(ctx, runID, func(r *domain.AutoRun) error {
+			r.Status = "waiting_input"
+			r.CurrentStage = out.CurrentStage
+			if out.WorkBranch != "" {
+				r.WorkBranch = out.WorkBranch
+			}
+			if out.WorktreePath != "" {
+				r.WorktreePath = out.WorktreePath
+			}
+			if len(out.RepoResults) > 0 {
+				r.Contract.Repos = out.RepoResults
+			}
+			r.FixRoundsUsed = out.FixRoundsUsed
+			r.OutputMD = out.OutputMD
+			r.ErrorMsg = ""
+			r.FinishedAt = nil
+			return nil
+		})
+		if err != nil {
+			return domain.AutoRunDetail{}, err
+		}
+
+		nowLocal := time.Now()
+		askWindow := strings.TrimSpace(cfg.Components.Runner.AskWindow)
+		allowAskNow := askWindow == "" || runner.IsWithinTimeWindow(askWindow, nowLocal)
+		decStatus := "deferred"
+		var notifiedAt *time.Time
+		if allowAskNow {
+			decStatus = "notified"
+			utcNow := time.Now().UTC()
+			notifiedAt = &utcNow
+		}
+
+		dec, derr := store.CreateAutoRunDecision(ctx, domain.AutoRunDecision{
+			RunID:           updated.ID,
+			TaskID:          updated.TaskID,
+			StageSeq:        out.PendingDecision.StageSeq,
+			StageName:       out.PendingDecision.StageName,
+			Question:        out.PendingDecision.Question,
+			Options:         out.PendingDecision.Options,
+			ContextSnapshot: out.PendingDecision.Transcript,
+			Status:          decStatus,
+			NotifiedAt:      notifiedAt,
+		})
+		if derr != nil {
+			return domain.AutoRunDetail{}, derr
+		}
+
+		if allowAskNow {
+			s.notifySingleDecision(ctx, cfg, updated, dec)
+		} else {
+			digestTime := strings.TrimSpace(cfg.Components.Runner.AskDigestTime)
+			if digestTime == "" {
+				digestTime = "09:30"
+			}
+			_, _ = s.AddProgress(ctx, updated.TaskID, AddProgressInput{
+				Title: fmt.Sprintf("工作流挂起待决策 [%s]（静默留存）", dec.ShortCode),
+				Body: fmt.Sprintf("- 步骤：%s\n- 问题：%s\n- 当前处于静默时段，问题已留存，将于次日 `%s` 统一通过机器人发起提问；执行队列已释放继续处理后续计划。",
+					dec.StageName, dec.Question, digestTime),
+				Source: "auto_runner",
+			})
+		}
+		return store.GetAutoRunDetail(ctx, updated.ID)
+	}
+
 	fin := time.Now().UTC()
 	updated, err := store.UpdateAutoRun(ctx, runID, func(r *domain.AutoRun) error {
 		r.Status = out.Status
@@ -704,6 +1183,9 @@ func (s *Service) finalizeAutoRun(ctx context.Context, runID string, out runner.
 		}
 		if out.WorktreePath != "" {
 			r.WorktreePath = out.WorktreePath
+		}
+		if len(out.RepoResults) > 0 {
+			r.Contract.Repos = out.RepoResults
 		}
 		r.FixRoundsUsed = out.FixRoundsUsed
 		r.CommitSHA = out.CommitSHA
@@ -728,7 +1210,24 @@ func (s *Service) finalizeAutoRun(ctx context.Context, runID string, out runner.
 	if updated.WorkBranch != "" {
 		progBody.WriteString(fmt.Sprintf("- 隔离分支：`%s`（Worktree：`%s`）\n", updated.WorkBranch, updated.WorktreePath))
 	}
-	if updated.CommitSHA != "" {
+	if len(updated.Contract.Repos) > 1 {
+		progBody.WriteString(fmt.Sprintf("- 多仓改动汇总（%d 仓）：%s\n", len(updated.Contract.Repos), updated.DiffSummary))
+		for _, rt := range updated.Contract.Repos {
+			if len(rt.BranchResults) > 1 {
+				for _, br := range rt.BranchResults {
+					if br.CommitSHA != "" {
+						progBody.WriteString(fmt.Sprintf("  - `%s` @ `%s`：`%s`（%s）\n", rt.RepoName, br.Branch, shortSHA(br.CommitSHA), br.DiffSummary))
+					} else {
+						progBody.WriteString(fmt.Sprintf("  - `%s` @ `%s`\n", rt.RepoName, br.Branch))
+					}
+				}
+			} else if rt.CommitSHA != "" {
+				progBody.WriteString(fmt.Sprintf("  - `%s` @ `%s`：`%s`（%s）\n", rt.RepoName, rt.WorkBranch, shortSHA(rt.CommitSHA), rt.DiffSummary))
+			} else if rt.DiffSummary != "" {
+				progBody.WriteString(fmt.Sprintf("  - `%s`：%s\n", rt.RepoName, rt.DiffSummary))
+			}
+		}
+	} else if updated.CommitSHA != "" {
 		progBody.WriteString(fmt.Sprintf("- 提交哈希：`%s`（%s）\n", shortSHA(updated.CommitSHA), updated.DiffSummary))
 	}
 	if updated.ErrorMsg != "" {
@@ -746,8 +1245,35 @@ func (s *Service) finalizeAutoRun(ctx context.Context, runID string, out runner.
 		Source: "auto_runner",
 	})
 
-	// Link newly created commit to task if present
-	if updated.CommitSHA != "" && updated.RepoPath != "" {
+	// Link newly created commit(s) to task if present
+	linkedAny := false
+	for _, rt := range updated.Contract.Repos {
+		if rt.CommitSHA == "" {
+			continue
+		}
+		linkedAny = true
+		repoName := strings.TrimSpace(rt.RepoName)
+		if repoName == "" && rt.RepoPath != "" {
+			repoName = filepath.Base(strings.TrimRight(rt.RepoPath, "/"))
+		}
+		branch := strings.TrimSpace(rt.WorkBranch)
+		if branch == "" {
+			branch = updated.WorkBranch
+		}
+		_, _ = store.CreateCommitLink(ctx, domain.CommitLink{
+			ID:          uuid.NewString(),
+			TaskID:      updated.TaskID,
+			RepoName:    repoName,
+			BranchName:  branch,
+			SHA:         rt.CommitSHA,
+			Title:       fmt.Sprintf("ai(%s): %s", updated.TemplateID, truncateRunes(updated.Contract.Goal, 72)),
+			Author:      "lagrangian-runner",
+			CommittedAt: fin.Format(time.RFC3339),
+			Source:      "auto_runner",
+			CreatedAt:   fin,
+		})
+	}
+	if !linkedAny && updated.CommitSHA != "" && updated.RepoPath != "" {
 		_, _ = store.CreateCommitLink(ctx, domain.CommitLink{
 			ID:          uuid.NewString(),
 			TaskID:      updated.TaskID,
@@ -762,15 +1288,66 @@ func (s *Service) finalizeAutoRun(ctx context.Context, runID string, out runner.
 		})
 	}
 
-	// Notify matching bot role via Outbox
-	notifyRole := strings.TrimSpace(cfg.Components.Runner.NotifyBotRole)
-	if notifyRole == "" {
-		notifyRole = "report"
+	// Archive verification screenshots/artifacts immediately upon completion
+	s.archiveRunArtifacts(cfg.Storage.DataDir, updated)
+
+	// Notify matching bot immediately on run completion (never gated by ask_window)
+	if updated.Status != "canceled" {
+		notifyTitle, notifyMD := formatAutoRunNotificationMD(updated, fin)
+		dedupeKey := fmt.Sprintf("autorun:%s:%s", updated.ID, fin.Format("20060102150405.000"))
+		s.enqueueRunnerBotMessage(ctx, cfg, notifyTitle, notifyMD, dedupeKey)
 	}
-	notifyTitle := fmt.Sprintf("自主执行结果 [%s] %s", updated.Status, updated.TaskTitle)
-	_, _ = s.EnqueueOutboxByRole(ctx, notifyRole, "", notifyTitle, progBody.String(), "autorun:"+updated.ID)
+
+	if s.schedulerCtx != nil {
+		go s.dispatchLocalAutoRuns(s.schedulerCtx, time.Now())
+	}
 
 	return store.GetAutoRunDetail(ctx, updated.ID)
+}
+
+func (s *Service) detectPendingDecisionWithLLM(ctx context.Context, stageName, tail string) (*domain.PendingDecisionPrompt, bool) {
+	trimmedTail := strings.TrimSpace(tail)
+	if trimmedTail == "" {
+		return nil, false
+	}
+	prompt := fmt.Sprintf(
+		"你是自动执行工作流的意图分类器。请判断下方 AI 执行输出末尾，是否因为「缺少信息、需要用户确认、审批或方案选择」而暂停了任务并等待人工回复。\n"+
+			"判断标准：\n"+
+			"1. 如果任务已实质完成，末尾只是礼貌性收尾（如“如有需要请告诉我”）或给出可选后续建议，必须只输出：`COMPLETED`\n"+
+			"2. 如果 AI 确实停下来等待用户确认/决定/提供信息后才能继续，请严格输出以下结构：\n"+
+			"[[NEED_DECISION]]\n问题：<用一句清晰中文概括需要用户确认的具体问题>\n选项：\n- <可选方案1（若原文有候选选项）>\n[[/NEED_DECISION]]\n\n"+
+			"--- 步骤：%s ---\n%s",
+		stageName, truncateRunes(trimmedTail, 1200))
+
+	out, _, err := s.GenerateWithLLM(ctx, "bot", "", prompt, components.GenerateOptions{
+		System:      "你是严谨的二分类器，严禁把已完成的礼貌收尾误判为 NEED_DECISION。",
+		Temperature: 0,
+		MaxTokens:   512,
+	})
+	if err == nil && strings.TrimSpace(out) != "" {
+		if dec, ok := runner.ParseDecisionRequest(out); ok {
+			return dec, true
+		}
+		if strings.Contains(strings.ToUpper(out), "COMPLETED") {
+			return nil, false
+		}
+	}
+
+	// Deterministic fallback when no LLM is configured
+	lowerTail := strings.ToLower(trimmedTail)
+	strongCues := []string{
+		"需要人工确认", "需要人工决策", "等待你的确认", "等待确认",
+		"确认后再继续", "答复后再继续", "是否继续？", "是否继续?",
+		"please confirm before", "waiting for your confirmation", "should i proceed",
+	}
+	for _, cue := range strongCues {
+		if strings.Contains(lowerTail, cue) {
+			return &domain.PendingDecisionPrompt{
+				Question: runner.ExtractFallbackQuestion(trimmedTail),
+			}, true
+		}
+	}
+	return nil, false
 }
 
 func (s *Service) runIndependentReview(ctx context.Context, explicitProfileID string, c domain.RunContract, diffSummary, diffBody, outputMD string) (bool, string) {
@@ -799,49 +1376,210 @@ func (s *Service) runIndependentReview(ctx context.Context, explicitProfileID st
 	return true, trimmed
 }
 
-func (s *Service) buildRunContext(ctx context.Context, taskID string) string {
-	detail, err := s.GetTaskDetail(ctx, taskID)
+func (s *Service) buildRunContextAndFiles(ctx context.Context, run domain.AutoRun, includeB64ForRemote bool) (string, []domain.RunStagedFile) {
+	store, _, err := s.requireStore()
 	if err != nil {
-		return ""
+		return "", nil
 	}
 	var b strings.Builder
-	b.WriteString("## 关联任务背景\n")
-	b.WriteString(fmt.Sprintf("- 标题: %s\n- 状态: %s | 优先级: %s\n", detail.Task.Title, detail.Task.Status, detail.Task.Priority))
-	if detail.Task.Description != "" {
-		b.WriteString("- 描述: " + detail.Task.Description + "\n")
-	}
-	if len(detail.Progress) > 0 {
-		b.WriteString("- 最近进展:\n")
-		for i, p := range detail.Progress {
-			if i >= 5 {
-				break
-			}
-			b.WriteString(fmt.Sprintf("  - [%s] %s: %s\n", p.OccurredOn, p.Title, truncateRunes(p.Body, 160)))
+	var files []domain.RunStagedFile
+	const maxStagedFiles = 12
+	const maxFileBytes = 10 << 20
+
+	// 0. Strict single-issue scope guard when this run is split from a multi-issue batch
+	if strings.TrimSpace(run.Contract.BatchID) != "" && len(run.Contract.IssueRefs) == 1 {
+		onlyKey := strings.TrimSpace(run.Contract.IssueRefs[0].Key)
+		if onlyKey != "" {
+			b.WriteString("## 单工单执行范围边界（强制约束）\n")
+			b.WriteString(fmt.Sprintf("- 本次运行属于批量任务 `%s` 的独立子任务（RunID: `%s`），**仅负责处理单个工单 `%s`**。\n",
+				strings.TrimSpace(run.Contract.BatchID), run.ID, onlyKey))
+			b.WriteString("- 下方「详细需求与背景说明」或「验收标准」为整批共享文本；若其中提及了其他工单号或链接，**必须严格忽略，严禁顺带修复、修改或为其他工单创建分支**。\n")
+			b.WriteString("- **严禁查看、修改、接管或终止本机其他 `run-*` 工作区目录及兄弟执行进程（禁止执行 `kill` / `pkill` 等干预其他任务的操作）**。\n\n")
 		}
 	}
-	if len(detail.AgentThreads) > 0 {
-		b.WriteString("- 关联历史 Agent 对话:\n")
-		for i, th := range detail.AgentThreads {
-			if i >= 3 {
-				break
+
+	// 1. Explicit requirement details written on this run
+	if desc := strings.TrimSpace(run.Contract.Description); desc != "" {
+		b.WriteString("## 详细需求与背景说明\n")
+		b.WriteString(desc + "\n\n")
+	}
+
+	// 2. Mounted external issues (generic IssueTracker contract: title, description, comments, attachments)
+	if len(run.Contract.IssueRefs) > 0 {
+		b.WriteString("## 挂载的外部工单详情\n")
+		for _, ref := range run.Contract.IssueRefs {
+			key := strings.TrimSpace(ref.Key)
+			if key == "" {
+				continue
 			}
-			b.WriteString(fmt.Sprintf("  - [%s] %s: %s\n", th.Source, th.Title, truncateRunes(th.Summary, 160)))
+			fetchCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			det, derr := s.GetIssueDetail(fetchCtx, ref.ConnectionID, key)
+			cancel()
+			if derr != nil {
+				b.WriteString(fmt.Sprintf("### %s（拉取详情失败：%v）\n\n", key, derr))
+				continue
+			}
+			b.WriteString(fmt.Sprintf("### [%s] %s\n", det.Key, det.Title))
+			b.WriteString(fmt.Sprintf("- 状态: %s | 优先级: %s | 指派人: %s | 报告人: %s\n",
+				det.Status, det.Priority, det.Assignee, det.Reporter))
+			if det.WebURL != "" {
+				b.WriteString("- 链接: " + det.WebURL + "\n")
+			}
+			if det.Description != "" {
+				b.WriteString("\n**工单正文描述**：\n" + truncateRunes(det.Description, 6000) + "\n")
+			}
+			if len(det.Comments) > 0 {
+				b.WriteString("\n**工单评论记录**：\n")
+				for _, cm := range det.Comments {
+					b.WriteString(fmt.Sprintf("- [%s] %s: %s\n", cm.CreatedAt, cm.Author, truncateRunes(cm.Body, 800)))
+				}
+			}
+			if len(det.Attachments) > 0 {
+				b.WriteString("\n**工单附件**：\n")
+				for _, att := range det.Attachments {
+					b.WriteString(fmt.Sprintf("- %s (%s, %d bytes)\n", att.Filename, att.MimeType, att.SizeBytes))
+					if len(files) >= maxStagedFiles || att.ContentURL == "" || att.SizeBytes > maxFileBytes {
+						continue
+					}
+					dlCtx, dlCancel := context.WithTimeout(ctx, 20*time.Second)
+					raw, mime, dlErr := s.DownloadIssueAttachment(dlCtx, det.ConnectionID, att.ContentURL, maxFileBytes)
+					dlCancel()
+					if dlErr != nil || len(raw) == 0 {
+						continue
+					}
+					if mime == "" {
+						mime = att.MimeType
+					}
+					files = append(files, domain.RunStagedFile{
+						Filename: att.Filename,
+						MimeType: mime,
+						Source:   "issue:" + det.Key,
+						DataB64:  base64.StdEncoding.EncodeToString(raw),
+					})
+				}
+			}
+			b.WriteString("\n")
 		}
 	}
-	return b.String()
+
+	// 3. Mounted knowledge base documents
+	if len(run.Contract.KnowledgeRefs) > 0 {
+		b.WriteString("## 挂载的知识库参考文档\n")
+		for _, kr := range run.Contract.KnowledgeRefs {
+			if strings.TrimSpace(kr.KBID) == "" || strings.TrimSpace(kr.RelPath) == "" {
+				continue
+			}
+			doc, kerr := s.ReadKnowledgeDoc(ctx, kr.KBID, kr.RelPath)
+			if kerr != nil {
+				continue
+			}
+			title := strings.TrimSpace(kr.Title)
+			if title == "" {
+				title = kr.RelPath
+			}
+			b.WriteString(fmt.Sprintf("### %s (`%s`)\n%s\n\n", title, kr.RelPath, truncateRunes(doc.Content, 6000)))
+		}
+	}
+
+	// 4. Mounted uploaded attachments (screenshots / logs)
+	for _, attID := range run.Contract.AttachmentIDs {
+		if len(files) >= maxStagedFiles || strings.TrimSpace(attID) == "" {
+			continue
+		}
+		att, absPath, aerr := store.GetAttachment(ctx, strings.TrimSpace(attID))
+		if aerr != nil {
+			continue
+		}
+		sf := domain.RunStagedFile{
+			Filename:  att.Filename,
+			MimeType:  att.MimeType,
+			Source:    "upload",
+			LocalPath: absPath,
+		}
+		if includeB64ForRemote {
+			if raw, rerr := os.ReadFile(absPath); rerr == nil && int64(len(raw)) <= maxFileBytes {
+				sf.DataB64 = base64.StdEncoding.EncodeToString(raw)
+				sf.LocalPath = ""
+			}
+		}
+		files = append(files, sf)
+	}
+
+	// 5. Associated task ledger background
+	if detail, err := s.GetTaskDetail(ctx, run.TaskID); err == nil {
+		b.WriteString("## 关联任务背景\n")
+		b.WriteString(fmt.Sprintf("- 标题: %s\n- 状态: %s | 优先级: %s\n", detail.Task.Title, detail.Task.Status, detail.Task.Priority))
+		if detail.Task.Description != "" {
+			b.WriteString("- 描述: " + detail.Task.Description + "\n")
+		}
+		if len(detail.Progress) > 0 {
+			isBatchRun := strings.TrimSpace(run.Contract.BatchID) != ""
+			onlyIssueKey := ""
+			if len(run.Contract.IssueRefs) == 1 {
+				onlyIssueKey = strings.ToUpper(strings.TrimSpace(run.Contract.IssueRefs[0].Key))
+			}
+			var progressLines []string
+			for _, p := range detail.Progress {
+				if isBatchRun && p.Source == "auto_runner" {
+					// Avoid cross-contaminating sibling runs' decisions/results in the same batch
+					combinedText := strings.ToUpper(p.Title + " " + p.Body)
+					if !strings.Contains(p.Body, run.ID) && (onlyIssueKey == "" || !strings.Contains(combinedText, onlyIssueKey)) {
+						continue
+					}
+				}
+				progressLines = append(progressLines, fmt.Sprintf("  - [%s] %s: %s\n", p.OccurredOn, p.Title, truncateRunes(p.Body, 240)))
+				if len(progressLines) >= 5 {
+					break
+				}
+			}
+			if len(progressLines) > 0 {
+				b.WriteString("- 最近进展:\n")
+				for _, pl := range progressLines {
+					b.WriteString(pl)
+				}
+			}
+		}
+		if len(detail.AgentThreads) > 0 {
+			b.WriteString("- 关联历史 Agent 对话:\n")
+			for i, th := range detail.AgentThreads {
+				if i >= 3 {
+					break
+				}
+				b.WriteString(fmt.Sprintf("  - [%s] %s: %s\n", th.Source, th.Title, truncateRunes(th.Summary, 240)))
+			}
+		}
+	}
+	return b.String(), files
 }
 
 // --- Background Local Runner Poller & Hidden Auto-Pickup Evaluator ---
 
 func (s *Service) runAutoRunnerTick(ctx context.Context, now time.Time) {
-	store, cfg, err := s.requireStore()
+	_, cfg, err := s.requireStore()
 	if err != nil || !cfg.Components.Runner.Enabled {
 		return
 	}
+	// Flush quiet-hours deferred decisions once the daily digest time arrives
+	_, _ = s.FlushDeferredDecisions(ctx, now, false)
+
 	// Hidden internal auto-pickup (strictly off unless enable_auto_pickup=true)
 	if cfg.Components.Runner.EnableAutoPickup {
 		_, _ = s.EvaluateAutoPickupRules(ctx, now)
 	}
+	s.dispatchLocalAutoRuns(ctx, now)
+}
+
+// dispatchLocalAutoRuns claims and launches eligible queued local_runner runs
+// while enforcing global max_concurrent, per-runner max_concurrent, and serial
+// batch ordering (no concurrent runs within a serial batch).
+func (s *Service) dispatchLocalAutoRuns(ctx context.Context, now time.Time) {
+	store, cfg, err := s.requireStore()
+	if err != nil || !cfg.Components.Runner.Enabled {
+		return
+	}
+	s.runnerDispatchMu.Lock()
+	defer s.runnerDispatchMu.Unlock()
+
 	maxConc := cfg.Components.Runner.MaxConcurrent
 	if maxConc <= 0 {
 		maxConc = 1
@@ -854,19 +1592,117 @@ func (s *Service) runAutoRunnerTick(ctx context.Context, now time.Time) {
 	if err != nil {
 		return
 	}
+	runnerLimitCache := map[string]int{}
+	runnerActiveCache := map[string]int{}
+	claimedSerialBatches := map[string]bool{}
+
 	for i := len(queued) - 1; i >= 0 && active < maxConc; i-- {
 		r := queued[i]
-		if r.ExecutionMode != "local_runner" || !isRunEligibleNow(r, now) {
+		if r.ExecutionMode != "local_runner" || !isRunEligibleForExecution(ctx, store, r, now) {
+			continue
+		}
+		if isSerialBatchRun(r) && claimedSerialBatches[strings.TrimSpace(r.Contract.BatchID)] {
+			continue
+		}
+		if r.RunnerID != "" {
+			rLimit, ok := runnerLimitCache[r.RunnerID]
+			if !ok {
+				rLimit = 1
+				if agRunner, rerr := store.GetAgentRunner(ctx, r.RunnerID); rerr == nil && agRunner.MaxConcurrent > 0 {
+					rLimit = agRunner.MaxConcurrent
+				}
+				runnerLimitCache[r.RunnerID] = rLimit
+			}
+			rActive, ok := runnerActiveCache[r.RunnerID]
+			if !ok {
+				rActive, _ = store.CountActiveAutoRunsByRunner(ctx, r.RunnerID)
+				runnerActiveCache[r.RunnerID] = rActive
+			}
+			if rActive >= rLimit {
+				continue
+			}
+		}
+		started := time.Now().UTC()
+		_, claimErr := store.UpdateAutoRun(ctx, r.ID, func(cur *domain.AutoRun) error {
+			if cur.Status != "queued" {
+				return ErrValidation
+			}
+			cur.Status = "claimed"
+			cur.ClaimedBy = "local_runner"
+			cur.StartedAt = &started
+			return nil
+		})
+		if claimErr != nil {
 			continue
 		}
 		active++
+		if r.RunnerID != "" {
+			runnerActiveCache[r.RunnerID]++
+		}
+		if isSerialBatchRun(r) {
+			claimedSerialBatches[strings.TrimSpace(r.Contract.BatchID)] = true
+		}
 		runID := r.ID
 		go func() {
-			if _, err := s.ExecuteAutoRunNow(ctx, runID); err != nil {
+			if _, err := s.ExecuteAutoRunNow(context.Background(), runID); err != nil {
 				log.Printf("[auto_runner] local run %s error: %v", runID, err)
 			}
 		}()
 	}
+}
+
+// tryDispatchResumedLocalRun launches a specific decision-resumed local run
+// immediately only if global concurrency, runner concurrency, and serial batch
+// ordering allow it; otherwise leaves it queued for the next dispatch slot.
+func (s *Service) tryDispatchResumedLocalRun(ctx context.Context, now time.Time, runID string) {
+	store, cfg, err := s.requireStore()
+	if err != nil {
+		return
+	}
+	s.runnerDispatchMu.Lock()
+	defer s.runnerDispatchMu.Unlock()
+
+	detail, err := store.GetAutoRunDetail(ctx, runID)
+	if err != nil || detail.Run.Status != "queued" || detail.Run.ExecutionMode != "local_runner" {
+		return
+	}
+	r := detail.Run
+	maxConc := cfg.Components.Runner.MaxConcurrent
+	if maxConc <= 0 {
+		maxConc = 1
+	}
+	if active, err := store.CountActiveAutoRuns(ctx, "local_runner", ""); err != nil || active >= maxConc {
+		return
+	}
+	if r.RunnerID != "" {
+		rLimit := 1
+		if agRunner, rerr := store.GetAgentRunner(ctx, r.RunnerID); rerr == nil && agRunner.MaxConcurrent > 0 {
+			rLimit = agRunner.MaxConcurrent
+		}
+		if rActive, err := store.CountActiveAutoRunsByRunner(ctx, r.RunnerID); err != nil || rActive >= rLimit {
+			return
+		}
+	}
+	if !isRunEligibleForExecution(ctx, store, r, now) {
+		return
+	}
+	started := time.Now().UTC()
+	if _, claimErr := store.UpdateAutoRun(ctx, r.ID, func(cur *domain.AutoRun) error {
+		if cur.Status != "queued" {
+			return ErrValidation
+		}
+		cur.Status = "claimed"
+		cur.ClaimedBy = "local_runner"
+		cur.StartedAt = &started
+		return nil
+	}); claimErr != nil {
+		return
+	}
+	go func() {
+		if _, runErr := s.ExecuteAutoRunNow(context.Background(), r.ID); runErr != nil {
+			log.Printf("[auto_runner] resume run %s error: %v", r.ID, runErr)
+		}
+	}()
 }
 
 // --- Hidden Internal Auto-Pickup Rules (Feature Flag Gated) ---
@@ -995,6 +1831,38 @@ func (s *Service) EvaluateAutoPickupRules(ctx context.Context, now time.Time) (i
 
 // --- Helpers ---
 
+// isRunEligibleForExecution checks whether a queued run can start now.
+// Serial batches always block until any active or waiting_input sibling in the
+// same batch reaches a terminal state. Runs resuming from a user-answered
+// human-in-the-loop decision bypass schedule_window / scheduled_at constraints.
+func isRunEligibleForExecution(ctx context.Context, store *storage.Store, r domain.AutoRun, now time.Time) bool {
+	if store != nil && isSerialBatchRun(r) {
+		if blocked, err := store.HasBlockingBatchSibling(ctx, r.Contract.BatchID, r.ID); err == nil && blocked {
+			return false
+		}
+	}
+	if store != nil {
+		if answered, err := store.ListAutoRunDecisions(ctx, "answered", r.ID, 1); err == nil && len(answered) > 0 {
+			return true
+		}
+	}
+	return isRunEligibleNow(r, now)
+}
+
+func isSerialBatchRun(r domain.AutoRun) bool {
+	if strings.TrimSpace(r.Contract.BatchID) == "" {
+		return false
+	}
+	return !strings.EqualFold(strings.TrimSpace(r.Contract.BatchMode), "parallel")
+}
+
+func normalizeBatchMode(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), "parallel") {
+		return "parallel"
+	}
+	return "serial"
+}
+
 func isRunEligibleNow(r domain.AutoRun, now time.Time) bool {
 	switch r.ScheduleMode {
 	case "window":
@@ -1081,4 +1949,353 @@ func normalizeStages(in []string) []string {
 		}
 	}
 	return out
+}
+
+func normalizeStepExecutionMode(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), "single_session") {
+		return "single_session"
+	}
+	return "per_step"
+}
+
+func normalizeWorkflowSteps(in []domain.WorkflowStep) ([]domain.WorkflowStep, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	validKinds := map[string]string{
+		"agent_prompt": "AI 执行",
+		"shell_cmd":    "Shell 命令",
+		"llm_review":   "大模型审校",
+		"scope_guard":  "范围守卫",
+		"deliver":      "安全交付",
+	}
+	out := make([]domain.WorkflowStep, 0, len(in))
+	for i, st := range in {
+		kind := strings.ToLower(strings.TrimSpace(st.Kind))
+		defLabel, ok := validKinds[kind]
+		if !ok {
+			return nil, fmt.Errorf("%w: 不支持的自定义步骤类型 %q", ErrValidation, st.Kind)
+		}
+		id := strings.TrimSpace(st.ID)
+		if id == "" {
+			id = fmt.Sprintf("step-%d", i+1)
+		}
+		name := strings.TrimSpace(st.Name)
+		if name == "" {
+			name = fmt.Sprintf("%s %d", defLabel, i+1)
+		}
+		onFail := strings.ToLower(strings.TrimSpace(st.OnFailure))
+		switch onFail {
+		case "continue", "retry_with_agent":
+		default:
+			onFail = "abort"
+		}
+		retries := st.MaxRetries
+		if onFail == "retry_with_agent" {
+			if retries <= 0 {
+				retries = 1
+			}
+			if retries > 5 {
+				retries = 5
+			}
+		} else {
+			retries = 0
+		}
+		timeout := st.TimeoutSec
+		if timeout < 0 {
+			timeout = 0
+		}
+		policy := ""
+		if strings.TrimSpace(st.DeliveryPolicy) != "" {
+			policy = normalizeDeliveryPolicy(st.DeliveryPolicy)
+		}
+		out = append(out, domain.WorkflowStep{
+			ID:             id,
+			Name:           name,
+			Kind:           kind,
+			Prompt:         strings.TrimSpace(st.Prompt),
+			Commands:       cleanStrings(st.Commands),
+			OnFailure:      onFail,
+			MaxRetries:     retries,
+			TimeoutSec:     timeout,
+			DeliveryPolicy: policy,
+			Enabled:        st.Enabled,
+		})
+	}
+	return out, nil
+}
+
+func normalizeWorkflowEdges(steps []domain.WorkflowStep, in []domain.WorkflowEdge) []domain.WorkflowEdge {
+	if len(steps) == 0 || len(in) == 0 {
+		return nil
+	}
+	stepIdx := make(map[string]int, len(steps))
+	for i, st := range steps {
+		if st.ID != "" {
+			stepIdx[st.ID] = i
+		}
+	}
+	seen := map[string]bool{}
+	out := make([]domain.WorkflowEdge, 0, len(in))
+	for i, e := range in {
+		from := strings.TrimSpace(e.From)
+		to := strings.TrimSpace(e.To)
+		fromIdx, okFrom := stepIdx[from]
+		isEndTarget := to == domain.WorkflowEndNodeID
+		toIdx, okTo := stepIdx[to]
+		if !okFrom || (!okTo && !isEndTarget) {
+			continue
+		}
+		kind := strings.ToLower(strings.TrimSpace(e.Kind))
+		switch kind {
+		case "on_success", "on_failure", "condition":
+		default:
+			kind = "always"
+		}
+		cond := strings.TrimSpace(e.Condition)
+		label := strings.TrimSpace(e.Label)
+		dedupKey := from + "|" + to + "|" + kind + "|" + cond
+		if seen[dedupKey] {
+			continue
+		}
+		seen[dedupKey] = true
+		id := strings.TrimSpace(e.ID)
+		if id == "" {
+			id = fmt.Sprintf("edge-%d", i+1)
+		}
+		isLoop := !isEndTarget && (e.IsLoop || toIdx <= fromIdx)
+		maxIter := e.MaxIterations
+		onLimit := strings.ToLower(strings.TrimSpace(e.OnLimit))
+		if isLoop {
+			if maxIter <= 0 {
+				maxIter = 3
+			}
+			if maxIter > 50 {
+				maxIter = 50
+			}
+			if onLimit != "fail" {
+				onLimit = "ask_human"
+			}
+		} else {
+			maxIter = 0
+			onLimit = ""
+		}
+		out = append(out, domain.WorkflowEdge{
+			ID:            id,
+			From:          from,
+			To:            to,
+			Kind:          kind,
+			Label:         label,
+			Condition:     cond,
+			IsLoop:        isLoop,
+			MaxIterations: maxIter,
+			OnLimit:       onLimit,
+		})
+	}
+	return out
+}
+
+// --- Human-in-the-Loop Decision Management, Quiet-Window Digest & Resume ---
+
+func (s *Service) loadRunResumeState(ctx context.Context, runID string) (int, string, []domain.AutoRunDecision) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return 0, "", nil
+	}
+	answered, err := store.ListAutoRunDecisions(ctx, "answered", runID, 50)
+	if err != nil || len(answered) == 0 {
+		return 0, "", nil
+	}
+	last := answered[len(answered)-1]
+	return last.StageSeq, last.ContextSnapshot, answered
+}
+
+func (s *Service) ListAutoRunDecisions(ctx context.Context, statusFilter, runID string, limit int) ([]domain.AutoRunDecision, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return nil, err
+	}
+	return store.ListAutoRunDecisions(ctx, statusFilter, runID, limit)
+}
+
+func (s *Service) AnswerAutoRunDecision(ctx context.Context, codeOrID, answer, answeredBy string, cancelRun bool) (domain.AutoRunDecision, domain.AutoRunDetail, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return domain.AutoRunDecision{}, domain.AutoRunDetail{}, err
+	}
+	dec, err := store.GetAutoRunDecision(ctx, codeOrID)
+	if err != nil {
+		return domain.AutoRunDecision{}, domain.AutoRunDetail{}, err
+	}
+	if dec.Status != "deferred" && dec.Status != "notified" {
+		return domain.AutoRunDecision{}, domain.AutoRunDetail{}, fmt.Errorf("%w: 决策 %s 当前状态为 %s，无法重复提交", ErrValidation, dec.ShortCode, dec.Status)
+	}
+	if !cancelRun && strings.TrimSpace(answer) == "" {
+		return domain.AutoRunDecision{}, domain.AutoRunDetail{}, fmt.Errorf("%w: 决策答复内容不能为空", ErrValidation)
+	}
+	if strings.TrimSpace(answeredBy) == "" {
+		answeredBy = "web"
+	}
+
+	now := time.Now().UTC()
+	updatedDec, err := store.UpdateAutoRunDecision(ctx, dec.ID, func(d *domain.AutoRunDecision) error {
+		if cancelRun {
+			d.Status = "canceled"
+			d.Answer = strings.TrimSpace(answer)
+		} else {
+			d.Status = "answered"
+			d.Answer = strings.TrimSpace(answer)
+		}
+		d.AnsweredBy = answeredBy
+		d.AnsweredAt = &now
+		return nil
+	})
+	if err != nil {
+		return domain.AutoRunDecision{}, domain.AutoRunDetail{}, err
+	}
+
+	if cancelRun {
+		fin := time.Now().UTC()
+		_, _ = store.UpdateAutoRun(ctx, dec.RunID, func(r *domain.AutoRun) error {
+			r.Status = "canceled"
+			r.ErrorMsg = "用户取消了待决策任务（" + dec.ShortCode + "）"
+			r.FinishedAt = &fin
+			return nil
+		})
+		detail, _ := store.GetAutoRunDetail(ctx, dec.RunID)
+		return updatedDec, detail, nil
+	}
+
+	// Re-queue the paused AutoRun so it resumes from the checkpoint step
+	resumedRun, err := store.UpdateAutoRun(ctx, dec.RunID, func(r *domain.AutoRun) error {
+		r.Status = "queued"
+		r.ErrorMsg = ""
+		r.FinishedAt = nil
+		return nil
+	})
+	if err != nil {
+		return updatedDec, domain.AutoRunDetail{}, err
+	}
+
+	_, _ = s.AddProgress(ctx, dec.TaskID, AddProgressInput{
+		Title:  fmt.Sprintf("已确认决策 [%s] 并恢复执行", dec.ShortCode),
+		Body:   fmt.Sprintf("- 问题：%s\n- 决策：%s\n- 来源：%s", dec.Question, updatedDec.Answer, answeredBy),
+		Source: "auto_runner",
+	})
+
+	// Trigger concurrency-checked local resume when execution_mode is local_runner
+	if resumedRun.ExecutionMode == "local_runner" {
+		s.tryDispatchResumedLocalRun(context.Background(), time.Now(), resumedRun.ID)
+	}
+
+	detail, _ := store.GetAutoRunDetail(ctx, dec.RunID)
+	return updatedDec, detail, nil
+}
+
+// FlushDeferredDecisions sends one consolidated bot digest containing all
+// decisions deferred during quiet hours once the configured digest time arrives.
+func (s *Service) FlushDeferredDecisions(ctx context.Context, now time.Time, force bool) (int, error) {
+	store, cfg, err := s.requireStore()
+	if err != nil {
+		return 0, err
+	}
+	deferred, err := store.ListAutoRunDecisions(ctx, "deferred", "", 100)
+	if err != nil || len(deferred) == 0 {
+		return 0, err
+	}
+
+	if !force {
+		askWindow := strings.TrimSpace(cfg.Components.Runner.AskWindow)
+		if askWindow != "" && !runner.IsWithinTimeWindow(askWindow, now) {
+			return 0, nil
+		}
+		digestTime := strings.TrimSpace(cfg.Components.Runner.AskDigestTime)
+		if digestTime == "" {
+			digestTime = "09:30"
+		}
+		if !isPastDailyClock(now, digestTime) {
+			return 0, nil
+		}
+	}
+
+	digestTitle, digestMD := formatDeferredDecisionDigestMD(deferred)
+	s.enqueueRunnerBotMessage(ctx, cfg, digestTitle, digestMD, "decision-digest:"+now.Format("2006-01-02T15:04"))
+
+	utcNow := time.Now().UTC()
+	for _, d := range deferred {
+		_, _ = store.UpdateAutoRunDecision(ctx, d.ID, func(cur *domain.AutoRunDecision) error {
+			cur.Status = "notified"
+			cur.NotifiedAt = &utcNow
+			return nil
+		})
+	}
+	return len(deferred), nil
+}
+
+func runDisplayTitle(run domain.AutoRun) string {
+	if g := strings.TrimSpace(run.Contract.Goal); g != "" {
+		return g
+	}
+	if t := strings.TrimSpace(run.TaskTitle); t != "" {
+		return t
+	}
+	return run.ID
+}
+
+func (s *Service) notifySingleDecision(ctx context.Context, cfg config.Config, run domain.AutoRun, dec domain.AutoRunDecision) {
+	notifyTitle, notifyMD := formatSingleDecisionMD(run, dec)
+	s.enqueueRunnerBotMessage(ctx, cfg, notifyTitle, notifyMD, "decision:"+dec.ID)
+}
+
+func (s *Service) enqueueRunnerBotMessage(ctx context.Context, cfg config.Config, title, body, dedupeKey string) {
+	notifyRole := strings.TrimSpace(cfg.Components.Runner.NotifyBotRole)
+	if notifyRole == "" {
+		notifyRole = "report"
+	}
+	msgs, err := s.EnqueueOutboxByRole(ctx, notifyRole, "", title, body, dedupeKey)
+	enqueued := err == nil && len(msgs) > 0
+	if !enqueued {
+		// Fallback to any enabled bot if no bot matches notifyRole
+		store, _, serr := s.requireStore()
+		if serr == nil {
+			if bots, berr := store.ListBotInstances(ctx); berr == nil {
+				for _, b := range bots {
+					if !b.Enabled {
+						continue
+					}
+					dk := ""
+					if dedupeKey != "" {
+						dk = dedupeKey + ":" + b.ID
+					}
+					if _, ferr := s.EnqueueOutboxForBot(ctx, b.ID, notifyRole, "", title, body, dk); ferr == nil {
+						enqueued = true
+					}
+				}
+			}
+		}
+	}
+	if enqueued {
+		// Trigger immediate outbox delivery without waiting for the 10s background ticker
+		go func() {
+			_, _ = s.FlushOutbox(context.Background())
+		}()
+	}
+}
+
+func isPastDailyClock(now time.Time, hhmm string) bool {
+	parts := strings.Split(strings.TrimSpace(hhmm), ":")
+	if len(parts) != 2 {
+		return true
+	}
+	var h, m int
+	if _, err := fmt.Sscanf(parts[0], "%d", &h); err != nil {
+		return true
+	}
+	if _, err := fmt.Sscanf(parts[1], "%d", &m); err != nil {
+		return true
+	}
+	if h < 0 || h > 23 || m < 0 || m > 59 {
+		return true
+	}
+	return now.Hour()*60+now.Minute() >= h*60+m
 }

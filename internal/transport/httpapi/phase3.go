@@ -101,7 +101,13 @@ func (s *Server) handleDeleteWorkstation(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleSyncLocalWorkstation(w http.ResponseWriter, r *http.Request) {
-	res, err := s.svc.SyncLocalWorkstation(r.Context(), r.PathValue("id"))
+	var body struct {
+		Sources []string `json:"sources"`
+	}
+	if r.Body != nil {
+		_ = decodeJSON(r, &body)
+	}
+	res, err := s.svc.SyncLocalWorkstation(r.Context(), r.PathValue("id"), body.Sources...)
 	if err != nil {
 		handleServiceError(w, err)
 		return

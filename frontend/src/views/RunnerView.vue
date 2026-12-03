@@ -1,20 +1,48 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { api } from '../api/client'
+import DOMPurify from 'dompurify'
+import { marked } from 'marked'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { api, runFileAccessURL } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
+import WorkflowFlowEditor, {
+  PRESET_STAGES,
+  type WorkflowFlowDraft,
+} from '../components/WorkflowFlowEditor.vue'
+import WorkflowTemplateModal from '../components/WorkflowTemplateModal.vue'
+import { askConfirm } from '../utils/confirm'
 import type {
   AgentRunner,
+  Attachment,
   AutoRun,
+  AutoRunDecision,
   AutoRunDetail,
+  IntegrationConnection,
+  IssueDetail,
+  KnowledgeBase,
+  KnowledgeSearchHit,
   LLMProfile,
+  RepoBinding,
+  RunIssueRef,
+  RunKnowledgeRef,
+  RunPreflightResult,
+  RunRepoTarget,
+  RunnerCheckItem,
   Task,
+  WorkflowEdge,
+  WorkflowStep,
   WorkflowTemplate,
+  WorkspaceRepo,
 } from '../types/models'
+
+const props = defineProps<{
+  initialBatchIssues?: RunIssueRef[]
+}>()
 
 const emit = defineEmits<{
   (e: 'changed'): void
   (e: 'open-task', taskId: string): void
   (e: 'open-settings'): void
+  (e: 'consumed-batch-issues'): void
 }>()
 
 type SubTab = 'runs' | 'templates'
@@ -39,20 +67,103 @@ const tasks = ref<Task[]>([])
 const templates = ref<WorkflowTemplate[]>([])
 const runners = ref<AgentRunner[]>([])
 const llmProfiles = ref<LLMProfile[]>([])
+const workspaceRepos = ref<WorkspaceRepo[]>([])
+const issueTrackerConns = ref<IntegrationConnection[]>([])
+const knowledgeBases = ref<KnowledgeBase[]>([])
 const runs = ref<AutoRun[]>([])
+const openDecisions = ref<AutoRunDecision[]>([])
+const decisionDrafts = ref<Record<string, string>>({})
+const decisionBusyId = ref('')
+const flushingDecisions = ref(false)
+
+// Task-scoped context helpers inside Submit / Edit modal
+const selectedTaskRepos = ref<RepoBinding[]>([])
+const selectedTaskAttachments = ref<Attachment[]>([])
+const enqIssueRefs = ref<RunIssueRef[]>([])
+const enqIssuePreviews = ref<Record<string, IssueDetail>>({})
+const issueKeyInput = ref('')
+const issueConnIdInput = ref('')
+const fetchingIssue = ref(false)
+const splitByIssue = ref(true)
+const batchMode = ref<'serial' | 'parallel'>('serial')
+const batchCancelBusy = ref(false)
+const enqKnowledgeRefs = ref<RunKnowledgeRef[]>([])
+const kbQueryInput = ref('')
+const kbSearchHits = ref<KnowledgeSearchHit[]>([])
+const searchingKB = ref(false)
+const enqAttachments = ref<Attachment[]>([])
+const uploadingAttachment = ref(false)
+const attachInputRef = ref<HTMLInputElement | null>(null)
+const selectedRepoOptionKey = ref('')
+const enqRepos = ref<RunRepoTarget[]>([])
+const showManualRepoAdd = ref(false)
+const manualRepoPath = ref('')
+const manualRepoBranch = ref('')
+
+const deferredDecisionCount = computed(
+  () => openDecisions.value.filter((d) => d.status === 'deferred').length,
+)
 
 const statusFilter = ref('')
 const selectedRunId = ref('')
 const selectedDetail = ref<AutoRunDetail | null>(null)
 const detailLoading = ref(false)
 const expandedStage = ref('')
+const manualCollapsedStage = ref('')
 
-// Explicit enqueue form
+// Pre-submission lightweight preflight state
+const preflight = ref<RunPreflightResult | null>(null)
+const preflightBusy = ref(false)
+const preflightFixingAction = ref('')
+let preflightTimer: number | null = null
+
+function makeDefaultFlowDraft(): WorkflowFlowDraft {
+  return {
+    workspace_mode: 'worktree',
+    stages: ['context_gather', 'plan_contract', 'execute', 'scope_guard', 'verify_gate', 'independent_review', 'deliver'],
+    steps: [
+      {
+        id: `step-${Date.now().toString(36)}`,
+        name: '步骤 1',
+        kind: 'agent_prompt',
+        prompt: '',
+        commands: [],
+        on_failure: 'abort',
+        max_retries: 0,
+        timeout_sec: 0,
+        delivery_policy: '',
+        enabled: true,
+      },
+    ],
+    edges: [],
+    step_execution_mode: 'per_step',
+    prompt_template: '',
+    allowed_paths: '',
+    forbidden_paths: '',
+    max_diff_files: 25,
+    max_diff_lines: 1200,
+    verify_commands: '',
+    reproduce_command: '',
+    max_fix_rounds: 2,
+    timeout_sec: 1800,
+    delivery_policy: 'local_branch_only',
+    review_llm_profile_id: '',
+  }
+}
+
+// Explicit enqueue / edit form (per-task workflow first, public templates optional)
 const showEnqueueForm = ref(false)
+const editingRunId = ref('')
+const editingRunStatus = ref('')
 const enqueueBusy = ref(false)
+const enqFlowMode = ref<'custom' | 'preset'>('custom')
+const enqFlow = ref<WorkflowFlowDraft>(makeDefaultFlowDraft())
+const showSaveAsTemplate = ref(false)
+const savingAsTemplate = ref(false)
+const saveTplDraft = ref({ id: '', name: '', description: '' })
 const enq = ref({
   task_id: '',
-  template_id: 'feature',
+  template_id: '',
   runner_id: '',
   execution_mode: '',
   workstation_id: '',
@@ -61,14 +172,10 @@ const enq = ref({
   schedule_mode: 'immediate',
   schedule_window: '23:00-07:00',
   scheduled_at: '',
-  delivery_policy: '',
   goal: '',
+  description: '',
   acceptance_criteria: '',
   reference_anchors: '',
-  allowed_paths: '',
-  forbidden_paths: '',
-  verify_commands: '',
-  reproduce_command: '',
 })
 
 // Template editor
@@ -81,6 +188,9 @@ const tplForm = ref({
   description: '',
   workspace_mode: 'worktree',
   stages: ['context_gather', 'plan_contract', 'execute', 'scope_guard', 'verify_gate', 'independent_review', 'deliver'] as string[],
+  steps: [] as WorkflowStep[],
+  edges: [] as WorkflowEdge[],
+  step_execution_mode: 'per_step',
   prompt_template: '',
   allowed_paths: '',
   forbidden_paths: '',
@@ -95,9 +205,30 @@ const tplForm = ref({
   enabled: true,
 })
 
-const selectedTemplate = computed(() =>
-  templates.value.find((t) => t.id === enq.value.template_id) || null,
-)
+const enqueueFlowSummary = computed(() => {
+  if (enqFlowMode.value === 'custom') {
+    const active = enqFlow.value.steps.filter((s) => s.enabled)
+    const modeTag = enqFlow.value.step_execution_mode === 'single_session' ? '单次连续会话' : '逐节点引擎调度'
+    const edgeCount = (enqFlow.value.edges || []).length
+    const loopCount = (enqFlow.value.edges || []).filter((e) => e.is_loop).length
+    const topoSuffix =
+      edgeCount > 0 ? ` · ${edgeCount} 条连线${loopCount > 0 ? `（含 ${loopCount} 处循环）` : ''}` : ''
+    return active.length > 0
+      ? `[${modeTag}${topoSuffix}] ${active.map((s) => s.name || '未命名步骤').join(' → ')}`
+      : '请至少保留 1 个启用步骤'
+  }
+  return enqFlow.value.stages
+    .map((k) => PRESET_STAGES.find((s) => s.key === k)?.label || k)
+    .join(' → ')
+})
+
+const canSubmitEnqueue = computed(() => {
+  if (!enq.value.task_id) return false
+  if (enqFlowMode.value === 'custom') {
+    return enqFlow.value.steps.some((s) => s.enabled)
+  }
+  return enqFlow.value.stages.length > 0
+})
 
 const hasActiveRuns = computed(() =>
   runs.value.some((r) => r.status === 'running' || r.status === 'claimed' || r.status === 'queued'),
@@ -107,62 +238,781 @@ let pollTimer: number | null = null
 
 onMounted(async () => {
   await loadAll()
+  applyIncomingBatchIssues(props.initialBatchIssues)
   pollTimer = window.setInterval(async () => {
     if (subTab.value === 'runs' && hasActiveRuns.value) {
       await loadRuns(true)
     }
-  }, 4000)
+  }, 2000)
 })
 
 onUnmounted(() => {
   if (pollTimer !== null) {
     window.clearInterval(pollTimer)
   }
+  if (preflightTimer !== null) {
+    window.clearTimeout(preflightTimer)
+  }
 })
+
+async function runPreflightCheck() {
+  if (!showEnqueueForm.value) return
+  preflightBusy.value = true
+  try {
+    const cleanRepos = enqRepos.value
+      .map((rt) => ({
+        repo_name: (rt.repo_name || '').trim() || repoBaseName(rt.repo_path),
+        repo_path: (rt.repo_path || '').trim(),
+        base_branch: (rt.base_branch || '').trim(),
+      }))
+      .filter((rt) => rt.repo_path)
+    preflight.value = await api.preflightAutoRun({
+      runner_id: enq.value.runner_id || undefined,
+      workspace_mode: enqFlow.value.workspace_mode || 'worktree',
+      repos: cleanRepos,
+      repo_path: cleanRepos[0]?.repo_path || enq.value.repo_path.trim(),
+      goal: enq.value.goal.trim(),
+      description: enq.value.description.trim(),
+      steps: enqFlowMode.value === 'custom' ? enqFlow.value.steps : [],
+    })
+  } catch {
+    // non-blocking
+  } finally {
+    preflightBusy.value = false
+  }
+}
+
+function schedulePreflightCheck(delayMs = 350) {
+  if (!showEnqueueForm.value) return
+  if (preflightTimer !== null) {
+    window.clearTimeout(preflightTimer)
+  }
+  preflightTimer = window.setTimeout(() => {
+    preflightTimer = null
+    void runPreflightCheck()
+  }, delayMs)
+}
+
+async function fixPreflightIssue(item: RunnerCheckItem) {
+  if (!item.fix_action) return
+  const targetRunnerId = preflight.value?.runner_id || enq.value.runner_id
+  if (!targetRunnerId) {
+    error.value = '请先选择一个 AI 执行器后再执行一键修复'
+    return
+  }
+  preflightFixingAction.value = item.fix_action
+  error.value = ''
+  notice.value = ''
+  try {
+    await api.fixAgentRunner(targetRunnerId, item.fix_action)
+    const rRes = await api.listAgentRunners()
+    runners.value = rRes.runners || []
+    notice.value = `已完成修复：${item.fix_label || item.fix_action}`
+    await runPreflightCheck()
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '一键修复失败'
+  } finally {
+    preflightFixingAction.value = ''
+  }
+}
+
+function preflightToneColor(status: string): string {
+  if (status === 'ok') return 'var(--accent-emerald)'
+  if (status === 'warn') return 'var(--accent-amber)'
+  if (status === 'error') return 'var(--accent-rose)'
+  return 'var(--accent-sky)'
+}
+
+watch(
+  [
+    showEnqueueForm,
+    () => enq.value.runner_id,
+    () => enq.value.goal,
+    () => enq.value.description,
+    () => enqFlow.value.workspace_mode,
+    enqRepos,
+    () => enqFlow.value.steps,
+  ],
+  ([open]) => {
+    if (!open) {
+      preflight.value = null
+      return
+    }
+    schedulePreflightCheck(300)
+  },
+  { deep: true },
+)
+
+function toggleStageExpand(stageKey: string) {
+  if (expandedStage.value === stageKey) {
+    expandedStage.value = ''
+    manualCollapsedStage.value = stageKey
+  } else {
+    expandedStage.value = stageKey
+    if (manualCollapsedStage.value === stageKey) {
+      manualCollapsedStage.value = ''
+    }
+  }
+}
+
+const hasEnabledIssueTracker = computed(() =>
+  issueTrackerConns.value.some((c) => c.enabled),
+)
+
+interface RepoPickerOption {
+  key: string
+  label: string
+  repo_path: string
+  branch: string
+  group: 'task' | 'catalog'
+}
+
+const repoPickerOptions = computed<RepoPickerOption[]>(() => {
+  const out: RepoPickerOption[] = []
+  const seen = new Set<string>()
+  const resolveLocalPath = (repoName: string, rawPath: string): string => {
+    if (rawPath.trim()) return rawPath.trim()
+    const target = repoName.trim().toLowerCase()
+    const shortTarget = target.includes('/') ? target.slice(target.lastIndexOf('/') + 1) : target
+    const match = workspaceRepos.value.find((wr) => {
+      if (!wr.repo_path) return false
+      const wn = (wr.name || '').trim().toLowerCase()
+      return wn === target || wn === shortTarget
+    })
+    return match?.repo_path || ''
+  }
+
+  for (const rb of selectedTaskRepos.value) {
+    const resolvedPath = resolveLocalPath(rb.repo_name, rb.repo_path || '')
+    const key = `task:${rb.id}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({
+      key,
+      label: `[任务已绑] ${rb.repo_name} @ ${rb.branch_name || 'HEAD'}${resolvedPath ? '' : '（仅远端，无本地路径）'}`,
+      repo_path: resolvedPath,
+      branch: rb.branch_name || '',
+      group: 'task',
+    })
+  }
+  for (const wr of workspaceRepos.value) {
+    if (!wr.repo_path) continue
+    const key = `ws:${wr.id}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    const originTag =
+      wr.source_mode === 'remote_host'
+        ? '远端自动镜像'
+        : wr.workstation_name || wr.workstation_id
+    out.push({
+      key,
+      label: `${wr.name} (${wr.branch || 'HEAD'}) · ${originTag}`,
+      repo_path: wr.repo_path,
+      branch: wr.branch || '',
+      group: 'catalog',
+    })
+  }
+  return out
+})
+
+function repoBaseName(repoPath: string): string {
+  const cleaned = repoPath.trim().replace(/\/+$/, '')
+  const idx = cleaned.lastIndexOf('/')
+  return idx >= 0 ? cleaned.slice(idx + 1) : cleaned
+}
+
+const taskLocalRepoOptions = computed(() => {
+  const unique: RepoPickerOption[] = []
+  const seenPaths = new Set<string>()
+  for (const opt of repoPickerOptions.value) {
+    if (opt.group !== 'task' || !opt.repo_path) continue
+    if (seenPaths.has(opt.repo_path)) continue
+    seenPaths.add(opt.repo_path)
+    unique.push(opt)
+  }
+  return unique
+})
+
+function addRepoTarget(repoPath: string, baseBranch = '', repoName = '') {
+  const rp = repoPath.trim()
+  if (!rp) return
+  const existing = enqRepos.value.find((x) => x.repo_path === rp)
+  if (existing) {
+    if (baseBranch.trim()) {
+      existing.base_branch = baseBranch.trim()
+    }
+    return
+  }
+  enqRepos.value.push({
+    repo_name: repoName.trim() || repoBaseName(rp),
+    repo_path: rp,
+    base_branch: baseBranch.trim(),
+  })
+}
+
+function removeRepoTarget(idx: number) {
+  enqRepos.value.splice(idx, 1)
+}
+
+function onPickTargetRepo(optionKey: string) {
+  selectedRepoOptionKey.value = ''
+  if (!optionKey) return
+  const found = repoPickerOptions.value.find((o) => o.key === optionKey)
+  if (!found) return
+  if (!found.repo_path) {
+    error.value = '该绑定仓库暂无本机路径，请先在「项目与代码」中同步本机目录或使用手动添加路径。'
+    return
+  }
+  addRepoTarget(found.repo_path, found.branch)
+}
+
+function addAllTaskLocalRepos() {
+  for (const opt of taskLocalRepoOptions.value) {
+    addRepoTarget(opt.repo_path, opt.branch)
+  }
+}
+
+function addManualRepoTarget() {
+  const rp = manualRepoPath.value.trim()
+  if (!rp) return
+  addRepoTarget(rp, manualRepoBranch.value.trim())
+  manualRepoPath.value = ''
+  manualRepoBranch.value = ''
+  showManualRepoAdd.value = false
+}
+
+async function syncSelectedTaskContext(taskId: string, autofillRepo: boolean) {
+  if (!taskId) {
+    selectedTaskRepos.value = []
+    selectedTaskAttachments.value = []
+    return
+  }
+  try {
+    const d = await api.getTaskDetail(taskId)
+    selectedTaskRepos.value = d.repos || []
+    selectedTaskAttachments.value = d.attachments || []
+    if (autofillRepo && enqRepos.value.length === 0 && taskLocalRepoOptions.value.length > 0) {
+      const firstOpt = taskLocalRepoOptions.value[0]
+      addRepoTarget(firstOpt.repo_path, firstOpt.branch)
+    }
+  } catch {
+    // ignore
+  }
+}
 
 watch(
   () => enq.value.task_id,
   async (taskId) => {
-    if (!taskId) return
-    try {
-      const d = await api.getTaskDetail(taskId)
-      if (!enq.value.goal.trim()) {
-        enq.value.goal = d.task.title
-      }
-      if (!enq.value.repo_path.trim() && d.repos.length > 0) {
-        enq.value.repo_path = d.repos[0].repo_path
-        enq.value.base_branch = d.repos[0].branch_name || ''
-      }
-    } catch {
-      // ignore
+    await syncSelectedTaskContext(taskId, true)
+  },
+)
+
+function openFreshEnqueueForm() {
+  editingRunId.value = ''
+  editingRunStatus.value = ''
+  enq.value.template_id = ''
+  enq.value.goal = ''
+  enq.value.description = ''
+  enq.value.acceptance_criteria = ''
+  enq.value.reference_anchors = ''
+  enqIssueRefs.value = []
+  enqIssuePreviews.value = {}
+  issueKeyInput.value = ''
+  enqKnowledgeRefs.value = []
+  kbQueryInput.value = ''
+  kbSearchHits.value = []
+  enqAttachments.value = []
+  selectedRepoOptionKey.value = ''
+  enqRepos.value = []
+  showManualRepoAdd.value = false
+  manualRepoPath.value = ''
+  manualRepoBranch.value = ''
+  enqFlow.value = makeDefaultFlowDraft()
+  enqFlowMode.value = 'custom'
+  showSaveAsTemplate.value = false
+  saveTplDraft.value = { id: '', name: '', description: '' }
+  splitByIssue.value = true
+  showEnqueueForm.value = true
+  if (enq.value.task_id) {
+    void syncSelectedTaskContext(enq.value.task_id, true)
+  }
+}
+
+function applyIncomingBatchIssues(incoming?: RunIssueRef[]) {
+  if (!incoming || incoming.length === 0) return
+  subTab.value = 'runs'
+  openFreshEnqueueForm()
+  enqIssueRefs.value = incoming.map((x) => ({ ...x }))
+  splitByIssue.value = incoming.length > 1
+  if (incoming.length === 1 && !enq.value.goal.trim()) {
+    enq.value.goal = `${incoming[0].key} ${incoming[0].title || ''}`.trim()
+  }
+  notice.value = `已从「工单跟踪」载入 ${incoming.length} 个工单，选择模板与仓库后即可一键${incoming.length > 1 ? '按工单批量拆分入队' : '提交执行'}。`
+  emit('consumed-batch-issues')
+}
+
+watch(
+  () => props.initialBatchIssues,
+  (next) => {
+    if (next && next.length > 0 && !loading.value) {
+      applyIncomingBatchIssues(next)
     }
   },
 )
 
+async function fetchAndMountIssue() {
+  const raw = issueKeyInput.value.trim()
+  if (!raw) return
+  const tokens = Array.from(
+    new Set(
+      raw
+        .split(/[\s,，;；、]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  )
+  if (tokens.length === 0) return
+  fetchingIssue.value = true
+  error.value = ''
+  const addedKeys: string[] = []
+  const failedTokens: string[] = []
+  try {
+    for (const tok of tokens) {
+      try {
+        const det = await api.getIssueDetail(tok, issueConnIdInput.value || undefined)
+        const canon = det.key.toUpperCase()
+        enqIssuePreviews.value = { ...enqIssuePreviews.value, [canon]: det }
+        if (!enqIssueRefs.value.some((r) => r.key.toUpperCase() === canon)) {
+          enqIssueRefs.value.push({
+            connection_id: det.connection_id || issueConnIdInput.value || '',
+            key: det.key,
+            title: det.title,
+            web_url: det.web_url,
+          })
+        }
+        addedKeys.push(det.key)
+      } catch {
+        failedTokens.push(tok)
+      }
+    }
+    if (enqIssueRefs.value.length === 1 && !enq.value.goal.trim()) {
+      const only = enqIssueRefs.value[0]
+      enq.value.goal = `${only.key} ${only.title || ''}`.trim()
+    } else if (enqIssueRefs.value.length > 1 && !editingRunId.value) {
+      splitByIssue.value = true
+    }
+    if (addedKeys.length > 0) {
+      issueKeyInput.value = failedTokens.join(', ')
+      notice.value =
+        addedKeys.length === 1
+          ? `已挂载工单 ${addedKeys[0]}（执行时自动装配正文、评论与附件给 AI）。`
+          : `已批量挂载 ${addedKeys.length} 个工单（${addedKeys.join('、')}）；默认按每个工单拆分为独立任务依次执行。`
+    }
+    if (failedTokens.length > 0) {
+      error.value = `以下工单拉取失败，请检查工单号或连接状态：${failedTokens.join('、')}`
+    }
+  } finally {
+    fetchingIssue.value = false
+  }
+}
+
+function removeMountedIssue(key: string) {
+  enqIssueRefs.value = enqIssueRefs.value.filter((r) => r.key !== key)
+}
+
+async function searchKBForMount() {
+  const q = kbQueryInput.value.trim()
+  if (!q) {
+    kbSearchHits.value = []
+    return
+  }
+  searchingKB.value = true
+  try {
+    const res = await api.searchKnowledge(q, undefined, 8)
+    kbSearchHits.value = res.hits || []
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '搜索知识库失败'
+  } finally {
+    searchingKB.value = false
+  }
+}
+
+function mountKnowledgeHit(hit: KnowledgeSearchHit) {
+  if (enqKnowledgeRefs.value.some((x) => x.kb_id === hit.kb_id && x.rel_path === hit.rel_path)) {
+    return
+  }
+  enqKnowledgeRefs.value.push({
+    kb_id: hit.kb_id,
+    rel_path: hit.rel_path,
+    title: hit.title || hit.rel_path,
+  })
+}
+
+function removeMountedKnowledge(idx: number) {
+  enqKnowledgeRefs.value.splice(idx, 1)
+}
+
+async function uploadFilesForRun(files: FileList | File[]) {
+  if (!enq.value.task_id) {
+    error.value = '请先选择关联任务台账后再上传附件'
+    return
+  }
+  const arr = Array.from(files)
+  if (arr.length === 0) return
+  uploadingAttachment.value = true
+  error.value = ''
+  try {
+    for (const file of arr) {
+      const uploaded = await api.uploadAttachment(enq.value.task_id, file)
+      if (!enqAttachments.value.some((a) => a.id === uploaded.id)) {
+        enqAttachments.value.push(uploaded)
+      }
+    }
+    notice.value = `已上传并挂载 ${arr.length} 个附件。`
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '上传附件失败'
+  } finally {
+    uploadingAttachment.value = false
+    if (attachInputRef.value) attachInputRef.value.value = ''
+  }
+}
+
+function onAttachFileInput(e: Event) {
+  const input = e.target as HTMLInputElement
+  if (input.files && input.files.length > 0) {
+    void uploadFilesForRun(input.files)
+  }
+}
+
+function handleDescriptionPaste(e: ClipboardEvent) {
+  const items = e.clipboardData?.items
+  if (!items) return
+  const files: File[] = []
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i]
+    if (it.kind === 'file') {
+      const f = it.getAsFile()
+      if (f) files.push(f)
+    }
+  }
+  if (files.length > 0) {
+    e.preventDefault()
+    void uploadFilesForRun(files)
+  }
+}
+
+function removeMountedAttachment(id: string) {
+  enqAttachments.value = enqAttachments.value.filter((a) => a.id !== id)
+}
+
+function closeEnqueueForm() {
+  showEnqueueForm.value = false
+  editingRunId.value = ''
+  editingRunStatus.value = ''
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0')
+}
+
+function toDateTimeLocalInput(raw?: string): string {
+  const s = (raw || '').trim()
+  if (!s) return ''
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(s)) {
+    return s.slice(0, 16)
+  }
+  const d = new Date(s)
+  if (Number.isNaN(d.getTime())) return ''
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+}
+
+function toRFC3339Local(raw: string): string {
+  const s = raw.trim()
+  if (!s) return ''
+  if (/(?:Z|[+-]\d{2}:\d{2})$/i.test(s)) return s
+  const base = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(s) ? `${s}:00` : s
+  const d = new Date(base)
+  const offsetMin = Number.isNaN(d.getTime()) ? -480 : d.getTimezoneOffset()
+  const sign = offsetMin <= 0 ? '+' : '-'
+  const abs = Math.abs(offsetMin)
+  const hh = pad2(Math.floor(abs / 60))
+  const mm = pad2(abs % 60)
+  return `${base}${sign}${hh}:${mm}`
+}
+
+function defaultScheduledAtLocal(): string {
+  const d = new Date(Date.now() + 60 * 60 * 1000)
+  d.setMinutes(0, 0, 0)
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+}
+
 watch(
-  () => enq.value.template_id,
-  (tplId) => {
-    const t = templates.value.find((x) => x.id === tplId)
-    if (t) {
-      enq.value.delivery_policy = t.delivery_policy
+  () => enq.value.schedule_mode,
+  (mode) => {
+    if (mode === 'scheduled' && !enq.value.scheduled_at.trim()) {
+      enq.value.scheduled_at = defaultScheduledAtLocal()
     }
   },
 )
+
+function populateEnqueueFromRun(detail: AutoRunDetail) {
+  const r = detail.run
+  const c = r.contract
+  enq.value = {
+    task_id: r.task_id,
+    template_id: r.template_id && r.template_id !== 'custom' ? r.template_id : '',
+    runner_id: r.runner_id || enq.value.runner_id,
+    execution_mode: r.execution_mode || '',
+    workstation_id: r.workstation_id || '',
+    repo_path: r.repo_path || '',
+    base_branch: r.base_branch || '',
+    schedule_mode: r.schedule_mode || 'immediate',
+    schedule_window: r.schedule_window || '23:00-07:00',
+    scheduled_at: toDateTimeLocalInput(r.scheduled_at),
+    goal: c?.goal || r.task_title || '',
+    description: c?.description || '',
+    acceptance_criteria: c?.acceptance_criteria || '',
+    reference_anchors: (c?.reference_anchors || []).join('\n'),
+  }
+  enqIssueRefs.value = (c?.issue_refs || []).map((x) => ({ ...x }))
+  enqKnowledgeRefs.value = (c?.knowledge_refs || []).map((x) => ({ ...x }))
+  enqIssuePreviews.value = {}
+  issueKeyInput.value = ''
+  kbQueryInput.value = ''
+  kbSearchHits.value = []
+  selectedRepoOptionKey.value = ''
+  showManualRepoAdd.value = false
+  manualRepoPath.value = ''
+  manualRepoBranch.value = ''
+  if (c?.repos && c.repos.length > 0) {
+    enqRepos.value = c.repos.map((rt) => ({
+      repo_name: rt.repo_name || repoBaseName(rt.repo_path),
+      repo_path: rt.repo_path,
+      base_branch: rt.base_branch || '',
+    }))
+  } else if (r.repo_path) {
+    enqRepos.value = [
+      {
+        repo_name: repoBaseName(r.repo_path),
+        repo_path: r.repo_path,
+        base_branch: r.base_branch || '',
+      },
+    ]
+  } else {
+    enqRepos.value = []
+  }
+  const attIds = c?.attachment_ids || []
+  enqAttachments.value = attIds.map((id) => {
+    const matched = selectedTaskAttachments.value.find((a) => a.id === id)
+    return (
+      matched || {
+        id,
+        task_id: r.task_id,
+        filename: id,
+        mime_type: '',
+        size_bytes: 0,
+        sha256: '',
+        download_url: `/api/v1/attachments/${id}`,
+        created_at: '',
+      }
+    )
+  })
+  void syncSelectedTaskContext(r.task_id, false).then(() => {
+    if (attIds.length > 0) {
+      enqAttachments.value = attIds.map((id) => {
+        const matched = selectedTaskAttachments.value.find((a) => a.id === id)
+        return (
+          matched || {
+            id,
+            task_id: r.task_id,
+            filename: id,
+            mime_type: '',
+            size_bytes: 0,
+            sha256: '',
+            download_url: `/api/v1/attachments/${id}`,
+            created_at: '',
+          }
+        )
+      })
+    }
+  })
+  const clonedSteps: WorkflowStep[] = (c?.steps || []).map((st, idx) => ({
+    id: st.id || `step-${idx + 1}`,
+    name: st.name || `步骤 ${idx + 1}`,
+    kind: st.kind || 'agent_prompt',
+    prompt: st.prompt || '',
+    commands: [...(st.commands || [])],
+    on_failure: st.on_failure || 'abort',
+    max_retries: st.max_retries || 0,
+    timeout_sec: st.timeout_sec || 0,
+    delivery_policy: st.delivery_policy || '',
+    enabled: st.enabled !== false,
+  }))
+  enqFlow.value = {
+    workspace_mode: c?.workspace_mode || 'worktree',
+    stages: [...(c?.stages || ['context_gather', 'plan_contract', 'execute', 'scope_guard', 'verify_gate', 'independent_review', 'deliver'])],
+    steps: clonedSteps,
+    edges: (c?.edges || []).map((e) => ({ ...e })),
+    step_execution_mode: c?.step_execution_mode || 'per_step',
+    prompt_template: c?.prompt_template || '',
+    allowed_paths: (c?.allowed_paths || []).join('\n'),
+    forbidden_paths: (c?.forbidden_paths || []).join('\n'),
+    max_diff_files: c?.max_diff_files ?? 25,
+    max_diff_lines: c?.max_diff_lines ?? 1200,
+    verify_commands: (c?.verify_commands || []).join('\n'),
+    reproduce_command: c?.reproduce_command || '',
+    max_fix_rounds: c?.max_fix_rounds ?? 2,
+    timeout_sec: c?.timeout_sec || 1800,
+    delivery_policy: r.delivery_policy || 'local_branch_only',
+    review_llm_profile_id: '',
+  }
+  enqFlowMode.value = clonedSteps.length > 0 ? 'custom' : 'preset'
+  showSaveAsTemplate.value = false
+  saveTplDraft.value = { id: '', name: '', description: '' }
+}
+
+function openEditRun(detail: AutoRunDetail) {
+  editingRunId.value = detail.run.id
+  editingRunStatus.value = detail.run.status
+  populateEnqueueFromRun(detail)
+  showEnqueueForm.value = true
+}
+
+function cloneRunToEnqueue(detail: AutoRunDetail) {
+  editingRunId.value = ''
+  editingRunStatus.value = ''
+  populateEnqueueFromRun(detail)
+  showEnqueueForm.value = true
+}
+
+function applyPublicTemplateToEnqueue(tplId: string) {
+  enq.value.template_id = tplId
+  if (!tplId) {
+    if (enqFlow.value.steps.length === 0) {
+      enqFlow.value = makeDefaultFlowDraft()
+    }
+    return
+  }
+  const t = templates.value.find((x) => x.id === tplId)
+  if (!t) return
+  const clonedSteps: WorkflowStep[] = (t.steps || []).map((st, idx) => ({
+    id: st.id || `step-${idx + 1}`,
+    name: st.name || `步骤 ${idx + 1}`,
+    kind: st.kind || 'agent_prompt',
+    prompt: st.prompt || '',
+    commands: [...(st.commands || [])],
+    on_failure: st.on_failure || 'abort',
+    max_retries: st.max_retries || 0,
+    timeout_sec: st.timeout_sec || 0,
+    delivery_policy: st.delivery_policy || '',
+    enabled: st.enabled !== false,
+  }))
+  enqFlow.value = {
+    workspace_mode: t.workspace_mode || 'worktree',
+    stages: [...(t.stages || [])],
+    steps: clonedSteps,
+    edges: (t.edges || []).map((e) => ({ ...e })),
+    step_execution_mode: t.step_execution_mode || 'per_step',
+    prompt_template: t.prompt_template || '',
+    allowed_paths: (t.allowed_paths || []).join('\n'),
+    forbidden_paths: (t.forbidden_paths || []).join('\n'),
+    max_diff_files: t.max_diff_files ?? 25,
+    max_diff_lines: t.max_diff_lines ?? 1200,
+    verify_commands: (t.verify_commands || []).join('\n'),
+    reproduce_command: t.reproduce_command || '',
+    max_fix_rounds: t.max_fix_rounds ?? 2,
+    timeout_sec: t.timeout_sec || 1800,
+    delivery_policy: t.delivery_policy || 'local_branch_only',
+    review_llm_profile_id: t.review_llm_profile_id || '',
+  }
+  enqFlowMode.value = clonedSteps.length > 0 ? 'custom' : 'preset'
+}
+
+function buildNormalizedSteps(steps: WorkflowStep[]): WorkflowStep[] {
+  return steps.map((st, idx) => ({
+    id: st.id || `step-${idx + 1}`,
+    name: (st.name || '').trim() || `步骤 ${idx + 1}`,
+    kind: st.kind || 'agent_prompt',
+    prompt: (st.prompt || '').trim(),
+    commands: (st.commands || []).map((c) => c.trim()).filter(Boolean),
+    on_failure: st.on_failure || 'abort',
+    max_retries: Number(st.max_retries) || 0,
+    timeout_sec: Number(st.timeout_sec) || 0,
+    delivery_policy: st.delivery_policy || '',
+    enabled: st.enabled !== false,
+  }))
+}
+
+async function saveCurrentFlowAsTemplate() {
+  const name = saveTplDraft.value.name.trim()
+  if (!name) {
+    error.value = '请填写公共模板名称'
+    return
+  }
+  savingAsTemplate.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const f = enqFlow.value
+    const created = await api.createWorkflowTemplate({
+      id: saveTplDraft.value.id.trim(),
+      name,
+      description: saveTplDraft.value.description.trim(),
+      workspace_mode: f.workspace_mode,
+      stages: enqFlowMode.value === 'preset' ? f.stages : [],
+      steps: enqFlowMode.value === 'custom' ? buildNormalizedSteps(f.steps) : [],
+      edges: enqFlowMode.value === 'custom' ? (f.edges || []).map((e) => ({ ...e })) : [],
+      step_execution_mode: f.step_execution_mode || 'per_step',
+      prompt_template: f.prompt_template,
+      allowed_paths: splitLines(f.allowed_paths),
+      forbidden_paths: splitLines(f.forbidden_paths),
+      max_diff_files: Number(f.max_diff_files) || 0,
+      max_diff_lines: Number(f.max_diff_lines) || 0,
+      verify_commands: splitLines(f.verify_commands),
+      reproduce_command: f.reproduce_command.trim(),
+      max_fix_rounds: Number(f.max_fix_rounds) || 0,
+      timeout_sec: Number(f.timeout_sec) || 1800,
+      delivery_policy: f.delivery_policy || 'local_branch_only',
+      review_llm_profile_id: f.review_llm_profile_id || '',
+      enabled: true,
+    })
+    const res = await api.listWorkflowTemplates()
+    templates.value = res.templates || []
+    enq.value.template_id = created.id
+    showSaveAsTemplate.value = false
+    saveTplDraft.value = { id: '', name: '', description: '' }
+    notice.value = `已将当前流程另存为公共模板「${created.name}」（${created.id}）。`
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '另存为公共模板失败'
+  } finally {
+    savingAsTemplate.value = false
+  }
+}
 
 async function loadAll() {
   loading.value = true
   error.value = ''
   try {
-    const [tRes, tplRes, rRes, llmRes] = await Promise.all([
+    const [tRes, tplRes, rRes, llmRes, wrRes, connRes, kbRes] = await Promise.all([
       api.listTasks({ include_archived: false }),
       api.listWorkflowTemplates(),
       api.listAgentRunners(),
       api.listLLMProfiles(),
+      api.listWorkspaceRepos().catch(() => ({ repos: [] as WorkspaceRepo[] })),
+      api.listConnections('issue_tracker').catch(() => ({ connections: [] as IntegrationConnection[] })),
+      api.listKnowledgeBases().catch(() => ({ knowledge_bases: [] as KnowledgeBase[] })),
     ])
     tasks.value = tRes.tasks || []
     templates.value = tplRes.templates || []
     runners.value = rRes.runners || []
     llmProfiles.value = llmRes.profiles || []
+    workspaceRepos.value = wrRes.repos || []
+    issueTrackerConns.value = connRes.connections || []
+    knowledgeBases.value = kbRes.knowledge_bases || []
+    if (!issueConnIdInput.value) {
+      const firstIssueConn = issueTrackerConns.value.find((c) => c.enabled)
+      if (firstIssueConn) issueConnIdInput.value = firstIssueConn.id
+    }
     if (!enq.value.task_id && tasks.value.length > 0) {
       enq.value.task_id = tasks.value[0].id
     }
@@ -179,8 +1029,12 @@ async function loadAll() {
 
 async function loadRuns(silent: boolean) {
   try {
-    const res = await api.listAutoRuns({ status: statusFilter.value || undefined, limit: 80 })
+    const [res, decRes] = await Promise.all([
+      api.listAutoRuns({ status: statusFilter.value || undefined, limit: 80 }),
+      api.listRunnerDecisions({ status: 'open', limit: 50 }),
+    ])
     runs.value = res.runs || []
+    openDecisions.value = decRes.decisions || []
     if (selectedRunId.value) {
       await selectRun(selectedRunId.value, silent)
     } else if (runs.value.length > 0 && !silent) {
@@ -193,11 +1047,100 @@ async function loadRuns(silent: boolean) {
   }
 }
 
+function pickDecisionOption(decId: string, opt: string) {
+  decisionDrafts.value[decId] = opt
+}
+
+async function submitDecisionAnswer(dec: AutoRunDecision) {
+  const answer = (decisionDrafts.value[dec.id] || '').trim()
+  if (!answer) {
+    error.value = `请先填写对 ${dec.short_code} 的决策内容或点击备选项`
+    return
+  }
+  decisionBusyId.value = dec.id
+  error.value = ''
+  notice.value = ''
+  try {
+    await api.answerRunnerDecision(dec.id, { answer, cancel: false })
+    delete decisionDrafts.value[dec.id]
+    notice.value = `已提交决策 ${dec.short_code}，工作流已重新入队并从断点续跑。`
+    await loadRuns(false)
+    if (selectedRunId.value === dec.run_id) {
+      await selectRun(dec.run_id, false)
+    }
+    emit('changed')
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '提交决策失败'
+  } finally {
+    decisionBusyId.value = ''
+  }
+}
+
+async function cancelDecisionTask(dec: AutoRunDecision) {
+  const ok = await askConfirm({
+    title: `取消待决策任务（${dec.short_code}）`,
+    message: `确认取消任务「${dec.task_title || dec.task_id}」的本次挂起工作流？`,
+    confirmText: '确认取消',
+    danger: true,
+  })
+  if (!ok) return
+  decisionBusyId.value = dec.id
+  error.value = ''
+  notice.value = ''
+  try {
+    await api.answerRunnerDecision(dec.id, { answer: '用户在 Web 控制台取消', cancel: true })
+    delete decisionDrafts.value[dec.id]
+    notice.value = `已取消待决策问题 ${dec.short_code} 及其工作流。`
+    await loadRuns(false)
+    emit('changed')
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '取消失败'
+  } finally {
+    decisionBusyId.value = ''
+  }
+}
+
+async function flushDeferredNow() {
+  flushingDecisions.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const res = await api.flushDeferredDecisions(true)
+    notice.value =
+      res.flushed > 0
+        ? `已将 ${res.flushed} 条静默留存问题汇总推送至机器人发送队列。`
+        : '当前没有处于静默留存状态的待决策问题。'
+    await loadRuns(false)
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '汇总推送失败'
+  } finally {
+    flushingDecisions.value = false
+  }
+}
+
 async function selectRun(id: string, silent = false) {
+  const switched = selectedRunId.value !== id
   selectedRunId.value = id
+  if (switched) {
+    manualCollapsedStage.value = ''
+  }
   if (!silent) detailLoading.value = true
   try {
-    selectedDetail.value = await api.getAutoRun(id)
+    const det = await api.getAutoRun(id)
+    selectedDetail.value = det
+    const runningStage = (det.stages || []).find((s) => s.status === 'running')
+    if (runningStage && manualCollapsedStage.value !== runningStage.stage) {
+      expandedStage.value = runningStage.stage
+      void nextTick(() => {
+        const el = document.querySelector('.stage-log-live') as HTMLElement | null
+        if (el) {
+          const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120
+          if (switched || nearBottom) {
+            el.scrollTop = el.scrollHeight
+          }
+        }
+      })
+    }
   } catch (err) {
     if (!silent) error.value = err instanceof Error ? err.message : '读取执行详情失败'
   } finally {
@@ -217,38 +1160,94 @@ async function submitEnqueue() {
     error.value = '请先选择关联任务'
     return
   }
+  const f = enqFlow.value
+  const isCustom = enqFlowMode.value === 'custom'
+  if (isCustom && !f.steps.some((s) => s.enabled)) {
+    error.value = '请至少保留 1 个启用步骤'
+    return
+  }
+  if (!isCustom && f.stages.length === 0) {
+    error.value = '请至少启用 1 个执行阶段'
+    return
+  }
   enqueueBusy.value = true
   error.value = ''
   notice.value = ''
   try {
+    const cleanRepos = enqRepos.value
+      .map((rt) => ({
+        repo_name: (rt.repo_name || '').trim() || repoBaseName(rt.repo_path),
+        repo_path: (rt.repo_path || '').trim(),
+        base_branch: (rt.base_branch || '').trim(),
+      }))
+      .filter((rt) => rt.repo_path)
     const payload: Record<string, unknown> = {
       task_id: enq.value.task_id,
-      template_id: enq.value.template_id,
+      template_id: enq.value.template_id || '',
       runner_id: enq.value.runner_id,
       execution_mode: enq.value.execution_mode,
       workstation_id: enq.value.workstation_id,
-      repo_path: enq.value.repo_path.trim(),
-      base_branch: enq.value.base_branch.trim(),
+      repo_path: cleanRepos[0]?.repo_path || enq.value.repo_path.trim(),
+      base_branch: cleanRepos[0]?.base_branch || enq.value.base_branch.trim(),
       schedule_mode: enq.value.schedule_mode,
       schedule_window: enq.value.schedule_mode === 'window' ? enq.value.schedule_window.trim() : '',
-      scheduled_at: enq.value.schedule_mode === 'scheduled' ? enq.value.scheduled_at.trim() : '',
-      delivery_policy: enq.value.delivery_policy,
-      goal: enq.value.goal.trim(),
-      acceptance_criteria: enq.value.acceptance_criteria.trim(),
-      reference_anchors: splitLines(enq.value.reference_anchors),
-      allowed_paths: splitLines(enq.value.allowed_paths),
-      forbidden_paths: splitLines(enq.value.forbidden_paths),
-      verify_commands: splitLines(enq.value.verify_commands),
-      reproduce_command: enq.value.reproduce_command.trim(),
+      scheduled_at: enq.value.schedule_mode === 'scheduled' ? toRFC3339Local(enq.value.scheduled_at) : '',
+      delivery_policy: f.delivery_policy || 'local_branch_only',
+      contract: {
+        goal: enq.value.goal.trim(),
+        description: enq.value.description.trim(),
+        acceptance_criteria: enq.value.acceptance_criteria.trim(),
+        reference_anchors: splitLines(enq.value.reference_anchors),
+        issue_refs: enqIssueRefs.value.map((x) => ({ ...x })),
+        knowledge_refs: enqKnowledgeRefs.value.map((x) => ({ ...x })),
+        attachment_ids: enqAttachments.value.map((a) => a.id),
+        repos: cleanRepos,
+        workspace_mode: f.workspace_mode || 'worktree',
+        stages: isCustom ? [] : [...f.stages],
+        steps: isCustom ? buildNormalizedSteps(f.steps) : [],
+        edges: isCustom ? (f.edges || []).map((e) => ({ ...e })) : [],
+        step_execution_mode: f.step_execution_mode || 'per_step',
+        prompt_template: f.prompt_template,
+        allowed_paths: splitLines(f.allowed_paths),
+        forbidden_paths: splitLines(f.forbidden_paths),
+        max_diff_files: Number(f.max_diff_files) || 0,
+        max_diff_lines: Number(f.max_diff_lines) || 0,
+        verify_commands: splitLines(f.verify_commands),
+        reproduce_command: f.reproduce_command.trim(),
+        max_fix_rounds: Number(f.max_fix_rounds) || 0,
+        timeout_sec: Number(f.timeout_sec) || 1800,
+      },
     }
-    const created = await api.enqueueAutoRun(payload)
+    if (editingRunId.value) {
+      const updated = await api.updateAutoRun(editingRunId.value, payload)
+      notice.value = `已保存任务 ${updated.run.id} 的修改并重置为排队中（调度：${scheduleLabel(updated.run.schedule_mode)}）`
+      closeEnqueueForm()
+      await loadRuns(false)
+      await selectRun(updated.run.id)
+      emit('changed')
+    } else if (splitByIssue.value && enqIssueRefs.value.length > 1) {
+      ;(payload.contract as Record<string, unknown>).batch_mode = batchMode.value
+      const res = await api.enqueueAutoRunBatch(payload)
+      const modeText = batchMode.value === 'parallel' ? '并发' : '串行'
+      notice.value = `已按工单批量拆分入队 ${res.runs.length} 条独立任务（批次 ${res.batch_id} · ${modeText} · 调度：${scheduleLabel(enq.value.schedule_mode)}）`
+      enq.value.acceptance_criteria = ''
+      enq.value.reference_anchors = ''
+      closeEnqueueForm()
+      await loadRuns(false)
+      if (res.runs.length > 0) {
+        await selectRun(res.runs[0].run.id)
+      }
+      emit('changed')
+    } else {
+      const created = await api.enqueueAutoRun(payload)
       notice.value = `已提交任务：${created.run.id}（调度：${scheduleLabel(created.run.schedule_mode)}）`
       enq.value.acceptance_criteria = ''
       enq.value.reference_anchors = ''
-      showEnqueueForm.value = false
-    await loadRuns(false)
-    await selectRun(created.run.id)
-    emit('changed')
+      closeEnqueueForm()
+      await loadRuns(false)
+      await selectRun(created.run.id)
+      emit('changed')
+    }
   } catch (err) {
     error.value = err instanceof Error ? err.message : '入队失败'
   } finally {
@@ -279,6 +1278,765 @@ async function cancelRun(id: string) {
   }
 }
 
+const sameBatchQueuedCount = computed(() => {
+  const bid = selectedDetail.value?.run.contract?.batch_id
+  if (!bid) return 0
+  return runs.value.filter((r) => r.contract?.batch_id === bid && r.status === 'queued').length
+})
+
+const collapsedBatches = ref<Record<string, boolean>>({})
+const copiedPath = ref(false)
+const showRawOutputMD = ref(false)
+const expandFinalResult = ref(true)
+const stepRawMode = ref<Record<string, boolean>>({})
+const brokenGalleryPaths = ref<Record<string, boolean>>({})
+
+interface RunResultImageItem {
+  label: string
+  rawPath: string
+  url: string
+}
+
+interface RunFilePreviewState {
+  open: boolean
+  kind: 'image' | 'text'
+  title: string
+  rawPath: string
+  relPath: string
+  openURL: string
+  downloadURL: string
+  loading: boolean
+  error: string
+  lines: string[]
+  targetLine: number
+  truncated: boolean
+  galleryIndex: number
+}
+
+const filePreview = ref<RunFilePreviewState>({
+  open: false,
+  kind: 'image',
+  title: '',
+  rawPath: '',
+  relPath: '',
+  openURL: '',
+  downloadURL: '',
+  loading: false,
+  error: '',
+  lines: [],
+  targetLine: 0,
+  truncated: false,
+  galleryIndex: -1,
+})
+
+function isExternalHref(href: string): boolean {
+  return /^(https?:\/\/|mailto:|tel:|data:|blob:|#)/i.test(href.trim())
+}
+
+function stripLineAnchor(rawPath: string): { cleanPath: string; line: number } {
+  const s = rawPath.trim().replace(/^file:\/\//i, '')
+  const m = s.match(/^(.*?)(?:#L(\d+)(?:-L?\d+)?|:(\d+)(?::\d+)?)$/)
+  if (m && m[1]) {
+    const line = Number(m[2] || m[3] || 0)
+    return { cleanPath: m[1], line: Number.isFinite(line) ? line : 0 }
+  }
+  return { cleanPath: s, line: 0 }
+}
+
+function isImagePath(rawPath: string): boolean {
+  const { cleanPath } = stripLineAnchor(rawPath)
+  return /\.(png|jpe?g|webp|gif|svg|bmp|ico)$/i.test(cleanPath)
+}
+
+function renderMarkdown(raw?: string): string {
+  const txt = (raw || '').trim()
+  if (!txt) return ''
+  const parsed = marked.parse(txt, { gfm: true, breaks: true, async: false }) as string
+  const safe = DOMPurify.sanitize(parsed, { ADD_ATTR: ['target', 'rel'] })
+  const runId = selectedDetail.value?.run.id || ''
+  if (!runId || typeof DOMParser === 'undefined') return safe
+
+  const dom = new DOMParser().parseFromString(`<div>${safe}</div>`, 'text/html')
+  const root = dom.body.firstElementChild as HTMLElement | null
+  if (!root) return safe
+
+  root.querySelectorAll('a').forEach((a) => {
+    const href = (a.getAttribute('href') || '').trim()
+    if (!href) return
+    if (isExternalHref(href)) {
+      if (/^https?:\/\//i.test(href)) {
+        a.setAttribute('target', '_blank')
+        a.setAttribute('rel', 'noopener noreferrer')
+      }
+      return
+    }
+    a.setAttribute('data-run-file-path', href)
+    a.setAttribute('href', runFileAccessURL(runId, href))
+    a.setAttribute('target', '_blank')
+    a.setAttribute('rel', 'noopener noreferrer')
+    a.classList.add('run-file-link')
+    if (isImagePath(href)) {
+      a.classList.add('run-file-image')
+    }
+  })
+
+  root.querySelectorAll('img').forEach((img) => {
+    const src = (img.getAttribute('src') || '').trim()
+    if (!src || isExternalHref(src)) return
+    img.setAttribute('data-run-file-path', src)
+    img.setAttribute('src', runFileAccessURL(runId, src))
+    img.classList.add('run-inline-img')
+  })
+
+  return root.innerHTML
+}
+
+const resultImageGallery = computed<RunResultImageItem[]>(() => {
+  const run = selectedDetail.value?.run
+  if (!run?.id) return []
+  const combined = `${run.output_md || ''}\n${run.review_md || ''}`
+  if (!combined.trim()) return []
+  const re = /!?\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g
+  const seen = new Set<string>()
+  const out: RunResultImageItem[] = []
+  let m: RegExpExecArray | null
+  while ((m = re.exec(combined)) !== null) {
+    const label = (m[1] || '').trim()
+    const rawPath = (m[2] || '').trim()
+    if (!rawPath || isExternalHref(rawPath) || !isImagePath(rawPath)) continue
+    if (seen.has(rawPath)) continue
+    seen.add(rawPath)
+    const fallbackName = rawPath.split('/').pop() || rawPath
+    out.push({
+      label: label || fallbackName,
+      rawPath,
+      url: runFileAccessURL(run.id, rawPath),
+    })
+  }
+  return out
+})
+
+watch(
+  () => selectedDetail.value?.run.id,
+  () => {
+    brokenGalleryPaths.value = {}
+    closeRunFilePreview()
+  },
+)
+
+function closeRunFilePreview() {
+  filePreview.value.open = false
+}
+
+async function openRunFilePreview(rawPath: string, titleHint = '') {
+  const runId = selectedDetail.value?.run.id
+  if (!runId || !rawPath) return
+  const img = isImagePath(rawPath)
+  const galleryIdx = img ? resultImageGallery.value.findIndex((item) => item.rawPath === rawPath) : -1
+  const fallbackName = stripLineAnchor(rawPath).cleanPath.split('/').pop() || rawPath
+  const openURL = runFileAccessURL(runId, rawPath, false)
+  const downloadURL = runFileAccessURL(runId, rawPath, true)
+
+  filePreview.value = {
+    open: true,
+    kind: img ? 'image' : 'text',
+    title: titleHint || fallbackName,
+    rawPath,
+    relPath: fallbackName,
+    openURL,
+    downloadURL,
+    loading: !img,
+    error: '',
+    lines: [],
+    targetLine: stripLineAnchor(rawPath).line,
+    truncated: false,
+    galleryIndex: galleryIdx,
+  }
+
+  if (img) return
+
+  try {
+    const data = await api.getAutoRunFileText(runId, rawPath)
+    filePreview.value.title = titleHint || data.filename || fallbackName
+    filePreview.value.relPath = data.rel_path || data.filename || fallbackName
+    filePreview.value.lines = data.content ? data.content.split('\n') : []
+    filePreview.value.targetLine = data.line || filePreview.value.targetLine
+    filePreview.value.truncated = !!data.truncated
+    filePreview.value.loading = false
+    if (filePreview.value.targetLine > 0) {
+      await nextTick()
+      const lineEl = document.getElementById(`run-code-line-${filePreview.value.targetLine}`)
+      lineEl?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }
+  } catch (err) {
+    filePreview.value.loading = false
+    filePreview.value.error = err instanceof Error ? err.message : '读取文件失败'
+  }
+}
+
+function stepGalleryPreview(delta: number) {
+  const items = resultImageGallery.value
+  if (items.length <= 1 || filePreview.value.galleryIndex < 0) return
+  const nextIdx = (filePreview.value.galleryIndex + delta + items.length) % items.length
+  const next = items[nextIdx]
+  if (next) {
+    void openRunFilePreview(next.rawPath, next.label)
+  }
+}
+
+function onRunMarkdownClick(ev: MouseEvent) {
+  if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0) return
+  const target = ev.target as HTMLElement | null
+  if (!target) return
+
+  const imgEl = target.closest('img[data-run-file-path]') as HTMLImageElement | null
+  if (imgEl) {
+    const p = imgEl.getAttribute('data-run-file-path') || ''
+    if (p) {
+      ev.preventDefault()
+      void openRunFilePreview(p, imgEl.alt || '')
+      return
+    }
+  }
+
+  const linkEl = target.closest('a[data-run-file-path]') as HTMLAnchorElement | null
+  if (linkEl) {
+    const p = linkEl.getAttribute('data-run-file-path') || ''
+    if (p) {
+      ev.preventDefault()
+      void openRunFilePreview(p, (linkEl.textContent || '').trim())
+    }
+  }
+}
+
+function onPreviewKeydown(ev: KeyboardEvent) {
+  if (!filePreview.value.open) return
+  if (ev.key === 'Escape') {
+    closeRunFilePreview()
+  } else if (filePreview.value.kind === 'image' && ev.key === 'ArrowLeft') {
+    stepGalleryPreview(-1)
+  } else if (filePreview.value.kind === 'image' && ev.key === 'ArrowRight') {
+    stepGalleryPreview(1)
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onPreviewKeydown)
+})
+onUnmounted(() => {
+  window.removeEventListener('keydown', onPreviewKeydown)
+})
+
+function formatDurationShort(startRaw?: string, endRaw?: string): string {
+  if (!startRaw || !endRaw) return ''
+  const s = new Date(startRaw).getTime()
+  const e = new Date(endRaw).getTime()
+  if (Number.isNaN(s) || Number.isNaN(e) || e < s) return ''
+  const sec = Math.round((e - s) / 1000)
+  if (sec < 60) return `${sec}s`
+  const m = Math.floor(sec / 60)
+  const r = sec % 60
+  if (m < 60) return `${m}m ${String(r).padStart(2, '0')}s`
+  const h = Math.floor(m / 60)
+  return `${h}h ${String(m % 60).padStart(2, '0')}m`
+}
+
+interface DisplayStepCard {
+  key: string
+  seq: number
+  title: string
+  status: string
+  summary: string
+  detailText: string
+  duration: string
+  isLive: boolean
+  isRawLogOnly: boolean
+}
+
+function firstSummaryLineFromMD(body: string): string {
+  for (const raw of body.split('\n')) {
+    const s = raw.trim()
+    if (!s || s.startsWith('```') || s.startsWith('---')) continue
+    const clean = s.replace(/^[#>*•\-\s]+/, '').trim()
+    if (clean) return clean.length > 140 ? clean.slice(0, 140) + '…' : clean
+  }
+  return ''
+}
+
+function parseLegacyNumberedStepsFromMD(
+  md: string,
+  fallbackStatus: string,
+  configuredSteps?: WorkflowStep[],
+): DisplayStepCard[] {
+  const stepNameByNum = new Map<number, string>()
+  if (configuredSteps && configuredSteps.length > 0) {
+    let seq = 0
+    for (const st of configuredSteps) {
+      if (!st.enabled) continue
+      const k = (st.kind || '').toLowerCase()
+      if (k === 'scope_guard' || k === 'llm_review' || k === 'deliver') continue
+      seq++
+      if (st.name?.trim()) stepNameByNum.set(seq, st.name.trim())
+    }
+  }
+
+  const lines = md.split('\n')
+  let inFence = false
+  const sections: { num: number; endNum: number; title: string; isBullet: boolean; lines: string[] }[] = []
+  let cur: { num: number; endNum: number; title: string; isBullet: boolean; lines: string[] } | null = null
+  const bulletRe = /^[-*•]\s*(?:\*\*)?步骤\s*(\d+)(?:\s*[-–—~到至]\s*(\d+))?(?:\*\*)?\s*[:：\-—]?\s*(.*)$/
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    const trimmed = line.trim()
+    if (trimmed.startsWith('```')) {
+      inFence = !inFence
+    }
+    if (!inFence) {
+      const mHead = line.match(/^\s*#{1,4}\s*(?:步骤\s*)?(\d+)\s*[.、:：\-—\s]+\s*(.+?)\s*$/)
+      const mBold = !mHead ? line.match(/^\s*\*\*(?:步骤\s*)?(\d+)\s*[.、:：\-—\s]+(.+?)\*\*\s*$/) : null
+      const mBullet = !mHead && !mBold ? line.match(bulletRe) : null
+      const prevBlank = i === 0 || lines[i - 1].trim() === ''
+      const mPlain =
+        !mHead && !mBold && !mBullet && prevBlank ? line.match(/^\s*(\d+)\s*[.、]\s+([^\n]{1,60})\s*$/) : null
+
+      if (mBullet) {
+        if (cur) sections.push(cur)
+        const n1 = Number(mBullet[1])
+        const n2 = mBullet[2] ? Math.max(n1, Number(mBullet[2])) : n1
+        const rest = (mBullet[3] || '').trim()
+        const cfgTitle =
+          n2 > n1
+            ? [stepNameByNum.get(n1), stepNameByNum.get(n2)].filter(Boolean).join(' / ') || `步骤 ${n1}–${n2}`
+            : stepNameByNum.get(n1) || `步骤 ${n1}`
+        cur = {
+          num: n1,
+          endNum: n2,
+          title: cfgTitle,
+          isBullet: true,
+          lines: rest ? [rest] : [],
+        }
+        continue
+      }
+      const m = mHead || mBold || mPlain
+      if (m) {
+        if (cur) sections.push(cur)
+        const n = Number(m[1])
+        cur = { num: n, endNum: n, title: m[2].trim(), isBullet: false, lines: [] }
+        continue
+      }
+    }
+    if (cur) {
+      if (cur.isBullet && trimmed === '' && cur.lines.length > 0) {
+        let nextNonEmpty = ''
+        for (let j = i + 1; j < lines.length; j++) {
+          if (lines[j].trim() !== '') {
+            nextNonEmpty = lines[j]
+            break
+          }
+        }
+        if (
+          nextNonEmpty &&
+          !nextNonEmpty.startsWith(' ') &&
+          !nextNonEmpty.startsWith('\t') &&
+          !bulletRe.test(nextNonEmpty)
+        ) {
+          sections.push(cur)
+          cur = null
+          continue
+        }
+      }
+      cur.lines.push(line)
+    }
+  }
+  if (cur) sections.push(cur)
+  if (sections.length < 2) return []
+
+  return sections.map((sec, idx) => {
+    // Dedent nested bullet lines cleanly so Markdown renders nicely
+    const body = sec.lines
+      .map((l) => (sec.isBullet && l.startsWith('  ') ? l.slice(2) : l))
+      .join('\n')
+      .trim()
+    return {
+      key: `parsed-step-${sec.num}-${idx}`,
+      seq: sec.num,
+      title: sec.endNum > sec.num ? `步骤 ${sec.num}–${sec.endNum} · ${sec.title}` : sec.title,
+      status: fallbackStatus,
+      summary: firstSummaryLineFromMD(body) || sec.title,
+      detailText: body,
+      duration: '',
+      isLive: false,
+      isRawLogOnly: false,
+    }
+  })
+}
+
+const finalConclusionLead = computed(() => {
+  const md = (selectedDetail.value?.run.output_md || '').trim()
+  if (!md) return ''
+  const lines = md.split('\n')
+  const lead: string[] = []
+  for (const line of lines) {
+    const t = line.trim()
+    if (!t) {
+      if (lead.length > 0) break
+      continue
+    }
+    if (/^(#{1,4}\s|\d+[.、]\s|\*\*步骤)/.test(t)) break
+    lead.push(t.replace(/^[#>*\s]+/, '').trim())
+    if (lead.length >= 2) break
+  }
+  return lead.join(' ')
+})
+
+const displayStepCards = computed<DisplayStepCard[]>(() => {
+  const det = selectedDetail.value
+  if (!det) return []
+  const stages = det.stages || []
+  // Historical single_session fallback: parse numbered sections from output_md when backend recorded only 1 collapsed row
+  if (
+    stages.length === 1 &&
+    stages[0].stage.includes('单次会话') &&
+    stages[0].status !== 'running' &&
+    det.run.output_md
+  ) {
+    const parsed = parseLegacyNumberedStepsFromMD(
+      det.run.output_md,
+      stages[0].status === 'failed' ? 'failed' : 'passed',
+      det.run.contract?.steps,
+    )
+    if (parsed.length >= 2) {
+      return parsed
+    }
+  }
+  return stages.map((st) => {
+    const cleanTitle = stageLabel(st.stage).replace(/^\d+\.\s*/, '')
+    const isLive = st.status === 'running'
+    const looksRawCLI =
+      isLive ||
+      (st.output_log || '').includes('\nexec\n') ||
+      (st.output_log || '').startsWith('warning: failed to parse hooks')
+    return {
+      key: st.stage,
+      seq: st.seq,
+      title: cleanTitle,
+      status: st.status,
+      summary: st.summary || (st.status === 'pending' ? '等待前序步骤完成' : ''),
+      detailText: st.output_log || '',
+      duration: formatDurationShort(st.started_at, st.finished_at),
+      isLive,
+      isRawLogOnly: looksRawCLI,
+    }
+  })
+})
+
+const stepProgressStats = computed(() => {
+  const list = displayStepCards.value
+  const total = list.length
+  let passed = 0
+  let runningSeq = 0
+  let failed = 0
+  let waiting = 0
+  for (const s of list) {
+    if (s.status === 'passed' || s.status === 'skipped') passed++
+    else if (s.status === 'running') runningSeq = s.seq
+    else if (s.status === 'failed') failed++
+    else if (s.status === 'waiting_input') waiting++
+  }
+  return { total, passed, runningSeq, failed, waiting }
+})
+
+function stepIcon(status: string): string {
+  switch (status) {
+    case 'passed':
+      return '✓'
+    case 'failed':
+      return '✕'
+    case 'running':
+      return '●'
+    case 'waiting_input':
+      return '⏸'
+    case 'skipped':
+      return '–'
+    default:
+      return '○'
+  }
+}
+
+function toggleStepRawMode(key: string) {
+  stepRawMode.value[key] = !stepRawMode.value[key]
+}
+
+type QueueEntry =
+  | {
+      kind: 'batch'
+      batchId: string
+      title: string
+      mode: 'serial' | 'parallel'
+      runs: AutoRun[]
+      queuedCount: number
+      statusLabel: string
+      statusClass: string
+      summaryText: string
+      createdAt: string
+    }
+  | {
+      kind: 'single'
+      run: AutoRun
+    }
+
+function resolveBatchTitle(list: AutoRun[]): string {
+  for (const r of list) {
+    const bt = (r.contract?.batch_title || '').trim()
+    if (bt && !bt.includes('{issue_key}') && !bt.includes('{issue_title}')) {
+      return bt
+    }
+  }
+  const first = list[0]
+  if (!first) return '批量执行任务'
+  const rawGoal = (first.contract?.goal || '').trim()
+  if (rawGoal) {
+    const stripped = rawGoal.replace(/^\[[^\]]+\]\s*/, '').trim()
+    if (stripped) return stripped
+  }
+  return first.task_title?.trim() || first.id
+}
+
+function resolveBatchChildMeta(r: AutoRun): { key: string; title: string } {
+  const ir = r.contract?.issue_refs?.[0]
+  if (ir?.key) {
+    return {
+      key: ir.key.trim(),
+      title: (ir.title || '').trim() || runDisplayTitle(r),
+    }
+  }
+  return {
+    key: '',
+    title: runDisplayTitle(r),
+  }
+}
+
+function aggregateBatchStatus(list: AutoRun[]): { label: string; cssClass: string } {
+  let waiting = 0
+  let running = 0
+  let queued = 0
+  let succeeded = 0
+  let needsReview = 0
+  let failed = 0
+  let canceled = 0
+  for (const r of list) {
+    switch (r.status) {
+      case 'waiting_input':
+        waiting++
+        break
+      case 'running':
+      case 'claimed':
+        running++
+        break
+      case 'queued':
+        queued++
+        break
+      case 'succeeded':
+        succeeded++
+        break
+      case 'needs_review':
+        needsReview++
+        break
+      case 'failed':
+        failed++
+        break
+      case 'canceled':
+        canceled++
+        break
+    }
+  }
+  const total = list.length
+  if (waiting > 0) return { label: '待人工决策', cssClass: 'st-warn' }
+  if (running > 0) return { label: '执行中', cssClass: 'st-run' }
+  if (queued === total) return { label: '排队中', cssClass: 'st-muted' }
+  if (succeeded === total) return { label: '已通过', cssClass: 'st-ok' }
+  if (canceled === total) return { label: '已取消', cssClass: 'st-muted' }
+  if (failed > 0 && succeeded === 0 && needsReview === 0 && queued === 0) {
+    return { label: '已熔断', cssClass: 'st-err' }
+  }
+  if (failed > 0 || (succeeded > 0 && (canceled > 0 || queued > 0))) {
+    return { label: '部分完成', cssClass: 'st-warn' }
+  }
+  if (needsReview > 0) return { label: '待人工复核', cssClass: 'st-warn' }
+  if (queued > 0) return { label: '排队中', cssClass: 'st-muted' }
+  return { label: '已取消', cssClass: 'st-muted' }
+}
+
+function summarizeBatchRuns(list: AutoRun[], mode: 'serial' | 'parallel'): string {
+  const counts: Record<string, number> = {}
+  for (const r of list) {
+    const k = r.status === 'claimed' ? 'running' : r.status
+    counts[k] = (counts[k] || 0) + 1
+  }
+  const order: [string, string][] = [
+    ['running', '执行中'],
+    ['waiting_input', '待决策'],
+    ['queued', '排队'],
+    ['succeeded', '通过'],
+    ['needs_review', '待复核'],
+    ['failed', '熔断'],
+    ['canceled', '取消'],
+  ]
+  const parts: string[] = [mode === 'parallel' ? '并发' : '串行', `共 ${list.length} 项`]
+  for (const [k, label] of order) {
+    if (counts[k]) parts.push(`${counts[k]} ${label}`)
+  }
+  return parts.join(' · ')
+}
+
+const groupedRunQueue = computed<QueueEntry[]>(() => {
+  const entries: QueueEntry[] = []
+  const batchMap = new Map<string, Extract<QueueEntry, { kind: 'batch' }>>()
+  for (const r of runs.value) {
+    const bid = (r.contract?.batch_id || '').trim()
+    if (!bid) {
+      entries.push({ kind: 'single', run: r })
+      continue
+    }
+    let grp = batchMap.get(bid)
+    if (!grp) {
+      grp = {
+        kind: 'batch',
+        batchId: bid,
+        title: '',
+        mode: r.contract?.batch_mode === 'parallel' ? 'parallel' : 'serial',
+        runs: [],
+        queuedCount: 0,
+        statusLabel: '',
+        statusClass: 'st-muted',
+        summaryText: '',
+        createdAt: r.created_at,
+      }
+      batchMap.set(bid, grp)
+      entries.push(grp)
+    }
+    grp.runs.push(r)
+    if (r.status === 'queued') grp.queuedCount++
+  }
+  for (const grp of batchMap.values()) {
+    grp.title = resolveBatchTitle(grp.runs)
+    const agg = aggregateBatchStatus(grp.runs)
+    grp.statusLabel = agg.label
+    grp.statusClass = agg.cssClass
+    grp.summaryText = summarizeBatchRuns(grp.runs, grp.mode)
+  }
+  return entries
+})
+
+function toggleBatchCollapse(batchId: string) {
+  collapsedBatches.value[batchId] = !collapsedBatches.value[batchId]
+}
+
+function repoWorkBranches(rt: RunRepoTarget): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  const add = (b?: string) => {
+    const s = (b || '').trim()
+    if (s && s !== 'HEAD' && !seen.has(s)) {
+      seen.add(s)
+      out.push(s)
+    }
+  }
+  for (const b of rt.work_branches || []) add(b)
+  add(rt.work_branch)
+  return out
+}
+
+interface RepoBranchDisplayRow {
+  repoName: string
+  branch: string
+  commitSha: string
+  diffSummary: string
+}
+
+function repoBranchRows(rt: RunRepoTarget): RepoBranchDisplayRow[] {
+  if (rt.branch_results && rt.branch_results.length > 0) {
+    return rt.branch_results.map((br) => ({
+      repoName: rt.repo_name,
+      branch: br.branch,
+      commitSha: br.commit_sha || '',
+      diffSummary: br.diff_summary || '',
+    }))
+  }
+  const branches = repoWorkBranches(rt)
+  if (branches.length > 0) {
+    return branches.map((b, idx) => ({
+      repoName: rt.repo_name,
+      branch: b,
+      commitSha: idx === 0 ? rt.commit_sha || '' : '',
+      diffSummary: idx === 0 ? rt.diff_summary || '' : '',
+    }))
+  }
+  return []
+}
+
+const selectedRunBranchRows = computed<RepoBranchDisplayRow[]>(() => {
+  const run = selectedDetail.value?.run
+  if (!run) return []
+  const rows: RepoBranchDisplayRow[] = []
+  const seen = new Set<string>()
+  for (const rt of run.contract?.repos || []) {
+    for (const row of repoBranchRows(rt)) {
+      const k = `${row.repoName}::${row.branch}`
+      if (!seen.has(k)) {
+        seen.add(k)
+        rows.push(row)
+      }
+    }
+  }
+  if (rows.length === 0 && run.work_branch && run.work_branch !== 'HEAD') {
+    rows.push({
+      repoName: '',
+      branch: run.work_branch,
+      commitSha: run.commit_sha || '',
+      diffSummary: run.diff_summary || '',
+    })
+  }
+  return rows
+})
+
+async function copyWorktreePath(pathStr: string) {
+  if (!pathStr) return
+  try {
+    await navigator.clipboard.writeText(pathStr)
+    copiedPath.value = true
+    setTimeout(() => {
+      copiedPath.value = false
+    }, 1500)
+  } catch {
+    notice.value = `路径：${pathStr}`
+  }
+}
+
+async function cancelBatchQueued(batchId: string, countOverride?: number) {
+  const count = countOverride ?? runs.value.filter((r) => r.contract?.batch_id === batchId && r.status === 'queued').length
+  const ok = await askConfirm({
+    title: '取消同批次排队任务',
+    message: `确认取消批次 ${batchId} 中所有尚未开始的排队任务（共 ${count} 条）？正在执行或已完成的任务不受影响。`,
+    confirmText: '确认取消剩余排队',
+    danger: true,
+  })
+  if (!ok) return
+  batchCancelBusy.value = true
+  error.value = ''
+  try {
+    const res = await api.cancelAutoRunBatch(batchId)
+    notice.value = `已取消批次 ${batchId} 中的 ${res.canceled} 条排队任务。`
+    await loadRuns(false)
+    emit('changed')
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '批量取消失败'
+  } finally {
+    batchCancelBusy.value = false
+  }
+}
+
 async function cleanupWorktree(id: string) {
   error.value = ''
   try {
@@ -292,6 +2050,13 @@ async function cleanupWorktree(id: string) {
 
 // --- Template Actions ---
 
+function cloneSteps(steps?: WorkflowStep[]): WorkflowStep[] {
+  return (steps || []).map((s) => ({
+    ...s,
+    commands: [...(s.commands || [])],
+  }))
+}
+
 function openEditTemplate(t: WorkflowTemplate) {
   isCreatingTemplate.value = false
   editingTemplateId.value = t.id
@@ -301,6 +2066,9 @@ function openEditTemplate(t: WorkflowTemplate) {
     description: t.description,
     workspace_mode: t.workspace_mode,
     stages: [...(t.stages || [])],
+    steps: cloneSteps(t.steps),
+    edges: (t.edges || []).map((e) => ({ ...e })),
+    step_execution_mode: t.step_execution_mode || 'per_step',
     prompt_template: t.prompt_template || '',
     allowed_paths: (t.allowed_paths || []).join('\n'),
     forbidden_paths: (t.forbidden_paths || []).join('\n'),
@@ -325,6 +2093,19 @@ function openCreateTemplate() {
     description: '',
     workspace_mode: 'worktree',
     stages: ['context_gather', 'plan_contract', 'execute', 'scope_guard', 'verify_gate', 'independent_review', 'deliver'],
+    steps: [
+      {
+        id: 'step-1',
+        name: '步骤 1',
+        kind: 'agent_prompt',
+        prompt: '',
+        commands: [],
+        on_failure: 'abort',
+        enabled: true,
+      },
+    ],
+    edges: [],
+    step_execution_mode: 'per_step',
     prompt_template: '',
     allowed_paths: '',
     forbidden_paths: '.env*\n**/*.key\n**/*.pem',
@@ -340,27 +2121,32 @@ function openCreateTemplate() {
   }
 }
 
-function toggleStage(stageKey: string) {
-  const cur = new Set(tplForm.value.stages)
-  if (cur.has(stageKey)) {
-    cur.delete(stageKey)
-  } else {
-    cur.add(stageKey)
-  }
-  tplForm.value.stages = ALL_STAGES.map((s) => s.key).filter((k) => cur.has(k))
-}
+const editingTemplateBuiltin = computed(() => {
+  if (isCreatingTemplate.value || !editingTemplateId.value) return false
+  return Boolean(templates.value.find((t) => t.id === editingTemplateId.value)?.builtin)
+})
 
 async function saveTemplate() {
   tplBusy.value = true
   error.value = ''
   notice.value = ''
   try {
+    const cleanSteps = (tplForm.value.steps || []).map((st, idx) => ({
+      ...st,
+      id: (st.id || '').trim() || `step-${idx + 1}`,
+      name: (st.name || '').trim() || `步骤 ${idx + 1}`,
+      prompt: (st.prompt || '').trim(),
+      commands: (st.commands || []).map((c) => c.trim()).filter(Boolean),
+    }))
     const payload = {
       id: tplForm.value.id.trim(),
       name: tplForm.value.name.trim(),
       description: tplForm.value.description.trim(),
       workspace_mode: tplForm.value.workspace_mode,
       stages: tplForm.value.stages,
+      steps: cleanSteps,
+      edges: (tplForm.value.edges || []).map((e) => ({ ...e })),
+      step_execution_mode: tplForm.value.step_execution_mode || 'per_step',
       prompt_template: tplForm.value.prompt_template,
       allowed_paths: splitLines(tplForm.value.allowed_paths),
       forbidden_paths: splitLines(tplForm.value.forbidden_paths),
@@ -393,6 +2179,14 @@ async function saveTemplate() {
 }
 
 async function resetTemplate(id: string) {
+  const tpl = templates.value.find((x) => x.id === id)
+  const ok = await askConfirm({
+    title: '恢复模板默认配置',
+    message: `确认将内置模板「${tpl?.name || id}」恢复为初始默认配置？你对该模板的个性化修改将被覆盖。`,
+    confirmText: '恢复默认',
+    danger: true,
+  })
+  if (!ok) return
   error.value = ''
   try {
     const restored = await api.resetWorkflowTemplate(id)
@@ -408,6 +2202,14 @@ async function resetTemplate(id: string) {
 }
 
 async function deleteTemplate(id: string) {
+  const tpl = templates.value.find((x) => x.id === id)
+  const ok = await askConfirm({
+    title: '删除自定义模板',
+    message: `确认删除自定义工作流模板「${tpl?.name || id}」？此操作不可撤销。`,
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
   error.value = ''
   try {
     await api.deleteWorkflowTemplate(id)
@@ -427,6 +2229,7 @@ function statusLabel(st: string): string {
     queued: '排队中',
     claimed: '已认领',
     running: '执行中',
+    waiting_input: '待人工决策',
     succeeded: '已通过',
     needs_review: '待人工复核',
     failed: '已熔断',
@@ -441,9 +2244,17 @@ function statusLabel(st: string): string {
 function statusClass(st: string): string {
   if (st === 'succeeded' || st === 'passed') return 'st-ok'
   if (st === 'failed') return 'st-err'
-  if (st === 'needs_review') return 'st-warn'
+  if (st === 'needs_review' || st === 'waiting_input') return 'st-warn'
   if (st === 'running' || st === 'claimed') return 'st-run'
   return 'st-muted'
+}
+
+function decisionStatusLabel(st: string): string {
+  if (st === 'deferred') return '静默留存中'
+  if (st === 'notified') return '已推送机器人'
+  if (st === 'answered') return '已决策'
+  if (st === 'canceled') return '已取消'
+  return st
 }
 
 function stageLabel(key: string): string {
@@ -460,6 +2271,17 @@ function policyLabel(p: string): string {
   if (p === 'auto_push_branch') return '门禁通过后推送隔离分支'
   if (p === 'auto_create_draft_mr') return '推送并准备 Draft MR'
   return '仅提交本地隔离分支（保守默认）'
+}
+
+function runDisplayTitle(r: AutoRun): string {
+  const g = (r.contract?.goal || '').trim()
+  return g || r.task_title || r.id
+}
+
+function runTemplateLabel(tplId?: string): string {
+  if (!tplId || tplId === 'custom') return '任务专属流程'
+  const found = templates.value.find((t) => t.id === tplId)
+  return found ? found.name : tplId
 }
 
 function fmtTime(raw?: string): string {
@@ -488,7 +2310,7 @@ function fmtTime(raw?: string): string {
         <button
           v-if="subTab === 'runs'"
           class="primary"
-          @click="showEnqueueForm = true"
+          @click="openFreshEnqueueForm"
         >
           + 提交任务
         </button>
@@ -508,30 +2330,44 @@ function fmtTime(raw?: string): string {
 
     <!-- ==================== TAB 1: EXPLICIT QUEUE & LIVE RUNS ==================== -->
     <template v-if="subTab === 'runs'">
-      <!-- Modal: Submit Autonomous Task -->
-      <div v-if="showEnqueueForm" class="lg-modal-backdrop" @click.self="showEnqueueForm = false">
-        <div class="lg-modal-card">
+      <!-- Modal: Submit / Edit Autonomous Task (Per-Task Visual Workflow Editor) -->
+      <div v-if="showEnqueueForm" class="lg-modal-backdrop" @click.self="closeEnqueueForm">
+        <div class="lg-modal-card lg-modal-wide">
           <div class="lg-modal-head">
-            <h3>提交自动执行任务</h3>
-            <button class="ghost" @click="showEnqueueForm = false">关闭</button>
+            <div class="stack" style="gap: 2px">
+              <div class="row" style="gap: 8px; align-items: center">
+                <h3 style="margin: 0">
+                  {{ editingRunId ? '编辑自动执行任务' : '提交自动执行任务' }}
+                </h3>
+                <span v-if="editingRunId" class="badge">{{ editingRunId }}</span>
+              </div>
+              <span class="muted" style="font-size: 12px">
+                {{
+                  editingRunId
+                    ? '保存修改后将清空上次异常与日志，并直接重置为「排队中」等待重新执行。'
+                    : '直接为本次任务编排专属执行步骤，也可按需载入公共模板作为起点并局部微调（不影响原公共模板）。'
+                }}
+              </span>
+            </div>
+            <button class="ghost" @click="closeEnqueueForm">关闭</button>
           </div>
-          <div class="lg-modal-body">
+          <div class="lg-modal-body stack" style="gap: 16px">
+            <!-- Section 1: Task & Schedule Metadata -->
             <div class="form-grid">
+              <label class="field span-2">
+                <span>本次执行目标（作为本条自动执行的名称）</span>
+                <input
+                  v-model="enq.goal"
+                  placeholder="输入本条自动执行的名称与目标（留空默认沿用关联任务名）"
+                />
+              </label>
+
               <label class="field">
-                <span>关联任务</span>
+                <span>关联任务台账 *</span>
                 <select v-model="enq.task_id">
                   <option value="">选择任务</option>
                   <option v-for="t in tasks" :key="t.id" :value="t.id">
                     {{ t.title }}
-                  </option>
-                </select>
-              </label>
-
-              <label class="field">
-                <span>执行模板</span>
-                <select v-model="enq.template_id">
-                  <option v-for="t in templates" :key="t.id" :value="t.id">
-                    {{ t.name }}
                   </option>
                 </select>
               </label>
@@ -559,73 +2395,561 @@ function fmtTime(raw?: string): string {
                 <span>时间窗口</span>
                 <input v-model="enq.schedule_window" placeholder="23:00-07:00" />
               </label>
+              <label v-else-if="enq.schedule_mode === 'scheduled'" class="field">
+                <span>触发时间（自动按本地时区提交）</span>
+                <input v-model="enq.scheduled_at" type="datetime-local" />
+              </label>
+              <label v-else class="field">
+                <span>完成后交付方式</span>
+                <select v-model="enqFlow.delivery_policy">
+                  <option value="local_branch_only">仅保留本地隔离分支（默认）</option>
+                  <option value="auto_push_branch">验证通过后推送分支</option>
+                  <option value="auto_create_draft_mr">推送并创建草稿合并请求</option>
+                </select>
+              </label>
 
-              <label v-if="enq.schedule_mode === 'scheduled'" class="field">
-                <span>触发时间</span>
-                <input v-model="enq.scheduled_at" placeholder="2026-12-01T23:00:00+08:00" />
+              <div class="field span-2">
+                <div class="row" style="justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px">
+                  <span>目标代码仓库（支持选择 1 个或多个仓库协同修改；只读模式可不选）</span>
+                  <div class="row" style="gap: 6px; flex-wrap: wrap">
+                    <button
+                      v-if="taskLocalRepoOptions.length > 1"
+                      type="button"
+                      class="ghost"
+                      style="padding: 2px 8px; font-size: 12px"
+                      @click="addAllTaskLocalRepos"
+                    >
+                      + 一键加入任务全部仓库（{{ taskLocalRepoOptions.length }}）
+                    </button>
+                    <button
+                      type="button"
+                      class="ghost"
+                      style="padding: 2px 8px; font-size: 12px"
+                      @click="showManualRepoAdd = !showManualRepoAdd"
+                    >
+                      {{ showManualRepoAdd ? '收起手动路径' : '+ 手动填写本地路径' }}
+                    </button>
+                  </div>
+                </div>
+
+                <div class="row" style="gap: 8px; flex-wrap: wrap">
+                  <select
+                    :value="selectedRepoOptionKey"
+                    style="flex: 1; min-width: 260px"
+                    @change="onPickTargetRepo(($event.target as HTMLSelectElement).value)"
+                  >
+                    <option value="">+ 从任务已绑仓库或项目目录添加代码仓库…</option>
+                    <optgroup v-if="repoPickerOptions.some((o) => o.group === 'task')" label="任务已绑定仓库">
+                      <option
+                        v-for="opt in repoPickerOptions.filter((o) => o.group === 'task')"
+                        :key="opt.key"
+                        :value="opt.key"
+                      >
+                        {{ opt.label }}
+                      </option>
+                    </optgroup>
+                    <optgroup v-if="repoPickerOptions.some((o) => o.group === 'catalog')" label="项目与代码目录">
+                      <option
+                        v-for="opt in repoPickerOptions.filter((o) => o.group === 'catalog')"
+                        :key="opt.key"
+                        :value="opt.key"
+                      >
+                        {{ opt.label }}
+                      </option>
+                    </optgroup>
+                  </select>
+                </div>
+
+                <div v-if="showManualRepoAdd" class="row" style="gap: 8px; flex-wrap: wrap; margin-top: 6px">
+                  <input
+                    v-model="manualRepoPath"
+                    style="flex: 1.6; min-width: 240px"
+                    placeholder="仓库本地绝对路径（如 /path/to/repo）"
+                    @keyup.enter="addManualRepoTarget"
+                  />
+                  <input
+                    v-model="manualRepoBranch"
+                    style="flex: 0.7; min-width: 150px"
+                    placeholder="基线分支（留空用当前分支）"
+                    @keyup.enter="addManualRepoTarget"
+                  />
+                  <button
+                    type="button"
+                    class="ghost"
+                    :disabled="!manualRepoPath.trim()"
+                    @click="addManualRepoTarget"
+                  >
+                    添加仓库
+                  </button>
+                </div>
+
+                <div v-if="enqRepos.length > 0" class="repo-target-list stack" style="gap: 6px; margin-top: 6px">
+                  <div v-for="(rt, idx) in enqRepos" :key="rt.repo_path" class="repo-target-row">
+                    <div class="repo-target-meta">
+                      <span class="badge">{{ rt.repo_name }}</span>
+                      <code class="repo-target-path">{{ rt.repo_path }}</code>
+                    </div>
+                    <div class="row" style="gap: 6px; align-items: center">
+                      <input
+                        v-model="rt.base_branch"
+                        style="width: 190px; padding: 4px 8px; font-size: 12px"
+                        placeholder="基线分支（留空用当前分支）"
+                      />
+                      <button
+                        type="button"
+                        class="ghost danger"
+                        style="padding: 3px 8px; font-size: 12px"
+                        @click="removeRepoTarget(idx)"
+                      >
+                        移除
+                      </button>
+                    </div>
+                  </div>
+                  <div v-if="enqRepos.length > 1" class="multi-repo-hint">
+                    多仓协同模式（共 {{ enqRepos.length }} 个仓库）：系统将按基线分离头指针检出各仓库的隔离工作区（不预建多余分支）并汇总至同一联合目录，AI 可按需仅为有改动的仓库创建分支，结束后按仓库独立守卫、提交与关联追溯。
+                  </div>
+                </div>
+                <div v-else class="muted" style="font-size: 12px; margin-top: 4px">
+                  未指定仓库（留空时，只读模式可直接运行；代码修改模式默认沿用关联任务的首个绑定仓库）。
+                </div>
+              </div>
+
+              <label class="field span-2">
+                <span>详细需求说明（支持 Markdown / 复现步骤 / 报错日志，可直接粘贴截图上传）</span>
+                <textarea
+                  v-model="enq.description"
+                  rows="4"
+                  placeholder="在这里完整描述本次任务的背景、预期改动、复现步骤、报错日志或边界限制；支持直接按 Ctrl/Cmd+V 粘贴截图作为附件挂载…"
+                  @paste="handleDescriptionPaste"
+                />
               </label>
 
               <label class="field span-2">
-                <span>本次执行目标</span>
-                <input v-model="enq.goal" placeholder="用一句话说明这次想让 AI 完成什么" />
-              </label>
-
-              <label class="field span-2">
-                <span>验收标准</span>
+                <span>验收标准（可选）</span>
                 <textarea
                   v-model="enq.acceptance_criteria"
                   rows="2"
-                  placeholder="明确怎么算完成（用于自动核验）"
+                  placeholder="明确怎么算完成（用于自动核验与独立审校）"
                 />
               </label>
             </div>
 
+            <!-- Context Mounting Box (100% L1 Generic: External Issues / Knowledge Docs / Attachments) -->
+            <div class="ctx-mount-box stack" style="gap: 12px">
+              <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+                <strong style="font-size: 13.5px">挂载补充上下文（执行时自动装配正文并把附件落盘至隔离目录供 AI 读取）</strong>
+                <div class="row" style="gap: 8px">
+                  <input
+                    ref="attachInputRef"
+                    type="file"
+                    multiple
+                    accept="image/*,.log,.txt,.md,.json,.yaml,.yml,.xml,.csv,.sql,.pdf"
+                    style="display: none"
+                    @change="onAttachFileInput"
+                  />
+                  <button
+                    type="button"
+                    class="ghost"
+                    :disabled="uploadingAttachment"
+                    @click="attachInputRef?.click()"
+                  >
+                    {{ uploadingAttachment ? '上传中…' : '+ 上传截图 / 日志附件' }}
+                  </button>
+                </div>
+              </div>
+
+              <!-- 1. External Issue Mounting (only when an issue_tracker component is enabled) -->
+              <div v-if="hasEnabledIssueTracker" class="stack" style="gap: 8px">
+                <div class="row" style="gap: 8px; flex-wrap: wrap">
+                  <select
+                    v-if="issueTrackerConns.filter((c) => c.enabled).length > 1"
+                    v-model="issueConnIdInput"
+                    style="width: auto; min-width: 150px"
+                  >
+                    <option
+                      v-for="c in issueTrackerConns.filter((x) => x.enabled)"
+                      :key="c.id"
+                      :value="c.id"
+                    >
+                      {{ c.name }}
+                    </option>
+                  </select>
+                  <input
+                    v-model="issueKeyInput"
+                    style="flex: 1; min-width: 220px"
+                    placeholder="输入单个或多个工单号/链接（逗号或空格分隔，如 PROJ-101, PROJ-102），回车批量拉取挂载…"
+                    @keyup.enter="fetchAndMountIssue"
+                  />
+                  <button
+                    type="button"
+                    class="ghost"
+                    :disabled="fetchingIssue || !issueKeyInput.trim()"
+                    @click="fetchAndMountIssue"
+                  >
+                    {{ fetchingIssue ? '拉取中…' : '拉取并挂载工单' }}
+                  </button>
+                </div>
+
+                <div
+                  v-if="!editingRunId && enqIssueRefs.length > 1"
+                  class="batch-split-box stack"
+                  style="gap: 8px"
+                >
+                  <label class="row" style="gap: 8px; cursor: pointer; align-items: center">
+                    <input v-model="splitByIssue" type="checkbox" style="width: auto" />
+                    <strong style="font-size: 13px">
+                      按挂载工单拆分为 {{ enqIssueRefs.length }} 条独立自动执行任务（推荐：每工单独立分支与工作区）
+                    </strong>
+                  </label>
+                  <div
+                    v-if="splitByIssue"
+                    class="row"
+                    style="gap: 14px; flex-wrap: wrap; padding-left: 22px; align-items: center"
+                  >
+                    <span class="muted" style="font-size: 12px">批次执行方式：</span>
+                    <label class="row" style="gap: 5px; cursor: pointer; font-size: 12.5px">
+                      <input v-model="batchMode" type="radio" value="serial" style="width: auto" />
+                      <span>串行执行（默认，共用测试环境防冲突；挂起时等待、失败时自动继续下一条）</span>
+                    </label>
+                    <label class="row" style="gap: 5px; cursor: pointer; font-size: 12.5px">
+                      <input v-model="batchMode" type="radio" value="parallel" style="width: auto" />
+                      <span>并发执行（受执行器并发上限约束，适用于无共用环境任务）</span>
+                    </label>
+                  </div>
+                  <span class="muted" style="font-size: 12px; padding-left: 22px; line-height: 1.45">
+                    提交时只需编排 1 套单工单流程；支持在目标、需求说明和步骤中使用 <code>{issue_key}</code>、<code>{issue_title}</code>、<code>{issue_url}</code>，平台会自动为每条任务单独装配对应工单的正文、附件与单工单隔离边界。
+                  </span>
+                </div>
+
+                <div v-if="enqIssueRefs.length > 0" class="stack" style="gap: 6px">
+                  <div v-for="refItem in enqIssueRefs" :key="refItem.key" class="ctx-preview-card">
+                    <div class="row" style="justify-content: space-between; gap: 8px; flex-wrap: wrap">
+                      <div class="row" style="gap: 8px; align-items: center; flex-wrap: wrap">
+                        <span class="badge">{{ refItem.key }}</span>
+                        <strong>{{ enqIssuePreviews[refItem.key.toUpperCase()]?.title || refItem.title || '外部工单' }}</strong>
+                        <span
+                          v-if="enqIssuePreviews[refItem.key.toUpperCase()]?.status"
+                          class="pill st-muted"
+                        >
+                          {{ enqIssuePreviews[refItem.key.toUpperCase()]?.status }}
+                        </span>
+                        <span
+                          v-if="enqIssuePreviews[refItem.key.toUpperCase()]"
+                          class="muted"
+                          style="font-size: 11.5px"
+                        >
+                          评论 {{ enqIssuePreviews[refItem.key.toUpperCase()]?.comments?.length || 0 }} ·
+                          附件 {{ enqIssuePreviews[refItem.key.toUpperCase()]?.attachments?.length || 0 }}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        class="ghost danger"
+                        style="padding: 2px 8px; font-size: 12px"
+                        @click="removeMountedIssue(refItem.key)"
+                      >
+                        移除
+                      </button>
+                    </div>
+                    <div
+                      v-if="enqIssuePreviews[refItem.key.toUpperCase()]?.description"
+                      class="muted ctx-preview-excerpt"
+                    >
+                      {{ enqIssuePreviews[refItem.key.toUpperCase()]?.description }}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 2. Knowledge Base Doc Mounting (only when knowledge bases exist) -->
+              <div v-if="knowledgeBases.length > 0" class="stack" style="gap: 6px">
+                <div class="row" style="gap: 8px; flex-wrap: wrap">
+                  <input
+                    v-model="kbQueryInput"
+                    style="flex: 1; min-width: 220px"
+                    placeholder="检索知识库参考文档关键词（可选）…"
+                    @keyup.enter="searchKBForMount"
+                  />
+                  <button
+                    type="button"
+                    class="ghost"
+                    :disabled="searchingKB || !kbQueryInput.trim()"
+                    @click="searchKBForMount"
+                  >
+                    {{ searchingKB ? '搜索中…' : '搜索知识库' }}
+                  </button>
+                </div>
+                <div v-if="kbSearchHits.length > 0" class="row" style="gap: 6px; flex-wrap: wrap">
+                  <button
+                    v-for="hit in kbSearchHits"
+                    :key="hit.kb_id + ':' + hit.rel_path"
+                    type="button"
+                    class="decision-opt-chip"
+                    @click="mountKnowledgeHit(hit)"
+                  >
+                    + {{ hit.title || hit.rel_path }}（{{ hit.kb_name }}）
+                  </button>
+                </div>
+                <div v-if="enqKnowledgeRefs.length > 0" class="row" style="gap: 6px; flex-wrap: wrap">
+                  <span v-for="(kr, idx) in enqKnowledgeRefs" :key="kr.kb_id + ':' + kr.rel_path" class="ctx-chip">
+                    文档：{{ kr.title || kr.rel_path }}
+                    <button type="button" class="ctx-chip-del" @click="removeMountedKnowledge(idx)">×</button>
+                  </span>
+                </div>
+              </div>
+
+              <!-- 3. Mounted Uploaded Attachments -->
+              <div v-if="enqAttachments.length > 0" class="row" style="gap: 6px; flex-wrap: wrap">
+                <span v-for="att in enqAttachments" :key="att.id" class="ctx-chip">
+                  附件：{{ att.filename }}
+                  <button type="button" class="ctx-chip-del" @click="removeMountedAttachment(att.id)">×</button>
+                </span>
+              </div>
+            </div>
+
+            <!-- Section 2: Per-Task Visual Workflow Editor -->
+            <div class="enq-flow-section stack" style="gap: 12px">
+              <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 10px; align-items: center">
+                <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+                  <strong style="font-size: 14px">本次任务执行流程</strong>
+                  <select
+                    :value="enq.template_id"
+                    style="width: auto; min-width: 240px"
+                    @change="applyPublicTemplateToEnqueue(($event.target as HTMLSelectElement).value)"
+                  >
+                    <option value="">不套用模板（自由编排本次专属流程）</option>
+                    <option v-for="t in templates" :key="t.id" :value="t.id">
+                      载入公共模板：{{ t.name }}
+                    </option>
+                  </select>
+                </div>
+                <button
+                  type="button"
+                  class="ghost"
+                  @click="showSaveAsTemplate = !showSaveAsTemplate"
+                >
+                  {{ showSaveAsTemplate ? '收起另存模板' : '另存为公共模板' }}
+                </button>
+              </div>
+
+              <!-- Optional Inline Save-as-Public-Template Bar -->
+              <div v-if="showSaveAsTemplate" class="save-tpl-bar stack" style="gap: 10px">
+                <div class="muted" style="font-size: 12px">
+                  将当前编排好的流程图沉淀为公共模板，方便后续其他任务直接套用（不影响当前继续提交）。
+                </div>
+                <div class="row" style="gap: 10px; flex-wrap: wrap; align-items: flex-end">
+                  <label class="field" style="flex: 1.2; min-width: 180px">
+                    <span>模板名称 *</span>
+                    <input v-model="saveTplDraft.name" placeholder="例如：前端页面联调验证流程" />
+                  </label>
+                  <label class="field" style="flex: 0.9; min-width: 150px">
+                    <span>模板 ID（留空自动生成）</span>
+                    <input v-model="saveTplDraft.id" placeholder="可选" />
+                  </label>
+                  <label class="field" style="flex: 1.5; min-width: 200px">
+                    <span>一句话说明（可选）</span>
+                    <input v-model="saveTplDraft.description" placeholder="适用场景简述" />
+                  </label>
+                  <button
+                    type="button"
+                    class="primary"
+                    :disabled="savingAsTemplate || !saveTplDraft.name.trim()"
+                    @click="saveCurrentFlowAsTemplate"
+                  >
+                    {{ savingAsTemplate ? '保存中…' : '确认保存模板' }}
+                  </button>
+                </div>
+              </div>
+
+              <WorkflowFlowEditor
+                v-model="enqFlow"
+                v-model:mode="enqFlowMode"
+                :llm-profiles="llmProfiles"
+                show-workspace-mode
+              />
+            </div>
+
+            <!-- Section 3: Optional Reference Anchors -->
             <details class="lg-disclosure">
-              <summary>高级约束与代码范围（可选）</summary>
+              <summary>额外参考锚点与交付策略（可选）</summary>
               <div class="lg-disclosure-body form-grid">
                 <label class="field">
                   <span>完成后交付方式</span>
-                  <select v-model="enq.delivery_policy">
+                  <select v-model="enqFlow.delivery_policy">
                     <option value="local_branch_only">仅保留本地隔离分支（最安全）</option>
                     <option value="auto_push_branch">验证通过后推送分支</option>
                     <option value="auto_create_draft_mr">推送并创建草稿合并请求</option>
                   </select>
                 </label>
-                <label class="field">
-                  <span>基线分支</span>
-                  <input v-model="enq.base_branch" placeholder="默认当前分支" />
-                </label>
                 <label class="field span-2">
-                  <span>仓库路径（留空自动读取任务已绑定的仓库）</span>
-                  <input v-model="enq.repo_path" placeholder="留空自动读取任务绑定仓库" />
-                </label>
-                <label class="field">
-                  <span>参考资料（每行一条提交或文档路径）</span>
+                  <span>参考资料（每行一条提交哈希或文件路径）</span>
                   <textarea v-model="enq.reference_anchors" rows="2" placeholder="可选" />
-                </label>
-                <label class="field">
-                  <span>验证命令（每行一条，留空沿用模板默认）</span>
-                  <textarea v-model="enq.verify_commands" rows="2" placeholder="例如：go test ./..." />
-                </label>
-                <label class="field">
-                  <span>允许修改的路径范围</span>
-                  <textarea v-model="enq.allowed_paths" rows="2" placeholder="每行一条规则，可选" />
-                </label>
-                <label class="field">
-                  <span>缺陷复现命令（仅修 Bug 时填写）</span>
-                  <input v-model="enq.reproduce_command" placeholder="可选" />
                 </label>
               </div>
             </details>
 
-            <div class="muted" style="font-size: 12px" v-if="selectedTemplate">
-              执行步骤：{{ selectedTemplate.stages.map(stageLabel).join(' → ') }}
+            <!-- Section 4: Lightweight Pre-Submission Preflight Strip -->
+            <div v-if="preflight || preflightBusy" class="preflight-box stack" style="gap: 8px">
+              <div class="row" style="justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap">
+                <div class="row" style="gap: 8px; align-items: center">
+                  <strong style="font-size: 13px">提交前环境预检</strong>
+                  <span
+                    v-if="preflightBusy"
+                    class="pill st-muted"
+                  >
+                    检查中…
+                  </span>
+                  <span
+                    v-else-if="preflight"
+                    class="pill"
+                    :class="
+                      !preflight.ready
+                        ? 'st-err'
+                        : preflight.items.some((x) => x.status === 'warn')
+                          ? 'st-warn'
+                          : 'st-ok'
+                    "
+                  >
+                    {{
+                      !preflight.ready
+                        ? '存在阻塞项'
+                        : preflight.items.some((x) => x.status === 'warn')
+                          ? '可提交 · 建议处理以下项'
+                          : '环境就绪'
+                    }}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="ghost"
+                  style="padding: 3px 9px; font-size: 12px"
+                  :disabled="preflightBusy"
+                  @click="runPreflightCheck"
+                >
+                  重新检查
+                </button>
+              </div>
+              <div v-if="preflight && preflight.items.length > 0" class="stack" style="gap: 6px">
+                <div v-for="item in preflight.items" :key="item.id" class="preflight-row">
+                  <span class="preflight-dot" :style="{ background: preflightToneColor(item.status) }" />
+                  <div class="preflight-copy">
+                    <strong>{{ item.label }}</strong>
+                    <span class="muted">{{ item.detail }}</span>
+                  </div>
+                  <button
+                    v-if="item.fix_action"
+                    type="button"
+                    class="ghost preflight-fix-btn"
+                    :disabled="preflightFixingAction === item.fix_action"
+                    @click="fixPreflightIssue(item)"
+                  >
+                    {{
+                      preflightFixingAction === item.fix_action
+                        ? '修复中…'
+                        : item.fix_label || '一键修复'
+                    }}
+                  </button>
+                </div>
+              </div>
+              <div v-else-if="preflight && !preflightBusy" class="muted" style="font-size: 12px">
+                执行器与目标环境检查通过，未发现配置异常。
+              </div>
             </div>
           </div>
-          <div class="lg-modal-foot">
-            <button class="ghost" @click="showEnqueueForm = false">取消</button>
-            <button class="primary" :disabled="enqueueBusy" @click="submitEnqueue">
-              {{ enqueueBusy ? '提交中…' : '加入执行队列' }}
+          <div class="lg-modal-foot" style="justify-content: space-between; flex-wrap: wrap; gap: 10px">
+            <span class="muted" style="font-size: 12px">{{ enqueueFlowSummary }}</span>
+            <div class="row" style="gap: 8px">
+              <button class="ghost" @click="closeEnqueueForm">取消</button>
+              <button class="primary" :disabled="enqueueBusy || !canSubmitEnqueue" @click="submitEnqueue">
+                {{
+                  enqueueBusy
+                    ? '保存中…'
+                    : editingRunId
+                      ? editingRunStatus === 'queued'
+                        ? '保存修改'
+                        : '保存修改并重新入队'
+                      : splitByIssue && enqIssueRefs.length > 1
+                        ? `批量拆分入队（${enqIssueRefs.length} 条）`
+                        : '加入执行队列'
+                }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Pending Human-in-the-Loop Decisions Inbox -->
+      <div v-if="openDecisions.length > 0" class="card decision-inbox stack" style="gap: 12px">
+        <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 10px">
+          <div class="row" style="gap: 8px; align-items: center">
+            <strong>待人工决策（{{ openDecisions.length }}）</strong>
+            <span class="muted" style="font-size: 12px">
+              挂起任务已释放并发槽位；也可直接通过机器人回复 <code>/decide 编号 你的决定</code> 或自然语言答复自动续跑。
+            </span>
+          </div>
+          <button
+            v-if="deferredDecisionCount > 0"
+            class="ghost"
+            :disabled="flushingDecisions"
+            @click="flushDeferredNow"
+          >
+            {{ flushingDecisions ? '推送中…' : `立即汇总推送留存问题（${deferredDecisionCount}）` }}
+          </button>
+        </div>
+
+        <div v-for="dec in openDecisions" :key="dec.id" class="decision-card stack" style="gap: 8px">
+          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+            <div class="row" style="gap: 8px; align-items: center; flex-wrap: wrap">
+              <span class="decision-code">{{ dec.short_code }}</span>
+              <strong>{{ dec.task_title || dec.task_id }}</strong>
+              <span class="badge">步骤：{{ dec.stage_name }}</span>
+              <span class="pill" :class="dec.status === 'deferred' ? 'st-muted' : 'st-warn'">
+                {{ decisionStatusLabel(dec.status) }}
+              </span>
+            </div>
+            <div class="row" style="gap: 8px">
+              <span class="muted" style="font-size: 11.5px">{{ fmtTime(dec.created_at) }}</span>
+              <button class="ghost" style="padding: 3px 8px; font-size: 12px" @click="selectRun(dec.run_id)">
+                定位记录
+              </button>
+            </div>
+          </div>
+
+          <div class="decision-question">{{ dec.question }}</div>
+
+          <div v-if="dec.options && dec.options.length > 0" class="row" style="gap: 6px; flex-wrap: wrap">
+            <button
+              v-for="(opt, idx) in dec.options"
+              :key="idx"
+              type="button"
+              class="decision-opt-chip"
+              :class="{ selected: decisionDrafts[dec.id] === opt }"
+              @click="pickDecisionOption(dec.id, opt)"
+            >
+              {{ idx + 1 }}. {{ opt }}
+            </button>
+          </div>
+
+          <div class="row" style="gap: 8px; flex-wrap: wrap">
+            <input
+              v-model="decisionDrafts[dec.id]"
+              style="flex: 1; min-width: 240px"
+              placeholder="输入你的决策指令，或点击上方参考选项…"
+              @keyup.enter="submitDecisionAnswer(dec)"
+            />
+            <button
+              class="primary"
+              :disabled="decisionBusyId === dec.id"
+              @click="submitDecisionAnswer(dec)"
+            >
+              {{ decisionBusyId === dec.id ? '提交中…' : '提交决策并继续执行' }}
+            </button>
+            <button
+              class="ghost danger"
+              :disabled="decisionBusyId === dec.id"
+              @click="cancelDecisionTask(dec)"
+            >
+              取消任务
             </button>
           </div>
         </div>
@@ -633,14 +2957,15 @@ function fmtTime(raw?: string): string {
 
       <!-- Queue + Detail Split -->
       <div class="split-grid">
-        <!-- Left: Runs List -->
-        <div class="card stack">
-          <div class="row" style="justify-content: space-between">
+        <!-- Left: Runs Queue (with Batch Grouping) -->
+        <div class="card queue-card">
+          <div class="row queue-header">
             <strong>执行记录队列</strong>
-            <select v-model="statusFilter" @change="loadRuns(false)" style="width: 130px">
+            <select v-model="statusFilter" @change="loadRuns(false)" style="width: 124px">
               <option value="">全部状态</option>
               <option value="queued">排队中</option>
               <option value="running">执行中</option>
+              <option value="waiting_input">待人工决策</option>
               <option value="succeeded">已通过</option>
               <option value="needs_review">待人工复核</option>
               <option value="failed">已熔断</option>
@@ -651,79 +2976,172 @@ function fmtTime(raw?: string): string {
           <div
             v-if="runs.length === 0"
             class="muted"
-            style="padding: 24px 8px; text-align: center; font-size: 13px; text-wrap: balance"
+            style="padding: 28px 8px; text-align: center; font-size: 13px; text-wrap: balance"
           >
             暂无执行记录，点击「+ 提交任务」发起
           </div>
 
-          <div
-            v-for="r in runs"
-            :key="r.id"
-            class="run-item"
-            :class="{ active: r.id === selectedRunId }"
-            @click="selectRun(r.id)"
-          >
-            <div class="row" style="justify-content: space-between; gap: 6px">
-              <strong style="font-size: 13px">{{ r.task_title || r.task_id }}</strong>
-              <span class="pill" :class="statusClass(r.status)">{{ statusLabel(r.status) }}</span>
-            </div>
-            <div class="row muted" style="font-size: 11px; gap: 8px; flex-wrap: wrap; margin-top: 4px">
-              <span><code>{{ r.template_id }}</code></span>
-              <span>{{ r.execution_mode === 'remote_worker' ? '远端:' + r.workstation_id : '本机直跑' }}</span>
-              <span>{{ scheduleLabel(r.schedule_mode) }}</span>
-              <span>{{ fmtTime(r.created_at) }}</span>
-            </div>
+          <div v-else class="queue-list stack" style="gap: 8px">
+            <template v-for="entry in groupedRunQueue" :key="entry.kind === 'batch' ? 'b:' + entry.batchId : entry.run.id">
+              <!-- Parent Task Group Card (Split Sub-Runs) -->
+              <div v-if="entry.kind === 'batch'" class="batch-group">
+                <div
+                  class="batch-group-head"
+                  :title="`${entry.title}（${entry.summaryText}）`"
+                  @click="toggleBatchCollapse(entry.batchId)"
+                >
+                  <div class="batch-group-head-left">
+                    <span class="batch-caret">{{ collapsedBatches[entry.batchId] ? '▸' : '▾' }}</span>
+                    <strong class="batch-group-title">{{ entry.title }}</strong>
+                  </div>
+                  <span class="pill" :class="entry.statusClass">{{ entry.statusLabel }}</span>
+                </div>
+                <div class="batch-group-sub muted">
+                  <span class="run-meta-trunc">{{ entry.summaryText }}</span>
+                  <button
+                    v-if="entry.queuedCount > 0"
+                    type="button"
+                    class="ghost danger batch-cancel-mini"
+                    :disabled="batchCancelBusy"
+                    @click.stop="cancelBatchQueued(entry.batchId, entry.queuedCount)"
+                  >
+                    取消排队({{ entry.queuedCount }})
+                  </button>
+                  <span v-else class="run-meta-time">{{ fmtTime(entry.createdAt) }}</span>
+                </div>
+                <div v-if="!collapsedBatches[entry.batchId]" class="batch-group-items">
+                  <div
+                    v-for="r in entry.runs"
+                    :key="r.id"
+                    class="run-item run-item-nested"
+                    :class="{ active: r.id === selectedRunId }"
+                    :title="`${resolveBatchChildMeta(r).key ? resolveBatchChildMeta(r).key + ' ' : ''}${resolveBatchChildMeta(r).title}`"
+                    @click="selectRun(r.id)"
+                  >
+                    <div class="run-item-head">
+                      <div class="child-title-wrap">
+                        <span v-if="resolveBatchChildMeta(r).key" class="badge child-key-badge">
+                          {{ resolveBatchChildMeta(r).key }}
+                        </span>
+                        <span class="child-item-title">{{ resolveBatchChildMeta(r).title }}</span>
+                      </div>
+                      <span class="pill" :class="statusClass(r.status)">{{ statusLabel(r.status) }}</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Standalone Run Card -->
+              <div
+                v-else
+                class="run-item"
+                :class="{ active: entry.run.id === selectedRunId }"
+                :title="`${runDisplayTitle(entry.run)} · ${runTemplateLabel(entry.run.template_id)}`"
+                @click="selectRun(entry.run.id)"
+              >
+                <div class="run-item-head">
+                  <strong class="run-item-title">{{ runDisplayTitle(entry.run) }}</strong>
+                  <span class="pill" :class="statusClass(entry.run.status)">{{ statusLabel(entry.run.status) }}</span>
+                </div>
+                <div class="run-item-meta muted">
+                  <span
+                    v-if="entry.run.task_title && entry.run.task_title !== runDisplayTitle(entry.run)"
+                    class="run-meta-trunc"
+                  >
+                    {{ entry.run.task_title }}
+                  </span>
+                  <span v-else class="run-meta-trunc">{{ runTemplateLabel(entry.run.template_id) }}</span>
+                  <span v-if="(entry.run.contract?.repos?.length || 0) > 1" class="badge badge-mini">
+                    {{ entry.run.contract.repos!.length }} 仓
+                  </span>
+                  <span class="run-meta-time">{{ fmtTime(entry.run.created_at) }}</span>
+                </div>
+              </div>
+            </template>
           </div>
         </div>
 
         <!-- Right: Selected Run Detail -->
-        <div class="card stack">
-          <div v-if="!selectedDetail" class="muted" style="padding: 24px 0; text-align: center">
+        <div class="card stack detail-card">
+          <div v-if="!selectedDetail" class="muted" style="padding: 36px 0; text-align: center">
             请选择左侧一条执行记录查看阶段流水线与产物。
           </div>
 
           <template v-else>
-            <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-              <div>
-                <div class="row" style="gap: 8px; align-items: center">
-                  <strong style="font-size: 15px">{{ selectedDetail.run.task_title || selectedDetail.run.task_id }}</strong>
+            <!-- Structured Header: Title + Status + Right-Aligned Actions -->
+            <div class="detail-header stack" style="gap: 8px">
+              <div class="detail-title-row">
+                <div class="detail-title-main">
+                  <h3 class="detail-title">{{ runDisplayTitle(selectedDetail.run) }}</h3>
                   <span class="pill" :class="statusClass(selectedDetail.run.status)">
                     {{ statusLabel(selectedDetail.run.status) }}
                   </span>
-                  <span class="badge">{{ selectedDetail.run.template_id }}</span>
                 </div>
-                <div class="muted" style="font-size: 12px; margin-top: 3px">
-                  RunID: <code>{{ selectedDetail.run.id }}</code> ·
-                  策略：{{ policyLabel(selectedDetail.run.delivery_policy) }} ·
-                  调度：{{ scheduleLabel(selectedDetail.run.schedule_mode) }}
-                  <span v-if="selectedDetail.run.schedule_window">（{{ selectedDetail.run.schedule_window }}）</span>
+                <div class="detail-actions">
+                  <button
+                    v-if="selectedDetail.run.status === 'queued' && selectedDetail.run.execution_mode === 'local_runner'"
+                    class="primary"
+                    @click="startRunNow(selectedDetail.run.id)"
+                  >
+                    立即执行
+                  </button>
+                  <button
+                    v-if="!['running', 'claimed'].includes(selectedDetail.run.status)"
+                    class="ghost"
+                    @click="openEditRun(selectedDetail)"
+                  >
+                    编辑任务
+                  </button>
+                  <button
+                    class="ghost"
+                    @click="cloneRunToEnqueue(selectedDetail)"
+                  >
+                    复用流程
+                  </button>
+                  <button
+                    v-if="['queued', 'claimed', 'running', 'waiting_input'].includes(selectedDetail.run.status)"
+                    class="danger"
+                    @click="cancelRun(selectedDetail.run.id)"
+                  >
+                    取消执行
+                  </button>
+                  <button
+                    v-if="selectedDetail.run.contract?.batch_id && sameBatchQueuedCount > 0"
+                    class="ghost danger"
+                    :disabled="batchCancelBusy"
+                    @click="cancelBatchQueued(selectedDetail.run.contract.batch_id)"
+                  >
+                    {{ batchCancelBusy ? '取消中…' : `取消同批排队 (${sameBatchQueuedCount})` }}
+                  </button>
+                  <button
+                    v-if="selectedDetail.run.worktree_path && !selectedDetail.run.worktree_cleaned && !['running', 'claimed'].includes(selectedDetail.run.status)"
+                    class="ghost"
+                    @click="cleanupWorktree(selectedDetail.run.id)"
+                  >
+                    清理 Worktree
+                  </button>
+                  <button class="ghost" @click="emit('open-task', selectedDetail.run.task_id)">
+                    查看任务
+                  </button>
                 </div>
               </div>
-              <div class="row" style="gap: 6px">
-                <button
-                  v-if="selectedDetail.run.status === 'queued' && selectedDetail.run.execution_mode === 'local_runner'"
-                  class="primary"
-                  @click="startRunNow(selectedDetail.run.id)"
+
+              <div class="detail-submeta muted">
+                <span class="badge">{{ runTemplateLabel(selectedDetail.run.template_id) }}</span>
+                <span
+                  v-if="selectedDetail.run.contract?.batch_id"
+                  class="badge batch-badge"
+                  :title="`批次标识：${selectedDetail.run.contract.batch_id}`"
                 >
-                  立即执行
-                </button>
-                <button
-                  v-if="['queued', 'claimed', 'running'].includes(selectedDetail.run.status)"
-                  class="danger"
-                  @click="cancelRun(selectedDetail.run.id)"
-                >
-                  取消执行
-                </button>
-                <button
-                  v-if="selectedDetail.run.worktree_path && !selectedDetail.run.worktree_cleaned && !['running', 'claimed'].includes(selectedDetail.run.status)"
-                  class="ghost"
-                  @click="cleanupWorktree(selectedDetail.run.id)"
-                >
-                  清理 Worktree
-                </button>
-                <button class="ghost" @click="emit('open-task', selectedDetail.run.task_id)">
-                  查看任务
-                </button>
+                  拆分子任务 · {{ selectedDetail.run.contract.batch_mode === 'parallel' ? '并发' : '串行' }}
+                </span>
+                <span v-if="selectedDetail.run.task_title">关联任务：{{ selectedDetail.run.task_title }}</span>
+                <span>RunID <code>{{ selectedDetail.run.id }}</code></span>
+                <span>{{ selectedDetail.run.execution_mode === 'remote_worker' ? '远端节点: ' + selectedDetail.run.workstation_id : '本机直跑' }}</span>
+                <span>{{ policyLabel(selectedDetail.run.delivery_policy) }}</span>
+                <span>
+                  {{ scheduleLabel(selectedDetail.run.schedule_mode) }}<template v-if="selectedDetail.run.schedule_window">（{{ selectedDetail.run.schedule_window }}）</template>
+                </span>
               </div>
             </div>
 
@@ -731,63 +3149,386 @@ function fmtTime(raw?: string): string {
               熔断/异常原因：{{ selectedDetail.run.error_msg }}
             </div>
 
-            <!-- Metadata Grid -->
-            <div class="meta-grid">
-              <div>
-                <span class="muted">隔离分支：</span>
-                <code>{{ selectedDetail.run.work_branch || '-' }}</code>
+            <!-- Metadata Panel: Multi-Branch Table or 3-Column Single KPI Strip + Worktree Path Bar -->
+            <div class="meta-panel">
+              <div v-if="selectedRunBranchRows.length > 1" class="meta-branch-table">
+                <div class="meta-branch-head">
+                  <span>隔离分支（共 {{ selectedRunBranchRows.length }} 个）</span>
+                  <span>提交 SHA</span>
+                  <span>Diff 统计</span>
+                </div>
+                <div
+                  v-for="row in selectedRunBranchRows"
+                  :key="`${row.repoName}:${row.branch}`"
+                  class="meta-branch-row"
+                >
+                  <div class="meta-branch-name">
+                    <span v-if="row.repoName && (selectedDetail.run.contract?.repos?.length || 0) > 1" class="badge badge-mini">
+                      {{ row.repoName }}
+                    </span>
+                    <code>{{ row.branch }}</code>
+                  </div>
+                  <div class="meta-branch-sha">
+                    <code v-if="row.commitSha" class="pill st-ok" :title="row.commitSha">
+                      {{ row.commitSha.slice(0, 10) }}
+                    </code>
+                    <span v-else class="muted">-</span>
+                  </div>
+                  <div class="meta-branch-diff" :title="row.diffSummary || '无代码变动'">
+                    {{ row.diffSummary || '无代码变动' }}
+                  </div>
+                </div>
               </div>
-              <div>
-                <span class="muted">提交 SHA：</span>
-                <code>{{ selectedDetail.run.commit_sha ? selectedDetail.run.commit_sha.slice(0, 12) : '-' }}</code>
+              <div v-else class="meta-kpi-grid">
+                <div class="meta-kpi-cell">
+                  <span class="meta-kpi-label">隔离分支</span>
+                  <code
+                    class="meta-kpi-val"
+                    :title="selectedRunBranchRows[0]?.branch || selectedDetail.run.work_branch || '-'"
+                  >
+                    {{ selectedRunBranchRows[0]?.branch || selectedDetail.run.work_branch || '-' }}
+                  </code>
+                </div>
+                <div class="meta-kpi-cell">
+                  <span class="meta-kpi-label">提交 SHA</span>
+                  <code class="meta-kpi-val" :title="selectedRunBranchRows[0]?.commitSha || selectedDetail.run.commit_sha || '-'">
+                    {{
+                      (selectedRunBranchRows[0]?.commitSha || selectedDetail.run.commit_sha)
+                        ? (selectedRunBranchRows[0]?.commitSha || selectedDetail.run.commit_sha).slice(0, 12)
+                        : '-'
+                    }}
+                  </code>
+                </div>
+                <div class="meta-kpi-cell">
+                  <span class="meta-kpi-label">Diff 统计</span>
+                  <span
+                    class="meta-kpi-val"
+                    :title="selectedRunBranchRows[0]?.diffSummary || selectedDetail.run.diff_summary || '无代码变动'"
+                  >
+                    {{ selectedRunBranchRows[0]?.diffSummary || selectedDetail.run.diff_summary || '无代码变动' }}
+                  </span>
+                </div>
               </div>
-              <div>
-                <span class="muted">Diff 统计：</span>
-                <span>{{ selectedDetail.run.diff_summary || '无代码变动' }}</span>
-              </div>
-              <div>
-                <span class="muted">Worktree 现场：</span>
-                <code>{{ selectedDetail.run.worktree_path || '只读/未创建' }}</code>
-                <span v-if="selectedDetail.run.worktree_cleaned" class="badge" style="margin-left: 4px">已清理</span>
+              <div class="meta-path-bar">
+                <span class="meta-path-label muted">Worktree 现场</span>
+                <code class="meta-path-code" :title="selectedDetail.run.worktree_path || '只读/未创建'">
+                  {{ selectedDetail.run.worktree_path || '只读/未创建' }}
+                </code>
+                <span v-if="selectedDetail.run.worktree_cleaned" class="badge">已清理</span>
+                <button
+                  v-if="selectedDetail.run.worktree_path"
+                  type="button"
+                  class="ghost meta-copy-btn"
+                  @click="copyWorktreePath(selectedDetail.run.worktree_path)"
+                >
+                  {{ copiedPath ? '已复制' : '复制路径' }}
+                </button>
               </div>
             </div>
 
-            <!-- Stage Pipeline -->
-            <div class="stack" style="gap: 6px">
-              <strong style="font-size: 13px">阶段流水线（点击展开日志）</strong>
-              <div
-                v-for="st in selectedDetail.stages"
-                :key="st.stage"
-                class="stage-card"
-                @click="expandedStage = expandedStage === st.stage ? '' : st.stage"
-              >
-                <div class="row" style="justify-content: space-between; gap: 8px">
-                  <div class="row" style="gap: 8px">
-                    <span class="badge">#{{ st.seq }}</span>
-                    <strong>{{ stageLabel(st.stage) }}</strong>
-                    <span class="muted" style="font-size: 12px">{{ st.summary }}</span>
-                  </div>
-                  <span class="pill" :class="statusClass(st.status)">{{ statusLabel(st.status) }}</span>
+            <!-- Prominent Final Execution Conclusion (Rendered Markdown) -->
+            <div
+              v-if="selectedDetail.run.output_md"
+              class="result-summary-card stack"
+              :class="`result-tone-${selectedDetail.run.status}`"
+              style="gap: 10px"
+            >
+              <div class="row" style="justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap">
+                <div class="row" style="gap: 8px; align-items: center">
+                  <strong style="font-size: 14px">最终执行结果</strong>
+                  <span class="pill" :class="statusClass(selectedDetail.run.status)">
+                    {{ statusLabel(selectedDetail.run.status) }}
+                  </span>
                 </div>
-                <pre v-if="expandedStage === st.stage && st.output_log" class="stage-log">{{ st.output_log }}</pre>
+                <div class="row" style="gap: 6px">
+                  <button
+                    type="button"
+                    class="ghost meta-copy-btn"
+                    @click="showRawOutputMD = !showRawOutputMD"
+                  >
+                    {{ showRawOutputMD ? '富文本视图' : '查看原文' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="ghost meta-copy-btn"
+                    @click="expandFinalResult = !expandFinalResult"
+                  >
+                    {{ expandFinalResult ? '收起全文' : '展开全文' }}
+                  </button>
+                </div>
+              </div>
+              <div v-if="finalConclusionLead" class="result-lead-banner">
+                {{ finalConclusionLead }}
+              </div>
+              <template v-if="expandFinalResult">
+                <pre v-if="showRawOutputMD" class="md-box" style="margin-top: 0; max-height: 460px">{{ selectedDetail.run.output_md }}</pre>
+                <div
+                  v-else
+                  class="md-rendered"
+                  @click="onRunMarkdownClick"
+                  v-html="renderMarkdown(selectedDetail.run.output_md)"
+                ></div>
+                <div v-if="resultImageGallery.length > 0" class="run-gallery-box stack" style="gap: 8px">
+                  <div class="row" style="justify-content: space-between; align-items: center">
+                    <strong style="font-size: 12.5px">验收截图（{{ resultImageGallery.length }} 张）</strong>
+                    <span class="muted" style="font-size: 11.5px">点击缩略图查看大图</span>
+                  </div>
+                  <div class="run-gallery-grid">
+                    <button
+                      v-for="img in resultImageGallery"
+                      :key="img.rawPath"
+                      type="button"
+                      class="run-gallery-card"
+                      :title="img.label"
+                      @click="openRunFilePreview(img.rawPath, img.label)"
+                    >
+                      <div class="run-gallery-thumb">
+                        <img
+                          v-if="!brokenGalleryPaths[img.rawPath]"
+                          :src="img.url"
+                          :alt="img.label"
+                          loading="lazy"
+                          @error="brokenGalleryPaths[img.rawPath] = true"
+                        />
+                        <div v-else class="run-gallery-fallback muted">截图不可用</div>
+                      </div>
+                      <span class="run-gallery-caption">{{ img.label }}</span>
+                    </button>
+                  </div>
+                </div>
+              </template>
+            </div>
+
+            <!-- Structured Step-by-Step Progress & Per-Step Result Cards -->
+            <div v-if="displayStepCards.length > 0" class="stack" style="gap: 8px">
+              <div class="row" style="justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap">
+                <div class="row" style="gap: 8px; align-items: center">
+                  <strong style="font-size: 13.5px">分步执行进度与结果</strong>
+                  <span class="muted" style="font-size: 12px">
+                    <template v-if="stepProgressStats.runningSeq > 0">
+                      正在执行第 {{ stepProgressStats.runningSeq }} / {{ stepProgressStats.total }} 步
+                    </template>
+                    <template v-else-if="stepProgressStats.waiting > 0">
+                      挂起等待人工决策（已完成 {{ stepProgressStats.passed }} / {{ stepProgressStats.total }} 步）
+                    </template>
+                    <template v-else>
+                      已完成 {{ stepProgressStats.passed }} / {{ stepProgressStats.total }} 步
+                    </template>
+                  </span>
+                </div>
+                <span class="muted" style="font-size: 11.5px">点击任意步骤展开该步详细结果或实时日志</span>
+              </div>
+
+              <!-- Segmented Step Progress Track -->
+              <div class="step-track" :title="`共 ${stepProgressStats.total} 步`">
+                <div
+                  v-for="s in displayStepCards"
+                  :key="'seg:' + s.key"
+                  class="step-track-seg"
+                  :class="`seg-${s.status}`"
+                  :title="`#${s.seq} ${s.title}（${statusLabel(s.status)}）`"
+                ></div>
+              </div>
+
+              <div
+                v-for="s in displayStepCards"
+                :key="s.key"
+                class="step-result-card"
+                :class="[`step-st-${s.status}`, { expanded: expandedStage === s.key }]"
+                @click="toggleStageExpand(s.key)"
+              >
+                <div class="step-card-head">
+                  <div class="step-card-title-row">
+                    <span class="step-icon" :class="`icon-${s.status}`">{{ stepIcon(s.status) }}</span>
+                    <span class="badge badge-mini">#{{ s.seq }}</span>
+                    <strong class="step-card-title">{{ s.title }}</strong>
+                    <span v-if="s.isLive" class="live-log-badge">实时日志</span>
+                  </div>
+                  <div class="row" style="gap: 8px; align-items: center; flex-shrink: 0">
+                    <span v-if="s.duration" class="muted tabular" style="font-size: 11.5px">{{ s.duration }}</span>
+                    <span class="pill" :class="statusClass(s.status)">{{ statusLabel(s.status) }}</span>
+                  </div>
+                </div>
+                <div v-if="s.summary" class="step-summary-line">
+                  {{ s.summary }}
+                </div>
+                <div
+                  v-if="expandedStage === s.key && (s.detailText || s.isLive)"
+                  class="step-detail-body"
+                  @click.stop
+                >
+                  <div v-if="!s.isRawLogOnly && s.detailText" class="row" style="justify-content: flex-end; margin-bottom: 6px">
+                    <button
+                      type="button"
+                      class="ghost meta-copy-btn"
+                      @click="toggleStepRawMode(s.key)"
+                    >
+                      {{ stepRawMode[s.key] ? '富文本视图' : '查看原始文本' }}
+                    </button>
+                  </div>
+                  <pre
+                    v-if="s.isRawLogOnly || stepRawMode[s.key]"
+                    class="stage-log"
+                    :class="{ 'stage-log-live': s.isLive }"
+                    style="margin-top: 0"
+                  >{{ s.detailText || '等待 AI 产生首段实时输出（每 2 秒自动刷新）…' }}</pre>
+                  <div
+                    v-else
+                    class="md-rendered md-rendered-compact"
+                    @click="onRunMarkdownClick"
+                    v-html="renderMarkdown(s.detailText)"
+                  ></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Multi-Repo Coordinated Breakdown -->
+            <div
+              v-if="(selectedDetail.run.contract?.repos?.length || 0) > 1"
+              class="ctx-detail-box stack"
+              style="gap: 6px"
+            >
+              <strong style="font-size: 13px">
+                多仓协同明细（共 {{ selectedDetail.run.contract.repos!.length }} 个仓库）
+              </strong>
+              <template v-for="rt in selectedDetail.run.contract.repos" :key="rt.repo_path">
+                <!-- Repo with multiple branches: expandable-free clear sub-rows per branch -->
+                <div v-if="repoBranchRows(rt).length > 1" class="repo-detail-multi">
+                  <div class="repo-detail-multi-head">
+                    <div class="repo-detail-left">
+                      <span class="badge">{{ rt.repo_name }}</span>
+                      <span class="muted" style="font-size: 12px">
+                        基线 <code>{{ rt.base_branch || 'HEAD' }}</code> · 共 {{ repoBranchRows(rt).length }} 个分支
+                      </span>
+                    </div>
+                    <div class="repo-detail-right muted" :title="rt.repo_path">
+                      {{ rt.repo_path }}
+                    </div>
+                  </div>
+                  <div
+                    v-for="br in repoBranchRows(rt)"
+                    :key="br.branch"
+                    class="repo-branch-subrow"
+                  >
+                    <div class="repo-detail-left">
+                      <span class="muted" style="font-size: 12px">→</span>
+                      <code style="font-size: 12px">{{ br.branch }}</code>
+                      <code v-if="br.commitSha" class="pill st-ok" :title="br.commitSha">
+                        {{ br.commitSha.slice(0, 10) }}
+                      </code>
+                      <span v-else class="muted" style="font-size: 12px">未产生提交</span>
+                    </div>
+                    <div class="repo-detail-right muted" :title="br.diffSummary || '无代码变动'">
+                      {{ br.diffSummary || '无代码变动' }}
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Standard single-branch or untouched repo row -->
+                <div v-else class="repo-detail-row">
+                  <div class="repo-detail-left">
+                    <span class="badge">{{ rt.repo_name }}</span>
+                    <span class="muted" style="font-size: 12px">
+                      基线 <code>{{ rt.base_branch || 'HEAD' }}</code>
+                      <template v-if="repoBranchRows(rt)[0]?.branch">
+                        → <code>{{ repoBranchRows(rt)[0].branch }}</code>
+                      </template>
+                    </span>
+                    <code v-if="repoBranchRows(rt)[0]?.commitSha || rt.commit_sha" class="pill st-ok">
+                      {{ (repoBranchRows(rt)[0]?.commitSha || rt.commit_sha || '').slice(0, 10) }}
+                    </code>
+                    <span v-else class="muted" style="font-size: 12px">未产生提交</span>
+                  </div>
+                  <div
+                    class="repo-detail-right muted"
+                    :title="repoBranchRows(rt)[0]?.diffSummary || rt.diff_summary || rt.repo_path"
+                  >
+                    {{ repoBranchRows(rt)[0]?.diffSummary || rt.diff_summary || rt.repo_path }}
+                  </div>
+                </div>
+              </template>
+            </div>
+
+            <!-- Mounted Requirement Description & Context Summary -->
+            <div
+              v-if="
+                selectedDetail.run.contract?.description ||
+                selectedDetail.run.contract?.issue_refs?.length ||
+                selectedDetail.run.contract?.knowledge_refs?.length ||
+                selectedDetail.run.contract?.attachment_ids?.length
+              "
+              class="ctx-detail-box stack"
+              style="gap: 8px"
+            >
+              <div class="row" style="gap: 6px; flex-wrap: wrap; align-items: center">
+                <strong style="font-size: 13px">需求说明与挂载上下文</strong>
+                <span
+                  v-for="ir in selectedDetail.run.contract?.issue_refs || []"
+                  :key="ir.key"
+                  class="badge"
+                >
+                  工单：{{ ir.key }}
+                </span>
+                <span
+                  v-for="kr in selectedDetail.run.contract?.knowledge_refs || []"
+                  :key="kr.kb_id + ':' + kr.rel_path"
+                  class="badge"
+                >
+                  文档：{{ kr.title || kr.rel_path }}
+                </span>
+                <span
+                  v-if="selectedDetail.run.contract?.attachment_ids?.length"
+                  class="badge"
+                >
+                  附件 {{ selectedDetail.run.contract.attachment_ids.length }} 个
+                </span>
+              </div>
+              <pre v-if="selectedDetail.run.contract?.description" class="md-box" style="margin-top: 0; max-height: 180px">{{ selectedDetail.run.contract.description }}</pre>
+            </div>
+
+            <!-- Decisions History for this Run -->
+            <div v-if="selectedDetail.decisions && selectedDetail.decisions.length > 0" class="stack" style="gap: 6px">
+              <strong style="font-size: 13px">人工决策记录（{{ selectedDetail.decisions.length }}）</strong>
+              <div
+                v-for="dec in selectedDetail.decisions"
+                :key="dec.id"
+                class="decision-card stack"
+                style="gap: 6px"
+              >
+                <div class="row" style="justify-content: space-between; gap: 8px; flex-wrap: wrap">
+                  <div class="row" style="gap: 8px; align-items: center">
+                    <span class="decision-code">{{ dec.short_code }}</span>
+                    <span class="badge">{{ dec.stage_name }}</span>
+                    <span
+                      class="pill"
+                      :class="dec.status === 'answered' ? 'st-ok' : dec.status === 'canceled' ? 'st-err' : 'st-warn'"
+                    >
+                      {{ decisionStatusLabel(dec.status) }}
+                    </span>
+                  </div>
+                  <span class="muted" style="font-size: 11.5px">{{ fmtTime(dec.answered_at || dec.created_at) }}</span>
+                </div>
+                <div class="decision-question">{{ dec.question }}</div>
+                <div v-if="dec.answer" class="muted" style="font-size: 12.5px">
+                  决策结果：<strong style="color: var(--text-primary)">{{ dec.answer }}</strong>
+                  <span v-if="dec.answered_by">（来源：{{ dec.answered_by }}）</span>
+                </div>
               </div>
             </div>
 
             <!-- Independent Review -->
-            <div v-if="selectedDetail.run.review_md" class="stack" style="gap: 4px">
+            <div v-if="selectedDetail.run.review_md" class="ctx-detail-box stack" style="gap: 8px">
               <strong style="font-size: 13px">
                 独立审校结论
                 <span class="pill" :class="selectedDetail.run.review_passed ? 'st-ok' : 'st-warn'" style="margin-left: 6px">
                   {{ selectedDetail.run.review_passed ? '审校通过' : '建议人工复核' }}
                 </span>
               </strong>
-              <pre class="md-box">{{ selectedDetail.run.review_md }}</pre>
-            </div>
-
-            <!-- Output Markdown -->
-            <div v-if="selectedDetail.run.output_md" class="stack" style="gap: 4px">
-              <strong style="font-size: 13px">Agent 产出报告 / 日志</strong>
-              <pre class="md-box">{{ selectedDetail.run.output_md }}</pre>
+              <div
+                class="md-rendered md-rendered-compact"
+                @click="onRunMarkdownClick"
+                v-html="renderMarkdown(selectedDetail.run.review_md)"
+              ></div>
             </div>
           </template>
         </div>
@@ -824,8 +3565,29 @@ function fmtTime(raw?: string): string {
             </div>
           </div>
           <div class="muted" style="font-size: 12px">{{ t.description }}</div>
-          <div class="muted" style="font-size: 11px">
-            阶段：{{ (t.stages || []).map(stageLabel).join(' → ') }}
+          <div class="mini-flow">
+            <template v-if="t.steps?.length">
+              <template v-for="(st, idx) in t.steps.filter((x) => x.enabled)" :key="st.id || idx">
+                <span v-if="idx > 0" class="mini-flow-arrow" aria-hidden="true">→</span>
+                <span class="mini-flow-node">{{ st.name }}</span>
+              </template>
+              <span class="badge" style="font-size: 10.5px">
+                {{ t.step_execution_mode === 'single_session' ? '自由步骤 · 单次会话' : '自由步骤 · 逐节点' }}
+              </span>
+            </template>
+            <template v-else>
+              <template v-for="(stKey, idx) in t.stages || []" :key="stKey">
+                <span v-if="idx > 0" class="mini-flow-arrow" aria-hidden="true">→</span>
+                <span class="mini-flow-node">{{ stageLabel(stKey) }}</span>
+              </template>
+              <span
+                v-if="t.max_fix_rounds > 0 && (t.stages || []).includes('execute') && (t.stages || []).includes('verify_gate')"
+                class="mini-flow-loop"
+                title="命令门禁失败时自动退回 Agent 执行修复"
+              >
+                ↩ 自动修 {{ t.max_fix_rounds }} 轮
+              </span>
+            </template>
           </div>
           <div class="row muted" style="font-size: 11px; gap: 10px; flex-wrap: wrap">
             <span>改动上限：{{ t.max_diff_files }} 文件 / {{ t.max_diff_lines }} 行</span>
@@ -835,111 +3597,103 @@ function fmtTime(raw?: string): string {
         </div>
       </div>
 
-      <!-- Template Editor Drawer/Card -->
-      <div v-if="editingTemplateId" class="card stack" style="border-color: var(--accent-cyan)">
-        <div class="row" style="justify-content: space-between">
-          <strong>{{ isCreatingTemplate ? '新建自定义工作流模板' : '编辑模板：' + tplForm.id }}</strong>
-          <button class="ghost" @click="editingTemplateId = ''">关闭</button>
+      <WorkflowTemplateModal
+        v-model="tplForm"
+        :open="!!editingTemplateId"
+        :is-creating="isCreatingTemplate"
+        :is-builtin="editingTemplateBuiltin"
+        :busy="tplBusy"
+        :llm-profiles="llmProfiles"
+        @close="editingTemplateId = ''"
+        @save="saveTemplate"
+        @reset="resetTemplate(editingTemplateId)"
+      />
+    </template>
+
+    <!-- In-Page Screenshot & Worktree File Preview Modal -->
+    <div
+      v-if="filePreview.open"
+      class="run-preview-backdrop"
+      @click.self="closeRunFilePreview"
+    >
+      <div class="run-preview-dialog" :class="{ 'is-image': filePreview.kind === 'image' }">
+        <div class="run-preview-header">
+          <div class="run-preview-title-wrap">
+            <strong class="run-preview-title">{{ filePreview.title }}</strong>
+            <span v-if="filePreview.relPath" class="muted run-preview-sub">
+              {{ filePreview.relPath }}
+              <template v-if="filePreview.targetLine > 0"> :{{ filePreview.targetLine }}</template>
+            </span>
+          </div>
+          <div class="row" style="gap: 6px; flex-shrink: 0">
+            <button
+              v-if="filePreview.kind === 'image' && resultImageGallery.length > 1 && filePreview.galleryIndex >= 0"
+              type="button"
+              class="ghost meta-copy-btn"
+              @click="stepGalleryPreview(-1)"
+            >
+              上一张
+            </button>
+            <button
+              v-if="filePreview.kind === 'image' && resultImageGallery.length > 1 && filePreview.galleryIndex >= 0"
+              type="button"
+              class="ghost meta-copy-btn"
+              @click="stepGalleryPreview(1)"
+            >
+              下一张
+            </button>
+            <a
+              :href="filePreview.openURL"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="run-preview-action-link"
+            >
+              新标签打开
+            </a>
+            <a
+              :href="filePreview.downloadURL"
+              class="run-preview-action-link"
+            >
+              下载
+            </a>
+            <button type="button" class="ghost meta-copy-btn" @click="closeRunFilePreview">
+              关闭
+            </button>
+          </div>
         </div>
 
-        <div class="form-grid">
-          <label v-if="isCreatingTemplate" class="field">
-            <span>模板标识 ID（留空自动生成）</span>
-            <input v-model="tplForm.id" placeholder="例如 refactor_safe" />
-          </label>
-          <label class="field">
-            <span>模板名称 *</span>
-            <input v-model="tplForm.name" />
-          </label>
-          <label class="field">
-            <span>工作区模式</span>
-            <select v-model="tplForm.workspace_mode">
-              <option value="worktree">worktree（独立隔离分支工作树）</option>
-              <option value="readonly">readonly（只读模式，强校验仓库零改动）</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>默认交付策略</span>
-            <select v-model="tplForm.delivery_policy">
-              <option value="local_branch_only">仅本地隔离分支（默认）</option>
-              <option value="auto_push_branch">门禁通过后推送隔离分支</option>
-              <option value="auto_create_draft_mr">推送隔离分支并准备 Draft MR</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>最大改动文件数（0=不限）</span>
-            <input v-model.number="tplForm.max_diff_files" type="number" min="0" />
-          </label>
-          <label class="field">
-            <span>最大改动行数（0=不限）</span>
-            <input v-model.number="tplForm.max_diff_lines" type="number" min="0" />
-          </label>
-          <label class="field">
-            <span>验证失败最大自动修复轮次</span>
-            <input v-model.number="tplForm.max_fix_rounds" type="number" min="0" max="5" />
-          </label>
-          <label class="field">
-            <span>单次超时（秒）</span>
-            <input v-model.number="tplForm.timeout_sec" type="number" min="30" />
-          </label>
-          <label class="field">
-            <span>独立审校 LLM（留空走默认路由）</span>
-            <select v-model="tplForm.review_llm_profile_id">
-              <option value="">默认 LLM 路由</option>
-              <option v-for="p in llmProfiles" :key="p.id" :value="p.id">{{ p.name }} ({{ p.model }})</option>
-            </select>
-          </label>
-
-          <label class="field span-2">
-            <span>模板说明</span>
-            <input v-model="tplForm.description" />
-          </label>
-
-          <div class="field span-2">
-            <span>启用流水线阶段</span>
-            <div class="row" style="gap: 8px; flex-wrap: wrap; margin-top: 4px">
-              <button
-                v-for="s in ALL_STAGES"
-                :key="s.key"
-                type="button"
-                :class="{ primary: tplForm.stages.includes(s.key) }"
-                @click="toggleStage(s.key)"
-              >
-                {{ s.label }}
-              </button>
+        <div class="run-preview-body">
+          <div v-if="filePreview.loading" class="muted" style="padding: 36px; text-align: center">
+            正在加载文件内容…
+          </div>
+          <div v-else-if="filePreview.error" class="run-preview-error">
+            {{ filePreview.error }}
+          </div>
+          <div v-else-if="filePreview.kind === 'image'" class="run-preview-image-stage">
+            <img
+              :src="filePreview.openURL"
+              :alt="filePreview.title"
+              @error="filePreview.error = '截图加载失败（文件可能不存在或 Worktree 已被清理）'"
+            />
+          </div>
+          <div v-else class="run-code-viewer">
+            <div v-if="filePreview.truncated" class="muted" style="padding: 6px 12px; font-size: 11.5px; border-bottom: 1px solid var(--hairline)">
+              文件超过 256KB，仅展示前段内容，完整内容请点击右上角「下载」。
+            </div>
+            <div
+              v-for="(lineText, idx) in filePreview.lines"
+              :id="`run-code-line-${idx + 1}`"
+              :key="idx"
+              class="run-code-line"
+              :class="{ 'is-target': filePreview.targetLine === idx + 1 }"
+            >
+              <span class="run-code-no">{{ idx + 1 }}</span>
+              <span class="run-code-text">{{ lineText || ' ' }}</span>
             </div>
           </div>
-
-          <label class="field">
-            <span>允许路径白名单（每行一条 Glob，留空不限）</span>
-            <textarea v-model="tplForm.allowed_paths" rows="3" placeholder="*_test.go&#10;tests/**" />
-          </label>
-          <label class="field">
-            <span>禁止触碰黑名单（每行一条 Glob）</span>
-            <textarea v-model="tplForm.forbidden_paths" rows="3" placeholder=".env*&#10;**/*.key" />
-          </label>
-          <label class="field">
-            <span>验证门禁命令（每行一条，依次执行）</span>
-            <textarea v-model="tplForm.verify_commands" rows="3" placeholder="go test ./..." />
-          </label>
-          <label class="field">
-            <span>默认复现命令（Bugfix 模板 TDD 先失败检查）</span>
-            <input v-model="tplForm.reproduce_command" placeholder="go test ./pkg/... -run TestBug" />
-          </label>
-          <label class="field span-2">
-            <span>Prompt 约束模板</span>
-            <textarea v-model="tplForm.prompt_template" rows="4" />
-          </label>
-        </div>
-
-        <div class="row" style="justify-content: flex-end; gap: 8px">
-          <button class="ghost" @click="editingTemplateId = ''">取消</button>
-          <button class="primary" :disabled="tplBusy" @click="saveTemplate">
-            {{ tplBusy ? '保存中…' : '保存模板配置' }}
-          </button>
         </div>
       </div>
-    </template>
+    </div>
   </div>
 </template>
 
@@ -993,9 +3747,125 @@ function fmtTime(raw?: string): string {
 }
 .split-grid {
   display: grid;
-  grid-template-columns: 350px minmax(0, 1fr);
-  gap: 24px;
+  grid-template-columns: 340px minmax(0, 1fr);
+  gap: 20px;
   align-items: start;
+}
+.queue-card {
+  position: sticky;
+  top: 16px;
+  max-height: calc(100vh - 110px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+}
+.queue-header {
+  justify-content: space-between;
+  gap: 8px;
+  flex: 0 0 auto;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--hairline);
+}
+.queue-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.batch-group {
+  border-radius: 10px;
+  border: 1px solid var(--hairline-strong);
+  border-left: 3px solid var(--accent-primary);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+.batch-group-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 10px 4px;
+  cursor: pointer;
+  user-select: none;
+}
+.batch-group-head-left {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.batch-caret {
+  font-size: 11px;
+  color: var(--text-secondary);
+  width: 10px;
+  margin-top: 3px;
+  flex: 0 0 auto;
+}
+.batch-group-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.38;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+.batch-badge {
+  background: color-mix(in srgb, var(--accent-primary) 12%, var(--bg-panel));
+  color: var(--accent-primary);
+  border: 1px solid color-mix(in srgb, var(--accent-primary) 30%, transparent);
+  white-space: nowrap;
+}
+.batch-cancel-mini {
+  padding: 1px 7px;
+  font-size: 11px;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+.batch-group-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 10px 8px 26px;
+  font-size: 11px;
+  line-height: 1.35;
+}
+.batch-group-items {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--hairline);
+  background: var(--bg-panel);
+}
+.child-title-wrap {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.child-key-badge {
+  font-size: 11px;
+  padding: 1px 6px;
+  white-space: nowrap;
+  flex: 0 0 auto;
+  margin-top: 1px;
+}
+.child-item-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-primary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
 }
 .tpl-grid {
   display: grid;
@@ -1003,28 +3873,276 @@ function fmtTime(raw?: string): string {
   gap: 16px;
 }
 .run-item {
-  border: none;
+  border: 1px solid transparent;
   border-bottom: 1px solid var(--hairline);
   border-radius: 8px;
-  padding: 12px 12px;
+  padding: 10px 10px;
   cursor: pointer;
   background: transparent;
-  transition: background 0.14s ease;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.run-item-nested {
+  border-radius: 0;
+  border-left: none;
+  border-right: none;
+  border-top: none;
+  padding: 9px 10px 9px 12px;
+}
+.run-item-nested:last-child {
+  border-bottom: none;
 }
 .run-item:hover {
   background: var(--bg-subtle);
 }
 .run-item.active {
   background: var(--bg-active);
+  border-color: color-mix(in srgb, var(--accent-primary) 28%, transparent);
 }
-.meta-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px 18px;
+.run-item-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.run-item-title {
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: 13px;
-  padding: 14px 16px;
-  border-radius: 8px;
+  line-height: 1.38;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+.run-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 11px;
+  min-width: 0;
+}
+.run-meta-trunc {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.run-meta-time {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.badge-mini {
+  padding: 1px 6px;
+  font-size: 10.5px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.detail-card {
+  min-width: 0;
+}
+.detail-header {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--hairline);
+}
+.detail-title-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.detail-title-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 280px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.detail-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.35;
+  word-break: break-word;
+}
+.detail-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  flex: 0 0 auto;
+}
+.detail-actions button {
+  padding: 5px 10px;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.detail-submeta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.meta-panel {
+  border-radius: 10px;
   background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  overflow: hidden;
+}
+.meta-branch-table {
+  display: flex;
+  flex-direction: column;
+}
+.meta-branch-head {
+  display: grid;
+  grid-template-columns: minmax(220px, 1.4fr) 118px minmax(180px, 1fr);
+  gap: 10px;
+  padding: 8px 14px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--hairline);
+}
+.meta-branch-row {
+  display: grid;
+  grid-template-columns: minmax(220px, 1.4fr) 118px minmax(180px, 1fr);
+  gap: 10px;
+  align-items: center;
+  padding: 9px 14px;
+  font-size: 12.5px;
+  border-bottom: 1px solid var(--hairline);
+}
+.meta-branch-row:last-child {
+  border-bottom: none;
+}
+.meta-branch-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.meta-branch-name code {
+  word-break: break-all;
+  background: transparent;
+  padding: 0;
+  border-radius: 0;
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+.meta-branch-sha {
+  display: flex;
+  align-items: center;
+}
+.meta-branch-diff {
+  color: var(--text-primary);
+  font-size: 12.5px;
+  word-break: break-word;
+}
+.repo-detail-multi {
+  display: flex;
+  flex-direction: column;
+  border-radius: 6px;
+  background: var(--bg-panel);
+  border: 1px solid var(--hairline);
+  overflow: hidden;
+}
+.repo-detail-multi-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 10px;
+  background: color-mix(in srgb, var(--bg-surface) 60%, var(--bg-panel));
+  border-bottom: 1px solid var(--hairline);
+  min-width: 0;
+}
+.repo-branch-subrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 10px 7px 20px;
+  border-bottom: 1px solid var(--hairline);
+  min-width: 0;
+}
+.repo-branch-subrow:last-child {
+  border-bottom: none;
+}
+.meta-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0;
+}
+.meta-kpi-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 11px 14px;
+  min-width: 0;
+  border-right: 1px solid var(--hairline);
+}
+.meta-kpi-cell:last-child {
+  border-right: none;
+}
+.meta-kpi-label {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.meta-kpi-val {
+  font-size: 13px;
+  line-height: 1.45;
+  font-weight: 500;
+  color: var(--text-primary);
+  background: transparent;
+  padding: 0;
+  border-radius: 0;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: block;
+}
+.meta-path-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+  border-top: 1px solid var(--hairline);
+  background: color-mix(in srgb, var(--bg-panel) 55%, var(--bg-surface));
+  min-width: 0;
+}
+.meta-path-label {
+  font-size: 12px;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+.meta-path-code {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  background: transparent;
+  padding: 0;
+  border-radius: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.meta-copy-btn {
+  padding: 2px 8px;
+  font-size: 11.5px;
+  white-space: nowrap;
+  flex: 0 0 auto;
 }
 .stage-card {
   border-radius: 8px;
@@ -1035,6 +4153,213 @@ function fmtTime(raw?: string): string {
 }
 .stage-card:hover {
   background: var(--bg-elevated);
+}
+.result-summary-card {
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  border-left: 4px solid var(--accent-primary);
+}
+.result-tone-succeeded {
+  border-left-color: var(--accent-emerald);
+}
+.result-tone-failed {
+  border-left-color: var(--accent-rose);
+}
+.result-tone-needs_review,
+.result-tone-waiting_input {
+  border-left-color: #d97706;
+}
+.result-lead-banner {
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--bg-panel);
+  border: 1px solid var(--hairline);
+  font-size: 13.5px;
+  font-weight: 550;
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+.step-track {
+  display: flex;
+  gap: 4px;
+  height: 5px;
+  width: 100%;
+}
+.step-track-seg {
+  flex: 1 1 0;
+  border-radius: 999px;
+  background: var(--hairline-strong);
+  transition: background 0.2s ease;
+}
+.step-track-seg.seg-passed {
+  background: var(--accent-emerald);
+}
+.step-track-seg.seg-running {
+  background: var(--accent-primary);
+}
+.step-track-seg.seg-failed {
+  background: var(--accent-rose);
+}
+.step-track-seg.seg-waiting_input {
+  background: #d97706;
+}
+.step-track-seg.seg-skipped {
+  background: var(--text-tertiary, var(--hairline-strong));
+}
+.step-result-card {
+  border-radius: 9px;
+  padding: 10px 14px;
+  cursor: pointer;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.step-result-card:hover {
+  background: var(--bg-elevated);
+  border-color: var(--hairline-strong);
+}
+.step-result-card.step-st-running {
+  border-color: color-mix(in srgb, var(--accent-primary) 45%, var(--hairline));
+}
+.step-result-card.step-st-failed {
+  border-color: color-mix(in srgb, var(--accent-rose) 45%, var(--hairline));
+}
+.step-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.step-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+}
+.step-card-title {
+  font-size: 13px;
+  line-height: 1.35;
+}
+.step-icon {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  flex: 0 0 auto;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  border: 1px solid var(--hairline-strong);
+}
+.step-icon.icon-passed {
+  background: var(--ok-bg);
+  color: var(--accent-emerald);
+  border-color: transparent;
+}
+.step-icon.icon-failed {
+  background: var(--error-bg);
+  color: var(--accent-rose);
+  border-color: transparent;
+}
+.step-icon.icon-running {
+  background: var(--bg-active-strong);
+  color: var(--accent-primary);
+  border-color: transparent;
+}
+.step-icon.icon-waiting_input {
+  background: var(--warn-bg);
+  color: #d97706;
+  border-color: transparent;
+}
+.step-summary-line {
+  margin-top: 5px;
+  padding-left: 25px;
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+.step-detail-body {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+.md-rendered {
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--text-primary);
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--bg-panel);
+  border: 1px solid var(--hairline);
+  max-height: 480px;
+  overflow: auto;
+  word-break: break-word;
+}
+.md-rendered-compact {
+  max-height: 360px;
+  padding: 10px 12px;
+}
+.md-rendered :deep(h1),
+.md-rendered :deep(h2),
+.md-rendered :deep(h3),
+.md-rendered :deep(h4) {
+  margin: 12px 0 6px;
+  font-size: 13.5px;
+  font-weight: 650;
+  line-height: 1.4;
+}
+.md-rendered :deep(h1:first-child),
+.md-rendered :deep(h2:first-child),
+.md-rendered :deep(h3:first-child),
+.md-rendered :deep(p:first-child) {
+  margin-top: 0;
+}
+.md-rendered :deep(p) {
+  margin: 6px 0;
+}
+.md-rendered :deep(ul),
+.md-rendered :deep(ol) {
+  margin: 6px 0;
+  padding-left: 20px;
+}
+.md-rendered :deep(li) {
+  margin: 3px 0;
+}
+.md-rendered :deep(pre) {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--bg-code);
+  color: var(--text-code);
+  border: 1px solid var(--hairline);
+  overflow-x: auto;
+  font-size: 12px;
+}
+.md-rendered :deep(code) {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.md-rendered :deep(a) {
+  color: var(--accent-primary);
+  text-decoration: none;
+}
+.md-rendered :deep(a:hover) {
+  text-decoration: underline;
+}
+.md-rendered :deep(blockquote) {
+  margin: 8px 0;
+  padding: 6px 12px;
+  border-left: 3px solid var(--accent-primary);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
 }
 .stage-log,
 .md-box {
@@ -1051,10 +4376,15 @@ function fmtTime(raw?: string): string {
   overflow: auto;
 }
 .pill {
+  display: inline-flex;
+  align-items: center;
   padding: 2px 9px;
   border-radius: 999px;
   font-size: 12px;
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1.4;
 }
 .st-ok {
   background: var(--ok-bg);
@@ -1075,6 +4405,490 @@ function fmtTime(raw?: string): string {
 .st-muted {
   background: var(--bg-subtle);
   color: var(--text-secondary);
+}
+.mini-flow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+}
+.mini-flow-node {
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  border: 1px solid var(--hairline-strong);
+  white-space: nowrap;
+}
+.mini-flow-arrow {
+  font-size: 11px;
+  color: var(--accent-primary);
+  font-weight: 700;
+}
+.mini-flow-loop {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  white-space: nowrap;
+}
+.decision-inbox {
+  border: 1px solid var(--warn-text);
+  background: var(--bg-panel);
+}
+.decision-card {
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+}
+.decision-code {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  background: var(--accent-primary);
+  color: var(--accent-primary-ink);
+}
+.decision-question {
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+}
+.decision-opt-chip {
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  border: 1px solid var(--hairline-strong);
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.decision-opt-chip:hover {
+  background: var(--bg-active);
+  border-color: var(--accent-primary);
+}
+.decision-opt-chip.selected {
+  background: var(--accent-primary);
+  color: var(--accent-primary-ink);
+  border-color: var(--accent-primary);
+}
+.lg-modal-wide {
+  max-width: 1060px;
+  width: 96vw;
+  max-height: 92vh;
+}
+.enq-flow-section {
+  padding-top: 12px;
+  border-top: 1px solid var(--hairline);
+}
+.save-tpl-bar {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--accent-primary);
+}
+.ctx-mount-box,
+.ctx-detail-box {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+}
+.ctx-preview-card {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-panel);
+  border: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.batch-split-box {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent-primary) 8%, var(--bg-panel));
+  border: 1px solid color-mix(in srgb, var(--accent-primary) 35%, var(--hairline));
+}
+.ctx-preview-excerpt {
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.ctx-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: var(--bg-active);
+  color: var(--text-primary);
+  border: 1px solid var(--hairline-strong);
+}
+.ctx-chip-del {
+  background: transparent;
+  border: none;
+  padding: 0 2px;
+  font-size: 14px;
+  line-height: 1;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.ctx-chip-del:hover {
+  color: var(--accent-rose);
+}
+.repo-target-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+}
+.repo-target-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.repo-target-path {
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.multi-repo-hint {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--bg-active);
+  border: 1px solid var(--hairline-strong);
+}
+.repo-detail-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: var(--bg-panel);
+  border: 1px solid var(--hairline);
+  min-width: 0;
+}
+.repo-detail-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.repo-detail-right {
+  font-size: 12px;
+  flex: 0 1 44%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+}
+@media (max-width: 1024px) {
+  .split-grid {
+    grid-template-columns: 1fr;
+  }
+  .queue-card {
+    position: static;
+    max-height: none;
+  }
+}
+@media (max-width: 720px) {
+  .meta-kpi-grid {
+    grid-template-columns: 1fr;
+  }
+  .meta-kpi-cell {
+    border-right: none;
+    border-bottom: 1px solid var(--hairline);
+  }
+  .meta-kpi-cell:last-child {
+    border-bottom: none;
+  }
+  .repo-detail-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .repo-detail-right {
+    max-width: 100%;
+    text-align: left;
+  }
+}
+.preflight-box {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+}
+.preflight-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: var(--bg-panel);
+}
+.preflight-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  margin-top: 6px;
+  flex: 0 0 auto;
+}
+.preflight-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+.preflight-fix-btn {
+  flex: 0 0 auto;
+  font-size: 12px;
+  padding: 4px 10px;
+  white-space: nowrap;
+}
+.live-log-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: var(--bg-active-strong);
+  color: var(--accent-primary);
+}
+.live-log-badge::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+}
+.stage-log-live {
+  max-height: 420px;
+}
+.md-rendered :deep(a.run-file-link) {
+  color: var(--accent-link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.md-rendered :deep(img.run-inline-img) {
+  max-width: 100%;
+  max-height: 360px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  cursor: zoom-in;
+  display: block;
+  margin: 8px 0;
+}
+.run-gallery-box {
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+.run-gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 10px;
+}
+.run-gallery-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 6px;
+  padding: 6px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  background: var(--bg-surface);
+  text-align: left;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.run-gallery-card:hover {
+  border-color: var(--accent-primary);
+  background: var(--bg-active);
+}
+.run-gallery-thumb {
+  width: 100%;
+  height: 112px;
+  border-radius: 5px;
+  overflow: hidden;
+  background: var(--bg-code);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.run-gallery-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.run-gallery-fallback {
+  font-size: 12px;
+}
+.run-gallery-caption {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.run-preview-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(15, 23, 42, 0.62);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.run-preview-dialog {
+  width: min(960px, 94vw);
+  max-height: 90vh;
+  background: var(--bg-panel);
+  border: 1px solid var(--hairline-strong);
+  border-radius: 12px;
+  box-shadow: var(--overlay-shadow);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.run-preview-dialog.is-image {
+  width: min(1120px, 95vw);
+}
+.run-preview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--bg-surface);
+}
+.run-preview-title-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+.run-preview-title {
+  font-size: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.run-preview-sub {
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.run-preview-action-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+  text-decoration: none;
+}
+.run-preview-action-link:hover {
+  background: var(--bg-hover);
+}
+.run-preview-body {
+  flex: 1 1 auto;
+  overflow: auto;
+  background: var(--bg-canvas);
+}
+.run-preview-error {
+  padding: 24px;
+  color: var(--error-text);
+  background: var(--error-bg);
+  margin: 16px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.run-preview-image-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  min-height: 260px;
+}
+.run-preview-image-stage img {
+  max-width: 100%;
+  max-height: 76vh;
+  border-radius: 6px;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.22);
+}
+.run-code-viewer {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  background: var(--bg-code);
+  padding: 8px 0;
+}
+.run-code-line {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr);
+  padding: 0 12px 0 0;
+}
+.run-code-line.is-target {
+  background: var(--bg-active-strong);
+}
+.run-code-no {
+  text-align: right;
+  padding-right: 12px;
+  color: var(--text-muted);
+  user-select: none;
+}
+.run-code-text {
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: var(--text-code);
 }
 @media (max-width: 960px) {
   .form-grid,

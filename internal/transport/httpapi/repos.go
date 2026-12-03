@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -20,6 +21,8 @@ func (s *Server) registerRepoRoutes() {
 
 	// Workspace repository catalog & local scan
 	s.mux.HandleFunc("GET /api/v1/repos", s.auth(s.handleListWorkspaceRepos))
+	s.mux.HandleFunc("GET /api/v1/repos/browse/tree", s.auth(s.handleBrowseRepoTree))
+	s.mux.HandleFunc("GET /api/v1/repos/browse/file", s.auth(s.handleBrowseRepoFile))
 	s.mux.HandleFunc("POST /api/v1/repos/scan/local", s.auth(s.handleScanLocalWorkspaceRepos))
 
 	// Project-level manual settings (pinned default/main branch)
@@ -112,6 +115,49 @@ func (s *Server) handleListWorkspaceRepos(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"repos": repos})
+}
+
+func (s *Server) handleBrowseRepoTree(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	res, err := s.svc.ListRepoTree(r.Context(), q.Get("repo_id"), q.Get("ref"), q.Get("path"))
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleBrowseRepoFile(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	isJSON := strings.EqualFold(strings.TrimSpace(q.Get("format")), "json")
+	var maxBytes int64 = 10 << 20
+	if isJSON {
+		maxBytes = 256 * 1024
+	}
+	res, err := s.svc.ReadRepoFile(r.Context(), q.Get("repo_id"), q.Get("ref"), q.Get("path"), maxBytes)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	if isJSON {
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+	forceDownload := q.Get("download") == "1" || q.Get("download") == "true"
+	disposition := "attachment"
+	if !forceDownload && (res.IsImage || strings.HasPrefix(res.MimeType, "text/plain") || res.MimeType == "application/pdf") {
+		disposition = "inline"
+	}
+	if res.MimeType != "" {
+		w.Header().Set("Content-Type", res.MimeType)
+	}
+	if strings.Contains(strings.ToLower(res.MimeType), "svg") || strings.Contains(strings.ToLower(res.MimeType), "html") {
+		w.Header().Set("Content-Security-Policy", "sandbox")
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, max-age=120")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("%s; filename=%q", disposition, res.Filename))
+	_, _ = w.Write(res.RawBytes)
 }
 
 func (s *Server) handleListProjectSettings(w http.ResponseWriter, r *http.Request) {

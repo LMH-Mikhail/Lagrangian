@@ -55,6 +55,9 @@ const docViewMode = ref<DocViewMode>('read')
 const showToc = ref(true)
 const showFrontmatter = ref(true)
 const previewPaneRef = ref<HTMLElement | null>(null)
+const tocRailRef = ref<HTMLElement | null>(null)
+const activeTocId = ref('')
+let tocScrollLockUntil = 0
 
 const kbGraph = ref<KnowledgeGraph | null>(null)
 const loadingGraph = ref(false)
@@ -93,6 +96,32 @@ const renderedDoc = computed(() => {
   const sourceText = canEditActiveKB.value ? editorContent.value : activeDoc.value.content
   return renderKnowledgeMarkdown(sourceText, activeDoc.value.doc.rel_path, docs.value)
 })
+
+const tocItems = computed(() => {
+  const raw = renderedDoc.value.toc
+  if (!raw.length) return []
+  const minLevel = raw.reduce((min, item) => Math.min(min, item.level), raw[0].level)
+  return raw.map((item) => ({
+    ...item,
+    depth: Math.max(0, Math.min(3, item.level - minLevel)),
+  }))
+})
+
+watch(
+  [tocItems, docViewMode],
+  async ([items, mode]) => {
+    if (mode !== 'read' || !items.length) {
+      activeTocId.value = ''
+      return
+    }
+    if (!items.some((item) => item.id === activeTocId.value)) {
+      activeTocId.value = items[0].id
+    }
+    await nextTick()
+    updateActiveTocHeading()
+  },
+  { immediate: true },
+)
 
 const activeBacklinks = computed(() => {
   if (!activeDoc.value || !kbGraph.value) return []
@@ -259,7 +288,34 @@ function openNewDocInDir(dirPath?: string) {
   showNewDoc.value = true
 }
 
+function updateActiveTocHeading() {
+  if (Date.now() < tocScrollLockUntil) return
+  const container = previewPaneRef.value
+  const items = tocItems.value
+  if (!container || !items.length) return
+
+  const containerRect = container.getBoundingClientRect()
+  let currentId = items[0].id
+  for (const item of items) {
+    const el = container.querySelector(`#${CSS.escape(item.id)}`)
+    if (!el) continue
+    const relTop = el.getBoundingClientRect().top - containerRect.top
+    if (relTop <= 48) {
+      currentId = item.id
+    } else {
+      break
+    }
+  }
+  if (activeTocId.value !== currentId) {
+    activeTocId.value = currentId
+    const activeBtn = tocRailRef.value?.querySelector(`[data-toc-id="${CSS.escape(currentId)}"]`)
+    activeBtn?.scrollIntoView({ block: 'nearest' })
+  }
+}
+
 function scrollToHeading(id: string) {
+  activeTocId.value = id
+  tocScrollLockUntil = Date.now() + 450
   const container = previewPaneRef.value
   const target = container ? container.querySelector(`#${CSS.escape(id)}`) : document.getElementById(id)
   if (target) {
@@ -829,9 +885,9 @@ function clearSearch() {
           <div
             v-if="docViewMode === 'read'"
             class="reader-grid"
-            :class="{ 'with-toc': showToc && renderedDoc.toc.length > 0 }"
+            :class="{ 'with-toc': showToc && tocItems.length > 0 }"
           >
-            <div ref="previewPaneRef" class="reader-body stack">
+            <div ref="previewPaneRef" class="reader-body stack" @scroll.passive="updateActiveTocHeading">
               <!-- Frontmatter Properties Card -->
               <div v-if="renderedDoc.frontmatter.length" class="fm-card">
                 <button class="fm-head" @click="showFrontmatter = !showFrontmatter">
@@ -876,17 +932,26 @@ function clearSearch() {
             </div>
 
             <!-- Right Heading Outline (TOC) -->
-            <aside v-if="showToc && renderedDoc.toc.length" class="toc-rail">
-              <div class="toc-title">目录大纲</div>
-              <button
-                v-for="item in renderedDoc.toc"
-                :key="item.id"
-                class="toc-item"
-                :style="{ paddingLeft: `${(item.level - 1) * 11 + 6}px` }"
-                @click="scrollToHeading(item.id)"
-              >
-                {{ item.text }}
-              </button>
+            <aside v-if="showToc && tocItems.length" ref="tocRailRef" class="toc-rail" aria-label="目录大纲">
+              <div class="toc-header">
+                <span class="toc-title">目录大纲</span>
+                <span class="toc-count">{{ tocItems.length }}</span>
+              </div>
+              <nav class="toc-list">
+                <button
+                  v-for="item in tocItems"
+                  :key="item.id"
+                  type="button"
+                  class="toc-item"
+                  :class="[`toc-depth-${item.depth}`, { active: activeTocId === item.id }]"
+                  :data-toc-id="item.id"
+                  :title="item.text"
+                  :style="{ paddingLeft: `${10 + item.depth * 12}px` }"
+                  @click="scrollToHeading(item.id)"
+                >
+                  {{ item.text }}
+                </button>
+              </nav>
             </aside>
           </div>
 
@@ -1107,7 +1172,7 @@ function clearSearch() {
   align-items: start;
 }
 .reader-grid.with-toc {
-  grid-template-columns: minmax(0, 1fr) 210px;
+  grid-template-columns: minmax(0, 1fr) 228px;
 }
 .reader-body {
   min-width: 0;
@@ -1117,34 +1182,99 @@ function clearSearch() {
 }
 .toc-rail {
   border-left: 1px solid var(--border-subtle);
-  padding-left: 10px;
-  max-height: 660px;
+  padding: 2px 0 6px 12px;
+  max-height: 680px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 8px;
+}
+.toc-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 6px 4px 10px;
+  border-bottom: 1px solid var(--border-subtle);
 }
 .toc-title {
-  font-size: 11px;
-  letter-spacing: 0.06em;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
   color: var(--text-secondary);
-  margin-bottom: 4px;
+}
+.toc-count {
+  font-size: 11px;
+  color: var(--text-muted);
+  background: var(--bg-subtle);
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+.toc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 .toc-item {
+  display: block;
+  width: 100%;
+  position: relative;
   text-align: left;
+  justify-content: flex-start;
   background: transparent;
   border: none;
-  padding: 3px 6px;
-  font-size: 12px;
+  padding: 5px 8px 5px 10px;
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.4;
   color: var(--text-secondary);
-  border-radius: 5px;
+  border-radius: 6px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.toc-item.toc-depth-0 {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-top: 4px;
+}
+.toc-item.toc-depth-0:first-child {
+  margin-top: 0;
+}
+.toc-item.toc-depth-1 {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.toc-item.toc-depth-2 {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+.toc-item.toc-depth-3 {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--text-muted);
 }
 .toc-item:hover {
-  background: var(--bg-active);
+  background: var(--bg-subtle);
   color: var(--text-primary);
+}
+.toc-item.active {
+  background: var(--bg-active);
+  color: var(--accent-primary);
+  font-weight: 600;
+}
+.toc-item.active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 5px;
+  bottom: 5px;
+  width: 2.5px;
+  border-radius: 2px;
+  background: var(--accent-primary);
 }
 
 /* Frontmatter Properties Card */

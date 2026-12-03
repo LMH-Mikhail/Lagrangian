@@ -2,6 +2,7 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api/client'
 import FloatingToast from './FloatingToast.vue'
+import { askConfirm } from '../utils/confirm'
 import type {
   GitLabProject,
   IntegrationConnection,
@@ -321,7 +322,13 @@ async function syncSource(src: RepoSource) {
 }
 
 async function removeSource(src: RepoSource) {
-  if (!confirm(`确认删除仓库来源「${src.name}」？关联同步进目录的仓库索引将一并移除（不影响本机文件与已绑定的任务）。`)) {
+  const ok = await askConfirm({
+    title: '删除仓库来源',
+    message: `确认删除仓库来源「${src.name}」？\n关联同步进目录的仓库索引将一并移除（不影响本机文件与已绑定的任务）。`,
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) {
     return
   }
   deletingId.value = src.id
@@ -342,10 +349,37 @@ async function removeSource(src: RepoSource) {
 }
 
 async function copyCliSnippet() {
-  try {
-    await navigator.clipboard.writeText(agentCliSnippet.value)
+  const text = agentCliSnippet.value
+  let ok = false
+  if (typeof navigator !== 'undefined' && navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text)
+      ok = true
+    } catch {
+      ok = false
+    }
+  }
+  if (!ok) {
+    try {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.setAttribute('readonly', '')
+      ta.style.position = 'fixed'
+      ta.style.left = '-9999px'
+      ta.style.top = '0'
+      document.body.appendChild(ta)
+      ta.focus()
+      ta.select()
+      ta.setSelectionRange(0, text.length)
+      ok = document.execCommand('copy')
+      document.body.removeChild(ta)
+    } catch {
+      ok = false
+    }
+  }
+  if (ok) {
     noticeMsg.value = '已复制 lagrangian-agent 启动命令'
-  } catch {
+  } else {
     errMsg.value = '复制失败，请手动选中命令复制'
   }
 }

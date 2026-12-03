@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,14 +21,14 @@ func (s *Store) EnsureBuiltinWorkflowTemplates(ctx context.Context) error {
 	for _, tpl := range domain.BuiltinWorkflowTemplates() {
 		_, err := s.db.ExecContext(ctx, `
 			INSERT OR IGNORE INTO workflow_templates (
-				id, name, description, builtin, workspace_mode, stages_json, prompt_template,
+				id, name, description, builtin, workspace_mode, stages_json, steps_json, edges_json, step_execution_mode, prompt_template,
 				allowed_paths_json, forbidden_paths_json, max_diff_files, max_diff_lines,
 				verify_commands_json, reproduce_command, max_fix_rounds, timeout_sec,
 				delivery_policy, review_llm_profile_id, enabled, created_at, updated_at
-			) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`,
 			tpl.ID, tpl.Name, tpl.Description, tpl.WorkspaceMode,
-			marshalJSON(tpl.Stages, "[]"), tpl.PromptTemplate,
+			marshalJSON(tpl.Stages, "[]"), marshalJSON(tpl.Steps, "[]"), marshalJSON(tpl.Edges, "[]"), defaultStepExecMode(tpl.StepExecutionMode), tpl.PromptTemplate,
 			marshalJSON(tpl.AllowedPaths, "[]"), marshalJSON(tpl.ForbiddenPaths, "[]"),
 			tpl.MaxDiffFiles, tpl.MaxDiffLines,
 			marshalJSON(tpl.VerifyCommands, "[]"), tpl.ReproduceCommand,
@@ -45,7 +47,7 @@ func (s *Store) ListWorkflowTemplates(ctx context.Context) ([]domain.WorkflowTem
 		return nil, err
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, description, builtin, workspace_mode, stages_json, prompt_template,
+		SELECT id, name, description, builtin, workspace_mode, stages_json, steps_json, edges_json, step_execution_mode, prompt_template,
 		       allowed_paths_json, forbidden_paths_json, max_diff_files, max_diff_lines,
 		       verify_commands_json, reproduce_command, max_fix_rounds, timeout_sec,
 		       delivery_policy, review_llm_profile_id, enabled, created_at, updated_at
@@ -70,7 +72,7 @@ func (s *Store) ListWorkflowTemplates(ctx context.Context) ([]domain.WorkflowTem
 func (s *Store) GetWorkflowTemplate(ctx context.Context, id string) (domain.WorkflowTemplate, error) {
 	_ = s.EnsureBuiltinWorkflowTemplates(ctx)
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, description, builtin, workspace_mode, stages_json, prompt_template,
+		SELECT id, name, description, builtin, workspace_mode, stages_json, steps_json, edges_json, step_execution_mode, prompt_template,
 		       allowed_paths_json, forbidden_paths_json, max_diff_files, max_diff_lines,
 		       verify_commands_json, reproduce_command, max_fix_rounds, timeout_sec,
 		       delivery_policy, review_llm_profile_id, enabled, created_at, updated_at
@@ -92,14 +94,14 @@ func (s *Store) CreateWorkflowTemplate(ctx context.Context, t domain.WorkflowTem
 	t.UpdatedAt = now
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO workflow_templates (
-			id, name, description, builtin, workspace_mode, stages_json, prompt_template,
+			id, name, description, builtin, workspace_mode, stages_json, steps_json, edges_json, step_execution_mode, prompt_template,
 			allowed_paths_json, forbidden_paths_json, max_diff_files, max_diff_lines,
 			verify_commands_json, reproduce_command, max_fix_rounds, timeout_sec,
 			delivery_policy, review_llm_profile_id, enabled, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		t.ID, t.Name, t.Description, boolToInt(t.Builtin), t.WorkspaceMode,
-		marshalJSON(t.Stages, "[]"), t.PromptTemplate,
+		marshalJSON(t.Stages, "[]"), marshalJSON(t.Steps, "[]"), marshalJSON(t.Edges, "[]"), defaultStepExecMode(t.StepExecutionMode), t.PromptTemplate,
 		marshalJSON(t.AllowedPaths, "[]"), marshalJSON(t.ForbiddenPaths, "[]"),
 		t.MaxDiffFiles, t.MaxDiffLines,
 		marshalJSON(t.VerifyCommands, "[]"), t.ReproduceCommand,
@@ -123,13 +125,13 @@ func (s *Store) UpdateWorkflowTemplate(ctx context.Context, id string, fn func(*
 	t.UpdatedAt = time.Now().UTC()
 	_, err = s.db.ExecContext(ctx, `
 		UPDATE workflow_templates
-		SET name = ?, description = ?, workspace_mode = ?, stages_json = ?, prompt_template = ?,
+		SET name = ?, description = ?, workspace_mode = ?, stages_json = ?, steps_json = ?, edges_json = ?, step_execution_mode = ?, prompt_template = ?,
 		    allowed_paths_json = ?, forbidden_paths_json = ?, max_diff_files = ?, max_diff_lines = ?,
 		    verify_commands_json = ?, reproduce_command = ?, max_fix_rounds = ?, timeout_sec = ?,
 		    delivery_policy = ?, review_llm_profile_id = ?, enabled = ?, updated_at = ?
 		WHERE id = ?
 	`,
-		t.Name, t.Description, t.WorkspaceMode, marshalJSON(t.Stages, "[]"), t.PromptTemplate,
+		t.Name, t.Description, t.WorkspaceMode, marshalJSON(t.Stages, "[]"), marshalJSON(t.Steps, "[]"), marshalJSON(t.Edges, "[]"), defaultStepExecMode(t.StepExecutionMode), t.PromptTemplate,
 		marshalJSON(t.AllowedPaths, "[]"), marshalJSON(t.ForbiddenPaths, "[]"),
 		t.MaxDiffFiles, t.MaxDiffLines, marshalJSON(t.VerifyCommands, "[]"), t.ReproduceCommand,
 		t.MaxFixRounds, t.TimeoutSec, t.DeliveryPolicy, t.ReviewLLMProfileID,
@@ -153,12 +155,19 @@ func (s *Store) DeleteWorkflowTemplate(ctx context.Context, id string) error {
 	return err
 }
 
+func defaultStepExecMode(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), "single_session") {
+		return "single_session"
+	}
+	return "per_step"
+}
+
 func scanWorkflowTemplate(row mcpRowScanner) (domain.WorkflowTemplate, error) {
 	var t domain.WorkflowTemplate
 	var builtin, enabled int
-	var stagesRaw, allowRaw, forbidRaw, verifyRaw, createdRaw, updatedRaw string
+	var stagesRaw, stepsRaw, edgesRaw, allowRaw, forbidRaw, verifyRaw, createdRaw, updatedRaw string
 	if err := row.Scan(
-		&t.ID, &t.Name, &t.Description, &builtin, &t.WorkspaceMode, &stagesRaw, &t.PromptTemplate,
+		&t.ID, &t.Name, &t.Description, &builtin, &t.WorkspaceMode, &stagesRaw, &stepsRaw, &edgesRaw, &t.StepExecutionMode, &t.PromptTemplate,
 		&allowRaw, &forbidRaw, &t.MaxDiffFiles, &t.MaxDiffLines,
 		&verifyRaw, &t.ReproduceCommand, &t.MaxFixRounds, &t.TimeoutSec,
 		&t.DeliveryPolicy, &t.ReviewLLMProfileID, &enabled, &createdRaw, &updatedRaw,
@@ -167,7 +176,14 @@ func scanWorkflowTemplate(row mcpRowScanner) (domain.WorkflowTemplate, error) {
 	}
 	t.Builtin = builtin != 0
 	t.Enabled = enabled != 0
+	t.StepExecutionMode = defaultStepExecMode(t.StepExecutionMode)
 	t.Stages = unmarshalStringSlice(stagesRaw)
+	if strings.TrimSpace(stepsRaw) != "" && strings.TrimSpace(stepsRaw) != "[]" {
+		_ = json.Unmarshal([]byte(stepsRaw), &t.Steps)
+	}
+	if strings.TrimSpace(edgesRaw) != "" && strings.TrimSpace(edgesRaw) != "[]" {
+		_ = json.Unmarshal([]byte(edgesRaw), &t.Edges)
+	}
 	t.AllowedPaths = unmarshalStringSlice(allowRaw)
 	t.ForbiddenPaths = unmarshalStringSlice(forbidRaw)
 	t.VerifyCommands = unmarshalStringSlice(verifyRaw)
@@ -452,7 +468,8 @@ func (s *Store) GetAutoRunDetail(ctx context.Context, runID string) (domain.Auto
 		}
 		stages = append(stages, st)
 	}
-	return domain.AutoRunDetail{Run: r, Stages: stages}, sRows.Err()
+	decisions, _ := s.ListAutoRunDecisions(ctx, "", runID, 50)
+	return domain.AutoRunDetail{Run: r, Stages: stages, Decisions: decisions}, sRows.Err()
 }
 
 func (s *Store) UpdateAutoRun(ctx context.Context, runID string, fn func(*domain.AutoRun) error) (domain.AutoRun, error) {
@@ -477,18 +494,81 @@ func (s *Store) UpdateAutoRun(ctx context.Context, runID string, fn func(*domain
 		SET work_branch = ?, worktree_path = ?, worktree_cleaned = ?, status = ?, current_stage = ?,
 		    fix_rounds_used = ?, commit_sha = ?, diff_summary = ?, diff_files = ?, diff_lines = ?,
 		    output_md = ?, review_md = ?, review_passed = ?, mr_url = ?, error_msg = ?,
-		    claimed_by = ?, started_at = ?, finished_at = ?, updated_at = ?
+		    claimed_by = ?, started_at = ?, finished_at = ?, contract_json = ?, updated_at = ?
 		WHERE id = ?
 	`,
 		r.WorkBranch, r.WorktreePath, boolToInt(r.WorktreeCleaned), r.Status, r.CurrentStage,
 		r.FixRoundsUsed, r.CommitSHA, r.DiffSummary, r.DiffFiles, r.DiffLines,
 		r.OutputMD, r.ReviewMD, boolToInt(r.ReviewPassed), r.MRURL, r.ErrorMsg,
-		r.ClaimedBy, startRaw, finRaw, r.UpdatedAt.Format(time.RFC3339Nano), r.ID,
+		r.ClaimedBy, startRaw, finRaw, marshalJSON(r.Contract, "{}"), r.UpdatedAt.Format(time.RFC3339Nano), r.ID,
 	)
 	if err != nil {
 		return domain.AutoRun{}, err
 	}
 	return r, nil
+}
+
+func (s *Store) ReplaceAutoRunConfig(ctx context.Context, run domain.AutoRun, stageNames []string) (domain.AutoRunDetail, error) {
+	now := time.Now().UTC()
+	run.UpdatedAt = now
+	run.Status = "queued"
+	schedRaw := ""
+	if run.ScheduledAt != nil && !run.ScheduledAt.IsZero() {
+		schedRaw = run.ScheduledAt.UTC().Format(time.RFC3339Nano)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.AutoRunDetail{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE auto_runs
+		SET task_id = ?, template_id = ?, runner_id = ?, execution_mode = ?, workstation_id = ?,
+		    repo_path = ?, base_branch = ?, work_branch = '', worktree_path = '', worktree_cleaned = 0,
+		    schedule_mode = ?, schedule_window = ?, scheduled_at = ?, delivery_policy = ?, contract_json = ?,
+		    status = 'queued', current_stage = '', fix_rounds_used = 0,
+		    commit_sha = '', diff_summary = '', diff_files = 0, diff_lines = 0,
+		    output_md = '', review_md = '', review_passed = 0, mr_url = '',
+		    error_msg = '', claimed_by = '', started_at = '', finished_at = '', updated_at = ?
+		WHERE id = ?
+	`,
+		run.TaskID, run.TemplateID, run.RunnerID, run.ExecutionMode, run.WorkstationID,
+		run.RepoPath, run.BaseBranch,
+		run.ScheduleMode, run.ScheduleWindow, schedRaw, run.DeliveryPolicy, marshalJSON(run.Contract, "{}"),
+		now.Format(time.RFC3339Nano), run.ID,
+	)
+	if err != nil {
+		return domain.AutoRunDetail{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return domain.AutoRunDetail{}, ErrNotFound
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auto_run_stages WHERE run_id = ?`, run.ID); err != nil {
+		return domain.AutoRunDetail{}, err
+	}
+	for i, name := range stageNames {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO auto_run_stages (id, run_id, seq, stage, status, summary, output_log, started_at, finished_at)
+			VALUES (?, ?, ?, ?, 'pending', '', '', '', '')
+		`, uuid.NewString(), run.ID, i+1, name); err != nil {
+			return domain.AutoRunDetail{}, err
+		}
+	}
+	// Cancel any open pending decisions tied to the old paused run
+	_, _ = tx.ExecContext(ctx, `
+		UPDATE auto_run_decisions
+		SET status = 'canceled', answer = '任务已重新编辑并入队', answered_by = 'system',
+		    answered_at = ?, updated_at = ?
+		WHERE run_id = ? AND status IN ('deferred', 'notified')
+	`, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), run.ID)
+
+	if err := tx.Commit(); err != nil {
+		return domain.AutoRunDetail{}, err
+	}
+	return s.GetAutoRunDetail(ctx, run.ID)
 }
 
 func (s *Store) UpsertAutoRunStage(ctx context.Context, st domain.AutoRunStage) error {
@@ -535,6 +615,51 @@ func (s *Store) CountActiveAutoRuns(ctx context.Context, executionMode, workstat
 		`, executionMode).Scan(&n)
 	}
 	return n, err
+}
+
+func (s *Store) CountActiveAutoRunsByRunner(ctx context.Context, runnerID string) (int, error) {
+	rid := strings.TrimSpace(runnerID)
+	if rid == "" {
+		return 0, nil
+	}
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(1) FROM auto_runs
+		WHERE runner_id = ? AND status IN ('claimed', 'running')
+	`, rid).Scan(&n)
+	return n, err
+}
+
+// HasBlockingBatchSibling reports whether another AutoRun sharing batchID is
+// currently active or suspended waiting for human input ('claimed', 'running',
+// or 'waiting_input'). Used to serialize runs within a serial batch so shared
+// environments are never overwritten concurrently.
+func (s *Store) HasBlockingBatchSibling(ctx context.Context, batchID, excludeRunID string) (bool, error) {
+	bid := strings.TrimSpace(batchID)
+	if bid == "" {
+		return false, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT contract_json FROM auto_runs
+		WHERE id != ? AND status IN ('claimed', 'running', 'waiting_input')
+	`, strings.TrimSpace(excludeRunID))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var contractRaw string
+		if err := rows.Scan(&contractRaw); err != nil {
+			continue
+		}
+		var c domain.RunContract
+		if err := json.Unmarshal([]byte(contractRaw), &c); err == nil {
+			if strings.TrimSpace(c.BatchID) == bid {
+				return true, nil
+			}
+		}
+	}
+	return false, rows.Err()
 }
 
 func (s *Store) HasActiveRunForTask(ctx context.Context, taskID string) (bool, error) {
@@ -650,4 +775,190 @@ func (s *Store) DeleteAutoPickupRule(ctx context.Context, id string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// --- Human-in-the-Loop AutoRun Decisions ---
+
+func (s *Store) nextDecisionShortCode(ctx context.Context) string {
+	rows, err := s.db.QueryContext(ctx, `SELECT short_code FROM auto_run_decisions`)
+	if err != nil {
+		return "D1"
+	}
+	defer rows.Close()
+	maxNum := 0
+	for rows.Next() {
+		var code string
+		if err := rows.Scan(&code); err == nil {
+			c := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(code)), "D")
+			if n, convErr := strconv.Atoi(c); convErr == nil && n > maxNum {
+				maxNum = n
+			}
+		}
+	}
+	return fmt.Sprintf("D%d", maxNum+1)
+}
+
+func (s *Store) CreateAutoRunDecision(ctx context.Context, d domain.AutoRunDecision) (domain.AutoRunDecision, error) {
+	if d.ID == "" {
+		d.ID = "dec-" + uuid.NewString()[:8]
+	}
+	if strings.TrimSpace(d.ShortCode) == "" {
+		d.ShortCode = s.nextDecisionShortCode(ctx)
+	}
+	if strings.TrimSpace(d.Status) == "" {
+		d.Status = "notified"
+	}
+	now := time.Now().UTC()
+	d.CreatedAt = now
+	d.UpdatedAt = now
+	var notifiedRaw, answeredRaw string
+	if d.NotifiedAt != nil && !d.NotifiedAt.IsZero() {
+		notifiedRaw = d.NotifiedAt.UTC().Format(time.RFC3339Nano)
+	}
+	if d.AnsweredAt != nil && !d.AnsweredAt.IsZero() {
+		answeredRaw = d.AnsweredAt.UTC().Format(time.RFC3339Nano)
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO auto_run_decisions (
+			id, short_code, run_id, task_id, stage_seq, stage_name, question, options_json,
+			context_snapshot, status, answer, answered_by, notified_at, answered_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`,
+		d.ID, d.ShortCode, d.RunID, d.TaskID, d.StageSeq, d.StageName, d.Question,
+		marshalJSON(d.Options, "[]"), d.ContextSnapshot, d.Status, d.Answer, d.AnsweredBy,
+		notifiedRaw, answeredRaw, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return domain.AutoRunDecision{}, err
+	}
+	return s.GetAutoRunDecision(ctx, d.ID)
+}
+
+func (s *Store) GetAutoRunDecision(ctx context.Context, codeOrID string) (domain.AutoRunDecision, error) {
+	key := strings.TrimSpace(codeOrID)
+	normCode := strings.ToUpper(strings.TrimPrefix(key, "#"))
+	if normCode != "" && !strings.HasPrefix(normCode, "D") {
+		if _, err := strconv.Atoi(normCode); err == nil {
+			normCode = "D" + normCode
+		}
+	}
+	row := s.db.QueryRowContext(ctx, `
+		SELECT d.id, d.short_code, d.run_id, d.task_id,
+		       COALESCE(NULLIF(TRIM(json_extract(ar.contract_json, '$.goal')), ''), t.title, ''),
+		       d.stage_seq, d.stage_name, d.question, d.options_json, d.context_snapshot,
+		       d.status, d.answer, d.answered_by, d.notified_at, d.answered_at, d.created_at, d.updated_at
+		FROM auto_run_decisions d
+		LEFT JOIN auto_runs ar ON ar.id = d.run_id
+		LEFT JOIN tasks t ON t.id = d.task_id
+		WHERE d.id = ? OR UPPER(d.short_code) = ?
+		LIMIT 1
+	`, key, normCode)
+	d, err := scanAutoRunDecision(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.AutoRunDecision{}, ErrNotFound
+	}
+	return d, err
+}
+
+func (s *Store) ListAutoRunDecisions(ctx context.Context, statusFilter, runID string, limit int) ([]domain.AutoRunDecision, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var where []string
+	var args []any
+	switch strings.ToLower(strings.TrimSpace(statusFilter)) {
+	case "open", "pending":
+		where = append(where, "d.status IN ('deferred', 'notified')")
+	case "":
+	default:
+		where = append(where, "d.status = ?")
+		args = append(args, strings.ToLower(strings.TrimSpace(statusFilter)))
+	}
+	if rid := strings.TrimSpace(runID); rid != "" {
+		where = append(where, "d.run_id = ?")
+		args = append(args, rid)
+	}
+	q := `
+		SELECT d.id, d.short_code, d.run_id, d.task_id,
+		       COALESCE(NULLIF(TRIM(json_extract(ar.contract_json, '$.goal')), ''), t.title, ''),
+		       d.stage_seq, d.stage_name, d.question, d.options_json, d.context_snapshot,
+		       d.status, d.answer, d.answered_by, d.notified_at, d.answered_at, d.created_at, d.updated_at
+		FROM auto_run_decisions d
+		LEFT JOIN auto_runs ar ON ar.id = d.run_id
+		LEFT JOIN tasks t ON t.id = d.task_id
+	`
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	q += " ORDER BY d.created_at ASC LIMIT ?"
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.AutoRunDecision, 0)
+	for rows.Next() {
+		d, err := scanAutoRunDecision(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateAutoRunDecision(ctx context.Context, id string, fn func(*domain.AutoRunDecision) error) (domain.AutoRunDecision, error) {
+	d, err := s.GetAutoRunDecision(ctx, id)
+	if err != nil {
+		return domain.AutoRunDecision{}, err
+	}
+	if err := fn(&d); err != nil {
+		return domain.AutoRunDecision{}, err
+	}
+	d.UpdatedAt = time.Now().UTC()
+	var notifiedRaw, answeredRaw string
+	if d.NotifiedAt != nil && !d.NotifiedAt.IsZero() {
+		notifiedRaw = d.NotifiedAt.UTC().Format(time.RFC3339Nano)
+	}
+	if d.AnsweredAt != nil && !d.AnsweredAt.IsZero() {
+		answeredRaw = d.AnsweredAt.UTC().Format(time.RFC3339Nano)
+	}
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE auto_run_decisions
+		SET status = ?, answer = ?, answered_by = ?, notified_at = ?, answered_at = ?, updated_at = ?
+		WHERE id = ?
+	`, d.Status, d.Answer, d.AnsweredBy, notifiedRaw, answeredRaw, d.UpdatedAt.Format(time.RFC3339Nano), d.ID)
+	if err != nil {
+		return domain.AutoRunDecision{}, err
+	}
+	return d, nil
+}
+
+func scanAutoRunDecision(row mcpRowScanner) (domain.AutoRunDecision, error) {
+	var d domain.AutoRunDecision
+	var optsRaw, notifiedRaw, answeredRaw, createdRaw, updatedRaw string
+	if err := row.Scan(
+		&d.ID, &d.ShortCode, &d.RunID, &d.TaskID, &d.TaskTitle,
+		&d.StageSeq, &d.StageName, &d.Question, &optsRaw, &d.ContextSnapshot,
+		&d.Status, &d.Answer, &d.AnsweredBy, &notifiedRaw, &answeredRaw, &createdRaw, &updatedRaw,
+	); err != nil {
+		return domain.AutoRunDecision{}, err
+	}
+	d.Options = unmarshalStringSlice(optsRaw)
+	if strings.TrimSpace(notifiedRaw) != "" {
+		t := parseTime(notifiedRaw)
+		if !t.IsZero() {
+			d.NotifiedAt = &t
+		}
+	}
+	if strings.TrimSpace(answeredRaw) != "" {
+		t := parseTime(answeredRaw)
+		if !t.IsZero() {
+			d.AnsweredAt = &t
+		}
+	}
+	d.CreatedAt = parseTime(createdRaw)
+	d.UpdatedAt = parseTime(updatedRaw)
+	return d, nil
 }

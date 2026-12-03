@@ -11,8 +11,9 @@ import {
 } from '@phosphor-icons/vue'
 import { APIError, api, saveToken } from './api/client'
 import FloatingToast from './components/FloatingToast.vue'
+import ConfirmDialog from './components/ConfirmDialog.vue'
 import { useTheme, type ThemePreference } from './utils/theme'
-import type { AppConfig, OrbitSnapshot } from './types/models'
+import type { AppConfig, OrbitSnapshot, RunIssueRef } from './types/models'
 import OrbitView from './views/OrbitView.vue'
 import AgentsView from './views/AgentsView.vue'
 import IntegrationsView from './views/IntegrationsView.vue'
@@ -120,7 +121,13 @@ const focusIssue = ref<string>(initialRoute.issue)
 const focusKB = ref<string>(initialRoute.kb)
 const focusWS = ref<string>(initialRoute.ws)
 const createTaskTrigger = ref(0)
+const pendingBatchIssues = ref<RunIssueRef[]>([])
 const settingsSection = ref<string>(initialRoute.section)
+
+function launchBatchRunnerFromIssues(issues: RunIssueRef[]) {
+  pendingBatchIssues.value = issues.map((x) => ({ ...x }))
+  navigateTo('runner')
+}
 const needAuth = ref(false)
 const tokenInput = ref('')
 const authError = ref('')
@@ -496,6 +503,7 @@ function handleOrbitNavigate(
         :initial-issue-key="focusIssue"
         @changed="refreshOrbit"
         @open-settings="openSettings('issue_tracker')"
+        @launch-batch-runner="launchBatchRunnerFromIssues"
       />
 
       <KnowledgeView
@@ -515,6 +523,8 @@ function handleOrbitNavigate(
 
       <RunnerView
         v-else-if="activeTab === 'runner'"
+        :initial-batch-issues="pendingBatchIssues"
+        @consumed-batch-issues="pendingBatchIssues = []"
         @changed="refreshOrbit"
         @open-task="openTask"
         @open-settings="openSettings('auto_runner')"
@@ -539,6 +549,8 @@ function handleOrbitNavigate(
   <div v-else class="center-screen">
     <div class="error-banner">{{ globalError || '无法加载 Lagrangian 工作台' }}</div>
   </div>
+
+  <ConfirmDialog />
 </template>
 
 <style scoped>

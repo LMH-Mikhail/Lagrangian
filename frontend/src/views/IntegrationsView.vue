@@ -5,6 +5,7 @@ import FloatingToast from '../components/FloatingToast.vue'
 import type {
   IntegrationConnection,
   JiraIssueWithFollowup,
+  RunIssueRef,
   Task,
 } from '../types/models'
 
@@ -16,6 +17,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'changed'): void
   (e: 'open-settings'): void
+  (e: 'launch-batch-runner', issues: RunIssueRef[]): void
 }>()
 
 const connections = ref<IntegrationConnection[]>([])
@@ -36,6 +38,53 @@ const jiraIssues = ref<JiraIssueWithFollowup[]>([])
 const localStateFilter = ref('')
 const followupDrafts = reactive<Record<string, { state: string; reason: string }>>({})
 const linkTaskMap = reactive<Record<string, string>>({})
+const selectedIssueKeys = ref<string[]>([])
+
+const selectedIssueSet = computed(() => new Set(selectedIssueKeys.value))
+
+const allVisibleSelected = computed(
+  () =>
+    filteredJiraIssues.value.length > 0 &&
+    filteredJiraIssues.value.every((it) => selectedIssueSet.value.has(it.key)),
+)
+
+function toggleIssueSelected(key: string) {
+  if (selectedIssueSet.value.has(key)) {
+    selectedIssueKeys.value = selectedIssueKeys.value.filter((k) => k !== key)
+  } else {
+    selectedIssueKeys.value = [...selectedIssueKeys.value, key]
+  }
+}
+
+function toggleSelectAllVisible() {
+  if (allVisibleSelected.value) {
+    const visibleSet = new Set(filteredJiraIssues.value.map((x) => x.key))
+    selectedIssueKeys.value = selectedIssueKeys.value.filter((k) => !visibleSet.has(k))
+  } else {
+    const merged = new Set(selectedIssueKeys.value)
+    for (const it of filteredJiraIssues.value) {
+      merged.add(it.key)
+    }
+    selectedIssueKeys.value = Array.from(merged)
+  }
+}
+
+function launchBatchAutoRun() {
+  const byKey = new Map(jiraIssues.value.map((x) => [x.key, x]))
+  const refs: RunIssueRef[] = []
+  for (const k of selectedIssueKeys.value) {
+    const it = byKey.get(k)
+    if (!it) continue
+    refs.push({
+      connection_id: selectedJiraId.value,
+      key: it.key,
+      title: it.title,
+      web_url: it.web_url,
+    })
+  }
+  if (refs.length === 0) return
+  emit('launch-batch-runner', refs)
+}
 
 const jiraConns = computed(() =>
   connections.value.filter((c) => c.kind === 'issue_tracker' && c.enabled),
@@ -112,6 +161,8 @@ async function queryJira() {
       q: jiraFilter.q.trim(),
     })
     jiraIssues.value = res.issues
+    const validKeys = new Set(res.issues.map((x) => x.key))
+    selectedIssueKeys.value = selectedIssueKeys.value.filter((k) => validKeys.has(k))
     for (const item of res.issues) {
       followupDrafts[item.key] = {
         state: item.local_state || 'active',
@@ -270,9 +321,63 @@ async function linkJiraIssue(issue: JiraIssueWithFollowup) {
           暂无工单结果，请调整筛选条件后点击「查询工单」。
         </div>
 
-        <div v-for="issue in filteredJiraIssues" :key="issue.key" class="item-card stack">
+        <div
+          v-if="filteredJiraIssues.length > 0"
+          class="batch-select-bar row"
+          style="justify-content: space-between; flex-wrap: wrap; gap: 10px"
+        >
+          <div class="row" style="gap: 10px; align-items: center; flex-wrap: wrap">
+            <label class="row" style="gap: 6px; cursor: pointer; font-size: 13px">
+              <input
+                type="checkbox"
+                style="width: auto"
+                :checked="allVisibleSelected"
+                @change="toggleSelectAllVisible"
+              />
+              <span>全选当前列表（{{ filteredJiraIssues.length }}）</span>
+            </label>
+            <span v-if="selectedIssueKeys.length > 0" class="badge">
+              已选 {{ selectedIssueKeys.length }} 个工单
+            </span>
+          </div>
+          <div class="row" style="gap: 8px; flex-wrap: wrap">
+            <button
+              v-if="selectedIssueKeys.length > 0"
+              class="ghost"
+              @click="selectedIssueKeys = []"
+            >
+              清空选择
+            </button>
+            <button
+              class="primary"
+              :disabled="selectedIssueKeys.length === 0"
+              @click="launchBatchAutoRun"
+            >
+              {{
+                selectedIssueKeys.length > 1
+                  ? `批量提交自动执行（${selectedIssueKeys.length} 条独立任务）`
+                  : selectedIssueKeys.length === 1
+                    ? '提交自动执行（1 个工单）'
+                    : '勾选工单后批量提交自动执行'
+              }}
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-for="issue in filteredJiraIssues"
+          :key="issue.key"
+          class="item-card stack"
+          :class="{ 'item-selected': selectedIssueSet.has(issue.key) }"
+        >
           <div class="row" style="justify-content: space-between; flex-wrap: wrap">
-            <div class="row" style="flex-wrap: wrap">
+            <div class="row" style="flex-wrap: wrap; align-items: center; gap: 8px">
+              <input
+                type="checkbox"
+                style="width: auto; cursor: pointer"
+                :checked="selectedIssueSet.has(issue.key)"
+                @change="toggleIssueSelected(issue.key)"
+              />
               <a
                 v-if="issue.web_url"
                 :href="issue.web_url"
@@ -350,11 +455,21 @@ async function linkJiraIssue(issue: JiraIssueWithFollowup) {
   color: var(--text-secondary);
 }
 .item-card {
-  border: none;
+  border: 1px solid transparent;
   border-bottom: 1px solid var(--hairline);
   border-radius: 8px;
   padding: 14px 16px;
   background: var(--bg-surface);
+}
+.item-card.item-selected {
+  border-color: color-mix(in srgb, var(--accent-primary) 45%, var(--hairline));
+  background: color-mix(in srgb, var(--accent-primary) 6%, var(--bg-surface));
+}
+.batch-select-bar {
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--hairline);
 }
 .remote-key {
   font-family: var(--font-mono);

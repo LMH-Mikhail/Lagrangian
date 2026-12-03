@@ -2,7 +2,10 @@ package httpapi
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -23,14 +26,26 @@ func (s *Server) registerPhase45Routes() {
 	s.mux.HandleFunc("POST /api/v1/runner/agents", s.auth(s.handleCreateAgentRunner))
 	s.mux.HandleFunc("PATCH /api/v1/runner/agents/{id}", s.auth(s.handleUpdateAgentRunner))
 	s.mux.HandleFunc("DELETE /api/v1/runner/agents/{id}", s.auth(s.handleDeleteAgentRunner))
+	s.mux.HandleFunc("POST /api/v1/runner/agents/{id}/check", s.auth(s.handleCheckAgentRunnerHealth))
+	s.mux.HandleFunc("POST /api/v1/runner/agents/{id}/fix", s.auth(s.handleFixAgentRunnerIssue))
+	s.mux.HandleFunc("POST /api/v1/runner/preflight", s.auth(s.handlePreflightAutoRun))
 
 	// Explicit Autonomous Runs Queue & Execution Control
 	s.mux.HandleFunc("GET /api/v1/runner/runs", s.auth(s.handleListAutoRuns))
 	s.mux.HandleFunc("POST /api/v1/runner/runs", s.auth(s.handleEnqueueAutoRun))
+	s.mux.HandleFunc("POST /api/v1/runner/runs/batch", s.auth(s.handleEnqueueAutoRunBatch))
+	s.mux.HandleFunc("POST /api/v1/runner/batches/{id}/cancel", s.auth(s.handleCancelAutoRunBatch))
 	s.mux.HandleFunc("GET /api/v1/runner/runs/{id}", s.auth(s.handleGetAutoRun))
+	s.mux.HandleFunc("GET /api/v1/runner/runs/{id}/file", s.auth(s.handleGetAutoRunFile))
+	s.mux.HandleFunc("PATCH /api/v1/runner/runs/{id}", s.auth(s.handleUpdateAutoRun))
 	s.mux.HandleFunc("POST /api/v1/runner/runs/{id}/start", s.auth(s.handleStartAutoRun))
 	s.mux.HandleFunc("POST /api/v1/runner/runs/{id}/cancel", s.auth(s.handleCancelAutoRun))
 	s.mux.HandleFunc("POST /api/v1/runner/runs/{id}/cleanup-worktree", s.auth(s.handleCleanupRunWorktree))
+
+	// Human-in-the-Loop Pending Decisions & Deferred Digest Flush
+	s.mux.HandleFunc("GET /api/v1/runner/decisions", s.auth(s.handleListAutoRunDecisions))
+	s.mux.HandleFunc("POST /api/v1/runner/decisions/{id}/answer", s.auth(s.handleAnswerAutoRunDecision))
+	s.mux.HandleFunc("POST /api/v1/runner/decisions/flush-deferred", s.auth(s.handleFlushDeferredDecisions))
 
 	// Remote Worker Protocol (used by lagrangian-agent --worker)
 	s.mux.HandleFunc("POST /api/v1/runner/claim", s.auth(s.handleClaimRemoteRun))
@@ -146,6 +161,49 @@ func (s *Server) handleDeleteAgentRunner(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
+func (s *Server) handleCheckAgentRunnerHealth(w http.ResponseWriter, r *http.Request) {
+	probe := r.URL.Query().Get("probe_model") == "1" || strings.EqualFold(r.URL.Query().Get("probe_model"), "true")
+	res, err := s.svc.CheckAgentRunnerHealth(r.Context(), r.PathValue("id"), probe)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleFixAgentRunnerIssue(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Action string `json:"action"`
+	}
+	if err := decodeJSON(r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	updated, checkRes, err := s.svc.FixAgentRunnerIssue(r.Context(), r.PathValue("id"), in.Action)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"runner": updated,
+		"check":  checkRes,
+	})
+}
+
+func (s *Server) handlePreflightAutoRun(w http.ResponseWriter, r *http.Request) {
+	var in core.RunPreflightInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	res, err := s.svc.PreflightAutoRun(r.Context(), in)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 // --- Auto Runs ---
 
 func (s *Server) handleListAutoRuns(w http.ResponseWriter, r *http.Request) {
@@ -178,6 +236,36 @@ func (s *Server) handleEnqueueAutoRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, run)
 }
 
+func (s *Server) handleEnqueueAutoRunBatch(w http.ResponseWriter, r *http.Request) {
+	var in core.EnqueueAutoRunInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	batchID, runs, err := s.svc.EnqueueAutoRunBatch(r.Context(), in)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"batch_id": batchID,
+		"runs":     runs,
+	})
+}
+
+func (s *Server) handleCancelAutoRunBatch(w http.ResponseWriter, r *http.Request) {
+	batchID := r.PathValue("id")
+	canceled, err := s.svc.CancelAutoRunBatch(r.Context(), batchID)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"batch_id": batchID,
+		"canceled": canceled,
+	})
+}
+
 func (s *Server) handleGetAutoRun(w http.ResponseWriter, r *http.Request) {
 	detail, err := s.svc.GetAutoRunDetail(r.Context(), r.PathValue("id"))
 	if err != nil {
@@ -185,6 +273,80 @@ func (s *Server) handleGetAutoRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) handleGetAutoRunFile(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("id")
+	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	resolved, err := s.svc.ResolveAutoRunFile(r.Context(), runID, rawPath)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("format")), "json") {
+		const maxPreviewBytes = 256 * 1024
+		f, err := os.Open(resolved.AbsPath)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "not_found", "读取文件失败")
+			return
+		}
+		defer f.Close()
+		buf, err := io.ReadAll(io.LimitReader(f, maxPreviewBytes+1))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "read_failed", err.Error())
+			return
+		}
+		truncated := len(buf) > maxPreviewBytes
+		if truncated {
+			buf = buf[:maxPreviewBytes]
+		}
+		content := string(buf)
+		totalLines := strings.Count(content, "\n") + 1
+		writeJSON(w, http.StatusOK, map[string]any{
+			"filename":    resolved.Filename,
+			"rel_path":    resolved.RelPath,
+			"mime_type":   resolved.MimeType,
+			"is_image":    resolved.IsImage,
+			"line":        resolved.Line,
+			"content":     content,
+			"total_lines": totalLines,
+			"truncated":   truncated,
+		})
+		return
+	}
+
+	forceDownload := r.URL.Query().Get("download") == "1" || r.URL.Query().Get("download") == "true"
+	disposition := "attachment"
+	if !forceDownload && (resolved.IsImage ||
+		strings.HasPrefix(resolved.MimeType, "text/plain") ||
+		resolved.MimeType == "application/pdf") {
+		disposition = "inline"
+	}
+	if resolved.MimeType != "" {
+		w.Header().Set("Content-Type", resolved.MimeType)
+	}
+	if strings.Contains(strings.ToLower(resolved.MimeType), "svg") || strings.Contains(strings.ToLower(resolved.MimeType), "html") {
+		w.Header().Set("Content-Security-Policy", "sandbox")
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("%s; filename=%q", disposition, resolved.Filename))
+	http.ServeFile(w, r, resolved.AbsPath)
+}
+
+func (s *Server) handleUpdateAutoRun(w http.ResponseWriter, r *http.Request) {
+	var in core.EnqueueAutoRunInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	updated, err := s.svc.UpdateAutoRun(r.Context(), r.PathValue("id"), in)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) handleStartAutoRun(w http.ResponseWriter, r *http.Request) {
@@ -231,6 +393,58 @@ func (s *Server) handleCleanupRunWorktree(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
+}
+
+// --- Human-in-the-Loop Decisions ---
+
+func (s *Server) handleListAutoRunDecisions(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit := 50
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 200 {
+			limit = n
+		}
+	}
+	items, err := s.svc.ListAutoRunDecisions(r.Context(), strings.TrimSpace(q.Get("status")), strings.TrimSpace(q.Get("run_id")), limit)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"decisions": items})
+}
+
+func (s *Server) handleAnswerAutoRunDecision(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Answer string `json:"answer"`
+		Cancel bool   `json:"cancel"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	dec, detail, err := s.svc.AnswerAutoRunDecision(r.Context(), r.PathValue("id"), body.Answer, "web", body.Cancel)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"decision": dec, "run": detail})
+}
+
+func (s *Server) handleFlushDeferredDecisions(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Force *bool `json:"force"`
+	}
+	_ = decodeJSON(r, &body)
+	force := true
+	if body.Force != nil {
+		force = *body.Force
+	}
+	n, err := s.svc.FlushDeferredDecisions(r.Context(), time.Now(), force)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"flushed": n})
 }
 
 // --- Remote Worker Protocol ---

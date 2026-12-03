@@ -2,6 +2,8 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
+import { askConfirm } from '../utils/confirm'
+import CliReferencePanel from '../components/CliReferencePanel.vue'
 import Phase4SettingsPanels from '../components/Phase4SettingsPanels.vue'
 import Phase45RunnerSettingsPanel from '../components/Phase45RunnerSettingsPanel.vue'
 import WorkspaceRepoSettingsPanel from '../components/WorkspaceRepoSettingsPanel.vue'
@@ -38,6 +40,7 @@ type SectionKey =
   | 'mcp_gateway'
   | 'auto_runner'
   | 'system'
+  | 'cli_reference'
 
 interface SectionMeta {
   key: SectionKey
@@ -130,6 +133,13 @@ const sections: SectionMeta[] = [
     tag: '默认已就绪',
     description: '调整部署方式、端口、数据目录与自定义任务状态流（默认开箱即用，无需改动）。',
   },
+  {
+    key: 'cli_reference',
+    group: 'stage3',
+    title: '命令行手册',
+    tag: '参考',
+    description: '查看 lagrangian-server、lagrangian-agent、lagrangian-mcp 全部黑屏命令、参数说明、环境变量及常用运维命令。',
+  },
 ]
 
 const navGroups: { key: SectionMeta['group']; label: string }[] = [
@@ -144,13 +154,15 @@ function sectionsInGroup(group: SectionMeta['group']): SectionMeta[] {
 }
 
 function isSectionReady(key: SectionKey): boolean {
-  if (key === 'system') return true
+  if (key === 'system' || key === 'cli_reference') return true
   if (key === 'guide') return false
   return statusByKind.value.get(key)?.state === 'ready'
 }
 
 const setupProgress = computed(() => {
-  const trackable = sections.filter((s) => s.key !== 'guide' && s.key !== 'system')
+  const trackable = sections.filter(
+    (s) => s.key !== 'guide' && s.key !== 'system' && s.key !== 'cli_reference',
+  )
   const ready = trackable.filter((s) => isSectionReady(s.key)).length
   return { ready, total: trackable.length }
 })
@@ -289,6 +301,8 @@ const gitlabForm = reactive({
   auth_type: 'pat' as 'pat' | 'oauth_password',
   username: '',
   secret: '',
+  branch_limit: 100,
+  branch_sort: 'updated_desc' as 'updated_desc' | 'name_asc',
 })
 const gitlabDraftVerified = reactive({
   ok: false,
@@ -359,6 +373,8 @@ const editForm = reactive({
   username: '',
   secret: '',
   author_aliases: '',
+  branch_limit: 100,
+  branch_sort: 'updated_desc',
   default_project: '',
   inspection_statuses: '',
   origFingerprint: '',
@@ -739,13 +755,18 @@ async function addGitLabConnection() {
       auth_type: gitlabForm.driver === 'github' ? 'pat' : gitlabForm.auth_type,
       username: gitlabForm.username.trim(),
       secret: gitlabForm.secret.trim(),
-      options: {},
+      options: {
+        branch_limit: String(Math.max(10, Math.min(1000, Number(gitlabForm.branch_limit) || 100))),
+        branch_sort: gitlabForm.branch_sort === 'name_asc' ? 'name_asc' : 'updated_desc',
+      },
       enabled: true,
     })
     gitlabForm.name = ''
     gitlabForm.base_url = gitlabForm.driver === 'github' ? 'https://api.github.com' : ''
     gitlabForm.username = ''
     gitlabForm.secret = ''
+    gitlabForm.branch_limit = 100
+    gitlabForm.branch_sort = 'updated_desc'
     gitlabDraftVerified.ok = false
     gitlabDraftVerified.identity = ''
     gitlabDraftVerified.fingerprint = ''
@@ -878,6 +899,8 @@ function startEditConn(conn: IntegrationConnection) {
   editForm.username = conn.username || ''
   editForm.secret = ''
   editForm.author_aliases = conn.options?.author_aliases || ''
+  editForm.branch_limit = Math.max(10, Math.min(1000, Number(conn.options?.branch_limit) || 100))
+  editForm.branch_sort = conn.options?.branch_sort === 'name_asc' ? 'name_asc' : 'updated_desc'
   editForm.default_project = conn.options?.default_project || ''
   editForm.inspection_statuses = conn.options?.inspection_statuses || ''
   editForm.origFingerprint = [conn.base_url.trim(), conn.auth_type, (conn.username || '').trim(), ''].join('|')
@@ -990,7 +1013,13 @@ async function saveEditConn() {
   errMsg.value = ''
   try {
     const opts: Record<string, string> = {}
-    if (editForm.driver === 'jira') {
+    if (editForm.kind === 'code_host') {
+      if (editForm.author_aliases.trim()) {
+        opts.author_aliases = editForm.author_aliases.trim()
+      }
+      opts.branch_limit = String(Math.max(10, Math.min(1000, Number(editForm.branch_limit) || 100)))
+      opts.branch_sort = editForm.branch_sort === 'name_asc' ? 'name_asc' : 'updated_desc'
+    } else if (editForm.driver === 'jira') {
       if (editForm.default_project.trim()) {
         opts.default_project = editForm.default_project.trim()
       }
@@ -1064,7 +1093,13 @@ async function toggleConn(conn: IntegrationConnection) {
 }
 
 async function removeConn(conn: IntegrationConnection) {
-  if (!confirm(`确认删除外部连接「${conn.name}」及其安全存储中的凭据？`)) return
+  const ok = await askConfirm({
+    title: '删除外部连接',
+    message: `确认删除外部连接「${conn.name}」及其安全存储中的凭据？`,
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
   busyId.value = conn.id
   msg.value = ''
   errMsg.value = ''
@@ -1139,7 +1174,13 @@ async function syncKB(kb: KnowledgeBase) {
 }
 
 async function removeKB(kb: KnowledgeBase) {
-  if (!confirm(`确认移除知识库「${kb.name}」？（本地目录源文件不会被删除，远端镜像缓存将被清理）`)) return
+  const ok = await askConfirm({
+    title: '移除知识库',
+    message: `确认移除知识库「${kb.name}」？\n本地目录源文件不会被删除，远端镜像缓存将被清理。`,
+    confirmText: '确认移除',
+    danger: true,
+  })
+  if (!ok) return
   busyId.value = kb.id
   msg.value = ''
   errMsg.value = ''
@@ -1291,7 +1332,13 @@ async function toggleWorkstationSource(src: WorkstationAgentSource) {
 async function removeWorkstationSource(src: WorkstationAgentSource) {
   const ws = selectedWorkstation.value
   if (!ws) return
-  if (!confirm(`确认移除「${ws.name}」的对话源「${src.name}」？`)) return
+  const ok = await askConfirm({
+    title: '移除对话源',
+    message: `确认移除「${ws.name}」的对话源「${src.name}」？`,
+    confirmText: '确认移除',
+    danger: true,
+  })
+  if (!ok) return
   saving.value = true
   msg.value = ''
   errMsg.value = ''
@@ -1331,7 +1378,13 @@ async function syncSelectedLocalWorkstation() {
 }
 
 async function removeWorkstation(ws: WorkstationSummary) {
-  if (!confirm(`确认移除工作节点「${ws.name}」及其对话源和 ${ws.thread_count} 条对话索引？`)) return
+  const ok = await askConfirm({
+    title: '移除工作节点',
+    message: `确认移除工作节点「${ws.name}」及其对话源和 ${ws.thread_count} 条对话索引？`,
+    confirmText: '确认移除',
+    danger: true,
+  })
+  if (!ok) return
   busyId.value = ws.id
   msg.value = ''
   errMsg.value = ''
@@ -1449,7 +1502,7 @@ async function copySnippet(text: string, label: string) {
               <span>{{ sec.title }}</span>
             </span>
             <span
-              v-if="sec.key !== 'guide'"
+              v-if="sec.key !== 'guide' && sec.key !== 'cli_reference'"
               class="dot"
               :title="isSectionReady(sec.key) ? '已就绪' : statusByKind.get(sec.key)?.state === 'degraded' ? '配置异常' : '未配置'"
               :style="{
@@ -1497,7 +1550,7 @@ async function copySnippet(text: string, label: string) {
           <strong style="font-size: 14px">{{ grp.label }}</strong>
           <div class="guide-list stack" style="gap: 8px">
             <div
-              v-for="sec in sectionsInGroup(grp.key)"
+              v-for="sec in sectionsInGroup(grp.key).filter((s) => s.key !== 'cli_reference')"
               :key="sec.key"
               class="guide-item row"
               style="justify-content: space-between; gap: 12px; flex-wrap: wrap"
@@ -1682,6 +1735,10 @@ async function copySnippet(text: string, label: string) {
             </div>
             <div class="muted" style="font-size: 12px">
               地址：<code>{{ c.base_url }}</code>
+              <span>
+                · 远端分支：{{ c.options?.branch_sort === 'name_asc' ? '按字母升序' : '按更新时间倒序' }}（上限
+                {{ Number(c.options?.branch_limit) || 100 }}）
+              </span>
               <span v-if="c.last_checked_at"> · 最近检测：{{ c.last_checked_at }}</span>
             </div>
             <div v-if="c.last_error" style="font-size: 12px; color: var(--accent-rose)">
@@ -1722,6 +1779,19 @@ async function copySnippet(text: string, label: string) {
                 <span>新 GitHub Personal Access Token（留空保持原凭据不变）</span>
                 <input v-model="editForm.secret" type="password" placeholder="不修改请留空" />
               </label>
+              <div class="grid-even">
+                <label class="field">
+                  <span>远端分支拉取上限（10 ~ 1000，默认 100）</span>
+                  <input v-model.number="editForm.branch_limit" type="number" min="10" max="1000" />
+                </label>
+                <label class="field">
+                  <span>远端分支排序方式</span>
+                  <select v-model="editForm.branch_sort">
+                    <option value="updated_desc">按更新时间倒序（最新分支优先，推荐）</option>
+                    <option value="name_asc">按分支名字母升序</option>
+                  </select>
+                </label>
+              </div>
               <div class="row" style="justify-content: space-between; flex-wrap: wrap">
                 <span
                   class="muted"
@@ -1733,7 +1803,7 @@ async function copySnippet(text: string, label: string) {
                       ? isEditReadyToSave
                         ? `✓ 连通性已通过（${editVerified.identity}）`
                         : '凭据或地址已变动（或原连接异常），请先测试连通性再保存'
-                      : '仅修改名称可直接保存'
+                      : '仅修改名称或分支拉取策略可直接保存'
                   }}
                 </span>
                 <div class="row">
@@ -1817,6 +1887,19 @@ async function copySnippet(text: string, label: string) {
                   <span>GitHub Access Token（需 repo 权限）</span>
                   <input v-model="gitlabForm.secret" type="password" placeholder="ghp_... 或 github_pat_..." />
                 </label>
+                <div class="grid-2">
+                  <label class="field">
+                    <span>远端分支拉取上限（10 ~ 1000）</span>
+                    <input v-model.number="gitlabForm.branch_limit" type="number" min="10" max="1000" />
+                  </label>
+                  <label class="field">
+                    <span>远端分支排序方式</span>
+                    <select v-model="gitlabForm.branch_sort">
+                      <option value="updated_desc">按更新时间倒序（最新优先）</option>
+                      <option value="name_asc">按分支名字母升序</option>
+                    </select>
+                  </label>
+                </div>
                 <span
                   class="muted"
                   style="font-size: 12px"
@@ -2624,6 +2707,22 @@ async function copySnippet(text: string, label: string) {
         <Phase4SettingsPanels
           :section="activeSection === 'llm_provider' ? 'llm_provider' : 'bot_channel'"
           @changed="() => { loadComponentStatuses(); emit('changed') }"
+        />
+      </div>
+
+      <!-- 9. CLI Command Reference -->
+      <div v-else-if="activeSection === 'cli_reference'" class="card stack">
+        <div>
+          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+          <span class="muted">{{ currentMeta.description }}</span>
+        </div>
+
+        <CliReferencePanel
+          :server-origin="currentOrigin"
+          :db-path="draft.storage.db_path"
+          :data-dir="draft.storage.data_dir"
+          :port="draft.server.port"
+          :auth-enabled="draft.server.auth_enabled"
         />
       </div>
 

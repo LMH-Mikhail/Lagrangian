@@ -4,14 +4,52 @@ import "time"
 
 // --- Phase 4.5: 7x24 Autonomous Task Runner & Customizable Workflow Engine ---
 
+// WorkflowStep defines a single user-composable node in a custom workflow template.
+// When WorkflowTemplate.Steps is non-empty, the runner executes these steps in
+// exact user order instead of the fixed 8-stage preset pipeline.
+type WorkflowStep struct {
+	ID             string   `json:"id"`
+	Name           string   `json:"name"`
+	Kind           string   `json:"kind"` // "agent_prompt" | "shell_cmd" | "llm_review" | "scope_guard" | "deliver"
+	Prompt         string   `json:"prompt,omitempty"`
+	Commands       []string `json:"commands,omitempty"`
+	OnFailure      string   `json:"on_failure,omitempty"` // "abort" | "continue" | "retry_with_agent"
+	MaxRetries     int      `json:"max_retries,omitempty"`
+	TimeoutSec     int      `json:"timeout_sec,omitempty"`
+	DeliveryPolicy string   `json:"delivery_policy,omitempty"`
+	Enabled        bool     `json:"enabled"`
+}
+
+// WorkflowEndNodeID is the built-in terminal target ID allowing any conditional,
+// failure, or normal branch edge to terminate the workflow cleanly as succeeded.
+const WorkflowEndNodeID = "__end__"
+
+// WorkflowEdge defines a directed transition between two WorkflowStep nodes
+// (or from a WorkflowStep to WorkflowEndNodeID), enabling parallel fan-out/join,
+// conditional routing, early completion, and multi-step loops.
+type WorkflowEdge struct {
+	ID            string `json:"id"`
+	From          string `json:"from"`
+	To            string `json:"to"`
+	Kind          string `json:"kind,omitempty"`           // "always" | "on_success" | "on_failure" | "condition"
+	Label         string `json:"label,omitempty"`          // short label rendered on flow diagram
+	Condition     string `json:"condition,omitempty"`      // natural language condition for AI routing
+	IsLoop        bool   `json:"is_loop,omitempty"`        // true when edge loops back to an upstream/same step
+	MaxIterations int    `json:"max_iterations,omitempty"` // max loop traversals (default 3 when IsLoop)
+	OnLimit       string `json:"on_limit,omitempty"`       // "ask_human" (default) | "fail"
+}
+
 type WorkflowTemplate struct {
-	ID                 string    `json:"id"`
-	Name               string    `json:"name"`
-	Description        string    `json:"description"`
-	Builtin            bool      `json:"builtin"`
-	WorkspaceMode      string    `json:"workspace_mode"` // "readonly" | "worktree"
-	Stages             []string  `json:"stages"`         // ordered pipeline stages
-	PromptTemplate     string    `json:"prompt_template"`
+	ID                 string         `json:"id"`
+	Name               string         `json:"name"`
+	Description        string         `json:"description"`
+	Builtin            bool           `json:"builtin"`
+	WorkspaceMode      string         `json:"workspace_mode"` // "readonly" | "worktree"
+	Stages             []string       `json:"stages"`         // ordered preset pipeline stages
+	Steps              []WorkflowStep `json:"steps,omitempty"`
+	Edges              []WorkflowEdge `json:"edges,omitempty"`
+	StepExecutionMode  string         `json:"step_execution_mode,omitempty"` // "per_step" | "single_session"
+	PromptTemplate     string         `json:"prompt_template"`
 	AllowedPaths       []string  `json:"allowed_paths"`
 	ForbiddenPaths     []string  `json:"forbidden_paths"`
 	MaxDiffFiles       int       `json:"max_diff_files"`
@@ -42,21 +80,71 @@ type AgentRunner struct {
 	UpdatedAt       time.Time `json:"updated_at"`
 }
 
+type RunBranchResult struct {
+	Branch      string `json:"branch"`
+	CommitSHA   string `json:"commit_sha,omitempty"`
+	DiffSummary string `json:"diff_summary,omitempty"`
+}
+
+type RunRepoTarget struct {
+	RepoName      string            `json:"repo_name,omitempty"`
+	RepoPath      string            `json:"repo_path"`
+	BaseBranch    string            `json:"base_branch,omitempty"`
+	WorkBranch    string            `json:"work_branch,omitempty"`
+	WorkBranches  []string          `json:"work_branches,omitempty"`
+	BranchResults []RunBranchResult `json:"branch_results,omitempty"`
+	WorktreePath  string            `json:"worktree_path,omitempty"`
+	CommitSHA     string            `json:"commit_sha,omitempty"`
+	DiffSummary   string            `json:"diff_summary,omitempty"`
+}
+
+type RunIssueRef struct {
+	ConnectionID string `json:"connection_id,omitempty"`
+	Key          string `json:"key"`
+	Title        string `json:"title,omitempty"`
+	WebURL       string `json:"web_url,omitempty"`
+}
+
+type RunKnowledgeRef struct {
+	KBID    string `json:"kb_id"`
+	RelPath string `json:"rel_path"`
+	Title   string `json:"title,omitempty"`
+}
+
+type RunStagedFile struct {
+	Filename  string `json:"filename"`
+	MimeType  string `json:"mime_type,omitempty"`
+	Source    string `json:"source,omitempty"`     // "upload" | "issue:<KEY>"
+	DataB64   string `json:"data_b64,omitempty"`   // base64 payload for remote workers
+	LocalPath string `json:"local_path,omitempty"` // local file path when running on server host
+}
+
 type RunContract struct {
-	Goal               string   `json:"goal"`
-	AcceptanceCriteria string   `json:"acceptance_criteria"`
-	ReferenceAnchors   []string `json:"reference_anchors,omitempty"`
-	AllowedPaths       []string `json:"allowed_paths,omitempty"`
-	ForbiddenPaths     []string `json:"forbidden_paths,omitempty"`
-	VerifyCommands     []string `json:"verify_commands,omitempty"`
-	ReproduceCommand   string   `json:"reproduce_command,omitempty"`
-	MaxDiffFiles       int      `json:"max_diff_files,omitempty"`
-	MaxDiffLines       int      `json:"max_diff_lines,omitempty"`
-	MaxFixRounds       int      `json:"max_fix_rounds,omitempty"`
-	TimeoutSec         int      `json:"timeout_sec,omitempty"`
-	WorkspaceMode      string   `json:"workspace_mode,omitempty"`
-	Stages             []string `json:"stages,omitempty"`
-	PromptTemplate     string   `json:"prompt_template,omitempty"`
+	BatchID            string            `json:"batch_id,omitempty"`
+	BatchTitle         string            `json:"batch_title,omitempty"`
+	BatchMode          string            `json:"batch_mode,omitempty"` // "serial" | "parallel"
+	Goal               string            `json:"goal"`
+	Description        string            `json:"description,omitempty"`
+	AcceptanceCriteria string            `json:"acceptance_criteria"`
+	ReferenceAnchors   []string          `json:"reference_anchors,omitempty"`
+	Repos              []RunRepoTarget   `json:"repos,omitempty"`
+	IssueRefs          []RunIssueRef     `json:"issue_refs,omitempty"`
+	KnowledgeRefs      []RunKnowledgeRef `json:"knowledge_refs,omitempty"`
+	AttachmentIDs      []string          `json:"attachment_ids,omitempty"`
+	AllowedPaths       []string          `json:"allowed_paths,omitempty"`
+	ForbiddenPaths     []string          `json:"forbidden_paths,omitempty"`
+	VerifyCommands     []string          `json:"verify_commands,omitempty"`
+	ReproduceCommand   string            `json:"reproduce_command,omitempty"`
+	MaxDiffFiles       int               `json:"max_diff_files,omitempty"`
+	MaxDiffLines       int               `json:"max_diff_lines,omitempty"`
+	MaxFixRounds       int               `json:"max_fix_rounds,omitempty"`
+	TimeoutSec         int               `json:"timeout_sec,omitempty"`
+	WorkspaceMode      string            `json:"workspace_mode,omitempty"`
+	Stages             []string          `json:"stages,omitempty"`
+	Steps              []WorkflowStep    `json:"steps,omitempty"`
+	Edges              []WorkflowEdge    `json:"edges,omitempty"`
+	StepExecutionMode  string            `json:"step_execution_mode,omitempty"`
+	PromptTemplate     string            `json:"prompt_template,omitempty"`
 }
 
 type AutoRun struct {
@@ -110,18 +198,51 @@ type AutoRunStage struct {
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
 }
 
+type AutoRunDecision struct {
+	ID              string     `json:"id"`
+	ShortCode       string     `json:"short_code"` // e.g. "D1", "D2"
+	RunID           string     `json:"run_id"`
+	TaskID          string     `json:"task_id"`
+	TaskTitle       string     `json:"task_title,omitempty"`
+	StageSeq        int        `json:"stage_seq"` // 0-based step/stage index to resume from
+	StageName       string     `json:"stage_name"`
+	Question        string     `json:"question"`
+	Options         []string   `json:"options,omitempty"`
+	ContextSnapshot string     `json:"context_snapshot,omitempty"`
+	Status          string     `json:"status"` // "deferred" | "notified" | "answered" | "canceled"
+	Answer          string     `json:"answer,omitempty"`
+	AnsweredBy      string     `json:"answered_by,omitempty"`
+	NotifiedAt      *time.Time `json:"notified_at,omitempty"`
+	AnsweredAt      *time.Time `json:"answered_at,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+}
+
+type PendingDecisionPrompt struct {
+	StageSeq   int      `json:"stage_seq"`
+	StageName  string   `json:"stage_name"`
+	Question   string   `json:"question"`
+	Options    []string `json:"options,omitempty"`
+	Transcript string   `json:"transcript,omitempty"`
+}
+
 type AutoRunDetail struct {
-	Run    AutoRun        `json:"run"`
-	Stages []AutoRunStage `json:"stages"`
+	Run       AutoRun           `json:"run"`
+	Stages    []AutoRunStage    `json:"stages"`
+	Decisions []AutoRunDecision `json:"decisions,omitempty"`
 }
 
 // ClaimedAutoRun bundles everything a remote lagrangian-agent worker needs to
 // execute a claimed run autonomously.
 type ClaimedAutoRun struct {
-	Run      AutoRun          `json:"run"`
-	Template WorkflowTemplate `json:"template"`
-	Runner   AgentRunner      `json:"runner"`
-	Context  string           `json:"context"`
+	Run               AutoRun           `json:"run"`
+	Template          WorkflowTemplate  `json:"template"`
+	Runner            AgentRunner       `json:"runner"`
+	Context           string            `json:"context"`
+	StagedFiles       []RunStagedFile   `json:"staged_files,omitempty"`
+	ResumeFromSeq     int               `json:"resume_from_seq,omitempty"`
+	ResumeTranscript  string            `json:"resume_transcript,omitempty"`
+	ResolvedDecisions []AutoRunDecision `json:"resolved_decisions,omitempty"`
 }
 
 // AutoPickupRule is the internal backend rule model for tag-based automatic

@@ -160,6 +160,22 @@ type BotChatMessage struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+type BotPendingAction struct {
+	ID            string     `json:"id"`
+	ShortCode     string     `json:"short_code"` // e.g. "C1", "C2"
+	BotID         string     `json:"bot_id"`
+	SenderID      string     `json:"sender_id"`
+	ActionType    string     `json:"action_type"` // "delete_task" | "delete_progress" | "cancel_auto_run" | "cancel_auto_run_batch" | "cleanup_run_worktree" | "branch_action"
+	TargetSummary string     `json:"target_summary"`
+	PayloadJSON   string     `json:"payload_json"`
+	PreviewMD     string     `json:"preview_md"`
+	Status        string     `json:"status"` // "pending" | "confirmed" | "canceled" | "expired"
+	ResultMD      string     `json:"result_md,omitempty"`
+	ExpiresAt     time.Time  `json:"expires_at"`
+	CreatedAt     time.Time  `json:"created_at"`
+	ResolvedAt    *time.Time `json:"resolved_at,omitempty"`
+}
+
 type OutboxFlushResult struct {
 	Processed int `json:"processed"`
 	Sent      int `json:"sent"`

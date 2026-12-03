@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -530,6 +531,7 @@ func (s *Store) DeleteBotInstance(ctx context.Context, id string) error {
 	}
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM bot_routes WHERE bot_id = ?`, id)
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM bot_chat_messages WHERE bot_id = ?`, id)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM bot_pending_actions WHERE bot_id = ?`, id)
 	return nil
 }
 
@@ -603,6 +605,158 @@ func (s *Store) ClearBotChatMessages(ctx context.Context, botID, senderID string
 		DELETE FROM bot_chat_messages WHERE bot_id = ? AND sender_id = ?
 	`, strings.TrimSpace(botID), strings.TrimSpace(senderID))
 	return err
+}
+
+// --- Bot Pending High-Risk Action Confirmations ---
+
+func (s *Store) CreateBotPendingAction(ctx context.Context, a domain.BotPendingAction) (domain.BotPendingAction, error) {
+	now := time.Now().UTC()
+	if strings.TrimSpace(a.ID) == "" {
+		a.ID = "bact-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8]
+	}
+	a.BotID = strings.TrimSpace(a.BotID)
+	a.SenderID = strings.TrimSpace(a.SenderID)
+	a.ActionType = strings.TrimSpace(a.ActionType)
+	if a.Status == "" {
+		a.Status = "pending"
+	}
+	if a.PayloadJSON == "" {
+		a.PayloadJSON = "{}"
+	}
+	if a.CreatedAt.IsZero() {
+		a.CreatedAt = now
+	}
+	if a.ExpiresAt.IsZero() {
+		a.ExpiresAt = now.Add(15 * time.Minute)
+	}
+	if strings.TrimSpace(a.ShortCode) == "" {
+		var count int
+		_ = s.db.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM bot_pending_actions WHERE bot_id = ? AND sender_id = ?
+		`, a.BotID, a.SenderID).Scan(&count)
+		a.ShortCode = fmt.Sprintf("C%d", count+1)
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO bot_pending_actions (
+			id, short_code, bot_id, sender_id, action_type, target_summary,
+			payload_json, preview_md, status, result_md, expires_at, created_at, resolved_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')
+	`, a.ID, a.ShortCode, a.BotID, a.SenderID, a.ActionType, a.TargetSummary,
+		a.PayloadJSON, a.PreviewMD, a.Status, a.ResultMD,
+		a.ExpiresAt.UTC().Format(time.RFC3339Nano), a.CreatedAt.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return domain.BotPendingAction{}, err
+	}
+	return a, nil
+}
+
+func (s *Store) ExpireBotPendingActions(ctx context.Context, botID, senderID string, now time.Time) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE bot_pending_actions
+		SET status = 'expired', resolved_at = ?
+		WHERE bot_id = ? AND sender_id = ? AND status = 'pending' AND expires_at <= ?
+	`, now.UTC().Format(time.RFC3339Nano), strings.TrimSpace(botID), strings.TrimSpace(senderID), now.UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+func (s *Store) ListBotPendingActions(ctx context.Context, botID, senderID, status string, limit int) ([]domain.BotPendingAction, error) {
+	botID = strings.TrimSpace(botID)
+	senderID = strings.TrimSpace(senderID)
+	status = strings.TrimSpace(status)
+	if status == "" || status == "pending" {
+		_ = s.ExpireBotPendingActions(ctx, botID, senderID, time.Now().UTC())
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	query := `
+		SELECT id, short_code, bot_id, sender_id, action_type, target_summary,
+		       payload_json, preview_md, status, result_md, expires_at, created_at, resolved_at
+		FROM bot_pending_actions
+		WHERE bot_id = ? AND sender_id = ?`
+	args := []any{botID, senderID}
+	if status != "" && status != "all" {
+		query += ` AND status = ?`
+		args = append(args, status)
+	}
+	query += ` ORDER BY created_at DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.BotPendingAction, 0)
+	for rows.Next() {
+		a, err := scanBotPendingAction(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetBotPendingActionByCodeOrID(ctx context.Context, botID, senderID, codeOrID string) (domain.BotPendingAction, error) {
+	botID = strings.TrimSpace(botID)
+	senderID = strings.TrimSpace(senderID)
+	needle := strings.TrimSpace(codeOrID)
+	_ = s.ExpireBotPendingActions(ctx, botID, senderID, time.Now().UTC())
+
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, short_code, bot_id, sender_id, action_type, target_summary,
+		       payload_json, preview_md, status, result_md, expires_at, created_at, resolved_at
+		FROM bot_pending_actions
+		WHERE bot_id = ? AND sender_id = ? AND (UPPER(short_code) = UPPER(?) OR id = ?)
+		ORDER BY created_at DESC LIMIT 1
+	`, botID, senderID, needle, needle)
+	a, err := scanBotPendingAction(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.BotPendingAction{}, ErrNotFound
+	}
+	return a, err
+}
+
+func (s *Store) ResolveBotPendingAction(ctx context.Context, id, status, resultMD string) (domain.BotPendingAction, error) {
+	now := time.Now().UTC()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE bot_pending_actions
+		SET status = ?, result_md = ?, resolved_at = ?
+		WHERE id = ? AND status = 'pending'
+	`, strings.TrimSpace(status), resultMD, now.Format(time.RFC3339Nano), strings.TrimSpace(id))
+	if err != nil {
+		return domain.BotPendingAction{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return domain.BotPendingAction{}, ErrNotFound
+	}
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, short_code, bot_id, sender_id, action_type, target_summary,
+		       payload_json, preview_md, status, result_md, expires_at, created_at, resolved_at
+		FROM bot_pending_actions WHERE id = ?
+	`, strings.TrimSpace(id))
+	return scanBotPendingAction(row)
+}
+
+func scanBotPendingAction(row mcpRowScanner) (domain.BotPendingAction, error) {
+	var a domain.BotPendingAction
+	var expiresRaw, createdRaw, resolvedRaw string
+	if err := row.Scan(
+		&a.ID, &a.ShortCode, &a.BotID, &a.SenderID, &a.ActionType, &a.TargetSummary,
+		&a.PayloadJSON, &a.PreviewMD, &a.Status, &a.ResultMD, &expiresRaw, &createdRaw, &resolvedRaw,
+	); err != nil {
+		return domain.BotPendingAction{}, err
+	}
+	a.ExpiresAt = parseTime(expiresRaw)
+	a.CreatedAt = parseTime(createdRaw)
+	if strings.TrimSpace(resolvedRaw) != "" {
+		t := parseTime(resolvedRaw)
+		if !t.IsZero() {
+			a.ResolvedAt = &t
+		}
+	}
+	return a, nil
 }
 
 func (s *Store) ListBotRoutes(ctx context.Context) ([]domain.BotRoute, error) {

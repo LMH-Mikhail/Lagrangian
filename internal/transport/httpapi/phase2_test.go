@@ -333,6 +333,46 @@ func TestPhase2GitLabJiraAndRemoteLinks(t *testing.T) {
 	if len(detail.RemoteLinks) != 1 || detail.RemoteLinks[0].RemoteKey != "ENG-101" {
 		t.Fatalf("expected remote link in task detail, got %+v", detail.RemoteLinks)
 	}
+
+	// Verify OrbitSnapshot Ring 2 aligns strictly with live active tracked issues:
+	// ENG-101 is currently "paused", so it must NOT appear in Ring 2 even though linked to the task.
+	resp = doJSON(t, "GET", ts.URL+"/api/v1/system/orbit", "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("orbit status=%d", resp.StatusCode)
+	}
+	var orbPaused domain.OrbitSnapshot
+	_ = json.NewDecoder(resp.Body).Decode(&orbPaused)
+	_ = resp.Body.Close()
+	for _, n := range orbPaused.Nodes {
+		if n.Kind == "issue" {
+			t.Fatalf("expected 0 Ring 2 issues while ENG-101 is paused, got %+v", n)
+		}
+	}
+
+	// Switch ENG-101 back to "active" -> must immediately appear in Ring 2 with task_issue edge
+	resp = doJSON(t, "PUT", ts.URL+"/api/v1/integrations/followups", "", map[string]any{
+		"connection_id": jiraConn.ID,
+		"issue_key":     "ENG-101",
+		"local_state":   "active",
+	})
+	_ = resp.Body.Close()
+
+	resp = doJSON(t, "GET", ts.URL+"/api/v1/system/orbit", "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("orbit active status=%d", resp.StatusCode)
+	}
+	var orbActive domain.OrbitSnapshot
+	_ = json.NewDecoder(resp.Body).Decode(&orbActive)
+	_ = resp.Body.Close()
+	foundRing2 := false
+	for _, n := range orbActive.Nodes {
+		if n.Kind == "issue" && n.Label == "ENG-101" && n.Ring == 2 {
+			foundRing2 = true
+		}
+	}
+	if !foundRing2 {
+		t.Fatalf("expected active ENG-101 in OrbitSnapshot Ring 2, got nodes=%+v", orbActive.Nodes)
+	}
 }
 
 func TestPhase2KnowledgeBasesLocalRemoteGitAndFTS5Search(t *testing.T) {
@@ -691,5 +731,177 @@ func TestPhase2GitHubCodeHostAdapter(t *testing.T) {
 	_ = resp.Body.Close()
 	if len(cmRes.Commits) != 1 || cmRes.Commits[0].SHA != "ccc111222333" || cmRes.Commits[0].Title != "feat: add github adapter" {
 		t.Fatalf("unexpected github fallback commits: %+v", cmRes.Commits)
+	}
+}
+
+func TestPhase2SyncTaskRemoteLinksAndAutoDiscoverBranchMR(t *testing.T) {
+	jiraStatus := "解决中"
+	mrState := "opened"
+
+	jiraSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/rest/api/2/myself":
+			_ = json.NewEncoder(w).Encode(map[string]any{"displayName": "Mock User", "name": "mock"})
+		case r.URL.Path == "/rest/api/2/issue/KDM-1474":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"key": "KDM-1474",
+				"fields": map[string]any{
+					"summary": "日志上下文重复行修复",
+					"status":  map[string]any{"name": jiraStatus},
+				},
+			})
+		case r.URL.Path == "/rest/api/2/search":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issues": []map[string]any{
+					{
+						"key": "KDM-1474",
+						"fields": map[string]any{
+							"summary": "日志上下文重复行修复",
+							"status":  map[string]any{"name": jiraStatus},
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer jiraSrv.Close()
+
+	glSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/v4/user":
+			_ = json.NewEncoder(w).Encode(map[string]any{"username": "dev.mock"})
+		case r.URL.Path == "/api/v4/projects" && r.URL.Query().Get("search") == "q-fnd":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": 102, "name": "q-fnd", "path_with_namespace": "cloud/q-fnd"},
+			})
+		case strings.Contains(r.URL.EscapedPath(), "cloud%2Fq-fnd/merge_requests") && r.URL.Query().Get("source_branch") == "fix/KDM-1474":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"iid":           77,
+					"title":         "fix: 【KDM-1474】修复日志上下文重复行",
+					"state":         mrState,
+					"source_branch": "fix/KDM-1474",
+					"target_branch": "qdata-master",
+					"web_url":       "https://gitlab.example/cloud/q-fnd/-/merge_requests/77",
+					"references":    map[string]any{"full": "cloud/q-fnd!77"},
+				},
+			})
+		case strings.Contains(r.URL.EscapedPath(), "cloud%2Fq-fnd/merge_requests/77"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"iid":           77,
+				"title":         "fix: 【KDM-1474】修复日志上下文重复行",
+				"state":         mrState,
+				"source_branch": "fix/KDM-1474",
+				"target_branch": "qdata-master",
+				"web_url":       "https://gitlab.example/cloud/q-fnd/-/merge_requests/77",
+				"references":    map[string]any{"full": "cloud/q-fnd!77"},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode([]any{})
+		}
+	}))
+	defer glSrv.Close()
+
+	ts, svc := newTestServer(t)
+	if _, err := svc.InitSetup(core.SetupInitInput{Mode: "standalone", AuthEnabled: false}); err != nil {
+		t.Fatalf("InitSetup: %v", err)
+	}
+
+	// Create Jira & GitLab connections
+	jResp := doJSON(t, "POST", ts.URL+"/api/v1/integrations/connections", "", map[string]any{
+		"kind": "issue_tracker", "driver": "jira", "name": "MockJira",
+		"base_url": jiraSrv.URL, "auth_type": "pat", "secret": "jira-tok",
+	})
+	var jConn domain.IntegrationConnection
+	_ = json.NewDecoder(jResp.Body).Decode(&jConn)
+	_ = jResp.Body.Close()
+
+	gResp := doJSON(t, "POST", ts.URL+"/api/v1/integrations/connections", "", map[string]any{
+		"kind": "code_host", "driver": "gitlab", "name": "MockGitLab",
+		"base_url": glSrv.URL, "auth_type": "pat", "secret": "gl-tok",
+	})
+	var gConn domain.IntegrationConnection
+	_ = json.NewDecoder(gResp.Body).Decode(&gConn)
+	_ = gResp.Body.Close()
+
+	// Create task, bind stale Jira issue ("待解决") + repo branch ("q-fnd @ fix/KDM-1474")
+	tResp := doJSON(t, "POST", ts.URL+"/api/v1/tasks", "", map[string]any{"title": "KDM缺陷修复", "status": "in_progress"})
+	var task domain.Task
+	_ = json.NewDecoder(tResp.Body).Decode(&task)
+	_ = tResp.Body.Close()
+
+	lr := doJSON(t, "POST", ts.URL+"/api/v1/tasks/"+task.ID+"/remote-links", "", map[string]any{
+		"connection_id": jConn.ID, "remote_kind": "issue", "remote_key": "KDM-1474",
+		"title": "旧标题", "remote_state": "待解决",
+	})
+	if lr.StatusCode != http.StatusCreated {
+		var errBody map[string]any
+		_ = json.NewDecoder(lr.Body).Decode(&errBody)
+		t.Fatalf("link remote status=%d body=%+v (jConn=%+v task=%+v)", lr.StatusCode, errBody, jConn, task)
+	}
+	_ = lr.Body.Close()
+
+	rr := doJSON(t, "POST", ts.URL+"/api/v1/tasks/"+task.ID+"/repos", "", map[string]any{
+		"repo_name": "q-fnd", "branch_name": "fix/KDM-1474",
+	})
+	if rr.StatusCode != http.StatusCreated {
+		var errBody map[string]any
+		_ = json.NewDecoder(rr.Body).Decode(&errBody)
+		t.Fatalf("bind repo status=%d body=%+v", rr.StatusCode, errBody)
+	}
+	_ = rr.Body.Close()
+
+	// 1. Sync remote links -> refreshes Jira status to "解决中" AND auto-discovers MR cloud/q-fnd!77 ("opened")
+	sResp := doJSON(t, "POST", ts.URL+"/api/v1/tasks/"+task.ID+"/remote-links/sync", "", map[string]any{"discover_mrs": true})
+	if sResp.StatusCode != http.StatusOK {
+		t.Fatalf("sync status=%d", sResp.StatusCode)
+	}
+	var syncRes struct {
+		RemoteLinks   []domain.RemoteLink `json:"remote_links"`
+		IssuesUpdated int                 `json:"issues_updated"`
+		MRsDiscovered int                 `json:"mrs_discovered"`
+	}
+	_ = json.NewDecoder(sResp.Body).Decode(&syncRes)
+	_ = sResp.Body.Close()
+	if syncRes.IssuesUpdated != 1 || syncRes.MRsDiscovered != 1 || len(syncRes.RemoteLinks) != 2 {
+		t.Fatalf("expected 1 issue updated + 1 MR discovered, got %+v", syncRes)
+	}
+	var gotIssueState, gotMRState string
+	for _, rl := range syncRes.RemoteLinks {
+		if rl.RemoteKind == "issue" && rl.RemoteKey == "KDM-1474" {
+			gotIssueState = rl.RemoteState
+		}
+		if rl.RemoteKind == "merge_request" && rl.RemoteKey == "cloud/q-fnd!77" {
+			gotMRState = rl.RemoteState
+		}
+	}
+	if gotIssueState != "解决中" || gotMRState != "opened" {
+		t.Fatalf("unexpected synced states: issue=%q mr=%q", gotIssueState, gotMRState)
+	}
+
+	// 2. MR merges remotely + Jira transitions to "已完成" -> passive Jira search updates issue & sync updates MR to "merged"
+	jiraStatus = "已完成"
+	mrState = "merged"
+	pResp := doJSON(t, "GET", ts.URL+"/api/v1/integrations/connections/"+jConn.ID+"/jira/issues", "", nil)
+	_ = pResp.Body.Close()
+
+	sResp2 := doJSON(t, "POST", ts.URL+"/api/v1/tasks/"+task.ID+"/remote-links/sync", "", map[string]any{"discover_mrs": false})
+	var syncRes2 struct {
+		RemoteLinks []domain.RemoteLink `json:"remote_links"`
+		MRsUpdated  int                 `json:"mrs_updated"`
+	}
+	_ = json.NewDecoder(sResp2.Body).Decode(&syncRes2)
+	_ = sResp2.Body.Close()
+	for _, rl := range syncRes2.RemoteLinks {
+		if rl.RemoteKind == "issue" && rl.RemoteState != "已完成" {
+			t.Fatalf("expected issue passively updated to 已完成, got %q", rl.RemoteState)
+		}
+		if rl.RemoteKind == "merge_request" && rl.RemoteState != "merged" {
+			t.Fatalf("expected MR updated to merged, got %q", rl.RemoteState)
+		}
 	}
 }

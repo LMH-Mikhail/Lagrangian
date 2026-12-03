@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { api, attachmentAccessURL } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
+import { askConfirm } from '../utils/confirm'
 import type {
   AppConfig,
   Attachment,
@@ -160,9 +161,24 @@ const remoteForm = reactive({
   branch: '',
 })
 const remoteProjectOptions = ref<string[]>([])
+const remoteBranchOptions = ref<string[]>([])
+const loadingRemoteBranches = ref(false)
+let remoteBranchTimer: ReturnType<typeof setTimeout> | null = null
+let remoteBranchReqSeq = 0
 const remoteCommits = ref<GitLabRemoteCommit[]>([])
 const selectedRemoteSHAs = ref<string[]>([])
 const loadingRemoteCommits = ref(false)
+const syncingRemoteLinks = ref(false)
+const lastRemoteSyncAt = new Map<string, number>()
+const unlinkedMRInSession = new Set<string>()
+const AUTO_SYNC_TTL_MS = 60_000
+
+const remoteBranchFuzzyChips = computed(() => {
+  const q = remoteForm.branch.trim()
+  if (remoteBranchOptions.value.length === 0) return []
+  if (q && remoteBranchOptions.value.includes(q)) return []
+  return remoteBranchOptions.value.slice(0, 8)
+})
 
 const statusMap = computed(() => {
   const m = new Map<string, { label: string; color: string }>()
@@ -257,9 +273,90 @@ async function loadDetail(id: string) {
   try {
     detail.value = await api.getTaskDetail(id)
     showCandidates.value = false
+    // Background non-blocking refresh of bound issue states & branch MRs (60s throttle per task)
+    const hasRemoteTargets =
+      (detail.value.remote_links?.length || 0) > 0 || (detail.value.repos?.length || 0) > 0
+    const prevSync = lastRemoteSyncAt.get(id) || 0
+    if (hasRemoteTargets && Date.now() - prevSync > AUTO_SYNC_TTL_MS) {
+      const discover = !unlinkedMRInSession.has(id)
+      void syncRemoteLinks(id, discover, true)
+    }
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '加载任务详情失败'
   }
+}
+
+async function syncRemoteLinks(taskId?: string, discoverMRs = true, silent = false) {
+  const id = taskId || detail.value?.task.id
+  if (!id || syncingRemoteLinks.value) return
+  syncingRemoteLinks.value = true
+  if (!silent) {
+    errorMsg.value = ''
+    noticeMsg.value = ''
+  }
+  try {
+    lastRemoteSyncAt.set(id, Date.now())
+    if (!silent) {
+      unlinkedMRInSession.delete(id)
+    }
+    const res = await api.syncTaskRemoteLinks(id, discoverMRs)
+    if (detail.value && detail.value.task.id === id) {
+      detail.value = {
+        ...detail.value,
+        remote_links: res.remote_links || [],
+      }
+    }
+    if (!silent) {
+      const parts: string[] = []
+      if (res.issues_updated > 0) parts.push(`更新 ${res.issues_updated} 条工单状态`)
+      if (res.mrs_discovered > 0) parts.push(`新关联 ${res.mrs_discovered} 条 MR/PR`)
+      if (res.mrs_updated > 0) parts.push(`更新 ${res.mrs_updated} 条 MR/PR`)
+      if (parts.length > 0) {
+        noticeMsg.value = `远端同步完成：${parts.join('，')}。`
+      } else {
+        noticeMsg.value = '远端状态已是最新，未发现新的分支 MR / PR。'
+      }
+      if (res.warnings && res.warnings.length > 0) {
+        errorMsg.value = res.warnings[0]
+      }
+      emit('changed')
+    }
+  } catch (err) {
+    if (!silent) {
+      errorMsg.value = err instanceof Error ? err.message : '同步远端工单与 MR 失败'
+    }
+  } finally {
+    syncingRemoteLinks.value = false
+  }
+}
+
+function remoteStateBadgeStyle(kind: string, state?: string): Record<string, string> {
+  const s = (state || '').trim().toLowerCase()
+  if (s === 'merged' || s === '已解决' || s === '已完成' || s === 'done' || s === 'resolved') {
+    return { background: 'var(--ok-bg)', color: 'var(--accent-emerald)' }
+  }
+  if (s === 'opened' || s === 'open' || s === '解决中' || s === '处理中' || s === 'in progress') {
+    return { background: 'var(--bg-active)', color: 'var(--accent-primary)' }
+  }
+  if (s === 'closed' || s === '已关闭') {
+    return { opacity: '0.75' }
+  }
+  if (kind === 'merge_request') {
+    return { background: 'var(--bg-active)', color: 'var(--accent-primary)' }
+  }
+  return {}
+}
+
+function remoteStateLabel(kind: string, state?: string): string {
+  const s = (state || '').trim()
+  if (!s) return '-'
+  if (kind === 'merge_request') {
+    const low = s.toLowerCase()
+    if (low === 'opened' || low === 'open') return '待合并 (opened)'
+    if (low === 'merged') return '已合并 (merged)'
+    if (low === 'closed') return '已关闭 (closed)'
+  }
+  return s
 }
 
 async function selectTask(id: string) {
@@ -367,7 +464,13 @@ async function patchCurrentTask(patch: Partial<Task>) {
 
 async function removeCurrentTask() {
   if (!detail.value) return
-  if (!confirm(`确认删除任务「${detail.value.task.title}」及其关联记录？`)) return
+  const ok = await askConfirm({
+    title: '删除任务',
+    message: `确认删除任务「${detail.value.task.title}」及其关联记录？此操作不可撤销。`,
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
   await api.deleteTask(detail.value.task.id)
   detail.value = null
   selectedId.value = ''
@@ -555,6 +658,10 @@ async function unlinkRemote(linkId: string) {
   if (!detail.value) return
   errorMsg.value = ''
   try {
+    const target = detail.value.remote_links.find((x) => x.id === linkId)
+    if (target?.remote_kind === 'merge_request') {
+      unlinkedMRInSession.add(detail.value.task.id)
+    }
     await api.unlinkRemote(detail.value.task.id, linkId)
     await loadDetail(detail.value.task.id)
     emit('changed')
@@ -576,6 +683,88 @@ async function loadRemoteProjectOptions(connId: string) {
   }
 }
 
+function matchFullRemoteProject(raw: string): string {
+  const s = raw.trim()
+  if (!s || s.includes('/')) return s
+  const low = s.toLowerCase()
+  const hit = remoteProjectOptions.value.find((p) => {
+    const seg = p.includes('/') ? p.slice(p.lastIndexOf('/') + 1) : p
+    return seg.toLowerCase() === low
+  })
+  return hit || s
+}
+
+async function loadRemoteBranchOptions(searchOverride?: string) {
+  const connId = remoteForm.connection_id
+  const proj = matchFullRemoteProject(remoteForm.project)
+  if (!connId || !proj) {
+    remoteBranchOptions.value = []
+    return
+  }
+  const seq = ++remoteBranchReqSeq
+  loadingRemoteBranches.value = true
+  try {
+    const res = await api.codeHostBranches(
+      connId,
+      proj,
+      (searchOverride ?? remoteForm.branch).trim(),
+      30,
+    )
+    if (seq === remoteBranchReqSeq) {
+      remoteBranchOptions.value = (res.branches || []).filter(Boolean)
+    }
+  } catch {
+    // ignore autocomplete fetch failure while typing
+  } finally {
+    if (seq === remoteBranchReqSeq) {
+      loadingRemoteBranches.value = false
+    }
+  }
+}
+
+function scheduleLoadRemoteBranches() {
+  if (remoteBranchTimer) {
+    clearTimeout(remoteBranchTimer)
+    remoteBranchTimer = null
+  }
+  remoteBranchTimer = setTimeout(() => {
+    remoteBranchTimer = null
+    if (showRemoteCommits.value) {
+      loadRemoteBranchOptions()
+    }
+  }, 220)
+}
+
+function onRemoteConnChange() {
+  remoteBranchOptions.value = []
+  loadRemoteProjectOptions(remoteForm.connection_id).then(() => {
+    if (remoteForm.project.trim()) {
+      remoteForm.project = matchFullRemoteProject(remoteForm.project)
+      loadRemoteBranchOptions()
+    }
+  })
+}
+
+watch(
+  () => [showRemoteCommits.value, remoteForm.connection_id, remoteForm.project, remoteForm.branch],
+  ([open, connId, proj]) => {
+    if (!open || !connId || !String(proj || '').trim()) return
+    scheduleLoadRemoteBranches()
+  },
+)
+
+onUnmounted(() => {
+  if (remoteBranchTimer) {
+    clearTimeout(remoteBranchTimer)
+    remoteBranchTimer = null
+  }
+})
+
+async function pickRemoteBranch(branchName: string) {
+  remoteForm.branch = branchName
+  await queryRemoteCommits()
+}
+
 async function openRemoteCommits() {
   showRemoteCommits.value = !showRemoteCommits.value
   if (showRemoteCommits.value) {
@@ -588,6 +777,10 @@ async function openRemoteCommits() {
     }
     if (remoteForm.connection_id) {
       await loadRemoteProjectOptions(remoteForm.connection_id)
+      if (remoteForm.project.trim()) {
+        remoteForm.project = matchFullRemoteProject(remoteForm.project)
+        await loadRemoteBranchOptions()
+      }
     }
   }
 }
@@ -600,10 +793,51 @@ async function queryRemoteCommits() {
   loadingRemoteCommits.value = true
   errorMsg.value = ''
   try {
+    const resolvedProj = matchFullRemoteProject(remoteForm.project)
+    if (resolvedProj && resolvedProj !== remoteForm.project) {
+      remoteForm.project = resolvedProj
+    }
+    let resolvedBranch = remoteForm.branch.trim()
+    const exactKnown = remoteBranchOptions.value.find(
+      (b) => b.toLowerCase() === resolvedBranch.toLowerCase(),
+    )
+    if (exactKnown) {
+      resolvedBranch = exactKnown
+      remoteForm.branch = exactKnown
+    } else {
+      try {
+        const searchRes = await api.codeHostBranches(
+          remoteForm.connection_id,
+          resolvedProj,
+          resolvedBranch,
+          20,
+        )
+        const names = (searchRes.branches || []).filter(Boolean)
+        if (names.length > 0) {
+          remoteBranchOptions.value = names
+          const exactHit = names.find((b) => b.toLowerCase() === resolvedBranch.toLowerCase())
+          if (exactHit) {
+            resolvedBranch = exactHit
+            remoteForm.branch = exactHit
+          } else if (names.length === 1) {
+            resolvedBranch = names[0]
+            remoteForm.branch = names[0]
+            noticeMsg.value = `已模糊匹配分支：${names[0]}`
+          } else {
+            remoteCommits.value = []
+            selectedRemoteSHAs.value = []
+            noticeMsg.value = `模糊匹配到 ${names.length} 个分支，请点击下方候选分支或补充完整名称。`
+            return
+          }
+        }
+      } catch {
+        // fallback to direct commit/MR query if branch search fails
+      }
+    }
     const res = await api.gitlabCommits(
       remoteForm.connection_id,
-      remoteForm.project.trim(),
-      remoteForm.branch.trim(),
+      resolvedProj,
+      resolvedBranch,
     )
     remoteCommits.value = res.commits
     selectedRemoteSHAs.value = []
@@ -931,22 +1165,41 @@ async function unlinkAgentThread(threadId: string) {
           </div>
         </div>
 
-        <div v-if="detail.remote_links?.length" class="card stack">
-          <strong>关联外部工单与 Merge Request ({{ detail.remote_links.length }})</strong>
+        <div v-if="detail.remote_links?.length || detail.repos?.length" class="card stack">
+          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+            <strong>关联外部工单与 Merge Request ({{ detail.remote_links.length }})</strong>
+            <button
+              class="ghost"
+              :disabled="syncingRemoteLinks"
+              @click="syncRemoteLinks(detail.task.id, true, false)"
+            >
+              {{ syncingRemoteLinks ? '同步远端中…' : '同步工单状态与分支 MR' }}
+            </button>
+          </div>
+          <div v-if="!detail.remote_links.length" class="muted" style="font-size: 13px">
+            暂无已关联的外部工单或 MR / PR，可点击右上角「同步工单状态与分支 MR」按已绑定分支自动发现。
+          </div>
           <div v-for="rl in detail.remote_links" :key="rl.id" class="row commit-row">
-            <span class="badge">{{ rl.remote_kind === 'issue' ? 'Jira' : 'MR' }}</span>
+            <span
+              class="badge"
+              :style="rl.remote_kind === 'merge_request' ? { background: 'var(--bg-active)', color: 'var(--accent-primary)' } : {}"
+            >
+              {{ rl.remote_kind === 'issue' ? '工单' : 'MR / PR' }}
+            </span>
             <a
               v-if="rl.web_url"
               :href="rl.web_url"
               target="_blank"
               rel="noopener"
-              style="color: var(--accent-cyan); text-decoration: none; font-weight: 600"
+              style="color: var(--accent-cyan); text-decoration: none; font-weight: 600; white-space: nowrap"
             >
               {{ rl.remote_key }}
             </a>
-            <code v-else>{{ rl.remote_key }}</code>
-            <span style="flex: 1">{{ rl.title }}</span>
-            <span class="badge">{{ rl.remote_state || '-' }}</span>
+            <code v-else style="white-space: nowrap">{{ rl.remote_key }}</code>
+            <span style="flex: 1; min-width: 0">{{ rl.title }}</span>
+            <span class="badge" :style="remoteStateBadgeStyle(rl.remote_kind, rl.remote_state)">
+              {{ remoteStateLabel(rl.remote_kind, rl.remote_state) }}
+            </span>
             <button class="ghost danger" @click="unlinkRemote(rl.id)">解绑</button>
           </div>
         </div>
@@ -982,7 +1235,7 @@ async function unlinkAgentThread(threadId: string) {
             <div class="grid-3">
               <select
                 v-model="remoteForm.connection_id"
-                @change="loadRemoteProjectOptions(remoteForm.connection_id)"
+                @change="onRemoteConnChange"
               >
                 <option v-for="c in gitlabConns" :key="c.id" :value="c.id">
                   [{{ c.driver }}] {{ c.name }}
@@ -997,7 +1250,15 @@ async function unlinkAgentThread(threadId: string) {
                 <option v-for="p in remoteProjectOptions" :key="p" :value="p" />
               </datalist>
               <div class="row">
-                <input v-model="remoteForm.branch" placeholder="远端分支名（支持已删分支 MR/PR 回退）" />
+                <input
+                  v-model="remoteForm.branch"
+                  list="remote-branch-suggestions"
+                  placeholder="远端分支名（支持模糊搜索，如 1466 / fix/）"
+                  @keyup.enter="queryRemoteCommits"
+                />
+                <datalist id="remote-branch-suggestions">
+                  <option v-for="b in remoteBranchOptions" :key="b" :value="b" />
+                </datalist>
                 <button
                   class="primary"
                   style="white-space: nowrap"
@@ -1007,6 +1268,25 @@ async function unlinkAgentThread(threadId: string) {
                   {{ loadingRemoteCommits ? '查询中…' : '查询' }}
                 </button>
               </div>
+            </div>
+            <div
+              v-if="loadingRemoteBranches || remoteBranchFuzzyChips.length"
+              class="row"
+              style="flex-wrap: wrap; gap: 6px; align-items: center"
+            >
+              <span class="muted" style="font-size: 12px">
+                {{ loadingRemoteBranches ? '搜索候选分支…' : '候选分支（点击直接查询）：' }}
+              </span>
+              <button
+                v-for="b in remoteBranchFuzzyChips"
+                :key="b"
+                type="button"
+                class="ghost"
+                style="padding: 2px 8px; font-size: 12px; border: 1px solid var(--hairline)"
+                @click="pickRemoteBranch(b)"
+              >
+                {{ b }}
+              </button>
             </div>
             <label v-for="rc in remoteCommits" :key="rc.sha" class="row cand-row">
               <input
@@ -1076,7 +1356,7 @@ async function unlinkAgentThread(threadId: string) {
             <code>{{ c.sha.slice(0, 8) }}</code>
             <span style="flex: 1">{{ c.title }}</span>
             <span class="badge">{{ c.repo_name }}</span>
-            <span class="muted" style="font-size: 11px">{{ c.source }}</span>
+            <span v-if="c.branch_name" class="muted" style="font-size: 11px">{{ c.branch_name }}</span>
             <button class="ghost danger" @click="unbindCommit(c.id)">解绑</button>
           </div>
 

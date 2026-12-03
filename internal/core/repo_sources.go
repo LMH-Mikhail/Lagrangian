@@ -8,11 +8,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lagrangian-dev/lagrangian/internal/components/codehost/gitlab"
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 	"github.com/lagrangian-dev/lagrangian/internal/gitops"
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
@@ -362,6 +364,8 @@ func (s *Service) fetchRemoteHostSourceRepos(ctx context.Context, src domain.Rep
 		return nil, fmt.Errorf("%w: 代码托管连接 %s 已停用", ErrValidation, conn.Name)
 	}
 
+	branchLimit, branchSort := resolveCodeHostBranchPolicy(conn)
+
 	type remoteProj struct {
 		Name          string
 		FullPath      string
@@ -441,7 +445,10 @@ func (s *Service) fetchRemoteHostSourceRepos(ctx context.Context, src domain.Rep
 					SyncedAt:       now,
 					UpdatedAt:      now,
 				}
-				branches, berr := client.ListBranches(ctx, proj.FullPath, 100)
+				branches, berr := client.QueryBranches(ctx, proj.FullPath, gitlab.BranchQueryOptions{
+					Limit: branchLimit,
+					Sort:  branchSort,
+				})
 				if berr != nil {
 					wr.Error = berr.Error()
 				} else {
@@ -455,7 +462,9 @@ func (s *Service) fetchRemoteHostSourceRepos(ctx context.Context, src domain.Rep
 							wr.LastCommitSubject = b.CommitSubject
 						}
 					}
-					sort.Strings(names)
+					if branchSort == "name_asc" {
+						sort.Strings(names)
+					}
 					wr.RemoteBranches = names
 				}
 				results[idx] = wr
@@ -530,7 +539,7 @@ func (s *Service) fetchRemoteHostSourceRepos(ctx context.Context, src domain.Rep
 					SyncedAt:       now,
 					UpdatedAt:      now,
 				}
-				branches, berr := client.ListBranches(ctx, proj.FullPath, 100)
+				branches, berr := client.QueryBranches(ctx, proj.FullPath, "", branchSort, branchLimit)
 				if berr != nil {
 					wr.Error = berr.Error()
 				} else {
@@ -542,7 +551,9 @@ func (s *Service) fetchRemoteHostSourceRepos(ctx context.Context, src domain.Rep
 							wr.LastCommitSHA = b.CommitSHA
 						}
 					}
-					sort.Strings(names)
+					if branchSort == "name_asc" {
+						sort.Strings(names)
+					}
 					wr.RemoteBranches = names
 				}
 				results[idx] = wr
@@ -570,6 +581,7 @@ func (s *Service) executeRemoteHostBranchAction(ctx context.Context, wr domain.W
 		return "", wr, err
 	}
 
+	branchLimit, branchSort := resolveCodeHostBranchPolicy(conn)
 	now := time.Now().UTC()
 	switch conn.Driver {
 	case "gitlab":
@@ -585,7 +597,10 @@ func (s *Service) executeRemoteHostBranchAction(ctx context.Context, wr domain.W
 			}
 			outMsg = fmt.Sprintf("GitLab 远端分支已创建：%s (SHA %s)", created.Name, truncateRunes(created.CommitSHA, 8))
 		}
-		branches, berr := client.ListBranches(ctx, wr.RepoPath, 100)
+		branches, berr := client.QueryBranches(ctx, wr.RepoPath, gitlab.BranchQueryOptions{
+			Limit: branchLimit,
+			Sort:  branchSort,
+		})
 		if berr != nil {
 			return outMsg, wr, berr
 		}
@@ -598,12 +613,18 @@ func (s *Service) executeRemoteHostBranchAction(ctx context.Context, wr domain.W
 				wr.LastCommitSubject = b.CommitSubject
 			}
 		}
-		sort.Strings(names)
+		if branchSort == "name_asc" {
+			sort.Strings(names)
+		}
 		wr.RemoteBranches = names
 		wr.SyncedAt = now
 		wr.UpdatedAt = now
 		if outMsg == "" {
-			outMsg = fmt.Sprintf("已通过 GitLab API 刷新 %s，共 %d 条远端分支。", wr.RepoPath, len(names))
+			sortDesc := "按更新时间倒序"
+			if branchSort == "name_asc" {
+				sortDesc = "按字母升序"
+			}
+			outMsg = fmt.Sprintf("已通过 GitLab API 刷新 %s，共 %d 条远端分支（%s，上限 %d）。", wr.RepoPath, len(names), sortDesc, branchLimit)
 		}
 		return outMsg, wr, nil
 
@@ -617,7 +638,7 @@ func (s *Service) executeRemoteHostBranchAction(ctx context.Context, wr domain.W
 			}
 			outMsg = fmt.Sprintf("GitHub 远端分支已创建：%s (SHA %s)", created.Name, truncateRunes(created.CommitSHA, 8))
 		}
-		branches, berr := client.ListBranches(ctx, wr.RepoPath, 100)
+		branches, berr := client.QueryBranches(ctx, wr.RepoPath, "", branchSort, branchLimit)
 		if berr != nil {
 			return outMsg, wr, berr
 		}
@@ -628,16 +649,38 @@ func (s *Service) executeRemoteHostBranchAction(ctx context.Context, wr domain.W
 				wr.LastCommitSHA = b.CommitSHA
 			}
 		}
-		sort.Strings(names)
+		if branchSort == "name_asc" {
+			sort.Strings(names)
+		}
 		wr.RemoteBranches = names
 		wr.SyncedAt = now
 		wr.UpdatedAt = now
 		if outMsg == "" {
-			outMsg = fmt.Sprintf("已通过 GitHub API 刷新 %s，共 %d 条远端分支。", wr.RepoPath, len(names))
+			outMsg = fmt.Sprintf("已通过 GitHub API 刷新 %s，共 %d 条远端分支（上限 %d）。", wr.RepoPath, len(names), branchLimit)
 		}
 		return outMsg, wr, nil
 
 	default:
 		return "", wr, fmt.Errorf("不支持的远端驱动: %s", conn.Driver)
 	}
+}
+
+func resolveCodeHostBranchPolicy(conn domain.IntegrationConnection) (limit int, sortMode string) {
+	limit = 100
+	if raw := strings.TrimSpace(conn.Options["branch_limit"]); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	if limit < 10 {
+		limit = 10
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	sortMode = strings.ToLower(strings.TrimSpace(conn.Options["branch_sort"]))
+	if sortMode != "name_asc" {
+		sortMode = "updated_desc"
+	}
+	return limit, sortMode
 }

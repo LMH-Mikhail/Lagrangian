@@ -207,6 +207,29 @@ func (s *Store) DeleteRemoteLink(ctx context.Context, taskID, linkID string) err
 	return nil
 }
 
+// UpdateRemoteLinkStateByKey refreshes title/state/url across all tasks that
+// linked a given remote issue or MR (e.g. when live search fetches fresh status).
+func (s *Store) UpdateRemoteLinkStateByKey(ctx context.Context, connID, remoteKind, remoteKey, title, remoteState, webURL string, syncedAt time.Time) (int64, error) {
+	if strings.TrimSpace(connID) == "" || strings.TrimSpace(remoteKey) == "" {
+		return 0, nil
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE remote_links
+		SET title = COALESCE(NULLIF(?, ''), title),
+		    remote_state = COALESCE(NULLIF(?, ''), remote_state),
+		    web_url = COALESCE(NULLIF(?, ''), web_url),
+		    synced_at = ?
+		WHERE connection_id = ? AND remote_kind = ? AND UPPER(remote_key) = UPPER(?)
+	`, strings.TrimSpace(title), strings.TrimSpace(remoteState), strings.TrimSpace(webURL),
+		syncedAt.UTC().Format(time.RFC3339Nano),
+		strings.TrimSpace(connID), strings.TrimSpace(remoteKind), strings.TrimSpace(remoteKey))
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 func scanRemoteLink(row rowScanner) (domain.RemoteLink, error) {
 	var l domain.RemoteLink
 	var syncedRaw, createdRaw string

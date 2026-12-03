@@ -89,6 +89,8 @@ type RunnerConfig struct {
 	DefaultWindow    string `yaml:"default_window,omitempty" json:"default_window,omitempty"`
 	WorktreeBaseDir  string `yaml:"worktree_base_dir,omitempty" json:"worktree_base_dir,omitempty"`
 	NotifyBotRole    string `yaml:"notify_bot_role,omitempty" json:"notify_bot_role,omitempty"`
+	AskWindow        string `yaml:"ask_window,omitempty" json:"ask_window,omitempty"`           // e.g. "09:30-00:30"; empty = always immediate
+	AskDigestTime    string `yaml:"ask_digest_time,omitempty" json:"ask_digest_time,omitempty"` // e.g. "09:30"; daily flush time for deferred questions
 }
 
 type ComponentsConfig struct {
@@ -141,6 +143,8 @@ func Default(layout paths.Layout) Config {
 				MaxConcurrent:    1,
 				DefaultWindow:    "",
 				NotifyBotRole:    "report",
+				AskWindow:        "",
+				AskDigestTime:    "09:30",
 			},
 		},
 	}

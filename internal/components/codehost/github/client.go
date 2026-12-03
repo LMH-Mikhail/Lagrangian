@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -140,6 +141,7 @@ func (c *Client) ListProjects(ctx context.Context, search string, perPage int) (
 	}
 	return out, nil
 }
+
 
 // ListMergeRequests satisfies components.CodeHost using GitHub Pull Requests.
 func (c *Client) ListMergeRequests(ctx context.Context, project string, state string) ([]components.MergeRequest, error) {
@@ -282,6 +284,7 @@ func (c *Client) QueryPullRequests(ctx context.Context, repo, scope, state, sear
 	return out, nil
 }
 
+
 // ListRemoteCommits queries commits on a GitHub branch. If the branch was deleted
 // after PR merge, it falls back to closed/merged PRs matching that head branch name.
 func (c *Client) ListRemoteCommits(ctx context.Context, project, branch string, authors []string) ([]components.RemoteCommit, error) {
@@ -385,6 +388,7 @@ func (c *Client) ListRemoteCommits(ctx context.Context, project, branch string, 
 	return out, nil
 }
 
+
 func (c *Client) getJSON(ctx context.Context, apiPath string, query url.Values, dst any) error {
 	u := c.cfg.BaseURL + apiPath
 	if len(query) > 0 {
@@ -430,6 +434,12 @@ type BranchInfo struct {
 
 // ListBranches returns up to perPage branches for a GitHub repository (owner/repo or bare repo name).
 func (c *Client) ListBranches(ctx context.Context, project string, perPage int) ([]BranchInfo, error) {
+	return c.QueryBranches(ctx, project, "", "name_asc", perPage)
+}
+
+// QueryBranches fetches GitHub repository branches (paginated up to limit) with optional
+// case-insensitive substring search and sort order.
+func (c *Client) QueryBranches(ctx context.Context, project, search, sortMode string, limit int) ([]BranchInfo, error) {
 	owner, repoName, ok := splitRepo(project)
 	if !ok {
 		return nil, fmt.Errorf("GitHub 仓库路径无效: %q", project)
@@ -445,27 +455,60 @@ func (c *Client) ListBranches(ctx context.Context, project string, perPage int) 
 			return nil, fmt.Errorf("无法解析仓库 %q 的 owner，请使用 owner/repo 格式", project)
 		}
 	}
-	if perPage <= 0 || perPage > 100 {
-		perPage = 100
+	if limit <= 0 {
+		limit = 100
 	}
-	q := url.Values{}
-	q.Set("per_page", strconv.Itoa(perPage))
-	var raw []struct {
+	if limit > 1000 {
+		limit = 1000
+	}
+	needle := strings.ToLower(strings.TrimSpace(search))
+	apiPath := fmt.Sprintf("/repos/%s/%s/branches", url.PathEscape(owner), url.PathEscape(repoName))
+	type rawBranch struct {
 		Name   string `json:"name"`
 		Commit struct {
 			SHA string `json:"sha"`
 		} `json:"commit"`
 	}
-	apiPath := fmt.Sprintf("/repos/%s/%s/branches", url.PathEscape(owner), url.PathEscape(repoName))
-	if err := c.getJSON(ctx, apiPath, q, &raw); err != nil {
-		return nil, err
+	out := make([]BranchInfo, 0, min(limit, 100))
+	seen := make(map[string]bool, min(limit, 100))
+	for page := 1; len(out) < limit && page <= 10; page++ {
+		perPage := 100
+		if needle == "" && limit-len(out) < perPage {
+			perPage = limit - len(out)
+		}
+		q := url.Values{}
+		q.Set("per_page", strconv.Itoa(perPage))
+		q.Set("page", strconv.Itoa(page))
+		var raw []rawBranch
+		if err := c.getJSON(ctx, apiPath, q, &raw); err != nil {
+			if page == 1 {
+				return nil, err
+			}
+			break
+		}
+		for _, b := range raw {
+			if b.Name == "" || seen[b.Name] {
+				continue
+			}
+			if needle != "" && !strings.Contains(strings.ToLower(b.Name), needle) {
+				continue
+			}
+			seen[b.Name] = true
+			out = append(out, BranchInfo{Name: b.Name, CommitSHA: b.Commit.SHA})
+			if len(out) >= limit {
+				break
+			}
+		}
+		if len(raw) < perPage {
+			break
+		}
 	}
-	out := make([]BranchInfo, 0, len(raw))
-	for _, b := range raw {
-		out = append(out, BranchInfo{Name: b.Name, CommitSHA: b.Commit.SHA})
+	if strings.EqualFold(strings.TrimSpace(sortMode), "name_asc") {
+		sort.SliceStable(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	}
 	return out, nil
 }
+
 
 // CreateBranch creates a new branch on GitHub by resolving baseRef SHA and creating refs/heads/<newBranch>.
 func (c *Client) CreateBranch(ctx context.Context, project, newBranch, baseRef string) (BranchInfo, error) {
@@ -611,4 +654,223 @@ func matchesAuthor(name, email, login string, aliases []string) bool {
 		}
 	}
 	return false
+}
+
+
+// ListMergeRequestsByBranch lists all GitHub PRs (open/merged/closed) whose
+// head branch matches branchName in owner/repo.
+func (c *Client) ListMergeRequestsByBranch(ctx context.Context, project, branchName string) ([]components.MergeRequest, error) {
+	owner, name, ok := splitRepo(project)
+	br := strings.TrimSpace(branchName)
+	if !ok || br == "" {
+		return nil, nil
+	}
+	repo := owner + "/" + name
+	q := url.Values{}
+	q.Set("state", "all")
+	q.Set("head", owner+":"+br)
+	q.Set("per_page", "20")
+
+	var raw []struct {
+		Number   int    `json:"number"`
+		Title    string `json:"title"`
+		State    string `json:"state"`
+		MergedAt string `json:"merged_at"`
+		HTMLURL  string `json:"html_url"`
+		Head     struct {
+			Ref string `json:"ref"`
+		} `json:"head"`
+		Base struct {
+			Ref string `json:"ref"`
+		} `json:"base"`
+	}
+	if err := c.getJSON(ctx, fmt.Sprintf("/repos/%s/pulls", repo), q, &raw); err != nil {
+		return nil, err
+	}
+	out := make([]components.MergeRequest, 0, len(raw))
+	for _, pr := range raw {
+		st := pr.State
+		if pr.MergedAt != "" {
+			st = "merged"
+		} else if st == "open" {
+			st = "opened"
+		}
+		out = append(out, components.MergeRequest{
+			ID:           fmt.Sprintf("%s#%d", repo, pr.Number),
+			Title:        pr.Title,
+			State:        st,
+			SourceBranch: pr.Head.Ref,
+			TargetBranch: pr.Base.Ref,
+			WebURL:       pr.HTMLURL,
+		})
+	}
+	return out, nil
+}
+
+// GetMergeRequestByKeyOrURL fetches a single GitHub PR by key ("owner/repo#42")
+// or HTML URL ("https://github.com/owner/repo/pull/42").
+func (c *Client) GetMergeRequestByKeyOrURL(ctx context.Context, remoteKey, webURL string) (*components.MergeRequest, error) {
+	repo, num := parseGitHubPRRef(remoteKey, webURL)
+	if repo == "" || num == "" {
+		return nil, fmt.Errorf("无法解析 GitHub PR 仓库与编号 (%q)", remoteKey)
+	}
+	var pr struct {
+		Number   int    `json:"number"`
+		Title    string `json:"title"`
+		State    string `json:"state"`
+		MergedAt string `json:"merged_at"`
+		HTMLURL  string `json:"html_url"`
+		Head     struct {
+			Ref string `json:"ref"`
+		} `json:"head"`
+		Base struct {
+			Ref string `json:"ref"`
+		} `json:"base"`
+	}
+	if err := c.getJSON(ctx, fmt.Sprintf("/repos/%s/pulls/%s", repo, num), nil, &pr); err != nil {
+		return nil, err
+	}
+	st := pr.State
+	if pr.MergedAt != "" {
+		st = "merged"
+	} else if st == "open" {
+		st = "opened"
+	}
+	return &components.MergeRequest{
+		ID:           fmt.Sprintf("%s#%d", repo, pr.Number),
+		Title:        pr.Title,
+		State:        st,
+		SourceBranch: pr.Head.Ref,
+		TargetBranch: pr.Base.Ref,
+		WebURL:       pr.HTMLURL,
+	}, nil
+}
+
+func parseGitHubPRRef(remoteKey, webURL string) (repo, num string) {
+	if u := strings.TrimSpace(webURL); u != "" {
+		if parsed, err := url.Parse(u); err == nil {
+			parts := strings.Split(strings.Trim(parsed.Path, "/"), "/")
+			if len(parts) >= 4 && parts[2] == "pull" {
+				return parts[0] + "/" + parts[1], parts[3]
+			}
+		}
+	}
+	k := strings.TrimSpace(remoteKey)
+	if idx := strings.LastIndex(k, "#"); idx > 0 {
+		if owner, name, ok := splitRepo(k[:idx]); ok {
+			return owner + "/" + name, strings.TrimSpace(k[idx+1:])
+		}
+	}
+	return "", ""
+}
+
+type TreeEntry struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+	Type string `json:"type"` // "dir" | "file"
+	Size int64  `json:"size,omitempty"`
+}
+
+func encodeGitHubContentPath(p string) string {
+	clean := strings.Trim(strings.TrimSpace(p), "/")
+	if clean == "" {
+		return ""
+	}
+	parts := strings.Split(clean, "/")
+	for i := range parts {
+		parts[i] = url.PathEscape(parts[i])
+	}
+	return "/" + strings.Join(parts, "/")
+}
+
+func (c *Client) ListTree(ctx context.Context, project, ref, dirPath string) ([]TreeEntry, error) {
+	owner, repoName, ok := splitRepo(project)
+	if !ok {
+		return nil, fmt.Errorf("GitHub 仓库路径无效: %q", project)
+	}
+	q := url.Values{}
+	if strings.TrimSpace(ref) != "" {
+		q.Set("ref", strings.TrimSpace(ref))
+	}
+	apiPath := fmt.Sprintf("/repos/%s/%s/contents%s", url.PathEscape(owner), url.PathEscape(repoName), encodeGitHubContentPath(dirPath))
+	var raw []struct {
+		Name string `json:"name"`
+		Path string `json:"path"`
+		Type string `json:"type"`
+		Size int64  `json:"size"`
+	}
+	if err := c.getJSON(ctx, apiPath, q, &raw); err != nil {
+		return nil, err
+	}
+	out := make([]TreeEntry, 0, len(raw))
+	for _, item := range raw {
+		typ := "file"
+		if item.Type == "dir" {
+			typ = "dir"
+		}
+		out = append(out, TreeEntry{
+			Name: item.Name,
+			Path: item.Path,
+			Type: typ,
+			Size: item.Size,
+		})
+	}
+	return out, nil
+}
+
+func (c *Client) GetFileRaw(ctx context.Context, project, ref, filePath string, maxBytes int64) ([]byte, bool, error) {
+	owner, repoName, ok := splitRepo(project)
+	if !ok {
+		return nil, false, fmt.Errorf("GitHub 仓库路径无效: %q", project)
+	}
+	cleanFile := strings.Trim(strings.TrimSpace(filePath), "/")
+	if cleanFile == "" {
+		return nil, false, fmt.Errorf("文件路径不能为空")
+	}
+	if maxBytes <= 0 {
+		maxBytes = 2 << 20
+	}
+	q := url.Values{}
+	if strings.TrimSpace(ref) != "" {
+		q.Set("ref", strings.TrimSpace(ref))
+	}
+	u := fmt.Sprintf("%s/repos/%s/%s/contents%s", c.cfg.BaseURL, url.PathEscape(owner), url.PathEscape(repoName), encodeGitHubContentPath(cleanFile))
+	if len(q) > 0 {
+		u += "?" + q.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	req.Header.Set("Accept", "application/vnd.github.raw+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "Lagrangian/0.2")
+	if c.cfg.Secret != "" {
+		req.Header.Set("Authorization", "Bearer "+c.cfg.Secret)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, false, fmt.Errorf("GitHub 读取文件网络失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, false, fmt.Errorf("GitHub 认证或权限失败 (HTTP %d)", resp.StatusCode)
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, false, fmt.Errorf("远端文件不存在: %s", cleanFile)
+	}
+	if resp.StatusCode >= 400 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, false, fmt.Errorf("GitHub 读取文件失败 (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+	buf, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	truncated := int64(len(buf)) > maxBytes
+	if truncated {
+		buf = buf[:maxBytes]
+	}
+	return buf, truncated, nil
 }
