@@ -18,6 +18,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/platform/paths"
 	"github.com/lagrangian-dev/lagrangian/internal/platform/secrets"
 	"github.com/lagrangian-dev/lagrangian/internal/transport/httpapi"
+	"github.com/lagrangian-dev/lagrangian/internal/version"
 )
 
 func main() {
@@ -28,6 +29,9 @@ func main() {
 			return
 		case "token":
 			runTokenCommand(os.Args[2:])
+			return
+		case "version":
+			fmt.Println(version.String("lagrangian-server"))
 			return
 		}
 	}
@@ -111,7 +115,13 @@ func runServeCommand(args []string) {
 	hostFlag := fs.String("host", "", "Override listen host")
 	portFlag := fs.Int("port", 0, "Override listen port")
 	devFlag := fs.Bool("dev", false, "Enable development logging")
+	versionFlag := fs.Bool("version", false, "Print version information and exit")
 	_ = fs.Parse(args)
+
+	if *versionFlag {
+		fmt.Println(version.String("lagrangian-server"))
+		return
+	}
 
 	svc, cleanup := openService(*homeFlag, *configFlag)
 	defer cleanup()

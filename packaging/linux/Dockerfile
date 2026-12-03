@@ -1,20 +1,28 @@
 # Multi-stage Dockerfile for running Lagrangian as a headless Linux always-on node.
-FROM node:22-alpine AS frontend-builder
+FROM --platform=$BUILDPLATFORM node:22-alpine AS frontend-builder
 WORKDIR /app/frontend
-RUN corepack enable
+RUN npm install -g pnpm@10
 COPY frontend/package.json frontend/pnpm-lock.yaml* frontend/pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile || pnpm install
 COPY frontend/ ./
 RUN pnpm build
 
-FROM golang:1.26-alpine AS go-builder
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS go-builder
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=dev
+ARG COMMIT=none
+ARG BUILD_TIME=unknown
+ENV GOTOOLCHAIN=auto
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 COPY --from=frontend-builder /app/frontend/dist ./internal/transport/httpapi/webdist/dist
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/lagrangian-server ./cmd/lagrangian-server
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
+    -ldflags="-s -w -X github.com/lagrangian-dev/lagrangian/internal/version.Version=${VERSION} -X github.com/lagrangian-dev/lagrangian/internal/version.Commit=${COMMIT} -X github.com/lagrangian-dev/lagrangian/internal/version.BuildTime=${BUILD_TIME}" \
+    -o /out/lagrangian-server ./cmd/lagrangian-server
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates git tzdata \
