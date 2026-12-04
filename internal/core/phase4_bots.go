@@ -1000,9 +1000,11 @@ func (s *Service) StartBackgroundWorkers(ctx context.Context) {
 		outboxTicker := time.NewTicker(10 * time.Second)
 		cronTicker := time.NewTicker(30 * time.Second)
 		runnerTicker := time.NewTicker(5 * time.Second)
+		autoLinkTicker := time.NewTicker(5 * time.Minute)
 		defer outboxTicker.Stop()
 		defer cronTicker.Stop()
 		defer runnerTicker.Stop()
+		defer autoLinkTicker.Stop()
 
 		for {
 			select {
@@ -1022,6 +1024,12 @@ func (s *Service) StartBackgroundWorkers(ctx context.Context) {
 				s.runCronTick(ctx, now)
 			case now := <-runnerTicker.C:
 				s.runAutoRunnerTick(ctx, now)
+			case <-autoLinkTicker.C:
+				go func() {
+					cycleCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+					defer cancel()
+					_, _ = s.RunAutoLinkCycle(cycleCtx)
+				}()
 			}
 		}
 	}()

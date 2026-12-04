@@ -17,21 +17,34 @@ type WorkstationNode struct {
 	CreatedAt       time.Time `json:"created_at"`
 }
 
+// TaskAutoScope configures per-task automatic Jira issue triage and auto-run defaults.
+type TaskAutoScope struct {
+	Enabled           bool            `json:"enabled"`
+	IssuePrefixes     []string        `json:"issue_prefixes,omitempty"`
+	TitleKeywords     []string        `json:"title_keywords,omitempty"`
+	ActionMode        string          `json:"action_mode,omitempty"` // "link_only" | "confirm_bot" | "auto_enqueue"
+	DefaultTemplateID string          `json:"default_template_id,omitempty"`
+	DefaultRunnerID   string          `json:"default_runner_id,omitempty"`
+	DefaultRepos      []RunRepoTarget `json:"default_repos,omitempty"`
+	ExtraContext      string          `json:"extra_context,omitempty"`
+}
+
 type Task struct {
-	ID              string     `json:"id"`
-	Title           string     `json:"title"`
-	Description     string     `json:"description"`
-	Status          string     `json:"status"`
-	Priority        string     `json:"priority"` // "low" | "medium" | "high" | "urgent"
-	NextAction      string     `json:"next_action"`
-	Blocker         string     `json:"blocker"`
-	ResumeCondition string     `json:"resume_condition"`
-	Tags            []string   `json:"tags"`
-	DueDate         string     `json:"due_date"` // YYYY-MM-DD or empty
-	Archived        bool       `json:"archived"`
-	CreatedAt       time.Time  `json:"created_at"`
-	UpdatedAt       time.Time  `json:"updated_at"`
-	CompletedAt     *time.Time `json:"completed_at,omitempty"`
+	ID              string         `json:"id"`
+	Title           string         `json:"title"`
+	Description     string         `json:"description"`
+	Status          string         `json:"status"`
+	Priority        string         `json:"priority"` // "low" | "medium" | "high" | "urgent"
+	NextAction      string         `json:"next_action"`
+	Blocker         string         `json:"blocker"`
+	ResumeCondition string         `json:"resume_condition"`
+	Tags            []string       `json:"tags"`
+	DueDate         string         `json:"due_date"` // YYYY-MM-DD or empty
+	AutoScope       *TaskAutoScope `json:"auto_scope,omitempty"`
+	Archived        bool           `json:"archived"`
+	CreatedAt       time.Time      `json:"created_at"`
+	UpdatedAt       time.Time      `json:"updated_at"`
+	CompletedAt     *time.Time     `json:"completed_at,omitempty"`
 
 	// Aggregated counts populated on list queries
 	ProgressCount   int `json:"progress_count,omitempty"`

@@ -70,6 +70,42 @@ export interface ComponentStatus {
   checked_at: string
 }
 
+export interface TaskAutoScope {
+  enabled: boolean
+  issue_prefixes?: string[]
+  title_keywords?: string[]
+  action_mode?: 'link_only' | 'confirm_bot' | 'auto_enqueue' | string
+  default_template_id?: string
+  default_runner_id?: string
+  default_repos?: RunRepoTarget[]
+  extra_context?: string
+}
+
+export interface AutoLinkTaskResult {
+  task_id: string
+  auto_run_issues_linked: number
+  auto_run_branches_bound: number
+  cross_repo_branches_bound: number
+  issue_branches_bound: number
+  mrs_discovered: number
+  mrs_updated: number
+  issues_updated: number
+  warnings?: string[]
+}
+
+export interface AutoLinkCycleResult {
+  tasks_scanned: number
+  jira_issues_triaged: number
+  bot_confirm_staged: number
+  auto_runs_enqueued: number
+  auto_run_issues_linked: number
+  auto_run_branches_bound: number
+  cross_repo_branches_bound: number
+  issue_branches_bound: number
+  mrs_discovered: number
+  warnings?: string[]
+}
+
 export interface Task {
   id: string
   title: string
@@ -81,6 +117,7 @@ export interface Task {
   resume_condition: string
   tags: string[]
   due_date: string
+  auto_scope?: TaskAutoScope | null
   archived: boolean
   created_at: string
   updated_at: string

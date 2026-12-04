@@ -195,8 +195,38 @@ func (s *Store) ListWorkstations(ctx context.Context) ([]domain.WorkstationNode,
 
 // --- Tasks ---
 
+func encodeTaskAutoScope(scope *domain.TaskAutoScope) string {
+	if scope == nil {
+		return "{}"
+	}
+	b, err := json.Marshal(scope)
+	if err != nil || len(b) == 0 {
+		return "{}"
+	}
+	return string(b)
+}
+
+func decodeTaskAutoScope(raw string) *domain.TaskAutoScope {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
+		return nil
+	}
+	var s domain.TaskAutoScope
+	if err := json.Unmarshal([]byte(trimmed), &s); err != nil {
+		return nil
+	}
+	if !s.Enabled && len(s.IssuePrefixes) == 0 && len(s.TitleKeywords) == 0 &&
+		strings.TrimSpace(s.ActionMode) == "" && strings.TrimSpace(s.DefaultTemplateID) == "" &&
+		strings.TrimSpace(s.DefaultRunnerID) == "" && len(s.DefaultRepos) == 0 &&
+		strings.TrimSpace(s.ExtraContext) == "" {
+		return nil
+	}
+	return &s
+}
+
 func (s *Store) CreateTask(ctx context.Context, t domain.Task) (domain.Task, error) {
 	tagsBytes, _ := json.Marshal(nonNilStrings(t.Tags))
+	scopeRaw := encodeTaskAutoScope(t.AutoScope)
 	var completedAt any
 	if t.CompletedAt != nil {
 		completedAt = t.CompletedAt.UTC().Format(time.RFC3339Nano)
@@ -204,11 +234,11 @@ func (s *Store) CreateTask(ctx context.Context, t domain.Task) (domain.Task, err
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO tasks (
 			id, title, description, status, priority, next_action, blocker,
-			resume_condition, tags_json, due_date, archived, created_at, updated_at, completed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			resume_condition, tags_json, due_date, auto_scope_json, archived, created_at, updated_at, completed_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		t.ID, t.Title, t.Description, t.Status, t.Priority, t.NextAction, t.Blocker,
-		t.ResumeCondition, string(tagsBytes), t.DueDate, boolToInt(t.Archived),
+		t.ResumeCondition, string(tagsBytes), t.DueDate, scopeRaw, boolToInt(t.Archived),
 		t.CreatedAt.UTC().Format(time.RFC3339Nano),
 		t.UpdatedAt.UTC().Format(time.RFC3339Nano),
 		completedAt,
@@ -222,6 +252,7 @@ func (s *Store) CreateTask(ctx context.Context, t domain.Task) (domain.Task, err
 
 func (s *Store) UpdateTask(ctx context.Context, t domain.Task) (domain.Task, error) {
 	tagsBytes, _ := json.Marshal(nonNilStrings(t.Tags))
+	scopeRaw := encodeTaskAutoScope(t.AutoScope)
 	var completedAt any
 	if t.CompletedAt != nil {
 		completedAt = t.CompletedAt.UTC().Format(time.RFC3339Nano)
@@ -230,12 +261,12 @@ func (s *Store) UpdateTask(ctx context.Context, t domain.Task) (domain.Task, err
 		UPDATE tasks SET
 			title = ?, description = ?, status = ?, priority = ?,
 			next_action = ?, blocker = ?, resume_condition = ?,
-			tags_json = ?, due_date = ?, archived = ?, updated_at = ?, completed_at = ?
+			tags_json = ?, due_date = ?, auto_scope_json = ?, archived = ?, updated_at = ?, completed_at = ?
 		WHERE id = ?
 	`,
 		t.Title, t.Description, t.Status, t.Priority,
 		t.NextAction, t.Blocker, t.ResumeCondition,
-		string(tagsBytes), t.DueDate, boolToInt(t.Archived),
+		string(tagsBytes), t.DueDate, scopeRaw, boolToInt(t.Archived),
 		t.UpdatedAt.UTC().Format(time.RFC3339Nano), completedAt, t.ID,
 	)
 	if err != nil {
@@ -271,7 +302,7 @@ func (s *Store) GetTask(ctx context.Context, id string) (domain.Task, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT
 			t.id, t.title, t.description, t.status, t.priority, t.next_action,
-			t.blocker, t.resume_condition, t.tags_json, t.due_date, t.archived,
+			t.blocker, t.resume_condition, t.tags_json, t.due_date, t.auto_scope_json, t.archived,
 			t.created_at, t.updated_at, t.completed_at,
 			(SELECT COUNT(1) FROM task_progress p WHERE p.task_id = t.id),
 			(SELECT COUNT(1) FROM commit_links c WHERE c.task_id = t.id AND c.superseded_by = ''),
@@ -312,7 +343,7 @@ func (s *Store) ListTasks(ctx context.Context, f TaskFilter) ([]domain.Task, err
 	query := fmt.Sprintf(`
 		SELECT
 			t.id, t.title, t.description, t.status, t.priority, t.next_action,
-			t.blocker, t.resume_condition, t.tags_json, t.due_date, t.archived,
+			t.blocker, t.resume_condition, t.tags_json, t.due_date, t.auto_scope_json, t.archived,
 			t.created_at, t.updated_at, t.completed_at,
 			(SELECT COUNT(1) FROM task_progress p WHERE p.task_id = t.id),
 			(SELECT COUNT(1) FROM commit_links c WHERE c.task_id = t.id AND c.superseded_by = ''),
@@ -699,12 +730,12 @@ type rowScanner interface {
 
 func scanTask(row rowScanner) (domain.Task, error) {
 	var t domain.Task
-	var tagsRaw, createdRaw, updatedRaw string
+	var tagsRaw, scopeRaw, createdRaw, updatedRaw string
 	var archivedInt int
 	var completedRaw sql.NullString
 	err := row.Scan(
 		&t.ID, &t.Title, &t.Description, &t.Status, &t.Priority, &t.NextAction,
-		&t.Blocker, &t.ResumeCondition, &tagsRaw, &t.DueDate, &archivedInt,
+		&t.Blocker, &t.ResumeCondition, &tagsRaw, &t.DueDate, &scopeRaw, &archivedInt,
 		&createdRaw, &updatedRaw, &completedRaw,
 		&t.ProgressCount, &t.CommitCount, &t.RepoCount, &t.AttachmentCount,
 	)
@@ -712,6 +743,7 @@ func scanTask(row rowScanner) (domain.Task, error) {
 		return domain.Task{}, err
 	}
 	t.Archived = archivedInt != 0
+	t.AutoScope = decodeTaskAutoScope(scopeRaw)
 	t.CreatedAt = parseTime(createdRaw)
 	t.UpdatedAt = parseTime(updatedRaw)
 	if completedRaw.Valid && completedRaw.String != "" {

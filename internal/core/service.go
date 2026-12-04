@@ -61,11 +61,14 @@ type Service struct {
 	tokenLoadedAt    time.Time
 	botHub           *bot.AIBotHub
 	schedulerCtx     context.Context
-	cronExecuted     map[string]bool
-	runCancels       map[string]context.CancelFunc
-	runnerDispatchMu sync.Mutex
-	orbitIssuesCache []orbitTrackedIssue
-	orbitIssuesAt    time.Time
+	cronExecuted      map[string]bool
+	runCancels        map[string]context.CancelFunc
+	runnerDispatchMu  sync.Mutex
+	autoLinkMu        sync.Mutex
+	autoLinkRunning   bool
+	codeHostUserCache map[string]cachedCodeHostUser
+	orbitIssuesCache  []orbitTrackedIssue
+	orbitIssuesAt     time.Time
 }
 
 func NewService(layout paths.Layout, configPath string, secretStore secrets.Store) (*Service, error) {
@@ -537,15 +540,16 @@ func (s *Service) requireStore() (*storage.Store, config.Config, error) {
 // --- Tasks ---
 
 type CreateTaskInput struct {
-	Title           string   `json:"title"`
-	Description     string   `json:"description"`
-	Status          string   `json:"status"`
-	Priority        string   `json:"priority"`
-	NextAction      string   `json:"next_action"`
-	Blocker         string   `json:"blocker"`
-	ResumeCondition string   `json:"resume_condition"`
-	Tags            []string `json:"tags"`
-	DueDate         string   `json:"due_date"`
+	Title           string                `json:"title"`
+	Description     string                `json:"description"`
+	Status          string                `json:"status"`
+	Priority        string                `json:"priority"`
+	NextAction      string                `json:"next_action"`
+	Blocker         string                `json:"blocker"`
+	ResumeCondition string                `json:"resume_condition"`
+	Tags            []string              `json:"tags"`
+	DueDate         string                `json:"due_date"`
+	AutoScope       *domain.TaskAutoScope `json:"auto_scope,omitempty"`
 }
 
 func (s *Service) CreateTask(ctx context.Context, in CreateTaskInput) (domain.Task, error) {
@@ -582,6 +586,7 @@ func (s *Service) CreateTask(ctx context.Context, in CreateTaskInput) (domain.Ta
 		ResumeCondition: strings.TrimSpace(in.ResumeCondition),
 		Tags:            cleanStrings(in.Tags),
 		DueDate:         strings.TrimSpace(in.DueDate),
+		AutoScope:       normalizeTaskAutoScope(in.AutoScope),
 		Archived:        false,
 		CreatedAt:       now,
 		UpdatedAt:       now,
@@ -591,16 +596,17 @@ func (s *Service) CreateTask(ctx context.Context, in CreateTaskInput) (domain.Ta
 }
 
 type UpdateTaskInput struct {
-	Title           *string   `json:"title"`
-	Description     *string   `json:"description"`
-	Status          *string   `json:"status"`
-	Priority        *string   `json:"priority"`
-	NextAction      *string   `json:"next_action"`
-	Blocker         *string   `json:"blocker"`
-	ResumeCondition *string   `json:"resume_condition"`
-	Tags            *[]string `json:"tags"`
-	DueDate         *string   `json:"due_date"`
-	Archived        *bool     `json:"archived"`
+	Title           *string               `json:"title"`
+	Description     *string               `json:"description"`
+	Status          *string               `json:"status"`
+	Priority        *string               `json:"priority"`
+	NextAction      *string               `json:"next_action"`
+	Blocker         *string               `json:"blocker"`
+	ResumeCondition *string               `json:"resume_condition"`
+	Tags            *[]string             `json:"tags"`
+	DueDate         *string               `json:"due_date"`
+	AutoScope       *domain.TaskAutoScope `json:"auto_scope,omitempty"`
+	Archived        *bool                 `json:"archived"`
 }
 
 func (s *Service) UpdateTask(ctx context.Context, id string, in UpdateTaskInput) (domain.Task, error) {
@@ -654,6 +660,9 @@ func (s *Service) UpdateTask(ctx context.Context, id string, in UpdateTaskInput)
 	}
 	if in.DueDate != nil {
 		task.DueDate = strings.TrimSpace(*in.DueDate)
+	}
+	if in.AutoScope != nil {
+		task.AutoScope = normalizeTaskAutoScope(in.AutoScope)
 	}
 	if in.Archived != nil {
 		task.Archived = *in.Archived

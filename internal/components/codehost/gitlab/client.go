@@ -452,11 +452,37 @@ func (c *Client) getJSON(ctx context.Context, apiPath string, query url.Values, 
 }
 
 type BranchInfo struct {
-	Name          string
-	Default       bool
-	CommitSHA     string
-	CommitDate    string
-	CommitSubject string
+	Name           string
+	Default        bool
+	CommitSHA      string
+	CommitDate     string
+	CommitSubject  string
+	AuthorName     string
+	AuthorEmail    string
+	CommitterName  string
+	CommitterEmail string
+}
+
+// GetCurrentUser resolves the authenticated GitLab user identity for this connection's token.
+func (c *Client) GetCurrentUser(ctx context.Context) (components.CodeHostUser, error) {
+	var raw struct {
+		Username    string `json:"username"`
+		Name        string `json:"name"`
+		Email       string `json:"email"`
+		PublicEmail string `json:"public_email"`
+	}
+	if err := c.getJSON(ctx, "/api/v4/user", nil, &raw); err != nil {
+		return components.CodeHostUser{}, err
+	}
+	email := strings.TrimSpace(raw.Email)
+	if email == "" {
+		email = strings.TrimSpace(raw.PublicEmail)
+	}
+	return components.CodeHostUser{
+		Username: strings.TrimSpace(raw.Username),
+		Name:     strings.TrimSpace(raw.Name),
+		Email:    email,
+	}, nil
 }
 
 type BranchQueryOptions struct {
@@ -497,9 +523,13 @@ func (c *Client) QueryBranches(ctx context.Context, project string, opts BranchQ
 		Name    string `json:"name"`
 		Default bool   `json:"default"`
 		Commit  struct {
-			ID            string `json:"id"`
-			Title         string `json:"title"`
-			CommittedDate string `json:"committed_date"`
+			ID             string `json:"id"`
+			Title          string `json:"title"`
+			CommittedDate  string `json:"committed_date"`
+			AuthorName     string `json:"author_name"`
+			AuthorEmail    string `json:"author_email"`
+			CommitterName  string `json:"committer_name"`
+			CommitterEmail string `json:"committer_email"`
 		} `json:"commit"`
 	}
 
@@ -534,11 +564,15 @@ func (c *Client) QueryBranches(ctx context.Context, project string, opts BranchQ
 			}
 			seen[b.Name] = true
 			out = append(out, BranchInfo{
-				Name:          b.Name,
-				Default:       b.Default,
-				CommitSHA:     b.Commit.ID,
-				CommitDate:    b.Commit.CommittedDate,
-				CommitSubject: b.Commit.Title,
+				Name:           b.Name,
+				Default:        b.Default,
+				CommitSHA:      b.Commit.ID,
+				CommitDate:     b.Commit.CommittedDate,
+				CommitSubject:  b.Commit.Title,
+				AuthorName:     strings.TrimSpace(b.Commit.AuthorName),
+				AuthorEmail:    strings.TrimSpace(b.Commit.AuthorEmail),
+				CommitterName:  strings.TrimSpace(b.Commit.CommitterName),
+				CommitterEmail: strings.TrimSpace(b.Commit.CommitterEmail),
 			})
 			if len(out) >= limit {
 				break
@@ -697,7 +731,11 @@ func (c *Client) ListMergeRequestsByBranch(ctx context.Context, project, branchN
 		SourceBranch string `json:"source_branch"`
 		TargetBranch string `json:"target_branch"`
 		WebURL       string `json:"web_url"`
-		References   struct {
+		Author       struct {
+			Username string `json:"username"`
+			Name     string `json:"name"`
+		} `json:"author"`
+		References struct {
 			Full string `json:"full"`
 		} `json:"references"`
 	}
@@ -715,12 +753,14 @@ func (c *Client) ListMergeRequestsByBranch(ctx context.Context, project, branchN
 			}
 		}
 		out = append(out, components.MergeRequest{
-			ID:           id,
-			Title:        mr.Title,
-			State:        mr.State,
-			SourceBranch: mr.SourceBranch,
-			TargetBranch: mr.TargetBranch,
-			WebURL:       mr.WebURL,
+			ID:             id,
+			Title:          mr.Title,
+			State:          mr.State,
+			SourceBranch:   mr.SourceBranch,
+			TargetBranch:   mr.TargetBranch,
+			WebURL:         mr.WebURL,
+			AuthorUsername: strings.TrimSpace(mr.Author.Username),
+			AuthorName:     strings.TrimSpace(mr.Author.Name),
 		})
 	}
 	return out, nil

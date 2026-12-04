@@ -1,0 +1,1137 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/google/uuid"
+	"github.com/lagrangian-dev/lagrangian/internal/components"
+	"github.com/lagrangian-dev/lagrangian/internal/components/codehost/gitlab"
+	"github.com/lagrangian-dev/lagrangian/internal/config"
+	"github.com/lagrangian-dev/lagrangian/internal/domain"
+	"github.com/lagrangian-dev/lagrangian/internal/storage"
+)
+
+const (
+	proactiveBotSenderKey = "*"
+	codeHostUserCacheTTL  = 10 * time.Minute
+	proactiveActionTTL    = 24 * time.Hour
+)
+
+var placeholderIssueKeyRe = regexp.MustCompile(`^[A-Z][A-Z0-9]+-0+$`)
+
+type cachedCodeHostUser struct {
+	user     components.CodeHostUser
+	loadedAt time.Time
+}
+
+type AutoLinkTaskResult struct {
+	TaskID               string   `json:"task_id"`
+	AutoRunIssuesLinked  int      `json:"auto_run_issues_linked"`
+	AutoRunBranchesBound int      `json:"auto_run_branches_bound"`
+	CrossRepoBranches    int      `json:"cross_repo_branches_bound"`
+	IssueBranchesBound   int      `json:"issue_branches_bound"`
+	MRsDiscovered        int      `json:"mrs_discovered"`
+	MRsUpdated           int      `json:"mrs_updated"`
+	IssuesUpdated        int      `json:"issues_updated"`
+	Warnings             []string `json:"warnings,omitempty"`
+}
+
+type AutoLinkCycleResult struct {
+	TasksScanned         int      `json:"tasks_scanned"`
+	JiraIssuesTriaged    int      `json:"jira_issues_triaged"`
+	BotConfirmStaged     int      `json:"bot_confirm_staged"`
+	AutoRunsEnqueued     int      `json:"auto_runs_enqueued"`
+	AutoRunIssuesLinked  int      `json:"auto_run_issues_linked"`
+	AutoRunBranchesBound int      `json:"auto_run_branches_bound"`
+	CrossRepoBranches    int      `json:"cross_repo_branches_bound"`
+	IssueBranchesBound   int      `json:"issue_branches_bound"`
+	MRsDiscovered        int      `json:"mrs_discovered"`
+	Warnings             []string `json:"warnings,omitempty"`
+}
+
+type autoEnqueueIssuePayload struct {
+	TaskID      string              `json:"task_id"`
+	TaskTitle   string              `json:"task_title"`
+	IssueKey    string              `json:"issue_key"`
+	IssueTitle  string              `json:"issue_title"`
+	EnqueueSpec EnqueueAutoRunInput `json:"enqueue_spec"`
+}
+
+// isPlaceholderIssueKey identifies generic placeholder keys such as PROJ-000,
+// APP-000, TEAM-0 that must NEVER be used as task-linking keys.
+func isPlaceholderIssueKey(key string) bool {
+	k := strings.ToUpper(strings.TrimSpace(key))
+	if k == "" {
+		return true
+	}
+	return placeholderIssueKeyRe.MatchString(k)
+}
+
+// isPublicOrBaseBranch filters out shared/base/release branches that must never
+// be used for cross-repo branch spreading or MR auto-discovery.
+func isPublicOrBaseBranch(branch, repoDefault string) bool {
+	b := strings.ToLower(strings.TrimSpace(branch))
+	if b == "" || b == "head" || b == "main" || b == "master" || b == "develop" || b == "dev" {
+		return true
+	}
+	if def := strings.ToLower(strings.TrimSpace(repoDefault)); def != "" && b == def {
+		return true
+	}
+	for _, pfx := range []string{"release/", "release-", "r-", "r/", "hotfix-base"} {
+		if strings.HasPrefix(b, pfx) {
+			return true
+		}
+	}
+	for _, sfx := range []string{"-master", "-main", "-dev", "-develop", "-release"} {
+		if strings.HasSuffix(b, sfx) {
+			return true
+		}
+	}
+	return false
+}
+
+// branchContainsIssueKey performs a boundary-safe case-insensitive match so
+// "PROJ-15" never falsely matches "fix/PROJ-153-something".
+func branchContainsIssueKey(branch, issueKey string) bool {
+	b := strings.ToUpper(strings.TrimSpace(branch))
+	k := strings.ToUpper(strings.TrimSpace(issueKey))
+	if b == "" || k == "" || isPlaceholderIssueKey(k) {
+		return false
+	}
+	searchFrom := 0
+	for {
+		idx := strings.Index(b[searchFrom:], k)
+		if idx < 0 {
+			return false
+		}
+		abs := searchFrom + idx
+		leftOK := abs == 0 || !isASCIIAlphaNum(rune(b[abs-1]))
+		rightPos := abs + len(k)
+		rightOK := rightPos >= len(b) || !isASCIIAlphaNum(rune(b[rightPos]))
+		if leftOK && rightOK {
+			return true
+		}
+		searchFrom = abs + 1
+		if searchFrom >= len(b) {
+			return false
+		}
+	}
+}
+
+func isASCIIAlphaNum(r rune) bool {
+	return (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
+}
+
+func normalizeTaskAutoScope(in *domain.TaskAutoScope) *domain.TaskAutoScope {
+	if in == nil {
+		return nil
+	}
+	out := &domain.TaskAutoScope{
+		Enabled:           in.Enabled,
+		DefaultTemplateID: strings.TrimSpace(in.DefaultTemplateID),
+		DefaultRunnerID:   strings.TrimSpace(in.DefaultRunnerID),
+		ExtraContext:      strings.TrimSpace(in.ExtraContext),
+	}
+	seenPfx := map[string]bool{}
+	for _, p := range in.IssuePrefixes {
+		clean := strings.ToUpper(strings.TrimRight(strings.TrimSpace(p), "-"))
+		if clean == "" || seenPfx[clean] {
+			continue
+		}
+		seenPfx[clean] = true
+		out.IssuePrefixes = append(out.IssuePrefixes, clean)
+	}
+	seenKW := map[string]bool{}
+	for _, kw := range in.TitleKeywords {
+		clean := strings.TrimSpace(kw)
+		low := strings.ToLower(clean)
+		if clean == "" || seenKW[low] {
+			continue
+		}
+		seenKW[low] = true
+		out.TitleKeywords = append(out.TitleKeywords, clean)
+	}
+	mode := strings.ToLower(strings.TrimSpace(in.ActionMode))
+	switch mode {
+	case "link_only", "confirm_bot", "auto_enqueue":
+		out.ActionMode = mode
+	default:
+		if out.Enabled {
+			out.ActionMode = "confirm_bot"
+		}
+	}
+	for _, r := range in.DefaultRepos {
+		rp := strings.TrimSpace(r.RepoPath)
+		rn := strings.TrimSpace(r.RepoName)
+		if rp == "" && rn == "" {
+			continue
+		}
+		if rn == "" {
+			rn = filepath.Base(strings.TrimRight(rp, "/"))
+		}
+		out.DefaultRepos = append(out.DefaultRepos, domain.RunRepoTarget{
+			RepoName:   rn,
+			RepoPath:   rp,
+			BaseBranch: strings.TrimSpace(r.BaseBranch),
+		})
+	}
+	if !out.Enabled && len(out.IssuePrefixes) == 0 && len(out.TitleKeywords) == 0 &&
+		out.ActionMode == "" && out.DefaultTemplateID == "" && out.DefaultRunnerID == "" &&
+		len(out.DefaultRepos) == 0 && out.ExtraContext == "" {
+		return nil
+	}
+	return out
+}
+
+func matchesTaskAutoScope(scope *domain.TaskAutoScope, issueKey, issueTitle string) bool {
+	if scope == nil || !scope.Enabled {
+		return false
+	}
+	key := strings.ToUpper(strings.TrimSpace(issueKey))
+	if key == "" || isPlaceholderIssueKey(key) {
+		return false
+	}
+	if len(scope.IssuePrefixes) == 0 && len(scope.TitleKeywords) == 0 {
+		return false
+	}
+	if len(scope.IssuePrefixes) > 0 {
+		prefix := key
+		if idx := strings.IndexByte(key, '-'); idx > 0 {
+			prefix = key[:idx]
+		}
+		matchedPrefix := false
+		for _, p := range scope.IssuePrefixes {
+			if strings.EqualFold(strings.TrimRight(p, "-"), prefix) {
+				matchedPrefix = true
+				break
+			}
+		}
+		if !matchedPrefix {
+			return false
+		}
+	}
+	if len(scope.TitleKeywords) > 0 {
+		lowTitle := strings.ToLower(strings.TrimSpace(issueTitle))
+		matchedKW := false
+		for _, kw := range scope.TitleKeywords {
+			if strings.Contains(lowTitle, strings.ToLower(strings.TrimSpace(kw))) {
+				matchedKW = true
+				break
+			}
+		}
+		if !matchedKW {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) resolveCodeHostCurrentUser(ctx context.Context, conn domain.IntegrationConnection) (components.CodeHostUser, bool) {
+	s.mu.RLock()
+	if s.codeHostUserCache != nil {
+		if c, ok := s.codeHostUserCache[conn.ID]; ok && time.Since(c.loadedAt) < codeHostUserCacheTTL {
+			s.mu.RUnlock()
+			return c.user, c.user.Username != "" || c.user.Email != "" || c.user.Name != ""
+		}
+	}
+	s.mu.RUnlock()
+
+	var (
+		user components.CodeHostUser
+		err  error
+	)
+	uCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	switch conn.Driver {
+	case "gitlab":
+		client, cerr := s.buildGitLabClient(uCtx, conn)
+		if cerr != nil {
+			return components.CodeHostUser{}, false
+		}
+		user, err = client.GetCurrentUser(uCtx)
+	case "github":
+		client := s.buildGitHubClient(conn)
+		user, err = client.GetCurrentUser(uCtx)
+	default:
+		return components.CodeHostUser{}, false
+	}
+	if err != nil {
+		if uname := strings.TrimSpace(conn.Username); uname != "" {
+			user = components.CodeHostUser{Username: uname}
+		} else {
+			return components.CodeHostUser{}, false
+		}
+	}
+	if user.Username == "" && strings.TrimSpace(conn.Username) != "" {
+		user.Username = strings.TrimSpace(conn.Username)
+	}
+
+	s.mu.Lock()
+	if s.codeHostUserCache == nil {
+		s.codeHostUserCache = map[string]cachedCodeHostUser{}
+	}
+	s.codeHostUserCache[conn.ID] = cachedCodeHostUser{user: user, loadedAt: time.Now()}
+	s.mu.Unlock()
+	return user, user.Username != "" || user.Email != "" || user.Name != ""
+}
+
+// matchesCodeHostIdentity strictly verifies that at least one candidate author
+// identifier (username, display name, or email) matches the authenticated user.
+// Fails closed when the authenticated user cannot be resolved.
+func matchesCodeHostIdentity(user components.CodeHostUser, connUsername string, candidates ...string) bool {
+	allowed := map[string]bool{}
+	add := func(v string) {
+		s := strings.ToLower(strings.TrimSpace(v))
+		if s == "" {
+			return
+		}
+		allowed[s] = true
+		if at := strings.IndexByte(s, '@'); at > 0 {
+			allowed[s[:at]] = true
+		}
+	}
+	add(user.Username)
+	add(user.Name)
+	add(user.Email)
+	add(connUsername)
+	if len(allowed) == 0 {
+		return false
+	}
+	for _, raw := range candidates {
+		c := strings.ToLower(strings.TrimSpace(raw))
+		if c == "" {
+			continue
+		}
+		if allowed[c] {
+			return true
+		}
+		if at := strings.IndexByte(c, '@'); at > 0 && allowed[c[:at]] {
+			return true
+		}
+	}
+	return false
+}
+
+// --- Loop 1: AutoRun -> Parent Task Backlinks (Issues + Branches + MRs) ---
+
+func (s *Service) syncAutoRunBacklinksToTask(ctx context.Context, run domain.AutoRun, includeBranchesAndMR bool) (issuesLinked, branchesBound int) {
+	store, _, err := s.requireStore()
+	if err != nil || strings.TrimSpace(run.TaskID) == "" {
+		return 0, 0
+	}
+	if _, err := store.GetTask(ctx, run.TaskID); err != nil {
+		return 0, 0
+	}
+
+	existingLinks, _ := store.ListRemoteLinks(ctx, run.TaskID)
+	existingIssueKeys := map[string]bool{}
+	for _, l := range existingLinks {
+		if l.RemoteKind == "issue" {
+			existingIssueKeys[strings.ToUpper(strings.TrimSpace(l.RemoteKey))] = true
+		}
+	}
+
+	conns, _ := store.ListConnections(ctx, "")
+	defaultJiraConnID := ""
+	connByID := map[string]domain.IntegrationConnection{}
+	for _, c := range conns {
+		connByID[c.ID] = c
+		if c.Enabled && c.Kind == "issue_tracker" && defaultJiraConnID == "" {
+			defaultJiraConnID = c.ID
+		}
+	}
+
+	now := time.Now().UTC()
+	for _, ir := range run.Contract.IssueRefs {
+		key := strings.ToUpper(strings.TrimSpace(ir.Key))
+		if key == "" || isPlaceholderIssueKey(key) {
+			continue
+		}
+		connID := strings.TrimSpace(ir.ConnectionID)
+		if connID == "" {
+			connID = defaultJiraConnID
+		}
+		if connID == "" {
+			continue
+		}
+		webURL := strings.TrimSpace(ir.WebURL)
+		if webURL == "" {
+			if c, ok := connByID[connID]; ok && strings.TrimSpace(c.BaseURL) != "" {
+				webURL = strings.TrimRight(c.BaseURL, "/") + "/browse/" + key
+			}
+		}
+		wasPresent := existingIssueKeys[key]
+		if _, uerr := store.UpsertRemoteLink(ctx, domain.RemoteLink{
+			ID:           uuid.NewString(),
+			TaskID:       run.TaskID,
+			ConnectionID: connID,
+			RemoteKind:   "issue",
+			RemoteKey:    key,
+			Title:        strings.TrimSpace(ir.Title),
+			WebURL:       webURL,
+			SyncedAt:     now,
+			CreatedAt:    now,
+		}); uerr == nil {
+			existingIssueKeys[key] = true
+			if !wasPresent {
+				issuesLinked++
+			}
+		}
+	}
+
+	if !includeBranchesAndMR {
+		return issuesLinked, 0
+	}
+
+	existingBindings, _ := store.ListRepoBindings(ctx, run.TaskID)
+	boundKey := map[string]bool{}
+	for _, rb := range existingBindings {
+		boundKey[strings.ToLower(strings.TrimSpace(rb.RepoName))+"|"+strings.TrimSpace(rb.BranchName)] = true
+	}
+
+	allWRs, _ := store.ListWorkspaceRepos(ctx, storage.WorkspaceRepoFilter{})
+	wrByName := map[string]domain.WorkspaceRepo{}
+	wrByPath := map[string]domain.WorkspaceRepo{}
+	for _, w := range allWRs {
+		if n := strings.ToLower(strings.TrimSpace(w.Name)); n != "" {
+			if _, ok := wrByName[n]; !ok || w.SourceMode == "remote_host" {
+				wrByName[n] = w
+			}
+		}
+		if p := strings.ToLower(remoteRepoProjectSlug(w)); p != "" {
+			wrByPath[p] = w
+		}
+		if p := strings.ToLower(strings.TrimSpace(w.RelPath)); p != "" {
+			wrByPath[p] = w
+		}
+	}
+
+	bindOne := func(repoName, repoPath, branchName string) {
+		br := strings.TrimSpace(branchName)
+		if br == "" || isPublicOrBaseBranch(br, "") {
+			return
+		}
+		rn := strings.TrimSpace(repoName)
+		rp := strings.TrimSpace(repoPath)
+		if rn == "" && rp != "" {
+			rn = filepath.Base(strings.TrimRight(rp, "/"))
+		}
+		if rn == "" {
+			return
+		}
+		remoteURL := ""
+		wsID := ""
+		if w, ok := wrByPath[strings.ToLower(rp)]; ok {
+			if rn == "" {
+				rn = w.Name
+			}
+			rp = remoteRepoProjectSlug(w)
+			remoteURL = w.RemoteURL
+			wsID = w.WorkstationID
+		} else if w, ok := wrByName[strings.ToLower(rn)]; ok {
+			rn = w.Name
+			if rp == "" || strings.Contains(rp, "repo-mirrors") {
+				rp = remoteRepoProjectSlug(w)
+			}
+			remoteURL = w.RemoteURL
+			wsID = w.WorkstationID
+		}
+		k := strings.ToLower(rn) + "|" + br
+		if boundKey[k] {
+			return
+		}
+		if _, cerr := store.CreateRepoBinding(ctx, domain.RepoBinding{
+			ID:            uuid.NewString(),
+			TaskID:        run.TaskID,
+			WorkstationID: wsID,
+			RepoName:      rn,
+			RepoPath:      rp,
+			BranchName:    br,
+			RemoteURL:     remoteURL,
+			CreatedAt:     now,
+		}); cerr == nil {
+			boundKey[k] = true
+			branchesBound++
+		}
+	}
+
+	for _, rt := range run.Contract.Repos {
+		rn := strings.TrimSpace(rt.RepoName)
+		rp := strings.TrimSpace(rt.RepoPath)
+		if rt.WorkBranch != "" {
+			bindOne(rn, rp, rt.WorkBranch)
+		}
+		for _, br := range rt.WorkBranches {
+			bindOne(rn, rp, br)
+		}
+		for _, bres := range rt.BranchResults {
+			bindOne(rn, rp, bres.Branch)
+		}
+	}
+	if run.WorkBranch != "" {
+		rn := ""
+		rp := run.RepoPath
+		if len(run.Contract.Repos) == 1 {
+			rn = run.Contract.Repos[0].RepoName
+			if run.Contract.Repos[0].RepoPath != "" {
+				rp = run.Contract.Repos[0].RepoPath
+			}
+		}
+		bindOne(rn, rp, run.WorkBranch)
+	}
+
+	return issuesLinked, branchesBound
+}
+
+// --- Loops 1 + 2 + 4: Full Auto-Link for a Single Task ---
+
+// AutoLinkTask runs Loops 1 (backfill from AutoRuns), 2 (cross-repo identical
+// feature-branch expansion, self-authored only), 4 (remote branch discovery by
+// linked real issue keys, self-authored only), and self-authored MR discovery.
+func remoteRepoProjectSlug(w domain.WorkspaceRepo) string {
+	if p := strings.TrimSpace(w.RepoPath); p != "" {
+		return p
+	}
+	return strings.TrimSpace(w.RelPath)
+}
+
+func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTaskResult, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return AutoLinkTaskResult{}, err
+	}
+	task, err := store.GetTask(ctx, strings.TrimSpace(taskID))
+	if err != nil {
+		return AutoLinkTaskResult{}, err
+	}
+
+	res := AutoLinkTaskResult{TaskID: task.ID}
+
+	// Loop 1: Backfill issues & branches from all AutoRuns belonging to this task
+	runs, _ := store.ListAutoRuns(ctx, task.ID, "", 100)
+	for _, r := range runs {
+		if r.Status == "canceled" {
+			continue
+		}
+		il, bb := s.syncAutoRunBacklinksToTask(ctx, r, true)
+		res.AutoRunIssuesLinked += il
+		res.AutoRunBranchesBound += bb
+	}
+
+	// Load current bindings, remote links, code-host connections, and remote_host repos
+	bindings, _ := store.ListRepoBindings(ctx, task.ID)
+	links, _ := store.ListRemoteLinks(ctx, task.ID)
+	conns, _ := store.ListConnections(ctx, "code_host")
+	connByID := map[string]domain.IntegrationConnection{}
+	for _, c := range conns {
+		if c.Enabled {
+			connByID[c.ID] = c
+		}
+	}
+	allWRs, _ := store.ListWorkspaceRepos(ctx, storage.WorkspaceRepoFilter{})
+	remoteRepos := make([]domain.WorkspaceRepo, 0)
+	for _, w := range allWRs {
+		if w.SourceMode == "remote_host" && w.ConnectionID != "" {
+			if _, ok := connByID[w.ConnectionID]; ok {
+				remoteRepos = append(remoteRepos, w)
+			}
+		}
+	}
+
+	boundSet := map[string]bool{}
+	featureBranches := map[string]bool{}
+	taskRepoHints := map[string]bool{}
+	for _, rb := range bindings {
+		rn := strings.ToLower(strings.TrimSpace(rb.RepoName))
+		br := strings.TrimSpace(rb.BranchName)
+		boundSet[rn+"|"+br] = true
+		if rn != "" {
+			taskRepoHints[rn] = true
+		}
+		if !isPublicOrBaseBranch(br, "") {
+			featureBranches[br] = true
+		}
+	}
+
+	now := time.Now().UTC()
+	bindRemoteBranch := func(w domain.WorkspaceRepo, brName string) bool {
+		key := strings.ToLower(strings.TrimSpace(w.Name)) + "|" + brName
+		if boundSet[key] {
+			return false
+		}
+		if _, cerr := store.CreateRepoBinding(ctx, domain.RepoBinding{
+			ID:            uuid.NewString(),
+			TaskID:        task.ID,
+			WorkstationID: w.WorkstationID,
+			RepoName:      w.Name,
+			RepoPath:      remoteRepoProjectSlug(w),
+			BranchName:    brName,
+			RemoteURL:     w.RemoteURL,
+			CreatedAt:     now,
+		}); cerr != nil {
+			return false
+		}
+		boundSet[key] = true
+		featureBranches[brName] = true
+		return true
+	}
+
+	// Loop 2: Expand identical non-public feature branch names across remote_host repos (self-authored only)
+	if len(featureBranches) > 0 && len(remoteRepos) > 0 {
+		brList := make([]string, 0, len(featureBranches))
+		for br := range featureBranches {
+			brList = append(brList, br)
+		}
+		sort.Strings(brList)
+
+		for _, br := range brList {
+			for _, w := range remoteRepos {
+				if boundSet[strings.ToLower(strings.TrimSpace(w.Name))+"|"+br] {
+					continue
+				}
+				conn := connByID[w.ConnectionID]
+				if conn.Driver != "gitlab" {
+					continue
+				}
+				curUser, ok := s.resolveCodeHostCurrentUser(ctx, conn)
+				if !ok {
+					continue
+				}
+				qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				client, cerr := s.buildGitLabClient(qCtx, conn)
+				if cerr != nil {
+					cancel()
+					continue
+				}
+				branches, berr := client.QueryBranches(qCtx, remoteRepoProjectSlug(w), gitlab.BranchQueryOptions{
+					Limit:  20,
+					Sort:   "updated_desc",
+					Search: br,
+				})
+				cancel()
+				if berr != nil {
+					continue
+				}
+				for _, b := range branches {
+					if b.Name != br || isPublicOrBaseBranch(b.Name, w.Branch) {
+						continue
+					}
+					if !matchesCodeHostIdentity(curUser, conn.Username, b.AuthorEmail, b.AuthorName, b.CommitterEmail, b.CommitterName) {
+						continue
+					}
+					if bindRemoteBranch(w, b.Name) {
+						res.CrossRepoBranches++
+					}
+				}
+			}
+		}
+	}
+
+	// Loop 4: Discover self-authored remote branches matching real linked issue keys (excluding *-000)
+	realIssues := make([]string, 0)
+	seenIssue := map[string]bool{}
+	for _, l := range links {
+		if l.RemoteKind != "issue" {
+			continue
+		}
+		k := strings.ToUpper(strings.TrimSpace(l.RemoteKey))
+		if k == "" || isPlaceholderIssueKey(k) || seenIssue[k] {
+			continue
+		}
+		seenIssue[k] = true
+		realIssues = append(realIssues, k)
+	}
+	if len(realIssues) > 0 && len(remoteRepos) > 0 {
+		sort.Strings(realIssues)
+		// Prioritize repos from task AutoScope.DefaultRepos, existing bindings, and AutoRuns
+		scopedRepoNames := map[string]bool{}
+		if task.AutoScope != nil {
+			for _, dr := range task.AutoScope.DefaultRepos {
+				if n := strings.ToLower(strings.TrimSpace(dr.RepoName)); n != "" {
+					scopedRepoNames[n] = true
+				}
+				if p := strings.ToLower(strings.TrimSpace(dr.RepoPath)); p != "" {
+					scopedRepoNames[p] = true
+				}
+			}
+		}
+		for n := range taskRepoHints {
+			scopedRepoNames[n] = true
+		}
+		for _, r := range runs {
+			for _, rt := range r.Contract.Repos {
+				if n := strings.ToLower(strings.TrimSpace(rt.RepoName)); n != "" {
+					scopedRepoNames[n] = true
+				}
+			}
+		}
+		candidateRepos := make([]domain.WorkspaceRepo, 0, len(remoteRepos))
+		if len(scopedRepoNames) > 0 {
+			for _, w := range remoteRepos {
+				if scopedRepoNames[strings.ToLower(strings.TrimSpace(w.Name))] ||
+					scopedRepoNames[strings.ToLower(remoteRepoProjectSlug(w))] {
+					candidateRepos = append(candidateRepos, w)
+				}
+			}
+		}
+		if len(candidateRepos) == 0 {
+			candidateRepos = remoteRepos
+		}
+
+		for _, issueKey := range realIssues {
+			for _, w := range candidateRepos {
+				conn := connByID[w.ConnectionID]
+				if conn.Driver != "gitlab" {
+					continue
+				}
+				curUser, ok := s.resolveCodeHostCurrentUser(ctx, conn)
+				if !ok {
+					continue
+				}
+				qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				client, cerr := s.buildGitLabClient(qCtx, conn)
+				if cerr != nil {
+					cancel()
+					continue
+				}
+				branches, berr := client.QueryBranches(qCtx, remoteRepoProjectSlug(w), gitlab.BranchQueryOptions{
+					Limit:  30,
+					Sort:   "updated_desc",
+					Search: issueKey,
+				})
+				cancel()
+				if berr != nil {
+					continue
+				}
+				for _, b := range branches {
+					if isPublicOrBaseBranch(b.Name, w.Branch) {
+						continue
+					}
+					if !branchContainsIssueKey(b.Name, issueKey) {
+						continue
+					}
+					if !matchesCodeHostIdentity(curUser, conn.Username, b.AuthorEmail, b.AuthorName, b.CommitterEmail, b.CommitterName) {
+						continue
+					}
+					if bindRemoteBranch(w, b.Name) {
+						res.IssueBranchesBound++
+					}
+				}
+			}
+		}
+	}
+
+	// Sync remote issue statuses & discover self-authored MRs for all bound feature branches
+	syncRes, serr := s.SyncTaskRemoteLinks(ctx, task.ID, true)
+	if serr == nil {
+		res.MRsDiscovered = syncRes.MRsDiscovered
+		res.MRsUpdated = syncRes.MRsUpdated
+		res.IssuesUpdated = syncRes.IssuesUpdated
+		res.Warnings = append(res.Warnings, syncRes.Warnings...)
+	}
+
+	return res, nil
+}
+
+// --- Loop 3: Jira Auto-Triage by Per-Task AutoScope ---
+
+func (s *Service) runJiraAutoTriage(ctx context.Context, activeTasks []domain.Task) (triaged, confirmStaged, autoEnqueued int, warnings []string) {
+	store, cfg, err := s.requireStore()
+	if err != nil {
+		return 0, 0, 0, nil
+	}
+	var scopedTasks []domain.Task
+	for _, t := range activeTasks {
+		if t.AutoScope != nil && t.AutoScope.Enabled &&
+			(len(t.AutoScope.IssuePrefixes) > 0 || len(t.AutoScope.TitleKeywords) > 0) {
+			scopedTasks = append(scopedTasks, t)
+		}
+	}
+	if len(scopedTasks) == 0 {
+		return 0, 0, 0, nil
+	}
+
+	issueConns, err := store.ListConnections(ctx, "issue_tracker")
+	if err != nil || len(issueConns) == 0 {
+		return 0, 0, 0, nil
+	}
+
+	// Build global set of issues already linked to active tasks (avoid duplicate triage)
+	allLinks, _ := store.ListAllRemoteLinks(ctx)
+	linkedIssuesByTask := map[string]map[string]bool{}
+	anyActiveIssueLinked := map[string]bool{}
+	activeTaskIDSet := map[string]bool{}
+	for _, t := range activeTasks {
+		activeTaskIDSet[t.ID] = true
+	}
+	for _, l := range allLinks {
+		if l.RemoteKind != "issue" {
+			continue
+		}
+		k := strings.ToUpper(strings.TrimSpace(l.RemoteKey))
+		if k == "" {
+			continue
+		}
+		if linkedIssuesByTask[l.TaskID] == nil {
+			linkedIssuesByTask[l.TaskID] = map[string]bool{}
+		}
+		linkedIssuesByTask[l.TaskID][k] = true
+		if activeTaskIDSet[l.TaskID] {
+			anyActiveIssueLinked[k] = true
+		}
+	}
+
+	now := time.Now().UTC()
+	for _, conn := range issueConns {
+		if !conn.Enabled || conn.Driver != "jira" {
+			continue
+		}
+		qCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		tracker, cerr := s.buildIssueTracker(conn)
+		if cerr != nil {
+			cancel()
+			warnings = append(warnings, fmt.Sprintf("Jira %s 初始化失败: %v", conn.Name, cerr))
+			continue
+		}
+		items, serr := tracker.SearchIssues(qCtx, components.IssueQuery{
+			Assignee:    "me",
+			ExcludeDone: true,
+		})
+		cancel()
+		if serr != nil {
+			warnings = append(warnings, fmt.Sprintf("Jira %s 拉取本人未关闭工单失败: %v", conn.Name, serr))
+			continue
+		}
+
+		for _, item := range items {
+			key := strings.ToUpper(strings.TrimSpace(item.Key))
+			if key == "" || isPlaceholderIssueKey(key) || anyActiveIssueLinked[key] {
+				continue
+			}
+			// Find first matching active scoped task
+			var matched *domain.Task
+			for i := range scopedTasks {
+				if matchesTaskAutoScope(scopedTasks[i].AutoScope, key, item.Title) {
+					matched = &scopedTasks[i]
+					break
+				}
+			}
+			if matched == nil {
+				continue
+			}
+			if linkedIssuesByTask[matched.ID] != nil && linkedIssuesByTask[matched.ID][key] {
+				continue
+			}
+
+			// 1. Always bind issue into matched parent task's remote_links
+			if _, uerr := store.UpsertRemoteLink(ctx, domain.RemoteLink{
+				ID:           uuid.NewString(),
+				TaskID:       matched.ID,
+				ConnectionID: conn.ID,
+				RemoteKind:   "issue",
+				RemoteKey:    key,
+				Title:        strings.TrimSpace(item.Title),
+				RemoteState:  strings.TrimSpace(item.Status),
+				WebURL:       strings.TrimSpace(item.WebURL),
+				SyncedAt:     now,
+				CreatedAt:    now,
+			}); uerr != nil {
+				continue
+			}
+			if linkedIssuesByTask[matched.ID] == nil {
+				linkedIssuesByTask[matched.ID] = map[string]bool{}
+			}
+			linkedIssuesByTask[matched.ID][key] = true
+			anyActiveIssueLinked[key] = true
+			triaged++
+
+			mode := strings.ToLower(strings.TrimSpace(matched.AutoScope.ActionMode))
+			if mode == "" || mode == "link_only" {
+				continue
+			}
+
+			// Guard against duplicate AutoRun for the same (task, issue)
+			if s.hasExistingRunForIssue(ctx, store, matched.ID, key) {
+				continue
+			}
+			enqIn := s.buildAutoEnqueueInputFromScope(*matched, conn.ID, item)
+
+			switch mode {
+			case "auto_enqueue":
+				if _, eerr := s.EnqueueAutoRun(ctx, enqIn); eerr == nil {
+					autoEnqueued++
+					s.enqueueRunnerBotMessage(
+						ctx,
+						cfg,
+						fmt.Sprintf("新工单自动归组并已入队 · %s", key),
+						fmt.Sprintf(
+							"### 新工单自动归组并已入队\n\n- **工单**：[%s](%s) %s\n- **归属父任务**：%s\n- **模板**：`%s`\n- **状态**：已按父任务「命中即自动入队」规则自动加入执行队列。",
+							key, item.WebURL, strings.TrimSpace(item.Title), matched.Title, enqIn.TemplateID,
+						),
+						fmt.Sprintf("auto-triage:enqueue:%s:%s", matched.ID, key),
+					)
+				} else {
+					warnings = append(warnings, fmt.Sprintf("工单 %s 自动入队失败: %v", key, eerr))
+				}
+
+			case "confirm_bot":
+				if staged, serr := s.stageAutoTriageBotConfirmation(ctx, store, cfg, *matched, item, enqIn); serr == nil && staged {
+					confirmStaged++
+				} else if serr != nil {
+					warnings = append(warnings, fmt.Sprintf("工单 %s 企微确认推送失败: %v", key, serr))
+				}
+			}
+		}
+	}
+
+	return triaged, confirmStaged, autoEnqueued, warnings
+}
+
+func (s *Service) hasExistingRunForIssue(ctx context.Context, store *storage.Store, taskID, issueKey string) bool {
+	runs, err := store.ListAutoRuns(ctx, taskID, "", 100)
+	if err != nil {
+		return false
+	}
+	want := strings.ToUpper(strings.TrimSpace(issueKey))
+	for _, r := range runs {
+		if r.Status == "canceled" {
+			continue
+		}
+		for _, ir := range r.Contract.IssueRefs {
+			if strings.ToUpper(strings.TrimSpace(ir.Key)) == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Service) buildAutoEnqueueInputFromScope(task domain.Task, connID string, item components.IssueItem) EnqueueAutoRunInput {
+	scope := task.AutoScope
+	tplID := "bugfix"
+	if scope != nil && strings.TrimSpace(scope.DefaultTemplateID) != "" {
+		tplID = strings.TrimSpace(scope.DefaultTemplateID)
+	}
+	runnerID := ""
+	if scope != nil {
+		runnerID = strings.TrimSpace(scope.DefaultRunnerID)
+	}
+	var repos []domain.RunRepoTarget
+	if scope != nil && len(scope.DefaultRepos) > 0 {
+		repos = append([]domain.RunRepoTarget(nil), scope.DefaultRepos...)
+	}
+	extraCtx := ""
+	if scope != nil {
+		extraCtx = strings.TrimSpace(scope.ExtraContext)
+	}
+	key := strings.ToUpper(strings.TrimSpace(item.Key))
+	return EnqueueAutoRunInput{
+		TaskID:         task.ID,
+		TemplateID:     tplID,
+		RunnerID:       runnerID,
+		ScheduleMode:   "immediate",
+		DeliveryPolicy: "local_commit_only",
+		Contract: domain.RunContract{
+			Goal:          fmt.Sprintf("[%s] %s", key, strings.TrimSpace(item.Title)),
+			Description:   extraCtx,
+			Repos:         repos,
+			WorkspaceMode: "worktree",
+			IssueRefs: []domain.RunIssueRef{{
+				ConnectionID: connID,
+				Key:          key,
+				Title:        strings.TrimSpace(item.Title),
+				WebURL:       strings.TrimSpace(item.WebURL),
+			}},
+		},
+	}
+}
+
+func (s *Service) stageAutoTriageBotConfirmation(
+	ctx context.Context,
+	store *storage.Store,
+	cfg config.Config,
+	task domain.Task,
+	item components.IssueItem,
+	enqIn EnqueueAutoRunInput,
+) (bool, error) {
+	bots, err := store.ListBotInstances(ctx)
+	if err != nil {
+		return false, err
+	}
+	var targetBot *domain.BotInstance
+	for i := range bots {
+		b := bots[i]
+		if !b.Enabled || !canBotWriteTools(b) {
+			continue
+		}
+		if botHasAnyRole(b, "task_entry", "all") {
+			targetBot = &b
+			break
+		}
+		if targetBot == nil {
+			targetBot = &b
+		}
+	}
+	if targetBot == nil {
+		return false, nil
+	}
+
+	key := strings.ToUpper(strings.TrimSpace(item.Key))
+	// Avoid duplicating a still-pending confirmation for the same (task, issue)
+	existing, _ := store.ListBotPendingActions(ctx, targetBot.ID, proactiveBotSenderKey, "pending", 50)
+	for _, pa := range existing {
+		if pa.ActionType == "auto_enqueue_issue" && strings.Contains(strings.ToUpper(pa.TargetSummary), key) {
+			return false, nil
+		}
+	}
+
+	repoDesc := "按任务绑定仓库"
+	if len(enqIn.Contract.Repos) > 0 {
+		parts := make([]string, 0, len(enqIn.Contract.Repos))
+		for _, r := range enqIn.Contract.Repos {
+			if r.BaseBranch != "" {
+				parts = append(parts, fmt.Sprintf("`%s@%s`", r.RepoName, r.BaseBranch))
+			} else {
+				parts = append(parts, fmt.Sprintf("`%s`", r.RepoName))
+			}
+		}
+		repoDesc = strings.Join(parts, "、")
+	}
+
+	now := time.Now().UTC()
+	payload := autoEnqueueIssuePayload{
+		TaskID:      task.ID,
+		TaskTitle:   task.Title,
+		IssueKey:    key,
+		IssueTitle:  strings.TrimSpace(item.Title),
+		EnqueueSpec: enqIn,
+	}
+	rawPayloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return false, err
+	}
+	rawPayload := string(rawPayloadBytes)
+	summary := fmt.Sprintf("派发工单 %s（%s）→ %s", key, truncateRunes(strings.TrimSpace(item.Title), 40), task.Title)
+	act, err := store.CreateBotPendingAction(ctx, domain.BotPendingAction{
+		BotID:         targetBot.ID,
+		SenderID:      proactiveBotSenderKey,
+		ActionType:    "auto_enqueue_issue",
+		TargetSummary: summary,
+		PayloadJSON:   rawPayload,
+		PreviewMD:     summary,
+		Status:        "pending",
+		ExpiresAt:     now.Add(proactiveActionTTL),
+		CreatedAt:     now,
+	})
+	if err != nil {
+		return false, err
+	}
+
+	msgMD := fmt.Sprintf(
+		"### 发现新工单并已自动归组（待确认启动）\n\n"+
+			"- **确认编号**：`%s`（24 小时内有效）\n"+
+			"- **外部工单**：[%s](%s) %s\n"+
+			"- **自动归属任务**：%s\n"+
+			"- **预设模板**：`%s`\n"+
+			"- **预设仓库**：%s\n\n"+
+			"回复 **`确认 %s`** 或 **`/confirm %s`** 立即加入自动执行队列；回复 **`取消 %s`** 仅保留工单绑定不执行。",
+		act.ShortCode,
+		key, item.WebURL, strings.TrimSpace(item.Title),
+		task.Title,
+		enqIn.TemplateID,
+		repoDesc,
+		act.ShortCode, act.ShortCode, act.ShortCode,
+	)
+	s.enqueueRunnerBotMessage(
+		ctx,
+		cfg,
+		fmt.Sprintf("新工单自动归组待确认 · %s [%s]", key, act.ShortCode),
+		msgMD,
+		fmt.Sprintf("auto-triage:confirm:%s:%s", task.ID, key),
+	)
+	return true, nil
+}
+
+// RunAutoLinkCycle executes all 4 automation loops across all active (non-done,
+// non-archived) tasks safely without overlapping runs.
+func (s *Service) RunAutoLinkCycle(ctx context.Context) (AutoLinkCycleResult, error) {
+	store, cfg, err := s.requireStore()
+	if err != nil {
+		return AutoLinkCycleResult{}, err
+	}
+
+	s.autoLinkMu.Lock()
+	if s.autoLinkRunning {
+		s.autoLinkMu.Unlock()
+		return AutoLinkCycleResult{}, nil
+	}
+	s.autoLinkRunning = true
+	s.autoLinkMu.Unlock()
+	defer func() {
+		s.autoLinkMu.Lock()
+		s.autoLinkRunning = false
+		s.autoLinkMu.Unlock()
+	}()
+
+	allTasks, err := store.ListTasks(ctx, storage.TaskFilter{IncludeArchived: false})
+	if err != nil {
+		return AutoLinkCycleResult{}, err
+	}
+	activeTasks := make([]domain.Task, 0, len(allTasks))
+	for _, t := range allTasks {
+		if cfg.StatusCategory(t.Status) == "done" {
+			continue
+		}
+		activeTasks = append(activeTasks, t)
+	}
+
+	out := AutoLinkCycleResult{TasksScanned: len(activeTasks)}
+
+	// Loop 3 first so newly triaged issues are immediately picked up by Loop 4
+	triaged, staged, enqueued, twarns := s.runJiraAutoTriage(ctx, activeTasks)
+	out.JiraIssuesTriaged = triaged
+	out.BotConfirmStaged = staged
+	out.AutoRunsEnqueued = enqueued
+	out.Warnings = append(out.Warnings, twarns...)
+
+	// Loops 1, 2, 4 per active task
+	for _, t := range activeTasks {
+		if ctx.Err() != nil {
+			break
+		}
+		tr, terr := s.AutoLinkTask(ctx, t.ID)
+		if terr != nil {
+			out.Warnings = append(out.Warnings, fmt.Sprintf("任务 %s 自动关联失败: %v", t.Title, terr))
+			continue
+		}
+		out.AutoRunIssuesLinked += tr.AutoRunIssuesLinked
+		out.AutoRunBranchesBound += tr.AutoRunBranchesBound
+		out.CrossRepoBranches += tr.CrossRepoBranches
+		out.IssueBranchesBound += tr.IssueBranchesBound
+		out.MRsDiscovered += tr.MRsDiscovered
+		out.Warnings = append(out.Warnings, tr.Warnings...)
+	}
+
+	if out.JiraIssuesTriaged > 0 || out.AutoRunBranchesBound > 0 || out.CrossRepoBranches > 0 ||
+		out.IssueBranchesBound > 0 || out.MRsDiscovered > 0 || out.AutoRunIssuesLinked > 0 {
+		log.Printf(
+			"[auto_link] scanned=%d jira_triaged=%d bot_confirm=%d auto_enqueued=%d ar_issues=%d ar_branches=%d cross_repo=%d issue_branches=%d mrs=%d",
+			out.TasksScanned, out.JiraIssuesTriaged, out.BotConfirmStaged, out.AutoRunsEnqueued,
+			out.AutoRunIssuesLinked, out.AutoRunBranchesBound, out.CrossRepoBranches,
+			out.IssueBranchesBound, out.MRsDiscovered,
+		)
+	}
+	return out, nil
+}
+
+// Keep unused unicode import out of trouble by using helper if needed
+var _ = unicode.IsLetter

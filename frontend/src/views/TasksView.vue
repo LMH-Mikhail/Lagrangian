@@ -4,14 +4,18 @@ import { api, attachmentAccessURL } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
 import { askConfirm } from '../utils/confirm'
 import type {
+  AgentRunner,
   AppConfig,
   Attachment,
   BranchActionJob,
   CommitCandidate,
   GitLabRemoteCommit,
   IntegrationConnection,
+  RunRepoTarget,
   Task,
+  TaskAutoScope,
   TaskDetail,
+  WorkflowTemplate,
   WorkspaceRepo,
 } from '../types/models'
 
@@ -37,6 +41,10 @@ const noticeMsg = ref('')
 const showNewTask = ref(false)
 const showTaskMetaModal = ref(false)
 const savingTaskMeta = ref(false)
+const autoLinkingTask = ref(false)
+const autoSyncingAll = ref(false)
+const scopeTemplates = ref<WorkflowTemplate[]>([])
+const scopeRunners = ref<AgentRunner[]>([])
 const taskMetaDraft = reactive({
   priority: 'medium' as Task['priority'],
   due_date: '',
@@ -45,6 +53,14 @@ const taskMetaDraft = reactive({
   next_action: '',
   blocker: '',
   resume_condition: '',
+  scopeEnabled: false,
+  scopePrefixesText: '',
+  scopeKeywordsText: '',
+  scopeActionMode: 'confirm_bot' as 'link_only' | 'confirm_bot' | 'auto_enqueue',
+  scopeTemplateId: 'bugfix',
+  scopeRunnerId: '',
+  scopeReposText: '',
+  scopeExtraContext: '',
 })
 const showProgressModal = ref(false)
 const savingProgress = ref(false)
@@ -394,9 +410,68 @@ async function createTask() {
   }
 }
 
+function formatScopeRepos(repos?: RunRepoTarget[]): string {
+  if (!repos || repos.length === 0) return ''
+  return repos
+    .map((r) => {
+      const ref = (r.repo_path || r.repo_name || '').trim()
+      if (!ref) return ''
+      return r.base_branch?.trim() ? `${ref}@${r.base_branch.trim()}` : ref
+    })
+    .filter(Boolean)
+    .join('\n')
+}
+
+function parseScopeRepos(raw: string): RunRepoTarget[] {
+  const out: RunRepoTarget[] = []
+  for (const line of raw.split('\n')) {
+    const s = line.trim()
+    if (!s) continue
+    let repoRef = s
+    let baseBranch = ''
+    const at = s.lastIndexOf('@')
+    if (at > 0) {
+      repoRef = s.slice(0, at).trim()
+      baseBranch = s.slice(at + 1).trim()
+    }
+    if (!repoRef) continue
+    const matched = workspaceRepos.value.find(
+      (w) =>
+        w.name.toLowerCase() === repoRef.toLowerCase() ||
+        w.rel_path.toLowerCase() === repoRef.toLowerCase(),
+    )
+    out.push({
+      repo_name: matched?.name || repoRef.split('/').pop() || repoRef,
+      repo_path: matched?.rel_path || repoRef,
+      base_branch: baseBranch,
+    })
+  }
+  return out
+}
+
+function autoScopeActionLabel(mode?: string): string {
+  if (mode === 'auto_enqueue') return '命中即自动入队'
+  if (mode === 'link_only') return '仅自动归组'
+  return '企微确认后执行'
+}
+
+async function ensureScopeMetaOptions() {
+  try {
+    const [tplRes, runRes] = await Promise.all([
+      scopeTemplates.value.length ? Promise.resolve(null) : api.listWorkflowTemplates(),
+      scopeRunners.value.length ? Promise.resolve(null) : api.listAgentRunners(),
+    ])
+    if (tplRes) scopeTemplates.value = tplRes.templates || []
+    if (runRes) scopeRunners.value = runRes.runners || []
+  } catch {
+    // non-fatal; inputs remain editable
+  }
+}
+
 function openTaskMetaModal() {
   if (!detail.value) return
   const t = detail.value.task
+  const sc = t.auto_scope
   taskMetaDraft.priority = t.priority || 'medium'
   taskMetaDraft.due_date = t.due_date || ''
   taskMetaDraft.tagsText = (t.tags || []).join(', ')
@@ -404,7 +479,19 @@ function openTaskMetaModal() {
   taskMetaDraft.next_action = t.next_action || ''
   taskMetaDraft.blocker = t.blocker || ''
   taskMetaDraft.resume_condition = t.resume_condition || ''
+  taskMetaDraft.scopeEnabled = Boolean(sc?.enabled)
+  taskMetaDraft.scopePrefixesText = (sc?.issue_prefixes || []).join(', ')
+  taskMetaDraft.scopeKeywordsText = (sc?.title_keywords || []).join(', ')
+  taskMetaDraft.scopeActionMode =
+    sc?.action_mode === 'link_only' || sc?.action_mode === 'auto_enqueue'
+      ? sc.action_mode
+      : 'confirm_bot'
+  taskMetaDraft.scopeTemplateId = sc?.default_template_id || 'bugfix'
+  taskMetaDraft.scopeRunnerId = sc?.default_runner_id || ''
+  taskMetaDraft.scopeReposText = formatScopeRepos(sc?.default_repos)
+  taskMetaDraft.scopeExtraContext = sc?.extra_context || ''
   showTaskMetaModal.value = true
+  void ensureScopeMetaOptions()
 }
 
 async function saveTaskMetaModal() {
@@ -412,6 +499,22 @@ async function saveTaskMetaModal() {
   savingTaskMeta.value = true
   errorMsg.value = ''
   try {
+    const autoScope: TaskAutoScope = {
+      enabled: taskMetaDraft.scopeEnabled,
+      issue_prefixes: taskMetaDraft.scopePrefixesText
+        .split(/[,，\s]+/)
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean),
+      title_keywords: taskMetaDraft.scopeKeywordsText
+        .split(/[,，]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+      action_mode: taskMetaDraft.scopeActionMode,
+      default_template_id: taskMetaDraft.scopeTemplateId.trim(),
+      default_runner_id: taskMetaDraft.scopeRunnerId.trim(),
+      default_repos: parseScopeRepos(taskMetaDraft.scopeReposText),
+      extra_context: taskMetaDraft.scopeExtraContext.trim(),
+    }
     await api.updateTask(detail.value.task.id, {
       priority: taskMetaDraft.priority,
       due_date: taskMetaDraft.due_date,
@@ -423,15 +526,74 @@ async function saveTaskMetaModal() {
       next_action: taskMetaDraft.next_action,
       blocker: taskMetaDraft.blocker,
       resume_condition: taskMetaDraft.resume_condition,
+      auto_scope: autoScope,
     })
     showTaskMetaModal.value = false
-    noticeMsg.value = '任务配置已保存。'
+    noticeMsg.value = '任务配置与自动归集规则已保存。'
     await Promise.all([loadTasks(), loadDetail(detail.value.task.id)])
     emit('changed')
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '保存任务配置失败'
   } finally {
     savingTaskMeta.value = false
+  }
+}
+
+async function runAutoLinkForCurrentTask() {
+  if (!detail.value || autoLinkingTask.value) return
+  autoLinkingTask.value = true
+  errorMsg.value = ''
+  noticeMsg.value = ''
+  try {
+    const res = await api.autoLinkTask(detail.value.task.id)
+    await Promise.all([loadTasks(), loadDetail(detail.value.task.id)])
+    emit('changed')
+    const parts: string[] = []
+    if (res.auto_run_issues_linked > 0) parts.push(`反写 ${res.auto_run_issues_linked} 条执行工单`)
+    if (res.auto_run_branches_bound > 0) parts.push(`反写 ${res.auto_run_branches_bound} 条执行分支`)
+    if (res.cross_repo_branches_bound > 0) parts.push(`跨仓补绑 ${res.cross_repo_branches_bound} 条同名分支`)
+    if (res.issue_branches_bound > 0) parts.push(`按工单吸附 ${res.issue_branches_bound} 条本人分支`)
+    if (res.mrs_discovered > 0) parts.push(`新发现 ${res.mrs_discovered} 条本人 MR`)
+    if (res.mrs_updated > 0 || res.issues_updated > 0) {
+      parts.push(`刷新 ${res.issues_updated + res.mrs_updated} 条远端状态`)
+    }
+    noticeMsg.value = parts.length > 0 ? `自动关联完成：${parts.join('，')}。` : '自动关联完成：已是最新，无新增绑定。'
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '自动关联同步失败'
+  } finally {
+    autoLinkingTask.value = false
+  }
+}
+
+async function runAutoSyncAllTasks() {
+  if (autoSyncingAll.value) return
+  autoSyncingAll.value = true
+  errorMsg.value = ''
+  noticeMsg.value = ''
+  try {
+    const res = await api.runAutoLinkCycle()
+    await loadTasks()
+    if (selectedId.value) {
+      await loadDetail(selectedId.value)
+    }
+    emit('changed')
+    const parts: string[] = []
+    if (res.jira_issues_triaged > 0) parts.push(`归组 ${res.jira_issues_triaged} 条新工单`)
+    if (res.bot_confirm_staged > 0) parts.push(`推送 ${res.bot_confirm_staged} 条企微确认`)
+    if (res.auto_runs_enqueued > 0) parts.push(`自动入队 ${res.auto_runs_enqueued} 条`)
+    if (res.auto_run_issues_linked > 0) parts.push(`反写 ${res.auto_run_issues_linked} 条执行工单`)
+    if (res.auto_run_branches_bound > 0) parts.push(`反写 ${res.auto_run_branches_bound} 条执行分支`)
+    if (res.cross_repo_branches_bound > 0) parts.push(`跨仓补绑 ${res.cross_repo_branches_bound} 条分支`)
+    if (res.issue_branches_bound > 0) parts.push(`工单吸附 ${res.issue_branches_bound} 条分支`)
+    if (res.mrs_discovered > 0) parts.push(`发现 ${res.mrs_discovered} 条本人 MR`)
+    noticeMsg.value =
+      parts.length > 0
+        ? `全量自动同步完成（扫描 ${res.tasks_scanned} 条活跃任务）：${parts.join('，')}。`
+        : `全量自动同步完成（扫描 ${res.tasks_scanned} 条活跃任务）：已是最新。`
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '全量自动同步失败'
+  } finally {
+    autoSyncingAll.value = false
   }
 }
 
@@ -898,11 +1060,21 @@ async function unlinkAgentThread(threadId: string) {
 <template>
   <div class="tasks-layout">
     <section class="card stack list-col">
-      <div class="row" style="justify-content: space-between">
+      <div class="row" style="justify-content: space-between; gap: 6px">
         <strong>任务台账 ({{ tasks.length }})</strong>
-        <button class="primary" @click="showNewTask = !showNewTask">
-          {{ showNewTask ? '收起' : '+ 新建任务' }}
-        </button>
+        <div class="row" style="gap: 6px">
+          <button
+            class="ghost"
+            :disabled="autoSyncingAll"
+            title="扫描全部活跃任务：自动归组 Jira 新工单、反写执行分支/工单、跨仓补齐同名分支并发现本人 MR"
+            @click="runAutoSyncAllTasks"
+          >
+            {{ autoSyncingAll ? '同步中…' : '自动同步' }}
+          </button>
+          <button class="primary" @click="showNewTask = !showNewTask">
+            {{ showNewTask ? '收起' : '+ 新建任务' }}
+          </button>
+        </div>
       </div>
 
       <div v-if="showNewTask" class="new-task-box stack">
@@ -1015,7 +1187,14 @@ async function unlinkAgentThread(threadId: string) {
                 </button>
               </div>
             </div>
-            <div class="row">
+            <div class="row" style="flex-wrap: wrap; gap: 6px">
+              <button
+                :disabled="autoLinkingTask"
+                title="反写自动执行分支/工单、跨仓补齐本人同名分支、按真实工单吸附本人分支与 MR"
+                @click="runAutoLinkForCurrentTask"
+              >
+                {{ autoLinkingTask ? '关联中…' : '自动关联' }}
+              </button>
               <button @click="openTaskMetaModal">任务配置</button>
               <button @click="patchCurrentTask({ archived: !detail.task.archived })">
                 {{ detail.task.archived ? '恢复归档' : '归档' }}
@@ -1028,6 +1207,18 @@ async function unlinkAgentThread(threadId: string) {
           <div class="row task-meta-summary" style="flex-wrap: wrap; gap: 8px">
             <span class="badge">{{ priorityLabel(detail.task.priority) }}</span>
             <span v-if="detail.task.due_date" class="badge">截止 {{ detail.task.due_date }}</span>
+            <span
+              v-if="detail.task.auto_scope?.enabled"
+              class="badge"
+              style="color: var(--accent-primary)"
+            >
+              自动归集：{{
+                [
+                  ...(detail.task.auto_scope.issue_prefixes || []),
+                  ...(detail.task.auto_scope.title_keywords || []),
+                ].join(' / ') || '已开启'
+              }}（{{ autoScopeActionLabel(detail.task.auto_scope.action_mode) }}）
+            </span>
             <span v-for="tag in detail.task.tags || []" :key="tag" class="badge">#{{ tag }}</span>
             <span v-if="detail.task.blocker" class="badge" style="color: var(--accent-rose)">
               阻塞：{{ detail.task.blocker }}
@@ -1484,6 +1675,84 @@ async function unlinkAgentThread(threadId: string) {
               <span>恢复条件</span>
               <input v-model="taskMetaDraft.resume_condition" placeholder="解除阻塞条件" />
             </label>
+          </div>
+
+          <!-- Per-Task Auto-Triage & Auto-Dispatch Scope -->
+          <div class="auto-scope-box stack" style="gap: 10px">
+            <div class="row" style="justify-content: space-between; align-items: center">
+              <div class="stack" style="gap: 2px">
+                <strong style="font-size: 13px">Jira 自动归集与联动规则（专项范围）</strong>
+                <span class="muted" style="font-size: 11.5px">
+                  后台每 5 分钟扫描指派给本人的未关闭 Jira（自动忽略 PROJ-000 等占位号），命中后自动归入本任务。
+                </span>
+              </div>
+              <label class="row" style="gap: 6px; cursor: pointer; font-size: 12.5px">
+                <input v-model="taskMetaDraft.scopeEnabled" type="checkbox" style="width: auto" />
+                <span>启用自动归集</span>
+              </label>
+            </div>
+
+            <template v-if="taskMetaDraft.scopeEnabled">
+              <div class="grid-3">
+                <label class="field">
+                  <span>工单项目前缀（逗号分隔）</span>
+                  <input v-model="taskMetaDraft.scopePrefixesText" placeholder="例如：PROJ, APP" />
+                </label>
+                <label class="field">
+                  <span>标题关键词（逗号分隔，任一命中）</span>
+                  <input v-model="taskMetaDraft.scopeKeywordsText" placeholder="例如：硬件中心, 电源" />
+                </label>
+                <label class="field">
+                  <span>命中新工单后的动作</span>
+                  <select v-model="taskMetaDraft.scopeActionMode">
+                    <option value="link_only">仅自动归组到本任务</option>
+                    <option value="confirm_bot">归组并推送企微确认启动</option>
+                    <option value="auto_enqueue">归组并直接自动入队执行</option>
+                  </select>
+                </label>
+              </div>
+
+              <div v-if="taskMetaDraft.scopeActionMode !== 'link_only'" class="stack" style="gap: 10px">
+                <div class="grid-2">
+                  <label class="field">
+                    <span>默认工作流模板</span>
+                    <select v-model="taskMetaDraft.scopeTemplateId">
+                      <option v-for="tpl in scopeTemplates" :key="tpl.id" :value="tpl.id">
+                        {{ tpl.name }} ({{ tpl.id }})
+                      </option>
+                      <option v-if="scopeTemplates.length === 0" value="bugfix">bugfix</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>默认 AI 执行器（留空自动选择）</span>
+                    <select v-model="taskMetaDraft.scopeRunnerId">
+                      <option value="">自动选择首个已启用本地执行器</option>
+                      <option v-for="r in scopeRunners" :key="r.id" :value="r.id">
+                        {{ r.name }}
+                      </option>
+                    </select>
+                  </label>
+                </div>
+
+                <label class="field">
+                  <span>默认关联仓库与基线分支（每行一条，格式：仓库名@基线分支）</span>
+                  <textarea
+                    v-model="taskMetaDraft.scopeReposText"
+                    rows="2"
+                    placeholder="例如：&#10;backend-service@main&#10;frontend-web@main"
+                  ></textarea>
+                </label>
+
+                <label class="field">
+                  <span>默认需求补充说明（测试环境地址/验收说明，自动带入自动执行）</span>
+                  <textarea
+                    v-model="taskMetaDraft.scopeExtraContext"
+                    rows="2"
+                    placeholder="例如：测试环境 10.10.x.x，部署与复现说明…"
+                  ></textarea>
+                </label>
+              </div>
+            </template>
           </div>
         </div>
         <div class="row form-modal-foot">
@@ -1962,6 +2231,12 @@ async function unlinkAgentThread(threadId: string) {
   font-size: 12.5px;
   white-space: pre-wrap;
   word-break: break-all;
+}
+.auto-scope-box {
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  background: var(--bg-surface);
 }
 @media (max-width: 960px) {
   .tasks-layout,

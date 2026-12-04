@@ -4,6 +4,8 @@ import type {
   AgentThreadDetail,
   AppConfig,
   Attachment,
+  AutoLinkCycleResult,
+  AutoLinkTaskResult,
   AutoRun,
   AutoRunDecision,
   AutoRunDetail,
@@ -424,6 +426,16 @@ export const api = {
     }>(`/api/v1/tasks/${encodeURIComponent(taskId)}/remote-links/sync`, {
       method: 'POST',
       body: JSON.stringify({ discover_mrs: discoverMRs }),
+    }),
+  autoLinkTask: (taskId: string) =>
+    request<AutoLinkTaskResult>(`/api/v1/tasks/${encodeURIComponent(taskId)}/auto-link`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  runAutoLinkCycle: () =>
+    request<AutoLinkCycleResult>('/api/v1/tasks/auto-sync', {
+      method: 'POST',
+      body: '{}',
     }),
 
   // --- Phase 2: Generic Multi-Knowledge-Base & FTS5 Search ---

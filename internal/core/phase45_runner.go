@@ -379,7 +379,11 @@ func (s *Service) EnqueueAutoRun(ctx context.Context, in EnqueueAutoRunInput) (d
 	if err != nil {
 		return domain.AutoRunDetail{}, err
 	}
-	return store.CreateAutoRun(ctx, run, initialStages)
+	created, err := store.CreateAutoRun(ctx, run, initialStages)
+	if err == nil {
+		s.syncAutoRunBacklinksToTask(ctx, created.Run, false)
+	}
+	return created, err
 }
 
 func replaceIssuePlaceholders(raw string, ir domain.RunIssueRef) string {
@@ -496,6 +500,7 @@ func (s *Service) EnqueueAutoRunBatch(ctx context.Context, in EnqueueAutoRunInpu
 		if cerr != nil {
 			return batchID, created, cerr
 		}
+		s.syncAutoRunBacklinksToTask(ctx, det.Run, false)
 		created = append(created, det)
 	}
 	return batchID, created, nil
@@ -1294,6 +1299,20 @@ func (s *Service) finalizeAutoRun(ctx context.Context, runID string, out runner.
 			Source:      "auto_runner",
 			CreatedAt:   fin,
 		})
+	}
+
+	// Loop 1: Auto-backlink real issues & newly created branches onto parent task,
+	// and asynchronously discover self-authored MRs for those branches.
+	if updated.Status != "canceled" {
+		_, boundBranches := s.syncAutoRunBacklinksToTask(ctx, updated, true)
+		if boundBranches > 0 && strings.TrimSpace(updated.TaskID) != "" {
+			tid := updated.TaskID
+			go func() {
+				syncCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+				defer cancel()
+				_, _ = s.SyncTaskRemoteLinks(syncCtx, tid, true)
+			}()
+		}
 	}
 
 	// Archive verification screenshots/artifacts immediately upon completion

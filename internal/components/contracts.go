@@ -68,12 +68,21 @@ type RemoteCommit struct {
 }
 
 type MergeRequest struct {
-	ID           string `json:"id"`
-	Title        string `json:"title"`
-	State        string `json:"state"`
-	SourceBranch string `json:"source_branch"`
-	TargetBranch string `json:"target_branch"`
-	WebURL       string `json:"web_url"`
+	ID             string `json:"id"`
+	Title          string `json:"title"`
+	State          string `json:"state"`
+	SourceBranch   string `json:"source_branch"`
+	TargetBranch   string `json:"target_branch"`
+	WebURL         string `json:"web_url"`
+	AuthorUsername string `json:"author_username,omitempty"`
+	AuthorName     string `json:"author_name,omitempty"`
+}
+
+// CodeHostUser describes the authenticated user identity behind a GitLab/GitHub token.
+type CodeHostUser struct {
+	Username string `json:"username"`
+	Name     string `json:"name"`
+	Email    string `json:"email"`
 }
 
 // IssueTracker abstracts external issue systems (Jira, Linear, GitHub Issues, etc.).

@@ -510,6 +510,9 @@ func (s *Service) resolveSingleOrCodedPendingAction(ctx context.Context, store *
 	code := strings.TrimSpace(codeOrID)
 	if code != "" {
 		act, err := store.GetBotPendingActionByCodeOrID(ctx, botID, senderKey, code)
+		if err != nil && errors.Is(err, storage.ErrNotFound) && senderKey != proactiveBotSenderKey {
+			act, err = store.GetBotPendingActionByCodeOrID(ctx, botID, proactiveBotSenderKey, code)
+		}
 		if err != nil {
 			if errors.Is(err, storage.ErrNotFound) {
 				return domain.BotPendingAction{}, nil, fmt.Errorf("未找到编号为 `%s` 的待确认操作", code)
@@ -521,6 +524,11 @@ func (s *Service) resolveSingleOrCodedPendingAction(ctx context.Context, store *
 	pending, err := store.ListBotPendingActions(ctx, botID, senderKey, "pending", 10)
 	if err != nil {
 		return domain.BotPendingAction{}, nil, err
+	}
+	if senderKey != proactiveBotSenderKey {
+		if shared, serr := store.ListBotPendingActions(ctx, botID, proactiveBotSenderKey, "pending", 10); serr == nil && len(shared) > 0 {
+			pending = append(pending, shared...)
+		}
 	}
 	if len(pending) == 0 {
 		return domain.BotPendingAction{}, nil, fmt.Errorf("当前会话没有待确认的高风险操作")
@@ -599,6 +607,17 @@ func (s *Service) CancelBotPendingAction(ctx context.Context, b domain.BotInstan
 
 func (s *Service) executeConfirmedBotAction(ctx context.Context, act domain.BotPendingAction) (string, error) {
 	switch act.ActionType {
+	case "auto_enqueue_issue":
+		var p autoEnqueueIssuePayload
+		if err := json.Unmarshal([]byte(act.PayloadJSON), &p); err != nil {
+			return "", fmt.Errorf("解析待确认载荷失败: %w", err)
+		}
+		det, err := s.EnqueueAutoRun(ctx, p.EnqueueSpec)
+		if err != nil {
+			return "", fmt.Errorf("自动执行入队失败: %w", err)
+		}
+		return fmt.Sprintf("已确认执行 **`%s`**：工单 **`%s`**（任务：**%s**）已加入自动执行队列（RunID：`%s` · 模板：`%s`）。", act.ShortCode, p.IssueKey, p.TaskTitle, det.Run.ID, det.Run.TemplateID), nil
+
 	case "delete_task":
 		var p deleteTaskActionPayload
 		if err := json.Unmarshal([]byte(act.PayloadJSON), &p); err != nil {

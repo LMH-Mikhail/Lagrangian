@@ -657,6 +657,23 @@ func matchesAuthor(name, email, login string, aliases []string) bool {
 }
 
 
+// GetCurrentUser resolves the authenticated GitHub user identity for this connection's token.
+func (c *Client) GetCurrentUser(ctx context.Context) (components.CodeHostUser, error) {
+	var raw struct {
+		Login string `json:"login"`
+		Name  string `json:"name"`
+		Email string `json:"email"`
+	}
+	if err := c.getJSON(ctx, "/user", nil, &raw); err != nil {
+		return components.CodeHostUser{}, err
+	}
+	return components.CodeHostUser{
+		Username: strings.TrimSpace(raw.Login),
+		Name:     strings.TrimSpace(raw.Name),
+		Email:    strings.TrimSpace(raw.Email),
+	}, nil
+}
+
 // ListMergeRequestsByBranch lists all GitHub PRs (open/merged/closed) whose
 // head branch matches branchName in owner/repo.
 func (c *Client) ListMergeRequestsByBranch(ctx context.Context, project, branchName string) ([]components.MergeRequest, error) {
@@ -677,7 +694,10 @@ func (c *Client) ListMergeRequestsByBranch(ctx context.Context, project, branchN
 		State    string `json:"state"`
 		MergedAt string `json:"merged_at"`
 		HTMLURL  string `json:"html_url"`
-		Head     struct {
+		User     struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		Head struct {
 			Ref string `json:"ref"`
 		} `json:"head"`
 		Base struct {
@@ -696,12 +716,13 @@ func (c *Client) ListMergeRequestsByBranch(ctx context.Context, project, branchN
 			st = "opened"
 		}
 		out = append(out, components.MergeRequest{
-			ID:           fmt.Sprintf("%s#%d", repo, pr.Number),
-			Title:        pr.Title,
-			State:        st,
-			SourceBranch: pr.Head.Ref,
-			TargetBranch: pr.Base.Ref,
-			WebURL:       pr.HTMLURL,
+			ID:             fmt.Sprintf("%s#%d", repo, pr.Number),
+			Title:          pr.Title,
+			State:          st,
+			SourceBranch:   pr.Head.Ref,
+			TargetBranch:   pr.Base.Ref,
+			WebURL:         pr.HTMLURL,
+			AuthorUsername: strings.TrimSpace(pr.User.Login),
 		})
 	}
 	return out, nil

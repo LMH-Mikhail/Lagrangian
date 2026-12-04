@@ -1120,14 +1120,7 @@ type TaskRemoteSyncResult struct {
 }
 
 func isGenericBaseBranch(branch, repoDefault string) bool {
-	b := strings.ToLower(strings.TrimSpace(branch))
-	if b == "" || b == "head" || b == "main" || b == "master" || b == "develop" || b == "dev" {
-		return true
-	}
-	if def := strings.ToLower(strings.TrimSpace(repoDefault)); def != "" && b == def {
-		return true
-	}
-	return false
+	return isPublicOrBaseBranch(branch, repoDefault)
 }
 
 // SyncTaskRemoteLinks refreshes remote_state/title for all external issues and
@@ -1328,7 +1321,15 @@ func (s *Service) SyncTaskRemoteLinks(ctx context.Context, taskID string, discov
 				if merr != nil {
 					continue
 				}
+				curUser, hasCurUser := s.resolveCodeHostCurrentUser(ctx, conn)
 				for _, mr := range mrs {
+					// Strict self-only guard: when MR author metadata is present,
+					// only auto-discover MRs authored by the authenticated token user.
+					if strings.TrimSpace(mr.AuthorUsername) != "" || strings.TrimSpace(mr.AuthorName) != "" {
+						if !hasCurUser || !matchesCodeHostIdentity(curUser, conn.Username, mr.AuthorUsername, mr.AuthorName) {
+							continue
+						}
+					}
 					rk := strings.TrimSpace(mr.ID)
 					if rk == "" {
 						continue

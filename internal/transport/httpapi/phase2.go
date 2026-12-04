@@ -35,6 +35,8 @@ func (s *Server) registerPhase2Routes() {
 	s.mux.HandleFunc("PUT /api/v1/integrations/followups", s.auth(s.handleSetFollowup))
 	s.mux.HandleFunc("POST /api/v1/tasks/{id}/remote-links", s.auth(s.handleLinkRemote))
 	s.mux.HandleFunc("POST /api/v1/tasks/{id}/remote-links/sync", s.auth(s.handleSyncTaskRemoteLinks))
+	s.mux.HandleFunc("POST /api/v1/tasks/{id}/auto-link", s.auth(s.handleAutoLinkTask))
+	s.mux.HandleFunc("POST /api/v1/tasks/auto-sync", s.auth(s.handleRunAutoLinkCycle))
 	s.mux.HandleFunc("DELETE /api/v1/tasks/{id}/remote-links/{lid}", s.auth(s.handleUnlinkRemote))
 
 	// Generic multi-knowledge-base endpoints (local_dir + remote_git + FTS5 search)
@@ -244,6 +246,25 @@ func (s *Server) handleLinkRemote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, link)
+}
+
+func (s *Server) handleAutoLinkTask(w http.ResponseWriter, r *http.Request) {
+	taskID := r.PathValue("id")
+	res, err := s.svc.AutoLinkTask(r.Context(), taskID)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleRunAutoLinkCycle(w http.ResponseWriter, r *http.Request) {
+	res, err := s.svc.RunAutoLinkCycle(r.Context())
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleUnlinkRemote(w http.ResponseWriter, r *http.Request) {
