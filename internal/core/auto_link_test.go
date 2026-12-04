@@ -78,6 +78,10 @@ func TestAutoLinkGuards(t *testing.T) {
 func TestAutoLinkAllFourLoopsAndStrictSelfFilter(t *testing.T) {
 	ctx := context.Background()
 	svc := setupAutoLinkTestService(t)
+	// Configure a distinct personal git author alias (e.g. from a secondary dev machine)
+	svc.mu.Lock()
+	svc.cfg.Git.AuthorAliases = []string{"alice-workstation"}
+	svc.mu.Unlock()
 
 	// Mock GitLab server (authenticated as alice / alice@example.com)
 	gitlabSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -187,8 +191,8 @@ func TestAutoLinkAllFourLoopsAndStrictSelfFilter(t *testing.T) {
 						{
 							"id":             "c-fan-alice-1",
 							"title":          "fix: 【PROJ-101】修复风扇转速比为空",
-							"author_name":    "Alice",
-							"author_email":   "alice@example.com",
+							"author_name":    "alice-workstation",
+							"author_email":   "alice-personal@example.net",
 							"committed_date": "2026-12-04T09:30:00Z",
 						},
 						{
@@ -537,8 +541,8 @@ func TestAutoLinkAllFourLoopsAndStrictSelfFilter(t *testing.T) {
 	for _, cm := range t1Detail.Commits {
 		commitBySHA[cm.SHA] = cm
 	}
-	if upgraded, ok := commitBySHA["c-fan-alice-1"]; !ok || upgraded.Title != "fix: 【PROJ-101】修复风扇转速比为空" || upgraded.Author != "Alice" || upgraded.Source != "gitlab_remote" {
-		t.Fatalf("expected c-fan-alice-1 upgraded in-place from auto_runner placeholder, got %+v", upgraded)
+	if upgraded, ok := commitBySHA["c-fan-alice-1"]; !ok || upgraded.Title != "fix: 【PROJ-101】修复风扇转速比为空" || upgraded.Author != "alice-workstation" || upgraded.Source != "gitlab_remote" {
+		t.Fatalf("expected c-fan-alice-1 upgraded in-place from auto_runner placeholder via git.author_aliases, got %+v", upgraded)
 	}
 	if _, ok := commitBySHA["c-fan-alice-2"]; !ok {
 		t.Fatalf("expected c-fan-alice-2 bound via compare API, got %+v", commitBySHA)

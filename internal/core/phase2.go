@@ -1127,7 +1127,7 @@ func isGenericBaseBranch(branch, repoDefault string) bool {
 // MRs linked to a task, and optionally discovers and links MRs/PRs matching
 // the task's bound repository branches.
 func (s *Service) SyncTaskRemoteLinks(ctx context.Context, taskID string, discoverMRs bool) (TaskRemoteSyncResult, error) {
-	store, _, err := s.requireStore()
+	store, cfg, err := s.requireStore()
 	if err != nil {
 		return TaskRemoteSyncResult{}, err
 	}
@@ -1326,7 +1326,7 @@ func (s *Service) SyncTaskRemoteLinks(ctx context.Context, taskID string, discov
 					// Strict self-only guard: when MR author metadata is present,
 					// only auto-discover MRs authored by the authenticated token user.
 					if strings.TrimSpace(mr.AuthorUsername) != "" || strings.TrimSpace(mr.AuthorName) != "" {
-						if !hasCurUser || !matchesCodeHostIdentity(curUser, conn.Username, mr.AuthorUsername, mr.AuthorName) {
+						if !hasCurUser || !matchesCodeHostIdentity(curUser, conn.Username, cfg.Git.AuthorAliases, mr.AuthorUsername, mr.AuthorName) {
 							continue
 						}
 					}

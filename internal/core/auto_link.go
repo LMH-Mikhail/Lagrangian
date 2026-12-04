@@ -290,9 +290,10 @@ func (s *Service) resolveCodeHostCurrentUser(ctx context.Context, conn domain.In
 }
 
 // matchesCodeHostIdentity strictly verifies that at least one candidate author
-// identifier (username, display name, or email) matches the authenticated user.
+// identifier (username, display name, or email) matches the authenticated user
+// or the user's configured personal git.author_aliases.
 // Fails closed when the authenticated user cannot be resolved.
-func matchesCodeHostIdentity(user components.CodeHostUser, connUsername string, candidates ...string) bool {
+func matchesCodeHostIdentity(user components.CodeHostUser, connUsername string, authorAliases []string, candidates ...string) bool {
 	allowed := map[string]bool{}
 	add := func(v string) {
 		s := strings.ToLower(strings.TrimSpace(v))
@@ -310,6 +311,9 @@ func matchesCodeHostIdentity(user components.CodeHostUser, connUsername string, 
 	add(connUsername)
 	if len(allowed) == 0 {
 		return false
+	}
+	for _, alias := range authorAliases {
+		add(alias)
 	}
 	for _, raw := range candidates {
 		c := strings.ToLower(strings.TrimSpace(raw))
@@ -510,10 +514,11 @@ func remoteRepoProjectSlug(w domain.WorkspaceRepo) string {
 }
 
 func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTaskResult, error) {
-	store, _, err := s.requireStore()
+	store, cfg, err := s.requireStore()
 	if err != nil {
 		return AutoLinkTaskResult{}, err
 	}
+	authorAliases := cfg.Git.AuthorAliases
 	task, err := store.GetTask(ctx, strings.TrimSpace(taskID))
 	if err != nil {
 		return AutoLinkTaskResult{}, err
@@ -673,7 +678,7 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 						if b.Name != brCopy || isPublicOrBaseBranch(b.Name, wCopy.Branch) {
 							continue
 						}
-						if !matchesCodeHostIdentity(userCopy, connCopy.Username, b.AuthorEmail, b.AuthorName, b.CommitterEmail, b.CommitterName) {
+						if !matchesCodeHostIdentity(userCopy, connCopy.Username, authorAliases, b.AuthorEmail, b.AuthorName, b.CommitterEmail, b.CommitterName) {
 							continue
 						}
 						hitsMu.Lock()
@@ -774,7 +779,7 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 					if !branchContainsIssueKey(b.Name, issueKey) {
 						continue
 					}
-					if !matchesCodeHostIdentity(curUser, conn.Username, b.AuthorEmail, b.AuthorName, b.CommitterEmail, b.CommitterName) {
+					if !matchesCodeHostIdentity(curUser, conn.Username, authorAliases, b.AuthorEmail, b.AuthorName, b.CommitterEmail, b.CommitterName) {
 						continue
 					}
 					if bindRemoteBranch(w, b.Name) {
@@ -797,7 +802,7 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 	// Loop 5: Auto-bind exclusive self-authored commits from bound remote feature branches
 	// (using MR commits first, falling back to three-dot Compare API against closest base branch)
 	refreshedBindings, _ := store.ListRepoBindings(ctx, task.ID)
-	boundCommits, upgradedCommits := s.syncTaskRemoteCommits(ctx, store, task, refreshedBindings, runs, connByID, remoteRepos, getGitLabClient)
+	boundCommits, upgradedCommits := s.syncTaskRemoteCommits(ctx, store, task, refreshedBindings, runs, connByID, remoteRepos, authorAliases, getGitLabClient)
 	res.RemoteCommitsBound = boundCommits
 	res.RemoteCommitsUpgraded = upgradedCommits
 
@@ -828,6 +833,7 @@ func (s *Service) syncTaskRemoteCommits(
 	runs []domain.AutoRun,
 	connByID map[string]domain.IntegrationConnection,
 	remoteRepos []domain.WorkspaceRepo,
+	authorAliases []string,
 	getGitLabClient func(context.Context, domain.IntegrationConnection) (*gitlab.Client, error),
 ) (boundCount, upgradedCount int) {
 	if len(bindings) == 0 || len(remoteRepos) == 0 {
@@ -965,7 +971,7 @@ func (s *Service) syncTaskRemoteCommits(
 							addBaseHint(projSlug, tb)
 						}
 						if strings.TrimSpace(mr.AuthorUsername) != "" || strings.TrimSpace(mr.AuthorName) != "" {
-							if !matchesCodeHostIdentity(curUser, conn.Username, mr.AuthorUsername, mr.AuthorName) {
+							if !matchesCodeHostIdentity(curUser, conn.Username, authorAliases, mr.AuthorUsername, mr.AuthorName) {
 								continue
 							}
 						}
@@ -1040,7 +1046,7 @@ func (s *Service) syncTaskRemoteCommits(
 		// Filter strictly to self-authored commits and persist / upgrade placeholder auto_runner rows
 		sourceTag := conn.Driver + "_remote"
 		for _, cm := range commits {
-			if !matchesCodeHostIdentity(curUser, conn.Username, cm.Author, cm.AuthorEmail) {
+			if !matchesCodeHostIdentity(curUser, conn.Username, authorAliases, cm.Author, cm.AuthorEmail) {
 				continue
 			}
 			shaKey := strings.ToLower(strings.TrimSpace(cm.SHA))
