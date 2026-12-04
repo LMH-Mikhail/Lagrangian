@@ -1026,11 +1026,24 @@ func (s *Service) StartBackgroundWorkers(ctx context.Context) {
 				s.runAutoRunnerTick(ctx, now)
 			case <-autoLinkTicker.C:
 				go func() {
-					cycleCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+					cycleCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
 					defer cancel()
 					_, _ = s.RunAutoLinkCycle(cycleCtx)
 				}()
 			}
+		}
+	}()
+	// Warmup auto-link cycle shortly after server start so recent changes sync without waiting a full 5m interval
+	go func() {
+		timer := time.NewTimer(15 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			cycleCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+			defer cancel()
+			_, _ = s.RunAutoLinkCycle(cycleCtx)
 		}
 	}()
 }

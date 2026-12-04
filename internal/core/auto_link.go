@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -589,6 +590,26 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 		return true
 	}
 
+	// Cache GitLab clients per connection for this task run to reuse HTTP connections and avoid repeated secret lookups
+	var glClientMu sync.Mutex
+	glClientCache := map[string]*gitlab.Client{}
+	getGitLabClient := func(cCtx context.Context, conn domain.IntegrationConnection) (*gitlab.Client, error) {
+		glClientMu.Lock()
+		if cl, ok := glClientCache[conn.ID]; ok {
+			glClientMu.Unlock()
+			return cl, nil
+		}
+		glClientMu.Unlock()
+		cl, cerr := s.buildGitLabClient(cCtx, conn)
+		if cerr != nil {
+			return nil, cerr
+		}
+		glClientMu.Lock()
+		glClientCache[conn.ID] = cl
+		glClientMu.Unlock()
+		return cl, nil
+	}
+
 	// Loop 2: Expand identical non-public feature branch names across remote_host repos (self-authored only)
 	if len(featureBranches) > 0 && len(remoteRepos) > 0 {
 		brList := make([]string, 0, len(featureBranches))
@@ -597,8 +618,23 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 		}
 		sort.Strings(brList)
 
+		type crossHit struct {
+			repo   domain.WorkspaceRepo
+			branch string
+		}
+		var hitsMu sync.Mutex
+		var hits []crossHit
+		sem := make(chan struct{}, 6)
+		var wg sync.WaitGroup
+
 		for _, br := range brList {
+			if ctx.Err() != nil {
+				break
+			}
 			for _, w := range remoteRepos {
+				if ctx.Err() != nil {
+					break
+				}
 				if boundSet[strings.ToLower(strings.TrimSpace(w.Name))+"|"+br] {
 					continue
 				}
@@ -610,32 +646,47 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 				if !ok {
 					continue
 				}
-				qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-				client, cerr := s.buildGitLabClient(qCtx, conn)
-				if cerr != nil {
-					cancel()
-					continue
-				}
-				branches, berr := client.QueryBranches(qCtx, remoteRepoProjectSlug(w), gitlab.BranchQueryOptions{
-					Limit:  20,
-					Sort:   "updated_desc",
-					Search: br,
-				})
-				cancel()
-				if berr != nil {
-					continue
-				}
-				for _, b := range branches {
-					if b.Name != br || isPublicOrBaseBranch(b.Name, w.Branch) {
-						continue
+				brCopy, wCopy, connCopy, userCopy := br, w, conn, curUser
+				wg.Add(1)
+				sem <- struct{}{}
+				go func() {
+					defer wg.Done()
+					defer func() { <-sem }()
+					if ctx.Err() != nil {
+						return
 					}
-					if !matchesCodeHostIdentity(curUser, conn.Username, b.AuthorEmail, b.AuthorName, b.CommitterEmail, b.CommitterName) {
-						continue
+					qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+					defer cancel()
+					client, cerr := getGitLabClient(qCtx, connCopy)
+					if cerr != nil {
+						return
 					}
-					if bindRemoteBranch(w, b.Name) {
-						res.CrossRepoBranches++
+					branches, berr := client.QueryBranches(qCtx, remoteRepoProjectSlug(wCopy), gitlab.BranchQueryOptions{
+						Limit:  20,
+						Sort:   "updated_desc",
+						Search: brCopy,
+					})
+					if berr != nil {
+						return
 					}
-				}
+					for _, b := range branches {
+						if b.Name != brCopy || isPublicOrBaseBranch(b.Name, wCopy.Branch) {
+							continue
+						}
+						if !matchesCodeHostIdentity(userCopy, connCopy.Username, b.AuthorEmail, b.AuthorName, b.CommitterEmail, b.CommitterName) {
+							continue
+						}
+						hitsMu.Lock()
+						hits = append(hits, crossHit{repo: wCopy, branch: b.Name})
+						hitsMu.Unlock()
+					}
+				}()
+			}
+		}
+		wg.Wait()
+		for _, h := range hits {
+			if bindRemoteBranch(h.repo, h.branch) {
+				res.CrossRepoBranches++
 			}
 		}
 	}
@@ -702,7 +753,7 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 					continue
 				}
 				qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-				client, cerr := s.buildGitLabClient(qCtx, conn)
+				client, cerr := getGitLabClient(qCtx, conn)
 				if cerr != nil {
 					cancel()
 					continue
@@ -746,7 +797,7 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 	// Loop 5: Auto-bind exclusive self-authored commits from bound remote feature branches
 	// (using MR commits first, falling back to three-dot Compare API against closest base branch)
 	refreshedBindings, _ := store.ListRepoBindings(ctx, task.ID)
-	boundCommits, upgradedCommits := s.syncTaskRemoteCommits(ctx, store, task, refreshedBindings, runs, connByID, remoteRepos)
+	boundCommits, upgradedCommits := s.syncTaskRemoteCommits(ctx, store, task, refreshedBindings, runs, connByID, remoteRepos, getGitLabClient)
 	res.RemoteCommitsBound = boundCommits
 	res.RemoteCommitsUpgraded = upgradedCommits
 
@@ -777,6 +828,7 @@ func (s *Service) syncTaskRemoteCommits(
 	runs []domain.AutoRun,
 	connByID map[string]domain.IntegrationConnection,
 	remoteRepos []domain.WorkspaceRepo,
+	getGitLabClient func(context.Context, domain.IntegrationConnection) (*gitlab.Client, error),
 ) (boundCount, upgradedCount int) {
 	if len(bindings) == 0 || len(remoteRepos) == 0 {
 		return 0, 0
@@ -902,13 +954,11 @@ func (s *Service) syncTaskRemoteCommits(
 
 		// Priority A: Exact commits from self-authored MRs for this source branch
 		if conn.Driver == "gitlab" {
-			mCtx, mCancel := context.WithTimeout(ctx, 10*time.Second)
-			mrs, merr := s.listCodeHostMRsByBranch(mCtx, conn, projSlug, br)
-			mCancel()
-			if merr == nil && len(mrs) > 0 {
-				gCtx, gCancel := context.WithTimeout(ctx, 12*time.Second)
-				client, cerr := s.buildGitLabClient(gCtx, conn)
-				if cerr == nil {
+			gCtx, gCancel := context.WithTimeout(ctx, 12*time.Second)
+			client, cerr := getGitLabClient(gCtx, conn)
+			if cerr == nil {
+				mrs, merr := client.ListMergeRequestsByBranch(gCtx, projSlug, br)
+				if merr == nil && len(mrs) > 0 {
 					for _, mr := range mrs {
 						if tb := strings.TrimSpace(mr.TargetBranch); tb != "" {
 							addBaseHint(matchedRepo.Name, tb)
@@ -926,8 +976,8 @@ func (s *Service) syncTaskRemoteCommits(
 						}
 					}
 				}
-				gCancel()
 			}
+			gCancel()
 		}
 
 		// Priority B: Three-dot compare against closest base branch (handles unmerged / no-MR branches)
@@ -960,7 +1010,7 @@ func (s *Service) syncTaskRemoteCommits(
 				var cmpErr error
 				switch conn.Driver {
 				case "gitlab":
-					if client, cerr := s.buildGitLabClient(cCtx, conn); cerr == nil {
+					if client, cerr := getGitLabClient(cCtx, conn); cerr == nil {
 						cmpCommits, cmpErr = client.CompareBranchCommits(cCtx, projSlug, baseRef, br)
 					} else {
 						cmpErr = cerr
@@ -1380,6 +1430,7 @@ func (s *Service) RunAutoLinkCycle(ctx context.Context) (AutoLinkCycleResult, er
 		activeTasks = append(activeTasks, t)
 	}
 
+	startedAt := time.Now()
 	out := AutoLinkCycleResult{TasksScanned: len(activeTasks)}
 
 	// Loop 3 first so newly triaged issues are immediately picked up by Loop 4
@@ -1389,7 +1440,7 @@ func (s *Service) RunAutoLinkCycle(ctx context.Context) (AutoLinkCycleResult, er
 	out.AutoRunsEnqueued = enqueued
 	out.Warnings = append(out.Warnings, twarns...)
 
-	// Loops 1, 2, 4 per active task
+	// Loops 1, 2, 4, 5 per active task
 	for _, t := range activeTasks {
 		if ctx.Err() != nil {
 			break
@@ -1409,16 +1460,13 @@ func (s *Service) RunAutoLinkCycle(ctx context.Context) (AutoLinkCycleResult, er
 		out.Warnings = append(out.Warnings, tr.Warnings...)
 	}
 
-	if out.JiraIssuesTriaged > 0 || out.AutoRunBranchesBound > 0 || out.CrossRepoBranches > 0 ||
-		out.IssueBranchesBound > 0 || out.RemoteCommitsBound > 0 || out.RemoteCommitsUpgraded > 0 ||
-		out.MRsDiscovered > 0 || out.AutoRunIssuesLinked > 0 {
-		log.Printf(
-			"[auto_link] scanned=%d jira_triaged=%d bot_confirm=%d auto_enqueued=%d ar_issues=%d ar_branches=%d cross_repo=%d issue_branches=%d commits=%d(upgraded=%d) mrs=%d",
-			out.TasksScanned, out.JiraIssuesTriaged, out.BotConfirmStaged, out.AutoRunsEnqueued,
-			out.AutoRunIssuesLinked, out.AutoRunBranchesBound, out.CrossRepoBranches,
-			out.IssueBranchesBound, out.RemoteCommitsBound, out.RemoteCommitsUpgraded, out.MRsDiscovered,
-		)
-	}
+	log.Printf(
+		"[auto_link] elapsed=%s truncated=%v scanned=%d jira_triaged=%d bot_confirm=%d auto_enqueued=%d ar_issues=%d ar_branches=%d cross_repo=%d issue_branches=%d commits=%d(upgraded=%d) mrs=%d",
+		time.Since(startedAt).Round(time.Millisecond), ctx.Err() != nil,
+		out.TasksScanned, out.JiraIssuesTriaged, out.BotConfirmStaged, out.AutoRunsEnqueued,
+		out.AutoRunIssuesLinked, out.AutoRunBranchesBound, out.CrossRepoBranches,
+		out.IssueBranchesBound, out.RemoteCommitsBound, out.RemoteCommitsUpgraded, out.MRsDiscovered,
+	)
 	return out, nil
 }
 
