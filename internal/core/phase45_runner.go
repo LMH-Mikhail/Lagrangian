@@ -1301,16 +1301,16 @@ func (s *Service) finalizeAutoRun(ctx context.Context, runID string, out runner.
 		})
 	}
 
-	// Loop 1: Auto-backlink real issues & newly created branches onto parent task,
-	// and asynchronously discover self-authored MRs for those branches.
+	// Loop 1 + 5: Auto-backlink real issues & newly created branches onto parent task,
+	// and asynchronously discover self-authored MRs & exclusive remote commits.
 	if updated.Status != "canceled" {
 		_, boundBranches := s.syncAutoRunBacklinksToTask(ctx, updated, true)
-		if boundBranches > 0 && strings.TrimSpace(updated.TaskID) != "" {
+		if (boundBranches > 0 || updated.CommitSHA != "") && strings.TrimSpace(updated.TaskID) != "" {
 			tid := updated.TaskID
 			go func() {
-				syncCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+				syncCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
-				_, _ = s.SyncTaskRemoteLinks(syncCtx, tid, true)
+				_, _ = s.AutoLinkTask(syncCtx, tid)
 			}()
 		}
 	}

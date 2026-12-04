@@ -331,6 +331,88 @@ func (c *Client) ListRemoteCommits(ctx context.Context, project, branch string, 
 			SHA:         cm.ID,
 			Title:       cm.Title,
 			Author:      cm.AuthorName,
+			AuthorEmail: strings.TrimSpace(cm.AuthorEmail),
+			CommittedAt: cm.CommittedAt,
+			WebURL:      cm.WebURL,
+		})
+	}
+	return out, nil
+}
+
+// ListMergeRequestCommits returns the exact commits introduced by a specific GitLab MR.
+func (c *Client) ListMergeRequestCommits(ctx context.Context, project string, iid int) ([]components.RemoteCommit, error) {
+	if iid <= 0 {
+		return nil, nil
+	}
+	resolved := c.resolveProjectIdentifier(ctx, project)
+	projEsc := url.PathEscape(resolved)
+	if projEsc == "" {
+		return nil, fmt.Errorf("GitLab 项目路径或 ID 不能为空")
+	}
+	var raw []struct {
+		ID          string `json:"id"`
+		Title       string `json:"title"`
+		AuthorName  string `json:"author_name"`
+		AuthorEmail string `json:"author_email"`
+		CommittedAt string `json:"committed_date"`
+		WebURL      string `json:"web_url"`
+	}
+	q := url.Values{}
+	q.Set("per_page", "50")
+	if err := c.getJSON(ctx, fmt.Sprintf("/api/v4/projects/%s/merge_requests/%d/commits", projEsc, iid), q, &raw); err != nil {
+		return nil, err
+	}
+	out := make([]components.RemoteCommit, 0, len(raw))
+	for _, cm := range raw {
+		out = append(out, components.RemoteCommit{
+			SHA:         cm.ID,
+			Title:       strings.TrimSpace(cm.Title),
+			Author:      strings.TrimSpace(cm.AuthorName),
+			AuthorEmail: strings.TrimSpace(cm.AuthorEmail),
+			CommittedAt: cm.CommittedAt,
+			WebURL:      cm.WebURL,
+		})
+	}
+	return out, nil
+}
+
+// CompareBranchCommits uses GitLab three-dot compare (from...to) to return ONLY
+// commits exclusive to toRef that are not reachable from fromRef.
+func (c *Client) CompareBranchCommits(ctx context.Context, project, fromRef, toRef string) ([]components.RemoteCommit, error) {
+	from := strings.TrimSpace(fromRef)
+	to := strings.TrimSpace(toRef)
+	if from == "" || to == "" || from == to {
+		return nil, nil
+	}
+	resolved := c.resolveProjectIdentifier(ctx, project)
+	projEsc := url.PathEscape(resolved)
+	if projEsc == "" {
+		return nil, fmt.Errorf("GitLab 项目路径或 ID 不能为空")
+	}
+	q := url.Values{}
+	q.Set("from", from)
+	q.Set("to", to)
+	q.Set("straight", "false")
+	var resp struct {
+		Commits []struct {
+			ID          string `json:"id"`
+			Title       string `json:"title"`
+			AuthorName  string `json:"author_name"`
+			AuthorEmail string `json:"author_email"`
+			CommittedAt string `json:"committed_date"`
+			WebURL      string `json:"web_url"`
+		} `json:"commits"`
+	}
+	if err := c.getJSON(ctx, "/api/v4/projects/"+projEsc+"/repository/compare", q, &resp); err != nil {
+		return nil, err
+	}
+	out := make([]components.RemoteCommit, 0, len(resp.Commits))
+	for _, cm := range resp.Commits {
+		out = append(out, components.RemoteCommit{
+			SHA:         cm.ID,
+			Title:       strings.TrimSpace(cm.Title),
+			Author:      strings.TrimSpace(cm.AuthorName),
+			AuthorEmail: strings.TrimSpace(cm.AuthorEmail),
 			CommittedAt: cm.CommittedAt,
 			WebURL:      cm.WebURL,
 		})

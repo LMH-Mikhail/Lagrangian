@@ -34,28 +34,32 @@ type cachedCodeHostUser struct {
 }
 
 type AutoLinkTaskResult struct {
-	TaskID               string   `json:"task_id"`
-	AutoRunIssuesLinked  int      `json:"auto_run_issues_linked"`
-	AutoRunBranchesBound int      `json:"auto_run_branches_bound"`
-	CrossRepoBranches    int      `json:"cross_repo_branches_bound"`
-	IssueBranchesBound   int      `json:"issue_branches_bound"`
-	MRsDiscovered        int      `json:"mrs_discovered"`
-	MRsUpdated           int      `json:"mrs_updated"`
-	IssuesUpdated        int      `json:"issues_updated"`
-	Warnings             []string `json:"warnings,omitempty"`
+	TaskID                string   `json:"task_id"`
+	AutoRunIssuesLinked   int      `json:"auto_run_issues_linked"`
+	AutoRunBranchesBound  int      `json:"auto_run_branches_bound"`
+	CrossRepoBranches     int      `json:"cross_repo_branches_bound"`
+	IssueBranchesBound    int      `json:"issue_branches_bound"`
+	RemoteCommitsBound    int      `json:"remote_commits_bound"`
+	RemoteCommitsUpgraded int      `json:"remote_commits_upgraded"`
+	MRsDiscovered         int      `json:"mrs_discovered"`
+	MRsUpdated            int      `json:"mrs_updated"`
+	IssuesUpdated         int      `json:"issues_updated"`
+	Warnings              []string `json:"warnings,omitempty"`
 }
 
 type AutoLinkCycleResult struct {
-	TasksScanned         int      `json:"tasks_scanned"`
-	JiraIssuesTriaged    int      `json:"jira_issues_triaged"`
-	BotConfirmStaged     int      `json:"bot_confirm_staged"`
-	AutoRunsEnqueued     int      `json:"auto_runs_enqueued"`
-	AutoRunIssuesLinked  int      `json:"auto_run_issues_linked"`
-	AutoRunBranchesBound int      `json:"auto_run_branches_bound"`
-	CrossRepoBranches    int      `json:"cross_repo_branches_bound"`
-	IssueBranchesBound   int      `json:"issue_branches_bound"`
-	MRsDiscovered        int      `json:"mrs_discovered"`
-	Warnings             []string `json:"warnings,omitempty"`
+	TasksScanned          int      `json:"tasks_scanned"`
+	JiraIssuesTriaged     int      `json:"jira_issues_triaged"`
+	BotConfirmStaged      int      `json:"bot_confirm_staged"`
+	AutoRunsEnqueued      int      `json:"auto_runs_enqueued"`
+	AutoRunIssuesLinked   int      `json:"auto_run_issues_linked"`
+	AutoRunBranchesBound  int      `json:"auto_run_branches_bound"`
+	CrossRepoBranches     int      `json:"cross_repo_branches_bound"`
+	IssueBranchesBound    int      `json:"issue_branches_bound"`
+	RemoteCommitsBound    int      `json:"remote_commits_bound"`
+	RemoteCommitsUpgraded int      `json:"remote_commits_upgraded"`
+	MRsDiscovered         int      `json:"mrs_discovered"`
+	Warnings              []string `json:"warnings,omitempty"`
 }
 
 type autoEnqueueIssuePayload struct {
@@ -739,7 +743,289 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 		res.Warnings = append(res.Warnings, syncRes.Warnings...)
 	}
 
+	// Loop 5: Auto-bind exclusive self-authored commits from bound remote feature branches
+	// (using MR commits first, falling back to three-dot Compare API against closest base branch)
+	refreshedBindings, _ := store.ListRepoBindings(ctx, task.ID)
+	boundCommits, upgradedCommits := s.syncTaskRemoteCommits(ctx, store, task, refreshedBindings, runs, connByID, remoteRepos)
+	res.RemoteCommitsBound = boundCommits
+	res.RemoteCommitsUpgraded = upgradedCommits
+
 	return res, nil
+}
+
+func extractMRIID(mrRef string) int {
+	s := strings.TrimSpace(mrRef)
+	idx := strings.LastIndexAny(s, "!#")
+	if idx >= 0 {
+		s = s[idx+1:]
+	}
+	n := 0
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return 0
+		}
+		n = n*10 + int(r-'0')
+	}
+	return n
+}
+
+func (s *Service) syncTaskRemoteCommits(
+	ctx context.Context,
+	store *storage.Store,
+	task domain.Task,
+	bindings []domain.RepoBinding,
+	runs []domain.AutoRun,
+	connByID map[string]domain.IntegrationConnection,
+	remoteRepos []domain.WorkspaceRepo,
+) (boundCount, upgradedCount int) {
+	if len(bindings) == 0 || len(remoteRepos) == 0 {
+		return 0, 0
+	}
+
+	// Build repo lookup maps
+	wrByName := map[string]domain.WorkspaceRepo{}
+	wrBySlug := map[string]domain.WorkspaceRepo{}
+	for _, w := range remoteRepos {
+		if n := strings.ToLower(strings.TrimSpace(w.Name)); n != "" {
+			wrByName[n] = w
+		}
+		if slug := strings.ToLower(remoteRepoProjectSlug(w)); slug != "" {
+			wrBySlug[slug] = w
+		}
+	}
+
+	// Build known base-branch hints per repo from AutoRuns, AutoScope, and bound public branches
+	baseHintsByRepo := map[string][]string{}
+	addBaseHint := func(repoKey, base string) {
+		rk := strings.ToLower(strings.TrimSpace(repoKey))
+		b := strings.TrimSpace(base)
+		if rk == "" || b == "" || strings.EqualFold(b, "HEAD") {
+			return
+		}
+		for _, ex := range baseHintsByRepo[rk] {
+			if ex == b {
+				return
+			}
+		}
+		baseHintsByRepo[rk] = append(baseHintsByRepo[rk], b)
+	}
+	for _, r := range runs {
+		for _, rt := range r.Contract.Repos {
+			if rt.BaseBranch != "" {
+				addBaseHint(rt.RepoName, rt.BaseBranch)
+				addBaseHint(rt.RepoPath, rt.BaseBranch)
+			}
+		}
+		if r.BaseBranch != "" && r.RepoPath != "" {
+			addBaseHint(filepath.Base(strings.TrimRight(r.RepoPath, "/")), r.BaseBranch)
+		}
+	}
+	if task.AutoScope != nil {
+		for _, dr := range task.AutoScope.DefaultRepos {
+			if dr.BaseBranch != "" {
+				addBaseHint(dr.RepoName, dr.BaseBranch)
+				addBaseHint(dr.RepoPath, dr.BaseBranch)
+			}
+		}
+	}
+	for _, rb := range bindings {
+		if isPublicOrBaseBranch(rb.BranchName, "") {
+			addBaseHint(rb.RepoName, rb.BranchName)
+			addBaseHint(rb.RepoPath, rb.BranchName)
+		}
+	}
+
+	// Existing commits on this task indexed by lowercase SHA to prevent cross-repo_name duplicates
+	existingCommits, _ := store.ListCommitLinks(ctx, task.ID, true)
+	existingBySHA := map[string]domain.CommitLink{}
+	for _, c := range existingCommits {
+		sha := strings.ToLower(strings.TrimSpace(c.SHA))
+		if sha == "" {
+			continue
+		}
+		if prev, ok := existingBySHA[sha]; ok && prev.Source != "auto_runner" {
+			continue
+		}
+		existingBySHA[sha] = c
+	}
+
+	now := time.Now().UTC()
+	seenBranch := map[string]bool{}
+
+	for _, rb := range bindings {
+		br := strings.TrimSpace(rb.BranchName)
+		if br == "" || isPublicOrBaseBranch(br, "") {
+			continue
+		}
+		var matchedRepo domain.WorkspaceRepo
+		var foundRepo bool
+		if w, ok := wrBySlug[strings.ToLower(strings.TrimSpace(rb.RepoPath))]; ok {
+			matchedRepo, foundRepo = w, true
+		} else if w, ok := wrByName[strings.ToLower(strings.TrimSpace(rb.RepoName))]; ok {
+			matchedRepo, foundRepo = w, true
+		}
+		if !foundRepo {
+			continue
+		}
+		conn, ok := connByID[matchedRepo.ConnectionID]
+		if !ok || !conn.Enabled {
+			continue
+		}
+		projSlug := remoteRepoProjectSlug(matchedRepo)
+		if projSlug == "" {
+			continue
+		}
+		branchKey := strings.ToLower(conn.ID + "|" + projSlug + "|" + br)
+		if seenBranch[branchKey] {
+			continue
+		}
+		seenBranch[branchKey] = true
+
+		curUser, hasUser := s.resolveCodeHostCurrentUser(ctx, conn)
+		if !hasUser {
+			continue
+		}
+
+		// Collect candidate exclusive commits for this feature branch
+		var commits []components.RemoteCommit
+		seenSHA := map[string]bool{}
+		appendCommits := func(list []components.RemoteCommit) {
+			for _, cm := range list {
+				sha := strings.ToLower(strings.TrimSpace(cm.SHA))
+				if sha == "" || seenSHA[sha] {
+					continue
+				}
+				seenSHA[sha] = true
+				commits = append(commits, cm)
+			}
+		}
+
+		// Priority A: Exact commits from self-authored MRs for this source branch
+		if conn.Driver == "gitlab" {
+			mCtx, mCancel := context.WithTimeout(ctx, 10*time.Second)
+			mrs, merr := s.listCodeHostMRsByBranch(mCtx, conn, projSlug, br)
+			mCancel()
+			if merr == nil && len(mrs) > 0 {
+				gCtx, gCancel := context.WithTimeout(ctx, 12*time.Second)
+				client, cerr := s.buildGitLabClient(gCtx, conn)
+				if cerr == nil {
+					for _, mr := range mrs {
+						if tb := strings.TrimSpace(mr.TargetBranch); tb != "" {
+							addBaseHint(matchedRepo.Name, tb)
+							addBaseHint(projSlug, tb)
+						}
+						if strings.TrimSpace(mr.AuthorUsername) != "" || strings.TrimSpace(mr.AuthorName) != "" {
+							if !matchesCodeHostIdentity(curUser, conn.Username, mr.AuthorUsername, mr.AuthorName) {
+								continue
+							}
+						}
+						if iid := extractMRIID(mr.ID); iid > 0 {
+							if mrCommits, cmErr := client.ListMergeRequestCommits(gCtx, projSlug, iid); cmErr == nil {
+								appendCommits(mrCommits)
+							}
+						}
+					}
+				}
+				gCancel()
+			}
+		}
+
+		// Priority B: Three-dot compare against closest base branch (handles unmerged / no-MR branches)
+		if len(commits) == 0 {
+			bases := make([]string, 0, 6)
+			seenBase := map[string]bool{}
+			addBase := func(b string) {
+				b = strings.TrimSpace(b)
+				if b == "" || b == br || seenBase[b] {
+					return
+				}
+				seenBase[b] = true
+				bases = append(bases, b)
+			}
+			for _, b := range baseHintsByRepo[strings.ToLower(matchedRepo.Name)] {
+				addBase(b)
+			}
+			for _, b := range baseHintsByRepo[strings.ToLower(projSlug)] {
+				addBase(b)
+			}
+			addBase(matchedRepo.DefaultBranch)
+			addBase(matchedRepo.Branch)
+			addBase("master")
+			addBase("main")
+
+			var bestCompare []components.RemoteCommit
+			for _, baseRef := range bases {
+				cCtx, cCancel := context.WithTimeout(ctx, 8*time.Second)
+				var cmpCommits []components.RemoteCommit
+				var cmpErr error
+				switch conn.Driver {
+				case "gitlab":
+					if client, cerr := s.buildGitLabClient(cCtx, conn); cerr == nil {
+						cmpCommits, cmpErr = client.CompareBranchCommits(cCtx, projSlug, baseRef, br)
+					} else {
+						cmpErr = cerr
+					}
+				case "github":
+					cmpCommits, cmpErr = s.buildGitHubClient(conn).CompareBranchCommits(cCtx, projSlug, baseRef, br)
+				}
+				cCancel()
+				if cmpErr != nil || len(cmpCommits) == 0 {
+					continue
+				}
+				// Guard against comparing against an unrelated/ancient base branch
+				if len(cmpCommits) > 50 {
+					continue
+				}
+				if len(bestCompare) == 0 || len(cmpCommits) < len(bestCompare) {
+					bestCompare = cmpCommits
+				}
+				// A small diff (<= 10 commits) from a prioritized explicit base hint is already the exact fork point
+				if len(bestCompare) <= 10 {
+					break
+				}
+			}
+			appendCommits(bestCompare)
+		}
+
+		// Filter strictly to self-authored commits and persist / upgrade placeholder auto_runner rows
+		sourceTag := conn.Driver + "_remote"
+		for _, cm := range commits {
+			if !matchesCodeHostIdentity(curUser, conn.Username, cm.Author, cm.AuthorEmail) {
+				continue
+			}
+			shaKey := strings.ToLower(strings.TrimSpace(cm.SHA))
+			if existing, exists := existingBySHA[shaKey]; exists {
+				if existing.Source == "auto_runner" && strings.TrimSpace(cm.Title) != "" {
+					if uerr := store.UpdateCommitLinkMetadata(ctx, existing.ID, br, strings.TrimSpace(cm.Title), strings.TrimSpace(cm.Author), cm.CommittedAt, sourceTag); uerr == nil {
+						existing.Title = strings.TrimSpace(cm.Title)
+						existing.Author = strings.TrimSpace(cm.Author)
+						existing.Source = sourceTag
+						existingBySHA[shaKey] = existing
+						upgradedCount++
+					}
+				}
+				continue
+			}
+			created, cerr := store.CreateCommitLink(ctx, domain.CommitLink{
+				ID:          uuid.NewString(),
+				TaskID:      task.ID,
+				RepoName:    matchedRepo.Name,
+				BranchName:  br,
+				SHA:         strings.TrimSpace(cm.SHA),
+				Title:       strings.TrimSpace(cm.Title),
+				Author:      strings.TrimSpace(cm.Author),
+				CommittedAt: cm.CommittedAt,
+				Source:      sourceTag,
+				CreatedAt:   now,
+			})
+			if cerr == nil {
+				existingBySHA[shaKey] = created
+				boundCount++
+			}
+		}
+	}
+
+	return boundCount, upgradedCount
 }
 
 // --- Loop 3: Jira Auto-Triage by Per-Task AutoScope ---
@@ -1117,17 +1403,20 @@ func (s *Service) RunAutoLinkCycle(ctx context.Context) (AutoLinkCycleResult, er
 		out.AutoRunBranchesBound += tr.AutoRunBranchesBound
 		out.CrossRepoBranches += tr.CrossRepoBranches
 		out.IssueBranchesBound += tr.IssueBranchesBound
+		out.RemoteCommitsBound += tr.RemoteCommitsBound
+		out.RemoteCommitsUpgraded += tr.RemoteCommitsUpgraded
 		out.MRsDiscovered += tr.MRsDiscovered
 		out.Warnings = append(out.Warnings, tr.Warnings...)
 	}
 
 	if out.JiraIssuesTriaged > 0 || out.AutoRunBranchesBound > 0 || out.CrossRepoBranches > 0 ||
-		out.IssueBranchesBound > 0 || out.MRsDiscovered > 0 || out.AutoRunIssuesLinked > 0 {
+		out.IssueBranchesBound > 0 || out.RemoteCommitsBound > 0 || out.RemoteCommitsUpgraded > 0 ||
+		out.MRsDiscovered > 0 || out.AutoRunIssuesLinked > 0 {
 		log.Printf(
-			"[auto_link] scanned=%d jira_triaged=%d bot_confirm=%d auto_enqueued=%d ar_issues=%d ar_branches=%d cross_repo=%d issue_branches=%d mrs=%d",
+			"[auto_link] scanned=%d jira_triaged=%d bot_confirm=%d auto_enqueued=%d ar_issues=%d ar_branches=%d cross_repo=%d issue_branches=%d commits=%d(upgraded=%d) mrs=%d",
 			out.TasksScanned, out.JiraIssuesTriaged, out.BotConfirmStaged, out.AutoRunsEnqueued,
 			out.AutoRunIssuesLinked, out.AutoRunBranchesBound, out.CrossRepoBranches,
-			out.IssueBranchesBound, out.MRsDiscovered,
+			out.IssueBranchesBound, out.RemoteCommitsBound, out.RemoteCommitsUpgraded, out.MRsDiscovered,
 		)
 	}
 	return out, nil

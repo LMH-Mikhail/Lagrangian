@@ -616,6 +616,19 @@ func (s *Store) CreateCommitLink(ctx context.Context, c domain.CommitLink) (doma
 	return c, nil
 }
 
+func (s *Store) UpdateCommitLinkMetadata(ctx context.Context, id, branchName, title, author, committedAt, source string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE commit_links
+		SET branch_name = CASE WHEN ? != '' THEN ? ELSE branch_name END,
+		    title = CASE WHEN ? != '' THEN ? ELSE title END,
+		    author = CASE WHEN ? != '' THEN ? ELSE author END,
+		    committed_at = CASE WHEN ? != '' THEN ? ELSE committed_at END,
+		    source = CASE WHEN ? != '' THEN ? ELSE source END
+		WHERE id = ?
+	`, branchName, branchName, title, title, author, author, committedAt, committedAt, source, source, id)
+	return err
+}
+
 func (s *Store) GetCommitLinkByRepoSHA(ctx context.Context, repoName, sha string) (domain.CommitLink, error) {
 	var c domain.CommitLink
 	var createdRaw string

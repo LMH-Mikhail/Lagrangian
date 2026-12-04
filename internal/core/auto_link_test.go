@@ -3,10 +3,12 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 	"github.com/lagrangian-dev/lagrangian/internal/platform/paths"
@@ -155,6 +157,74 @@ func TestAutoLinkAllFourLoopsAndStrictSelfFilter(t *testing.T) {
 				}
 			}
 			_ = json.NewEncoder(w).Encode([]map[string]any{})
+		case strings.Contains(p, "/merge_requests/") && strings.HasSuffix(p, "/commits"):
+			if hasProj("team/repo-b") && strings.Contains(p, "/merge_requests/11/commits") {
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{
+						"id":             "c-mr-alice-1",
+						"title":          "feat: 【PROJ-000】新增跨仓同步配置",
+						"author_name":    "Alice",
+						"author_email":   "alice@example.com",
+						"committed_date": "2026-12-04T10:00:00Z",
+					},
+					{
+						"id":             "c-mr-bob-1",
+						"title":          "chore: Bob merge commit should be ignored",
+						"author_name":    "Bob",
+						"author_email":   "bob@example.com",
+						"committed_date": "2026-12-04T10:01:00Z",
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{})
+		case strings.Contains(p, "/repository/compare"):
+			fromRef := r.URL.Query().Get("from")
+			toRef := r.URL.Query().Get("to")
+			if hasProj("team/repo-a") && fromRef == "master" && toRef == "fix/PROJ-101-fan" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"commits": []map[string]any{
+						{
+							"id":             "c-fan-alice-1",
+							"title":          "fix: 【PROJ-101】修复风扇转速比为空",
+							"author_name":    "Alice",
+							"author_email":   "alice@example.com",
+							"committed_date": "2026-12-04T09:30:00Z",
+						},
+						{
+							"id":             "c-fan-alice-2",
+							"title":          "test: 【PROJ-101】补充风扇单测",
+							"author_name":    "Alice",
+							"author_email":   "alice@example.com",
+							"committed_date": "2026-12-04T09:45:00Z",
+						},
+						{
+							"id":             "c-fan-bob-1",
+							"title":          "fix: Bob commit on branch should be filtered",
+							"author_name":    "Bob",
+							"author_email":   "bob@example.com",
+							"committed_date": "2026-12-04T09:50:00Z",
+						},
+					},
+				})
+				return
+			}
+			if hasProj("team/repo-b") && fromRef == "master" && toRef == "fix/PROJ-301-cpu" {
+				// >50 commits simulates comparing against an ancient/unrelated base -> must be rejected by guard
+				many := make([]map[string]any, 0, 55)
+				for i := 0; i < 55; i++ {
+					many = append(many, map[string]any{
+						"id":             fmt.Sprintf("c-hist-%02d", i),
+						"title":          "old base commit",
+						"author_name":    "Alice",
+						"author_email":   "alice@example.com",
+						"committed_date": "2026-11-01T00:00:00Z",
+					})
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"commits": many})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"commits": []map[string]any{}})
 		case strings.Contains(p, "/merge_requests"):
 			br := r.URL.Query().Get("source_branch")
 			if br == "feat/PROJ-000-multi" && hasProj("team/repo-b") {
@@ -360,6 +430,21 @@ func TestAutoLinkAllFourLoopsAndStrictSelfFilter(t *testing.T) {
 		cur.Contract.Repos[0].WorkBranch = "fix/PROJ-101-fan"
 		return nil
 	})
+	// Seed an existing auto_runner placeholder commit link for c-fan-alice-1 to verify in-place upgrade without duplicate SHA
+	_, err = store.CreateCommitLink(ctx, domain.CommitLink{
+		ID:         "cl-placeholder-fan-1",
+		TaskID:     t1.ID,
+		RepoName:   "repo-a",
+		BranchName: "fix/PROJ-101-fan",
+		SHA:        "c-fan-alice-1",
+		Title:      "ai(bugfix): [PROJ-101] 批量任务占位标题",
+		Author:     "auto_runner",
+		Source:     "auto_runner",
+		CreatedAt:  time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("CreateCommitLink placeholder: %v", err)
+	}
 
 	// Task 2: tests Loop 3 auto_enqueue mode
 	t2, err := svc.CreateTask(ctx, CreateTaskInput{
@@ -405,6 +490,9 @@ func TestAutoLinkAllFourLoopsAndStrictSelfFilter(t *testing.T) {
 	if cycleRes.MRsDiscovered != 1 {
 		t.Fatalf("expected 1 self-authored MR discovered (team/repo-b!11, rejecting Bob's !12), got %+v", cycleRes)
 	}
+	if cycleRes.RemoteCommitsBound != 2 || cycleRes.RemoteCommitsUpgraded != 1 {
+		t.Fatalf("expected Loop 5 to bind 2 new self commits (c-mr-alice-1, c-fan-alice-2) and upgrade 1 auto_runner placeholder (c-fan-alice-1), got %+v", cycleRes)
+	}
 
 	// Verify Task 1 bindings & links in detail
 	t1Detail, err := svc.GetTaskDetail(ctx, t1.ID)
@@ -439,6 +527,29 @@ func TestAutoLinkAllFourLoopsAndStrictSelfFilter(t *testing.T) {
 	}
 	if !foundMR11 || foundMR12 || !found201 {
 		t.Fatalf("unexpected remote links on t1: mr11=%v mr12=%v proj201=%v links=%+v", foundMR11, foundMR12, found201, t1Detail.RemoteLinks)
+	}
+
+	// Verify Loop 5 commits: strictly self-authored, upgraded in-place without SHA duplication, and >50-commit base guard respected
+	if len(t1Detail.Commits) != 3 {
+		t.Fatalf("expected exactly 3 commits on t1 (no duplicates, no Bob commits, no >50 hist commits), got %d: %+v", len(t1Detail.Commits), t1Detail.Commits)
+	}
+	commitBySHA := map[string]domain.CommitLink{}
+	for _, cm := range t1Detail.Commits {
+		commitBySHA[cm.SHA] = cm
+	}
+	if upgraded, ok := commitBySHA["c-fan-alice-1"]; !ok || upgraded.Title != "fix: 【PROJ-101】修复风扇转速比为空" || upgraded.Author != "Alice" || upgraded.Source != "gitlab_remote" {
+		t.Fatalf("expected c-fan-alice-1 upgraded in-place from auto_runner placeholder, got %+v", upgraded)
+	}
+	if _, ok := commitBySHA["c-fan-alice-2"]; !ok {
+		t.Fatalf("expected c-fan-alice-2 bound via compare API, got %+v", commitBySHA)
+	}
+	if _, ok := commitBySHA["c-mr-alice-1"]; !ok {
+		t.Fatalf("expected c-mr-alice-1 bound via MR commits API, got %+v", commitBySHA)
+	}
+	for _, forbidSHA := range []string{"c-mr-bob-1", "c-fan-bob-1", "c-hist-00"} {
+		if _, exists := commitBySHA[forbidSHA]; exists {
+			t.Fatalf("expected %q NOT bound, got %+v", forbidSHA, commitBySHA[forbidSHA])
+		}
 	}
 
 	// Verify proactive bot pending action for PROJ-201 can be confirmed by a real user in WeCom!

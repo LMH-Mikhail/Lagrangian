@@ -657,6 +657,56 @@ func matchesAuthor(name, email, login string, aliases []string) bool {
 }
 
 
+// CompareBranchCommits uses GitHub three-dot compare (from...to) to return ONLY
+// commits exclusive to toRef not reachable from fromRef.
+func (c *Client) CompareBranchCommits(ctx context.Context, project, fromRef, toRef string) ([]components.RemoteCommit, error) {
+	owner, name, ok := splitRepo(project)
+	from := strings.TrimSpace(fromRef)
+	to := strings.TrimSpace(toRef)
+	if !ok || from == "" || to == "" || from == to {
+		return nil, nil
+	}
+	repo := owner + "/" + name
+	var resp struct {
+		Commits []struct {
+			SHA     string `json:"sha"`
+			HTMLURL string `json:"html_url"`
+			Commit  struct {
+				Message string `json:"message"`
+				Author  struct {
+					Name  string `json:"name"`
+					Email string `json:"email"`
+					Date  string `json:"date"`
+				} `json:"author"`
+			} `json:"commit"`
+			Author *struct {
+				Login string `json:"login"`
+			} `json:"author"`
+		} `json:"commits"`
+	}
+	apiPath := fmt.Sprintf("/repos/%s/compare/%s...%s", repo, url.PathEscape(from), url.PathEscape(to))
+	if err := c.getJSON(ctx, apiPath, nil, &resp); err != nil {
+		return nil, err
+	}
+	out := make([]components.RemoteCommit, 0, len(resp.Commits))
+	for _, cm := range resp.Commits {
+		title := strings.TrimSpace(strings.Split(cm.Commit.Message, "\n")[0])
+		author := strings.TrimSpace(cm.Commit.Author.Name)
+		if cm.Author != nil && strings.TrimSpace(cm.Author.Login) != "" && author == "" {
+			author = strings.TrimSpace(cm.Author.Login)
+		}
+		out = append(out, components.RemoteCommit{
+			SHA:         cm.SHA,
+			Title:       title,
+			Author:      author,
+			AuthorEmail: strings.TrimSpace(cm.Commit.Author.Email),
+			CommittedAt: cm.Commit.Author.Date,
+			WebURL:      cm.HTMLURL,
+		})
+	}
+	return out, nil
+}
+
 // GetCurrentUser resolves the authenticated GitHub user identity for this connection's token.
 func (c *Client) GetCurrentUser(ctx context.Context) (components.CodeHostUser, error) {
 	var raw struct {

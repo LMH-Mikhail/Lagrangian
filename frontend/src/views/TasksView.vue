@@ -553,6 +553,8 @@ async function runAutoLinkForCurrentTask() {
     if (res.auto_run_branches_bound > 0) parts.push(`反写 ${res.auto_run_branches_bound} 条执行分支`)
     if (res.cross_repo_branches_bound > 0) parts.push(`跨仓补绑 ${res.cross_repo_branches_bound} 条同名分支`)
     if (res.issue_branches_bound > 0) parts.push(`按工单吸附 ${res.issue_branches_bound} 条本人分支`)
+    if (res.remote_commits_bound > 0) parts.push(`自动绑定 ${res.remote_commits_bound} 条本人提交`)
+    if (res.remote_commits_upgraded > 0) parts.push(`补全 ${res.remote_commits_upgraded} 条真实提交标题`)
     if (res.mrs_discovered > 0) parts.push(`新发现 ${res.mrs_discovered} 条本人 MR`)
     if (res.mrs_updated > 0 || res.issues_updated > 0) {
       parts.push(`刷新 ${res.issues_updated + res.mrs_updated} 条远端状态`)
@@ -585,6 +587,8 @@ async function runAutoSyncAllTasks() {
     if (res.auto_run_branches_bound > 0) parts.push(`反写 ${res.auto_run_branches_bound} 条执行分支`)
     if (res.cross_repo_branches_bound > 0) parts.push(`跨仓补绑 ${res.cross_repo_branches_bound} 条分支`)
     if (res.issue_branches_bound > 0) parts.push(`工单吸附 ${res.issue_branches_bound} 条分支`)
+    if (res.remote_commits_bound > 0) parts.push(`绑定 ${res.remote_commits_bound} 条本人提交`)
+    if (res.remote_commits_upgraded > 0) parts.push(`补全 ${res.remote_commits_upgraded} 条提交标题`)
     if (res.mrs_discovered > 0) parts.push(`发现 ${res.mrs_discovered} 条本人 MR`)
     noticeMsg.value =
       parts.length > 0

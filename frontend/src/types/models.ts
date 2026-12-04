@@ -87,6 +87,8 @@ export interface AutoLinkTaskResult {
   auto_run_branches_bound: number
   cross_repo_branches_bound: number
   issue_branches_bound: number
+  remote_commits_bound: number
+  remote_commits_upgraded: number
   mrs_discovered: number
   mrs_updated: number
   issues_updated: number
@@ -102,6 +104,8 @@ export interface AutoLinkCycleResult {
   auto_run_branches_bound: number
   cross_repo_branches_bound: number
   issue_branches_bound: number
+  remote_commits_bound: number
+  remote_commits_upgraded: number
   mrs_discovered: number
   warnings?: string[]
 }

@@ -63,6 +63,7 @@ type RemoteCommit struct {
 	SHA         string `json:"sha"`
 	Title       string `json:"title"`
 	Author      string `json:"author"`
+	AuthorEmail string `json:"author_email,omitempty"`
 	CommittedAt string `json:"committed_at"`
 	WebURL      string `json:"web_url"`
 }
