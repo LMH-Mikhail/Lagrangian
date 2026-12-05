@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import DOMPurify from 'dompurify'
 import { marked } from 'marked'
 import { api } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
 import SchedulePicker from '../components/SchedulePicker.vue'
 import { describeCronExpr } from '../utils/schedule'
-import type { BotInstance, LLMProfile, ReportConfig, ReportSnapshot } from '../types/models'
+import type { BotInstance, LLMProfile, ReportConfig, ReportPeriodRule, ReportSnapshot } from '../types/models'
 
 const emit = defineEmits<{
   (e: 'changed'): void
@@ -21,6 +21,106 @@ const SOURCE_OPTIONS = [
   { key: 'knowledge', label: '知识库文档更新' },
 ]
 
+const WEEKDAY_OPTIONS = [
+  { value: 1, label: '周一' },
+  { value: 2, label: '周二' },
+  { value: 3, label: '周三' },
+  { value: 4, label: '周四' },
+  { value: 5, label: '周五' },
+  { value: 6, label: '周六' },
+  { value: 7, label: '周日' },
+]
+
+const ROLLING_PRESETS = [7, 14, 30, 90]
+
+function formatLocalDate(d: Date): string {
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+function addDays(base: Date, delta: number): Date {
+  const d = new Date(base.getFullYear(), base.getMonth(), base.getDate())
+  d.setDate(d.getDate() + delta)
+  return d
+}
+
+function isoWeekday(d: Date): number {
+  const wd = d.getDay()
+  return wd === 0 ? 7 : wd
+}
+
+function resolvePeriodPreview(periodType: string, rule?: ReportPeriodRule | null, refDate = new Date()): { start: string; end: string } {
+  const ref = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate())
+  const endStr = formatLocalDate(ref)
+  if (periodType === 'weekly') {
+    return { start: formatLocalDate(addDays(ref, -6)), end: endStr }
+  }
+  if (periodType === 'custom' && rule) {
+    if (rule.mode === 'rolling_days') {
+      const days = Math.min(365, Math.max(1, Number(rule.days) || 7))
+      return { start: formatLocalDate(addDays(ref, -(days - 1))), end: endStr }
+    }
+    if (rule.mode === 'natural') {
+      const thisMon = addDays(ref, -(isoWeekday(ref) - 1))
+      switch (rule.preset) {
+        case 'this_week':
+          return { start: formatLocalDate(thisMon), end: endStr }
+        case 'last_week':
+          return { start: formatLocalDate(addDays(thisMon, -7)), end: formatLocalDate(addDays(thisMon, -1)) }
+        case 'this_month':
+          return { start: formatLocalDate(new Date(ref.getFullYear(), ref.getMonth(), 1)), end: endStr }
+        case 'last_month': {
+          const lastPrev = new Date(ref.getFullYear(), ref.getMonth(), 0)
+          const firstPrev = new Date(lastPrev.getFullYear(), lastPrev.getMonth(), 1)
+          return { start: formatLocalDate(firstPrev), end: formatLocalDate(lastPrev) }
+        }
+        case 'weekday_range': {
+          const startWD = rule.start_weekday && rule.start_weekday >= 1 && rule.start_weekday <= 7 ? rule.start_weekday : 1
+          const endWD = rule.end_weekday && rule.end_weekday >= 1 && rule.end_weekday <= 7 ? rule.end_weekday : 0
+          let targetEnd = ref
+          if (endWD >= 1) {
+            const diff = (isoWeekday(ref) - endWD + 7) % 7
+            targetEnd = addDays(ref, -diff)
+          }
+          const diffStart = (isoWeekday(targetEnd) - startWD + 7) % 7
+          const targetStart = addDays(targetEnd, -diffStart)
+          return { start: formatLocalDate(targetStart), end: formatLocalDate(targetEnd) }
+        }
+      }
+    }
+  }
+  return { start: endStr, end: endStr }
+}
+
+function describePeriod(periodType: string, rule?: ReportPeriodRule | null): string {
+  if (periodType === 'daily') return '日报（当天）'
+  if (periodType === 'weekly') return '周报（近 7 天）'
+  if (periodType === 'custom' && rule) {
+    if (rule.mode === 'rolling_days') {
+      const days = Math.min(365, Math.max(1, Number(rule.days) || 7))
+      return `近 ${days} 天`
+    }
+    if (rule.mode === 'natural') {
+      const wdName = (n?: number) => WEEKDAY_OPTIONS.find((w) => w.value === n)?.label || '周一'
+      switch (rule.preset) {
+        case 'this_week':
+          return '本周一至今'
+        case 'last_week':
+          return '上周完整周'
+        case 'this_month':
+          return '本月至今'
+        case 'last_month':
+          return '上月完整月'
+        case 'weekday_range':
+          return `${wdName(rule.start_weekday)}~${rule.end_weekday ? wdName(rule.end_weekday) : '触发当天'}`
+      }
+    }
+  }
+  return '自定义区间'
+}
+
 const configs = ref<ReportConfig[]>([])
 const snapshots = ref<ReportSnapshot[]>([])
 const llmProfiles = ref<LLMProfile[]>([])
@@ -33,7 +133,7 @@ const dispatching = ref(false)
 const msg = ref('')
 const errMsg = ref('')
 
-const todayStr = new Date().toISOString().slice(0, 10)
+const todayStr = formatLocalDate(new Date())
 const genForm = reactive({
   config_id: '',
   period_start: todayStr,
@@ -49,6 +149,11 @@ const dispatchTarget = reactive({
 const configForm = reactive({
   name: '',
   period_type: 'daily',
+  period_mode: 'rolling_days' as 'rolling_days' | 'natural',
+  period_days: 14,
+  period_preset: 'this_week' as 'this_week' | 'last_week' | 'this_month' | 'last_month' | 'weekday_range',
+  period_start_weekday: 1,
+  period_end_weekday: 6,
   sources: ['tasks', 'commits', 'remote_links', 'agent_threads'] as string[],
   template: '',
   llm_profile_id: '',
@@ -56,6 +161,43 @@ const configForm = reactive({
   cron_expr: '',
   bot_role: 'report',
 })
+
+function buildCurrentPeriodRule(): ReportPeriodRule | null {
+  if (configForm.period_type !== 'custom') return null
+  if (configForm.period_mode === 'rolling_days') {
+    return {
+      mode: 'rolling_days',
+      days: Math.min(365, Math.max(1, Number(configForm.period_days) || 7)),
+    }
+  }
+  if (configForm.period_preset === 'weekday_range') {
+    return {
+      mode: 'natural',
+      preset: 'weekday_range',
+      start_weekday: configForm.period_start_weekday,
+      end_weekday: configForm.period_end_weekday,
+    }
+  }
+  return {
+    mode: 'natural',
+    preset: configForm.period_preset,
+  }
+}
+
+const customPeriodPreview = computed(() =>
+  resolvePeriodPreview(configForm.period_type, buildCurrentPeriodRule()),
+)
+
+watch(
+  () => genForm.config_id,
+  (cid) => {
+    const c = configs.value.find((item) => item.id === cid)
+    if (!c) return
+    const p = resolvePeriodPreview(c.period_type, c.period_rule)
+    genForm.period_start = p.start
+    genForm.period_end = p.end
+  },
+)
 
 const renderedHTML = computed(() => {
   const md = selectedSnapshot.value?.rendered_md || ''
@@ -101,6 +243,11 @@ function startEditConfig(c: ReportConfig) {
   editingConfigId.value = c.id
   configForm.name = c.name
   configForm.period_type = c.period_type || 'daily'
+  configForm.period_mode = c.period_rule?.mode === 'natural' ? 'natural' : 'rolling_days'
+  configForm.period_days = c.period_rule?.days && c.period_rule.days > 0 ? c.period_rule.days : 14
+  configForm.period_preset = c.period_rule?.preset || 'this_week'
+  configForm.period_start_weekday = c.period_rule?.start_weekday || 1
+  configForm.period_end_weekday = c.period_rule?.end_weekday ?? 6
   configForm.sources = [...(c.sources || [])]
   configForm.template = c.template || ''
   configForm.llm_profile_id = c.llm_profile_id || ''
@@ -114,6 +261,11 @@ function resetConfigForm() {
   editingConfigId.value = ''
   configForm.name = ''
   configForm.period_type = 'daily'
+  configForm.period_mode = 'rolling_days'
+  configForm.period_days = 14
+  configForm.period_preset = 'this_week'
+  configForm.period_start_weekday = 1
+  configForm.period_end_weekday = 6
   configForm.sources = ['tasks', 'commits', 'remote_links', 'agent_threads']
   configForm.template = ''
   configForm.llm_profile_id = ''
@@ -132,6 +284,7 @@ async function createConfig() {
     const body = {
       name: configForm.name.trim(),
       period_type: configForm.period_type,
+      period_rule: buildCurrentPeriodRule(),
       sources: [...configForm.sources],
       template: configForm.template.trim(),
       llm_profile_id: configForm.llm_profile_id,
@@ -295,6 +448,83 @@ async function copyMarkdown() {
             </label>
           </div>
 
+          <div v-if="configForm.period_type === 'custom'" class="custom-period-box stack" style="gap: 10px">
+            <div class="row" style="gap: 6px; flex-wrap: wrap">
+              <button
+                type="button"
+                :class="configForm.period_mode === 'rolling_days' ? 'primary' : 'ghost'"
+                style="padding: 5px 10px; font-size: 12px"
+                @click="configForm.period_mode = 'rolling_days'"
+              >
+                滚动回溯天数（近 N 天）
+              </button>
+              <button
+                type="button"
+                :class="configForm.period_mode === 'natural' ? 'primary' : 'ghost'"
+                style="padding: 5px 10px; font-size: 12px"
+                @click="configForm.period_mode = 'natural'"
+              >
+                自然周期 / 星期范围
+              </button>
+            </div>
+
+            <div v-if="configForm.period_mode === 'rolling_days'" class="stack" style="gap: 8px">
+              <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+                <span class="muted" style="font-size: 12px">回溯天数（含触发当天）：</span>
+                <input
+                  v-model.number="configForm.period_days"
+                  type="number"
+                  min="1"
+                  max="365"
+                  style="width: 84px"
+                />
+                <span class="muted" style="font-size: 12px">天</span>
+                <button
+                  v-for="d in ROLLING_PRESETS"
+                  :key="d"
+                  type="button"
+                  class="ghost"
+                  style="padding: 3px 8px; font-size: 11px"
+                  @click="configForm.period_days = d"
+                >
+                  近 {{ d }} 天
+                </button>
+              </div>
+            </div>
+
+            <div v-else class="stack" style="gap: 8px">
+              <label class="field">
+                <span>自然周期规则</span>
+                <select v-model="configForm.period_preset">
+                  <option value="this_week">本周一至今（如周六触发则统计周一 ~ 周六）</option>
+                  <option value="last_week">上周完整周（上周一 ~ 上周日）</option>
+                  <option value="this_month">本月 1 日至今</option>
+                  <option value="last_month">上月完整自然月（上月 1 日 ~ 月末）</option>
+                  <option value="weekday_range">自定义起止星期（如周一 ~ 周六 / 上周日 ~ 周六）</option>
+                </select>
+              </label>
+              <div v-if="configForm.period_preset === 'weekday_range'" class="grid-2">
+                <label class="field">
+                  <span>起始星期</span>
+                  <select v-model.number="configForm.period_start_weekday">
+                    <option v-for="w in WEEKDAY_OPTIONS" :key="w.value" :value="w.value">{{ w.label }}</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>结束星期</span>
+                  <select v-model.number="configForm.period_end_weekday">
+                    <option :value="0">触发当天</option>
+                    <option v-for="w in WEEKDAY_OPTIONS" :key="w.value" :value="w.value">{{ w.label }}</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <div class="muted" style="font-size: 12px">
+              按今日触发预览：<strong>{{ customPeriodPreview.start }} ~ {{ customPeriodPreview.end }}</strong>（手动生成时仍可在左侧覆盖起止日期）
+            </div>
+          </div>
+
           <div class="stack" style="gap: 6px">
             <span class="muted" style="font-size: 12px">报告包含的数据来源：</span>
             <div class="row" style="flex-wrap: wrap; gap: 12px">
@@ -364,7 +594,7 @@ async function copyMarkdown() {
             <select v-model="genForm.config_id">
               <option value="">临时标准报告（全量证据）</option>
               <option v-for="c in configs" :key="c.id" :value="c.id">
-                {{ c.name }} ({{ c.period_type }})
+                {{ c.name }} ({{ describePeriod(c.period_type, c.period_rule) }})
               </option>
             </select>
           </label>
@@ -394,7 +624,7 @@ async function copyMarkdown() {
               </div>
             </div>
             <span class="muted" style="font-size: 11px" :title="c.cron_expr ? `Cron: ${c.cron_expr}` : '仅手动生成'">
-              源：{{ c.sources.join(', ') }} {{ c.cron_expr ? `· 定时：${describeCronExpr(c.cron_expr)}` : '' }}
+              周期：{{ describePeriod(c.period_type, c.period_rule) }} · 源：{{ c.sources.join(', ') }} {{ c.cron_expr ? `· 定时：${describeCronExpr(c.cron_expr)}` : '' }}
             </span>
           </div>
         </div>
@@ -505,6 +735,12 @@ async function copyMarkdown() {
 }
 .list-item.selected {
   background: var(--bg-active);
+}
+.custom-period-box {
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  background: var(--bg-surface);
 }
 .fact-box {
   padding: 12px 14px;

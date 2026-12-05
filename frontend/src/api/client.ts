@@ -666,6 +666,7 @@ export const api = {
   createReportConfig: (body: {
     name: string
     period_type: string
+    period_rule?: import('../types/models').ReportPeriodRule | null
     sources: string[]
     template?: string
     llm_profile_id?: string

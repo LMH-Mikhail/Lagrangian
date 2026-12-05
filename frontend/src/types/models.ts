@@ -592,10 +592,19 @@ export interface LLMTestResult {
   error?: string
 }
 
+export interface ReportPeriodRule {
+  mode: 'rolling_days' | 'natural'
+  days?: number
+  preset?: 'this_week' | 'last_week' | 'this_month' | 'last_month' | 'weekday_range'
+  start_weekday?: number // 1=Mon..7=Sun
+  end_weekday?: number // 0=trigger day, 1=Mon..7=Sun
+}
+
 export interface ReportConfig {
   id: string
   name: string
   period_type: 'daily' | 'weekly' | 'custom' | string
+  period_rule?: ReportPeriodRule | null
   sources: string[]
   template: string
   llm_profile_id: string

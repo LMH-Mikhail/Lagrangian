@@ -35,15 +35,16 @@ const DefaultReportTemplate = `### 📊 {{title}}
 `
 
 type ReportConfigInput struct {
-	Name         string   `json:"name"`
-	PeriodType   string   `json:"period_type"`
-	Sources      []string `json:"sources"`
-	Template     string   `json:"template"`
-	LLMProfileID string   `json:"llm_profile_id"`
-	VerifyFacts  *bool    `json:"verify_facts"`
-	CronExpr     string   `json:"cron_expr"`
-	BotRole      string   `json:"bot_role"`
-	Enabled      *bool    `json:"enabled"`
+	Name         string                   `json:"name"`
+	PeriodType   string                   `json:"period_type"`
+	PeriodRule   *domain.ReportPeriodRule `json:"period_rule,omitempty"`
+	Sources      []string                 `json:"sources"`
+	Template     string                   `json:"template"`
+	LLMProfileID string                   `json:"llm_profile_id"`
+	VerifyFacts  *bool                    `json:"verify_facts"`
+	CronExpr     string                   `json:"cron_expr"`
+	BotRole      string                   `json:"bot_role"`
+	Enabled      *bool                    `json:"enabled"`
 }
 
 type GenerateReportInput struct {
@@ -95,10 +96,15 @@ func (s *Service) CreateReportConfig(ctx context.Context, in ReportConfigInput) 
 			return domain.ReportConfig{}, fmt.Errorf("%w: %v", ErrValidation, err)
 		}
 	}
+	var periodRule *domain.ReportPeriodRule
+	if periodType == "custom" {
+		periodRule = normalizeReportPeriodRule(in.PeriodRule)
+	}
 	return store.CreateReportConfig(ctx, domain.ReportConfig{
 		ID:           "rpt-" + uuid.NewString()[:8],
 		Name:         name,
 		PeriodType:   periodType,
+		PeriodRule:   periodRule,
 		Sources:      sources,
 		Template:     tpl,
 		LLMProfileID: strings.TrimSpace(in.LLMProfileID),
@@ -120,6 +126,11 @@ func (s *Service) UpdateReportConfig(ctx context.Context, id string, in ReportCo
 		}
 		if strings.TrimSpace(in.PeriodType) != "" {
 			c.PeriodType = normalizePeriodType(in.PeriodType)
+		}
+		if c.PeriodType != "custom" {
+			c.PeriodRule = nil
+		} else if in.PeriodRule != nil {
+			c.PeriodRule = normalizeReportPeriodRule(in.PeriodRule)
 		}
 		if len(in.Sources) > 0 {
 			c.Sources = normalizeReportSources(in.Sources)
@@ -199,7 +210,7 @@ func (s *Service) GenerateReport(ctx context.Context, in GenerateReportInput) (d
 	if periodType == "" {
 		periodType = "daily"
 	}
-	startDate, endDate := resolveReportPeriod(periodType, in.PeriodStart, in.PeriodEnd)
+	startDate, endDate := resolveReportPeriodWithRule(periodType, cfg.PeriodRule, in.PeriodStart, in.PeriodEnd)
 
 	sources := in.Sources
 	if len(sources) == 0 {
@@ -608,21 +619,131 @@ func normalizeReportSources(in []string) []string {
 	return out
 }
 
-func resolveReportPeriod(periodType, startIn, endIn string) (string, string) {
-	now := time.Now()
-	end := strings.TrimSpace(endIn)
-	if end == "" {
-		end = now.Format("2006-01-02")
+func normalizeReportPeriodRule(in *domain.ReportPeriodRule) *domain.ReportPeriodRule {
+	if in == nil {
+		return nil
 	}
-	start := strings.TrimSpace(startIn)
-	if start == "" {
-		if periodType == "weekly" {
-			start = now.AddDate(0, 0, -6).Format("2006-01-02")
-		} else {
-			start = end
+	mode := strings.ToLower(strings.TrimSpace(in.Mode))
+	switch mode {
+	case "rolling_days":
+		days := in.Days
+		if days <= 0 {
+			days = 7
 		}
+		if days > 365 {
+			days = 365
+		}
+		return &domain.ReportPeriodRule{
+			Mode: "rolling_days",
+			Days: days,
+		}
+	case "natural":
+		preset := strings.ToLower(strings.TrimSpace(in.Preset))
+		switch preset {
+		case "this_week", "last_week", "this_month", "last_month":
+			return &domain.ReportPeriodRule{
+				Mode:   "natural",
+				Preset: preset,
+			}
+		case "weekday_range":
+			startWD := in.StartWeekday
+			if startWD < 1 || startWD > 7 {
+				startWD = 1 // Monday
+			}
+			endWD := in.EndWeekday
+			if endWD < 0 || endWD > 7 {
+				endWD = 0 // Trigger day
+			}
+			return &domain.ReportPeriodRule{
+				Mode:         "natural",
+				Preset:       "weekday_range",
+				StartWeekday: startWD,
+				EndWeekday:   endWD,
+			}
+		default:
+			return &domain.ReportPeriodRule{
+				Mode:   "natural",
+				Preset: "this_week",
+			}
+		}
+	default:
+		return nil
 	}
-	return start, end
+}
+
+func resolveReportPeriod(periodType, startIn, endIn string) (string, string) {
+	return resolveReportPeriodAt(time.Now(), periodType, nil, startIn, endIn)
+}
+
+func resolveReportPeriodWithRule(periodType string, rule *domain.ReportPeriodRule, startIn, endIn string) (string, string) {
+	return resolveReportPeriodAt(time.Now(), periodType, rule, startIn, endIn)
+}
+
+func resolveReportPeriodAt(now time.Time, periodType string, rule *domain.ReportPeriodRule, startIn, endIn string) (string, string) {
+	endStr := strings.TrimSpace(endIn)
+	endTime := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	if endStr != "" {
+		if parsed, err := time.ParseInLocation("2006-01-02", endStr, now.Location()); err == nil {
+			endTime = parsed
+		}
+	} else {
+		endStr = endTime.Format("2006-01-02")
+	}
+
+	startStr := strings.TrimSpace(startIn)
+	if startStr != "" {
+		return startStr, endStr
+	}
+
+	switch periodType {
+	case "weekly":
+		return endTime.AddDate(0, 0, -6).Format("2006-01-02"), endStr
+	case "custom":
+		if r := normalizeReportPeriodRule(rule); r != nil {
+			switch r.Mode {
+			case "rolling_days":
+				return endTime.AddDate(0, 0, -(r.Days - 1)).Format("2006-01-02"), endStr
+			case "natural":
+				isoWeekday := func(t time.Time) int {
+					wd := int(t.Weekday())
+					if wd == 0 {
+						return 7
+					}
+					return wd
+				}
+				monOffset := isoWeekday(endTime) - 1
+				thisMonday := endTime.AddDate(0, 0, -monOffset)
+				switch r.Preset {
+				case "this_week":
+					return thisMonday.Format("2006-01-02"), endStr
+				case "last_week":
+					lastMon := thisMonday.AddDate(0, 0, -7)
+					lastSun := thisMonday.AddDate(0, 0, -1)
+					return lastMon.Format("2006-01-02"), lastSun.Format("2006-01-02")
+				case "this_month":
+					firstDay := time.Date(endTime.Year(), endTime.Month(), 1, 0, 0, 0, 0, endTime.Location())
+					return firstDay.Format("2006-01-02"), endStr
+				case "last_month":
+					firstOfThis := time.Date(endTime.Year(), endTime.Month(), 1, 0, 0, 0, 0, endTime.Location())
+					lastDayPrev := firstOfThis.AddDate(0, 0, -1)
+					firstDayPrev := time.Date(lastDayPrev.Year(), lastDayPrev.Month(), 1, 0, 0, 0, 0, endTime.Location())
+					return firstDayPrev.Format("2006-01-02"), lastDayPrev.Format("2006-01-02")
+				case "weekday_range":
+					targetEnd := endTime
+					if r.EndWeekday >= 1 && r.EndWeekday <= 7 {
+						diff := (isoWeekday(endTime) - r.EndWeekday + 7) % 7
+						targetEnd = endTime.AddDate(0, 0, -diff)
+					}
+					diffStart := (isoWeekday(targetEnd) - r.StartWeekday + 7) % 7
+					targetStart := targetEnd.AddDate(0, 0, -diffStart)
+					return targetStart.Format("2006-01-02"), targetEnd.Format("2006-01-02")
+				}
+			}
+		}
+		return endStr, endStr
+	default:
+		return endStr, endStr
+	}
 }
 
 func dateInRange(d, start, end string) bool {

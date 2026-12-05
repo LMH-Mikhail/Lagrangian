@@ -1,8 +1,12 @@
 package core
 
 import (
+	"context"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
 func TestBuildReportSynthesisPromptRespectsCustomTemplate(t *testing.T) {
@@ -32,5 +36,123 @@ func TestBuildReportSynthesisPromptRespectsCustomTemplate(t *testing.T) {
 	}
 	if !strings.Contains(customPrompt, "Alpha 1.0") || !strings.Contains(customPrompt, "abc12345") || !strings.Contains(customPrompt, "PROJ-101") {
 		t.Fatalf("custom template prompt must include full evidence bundle even when template has no {{tasks}}/{{commits}} placeholders: %s", customPrompt)
+	}
+}
+
+func TestResolveReportPeriodCustomRules(t *testing.T) {
+	// Saturday 2026-12-05
+	sat := time.Date(2026, 12, 5, 20, 30, 0, 0, time.UTC)
+
+	tests := []struct {
+		name      string
+		period    string
+		rule      *domain.ReportPeriodRule
+		startIn   string
+		endIn     string
+		wantStart string
+		wantEnd   string
+	}{
+		{
+			name:      "rolling 14 days",
+			period:    "custom",
+			rule:      &domain.ReportPeriodRule{Mode: "rolling_days", Days: 14},
+			wantStart: "2026-11-22",
+			wantEnd:   "2026-12-05",
+		},
+		{
+			name:      "rolling 30 days",
+			period:    "custom",
+			rule:      &domain.ReportPeriodRule{Mode: "rolling_days", Days: 30},
+			wantStart: "2026-11-06",
+			wantEnd:   "2026-12-05",
+		},
+		{
+			name:      "natural this_week (Mon to trigger Sat)",
+			period:    "custom",
+			rule:      &domain.ReportPeriodRule{Mode: "natural", Preset: "this_week"},
+			wantStart: "2026-11-30",
+			wantEnd:   "2026-12-05",
+		},
+		{
+			name:      "natural last_week (prev Mon to prev Sun)",
+			period:    "custom",
+			rule:      &domain.ReportPeriodRule{Mode: "natural", Preset: "last_week"},
+			wantStart: "2026-11-23",
+			wantEnd:   "2026-11-29",
+		},
+		{
+			name:      "natural this_month",
+			period:    "custom",
+			rule:      &domain.ReportPeriodRule{Mode: "natural", Preset: "this_month"},
+			wantStart: "2026-12-01",
+			wantEnd:   "2026-12-05",
+		},
+		{
+			name:      "natural last_month",
+			period:    "custom",
+			rule:      &domain.ReportPeriodRule{Mode: "natural", Preset: "last_month"},
+			wantStart: "2026-11-01",
+			wantEnd:   "2026-11-30",
+		},
+		{
+			name:      "weekday_range Sun(7) to Sat(6) on Sat",
+			period:    "custom",
+			rule:      &domain.ReportPeriodRule{Mode: "natural", Preset: "weekday_range", StartWeekday: 7, EndWeekday: 6},
+			wantStart: "2026-11-29",
+			wantEnd:   "2026-12-05",
+		},
+		{
+			name:      "weekday_range Mon(1) to Fri(5) on Sat",
+			period:    "custom",
+			rule:      &domain.ReportPeriodRule{Mode: "natural", Preset: "weekday_range", StartWeekday: 1, EndWeekday: 5},
+			wantStart: "2026-11-30",
+			wantEnd:   "2026-12-04",
+		},
+		{
+			name:      "manual explicit override wins over custom rule",
+			period:    "custom",
+			rule:      &domain.ReportPeriodRule{Mode: "rolling_days", Days: 14},
+			startIn:   "2026-10-01",
+			endIn:     "2026-10-15",
+			wantStart: "2026-10-01",
+			wantEnd:   "2026-10-15",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotS, gotE := resolveReportPeriodAt(sat, tc.period, tc.rule, tc.startIn, tc.endIn)
+			if gotS != tc.wantStart || gotE != tc.wantEnd {
+				t.Fatalf("got (%s, %s), want (%s, %s)", gotS, gotE, tc.wantStart, tc.wantEnd)
+			}
+		})
+	}
+}
+
+func TestReportConfigPeriodRulePersistence(t *testing.T) {
+	ctx := context.Background()
+	svc := setupAutoLinkTestService(t)
+
+	created, err := svc.CreateReportConfig(ctx, ReportConfigInput{
+		Name:       "双周报测试",
+		PeriodType: "custom",
+		PeriodRule: &domain.ReportPeriodRule{Mode: "rolling_days", Days: 14},
+	})
+	if err != nil {
+		t.Fatalf("CreateReportConfig: %v", err)
+	}
+	if created.PeriodRule == nil || created.PeriodRule.Mode != "rolling_days" || created.PeriodRule.Days != 14 {
+		t.Fatalf("unexpected created PeriodRule: %+v", created.PeriodRule)
+	}
+
+	updated, err := svc.UpdateReportConfig(ctx, created.ID, ReportConfigInput{
+		PeriodType: "custom",
+		PeriodRule: &domain.ReportPeriodRule{Mode: "natural", Preset: "weekday_range", StartWeekday: 1, EndWeekday: 6},
+	})
+	if err != nil {
+		t.Fatalf("UpdateReportConfig: %v", err)
+	}
+	if updated.PeriodRule == nil || updated.PeriodRule.Mode != "natural" || updated.PeriodRule.Preset != "weekday_range" || updated.PeriodRule.StartWeekday != 1 || updated.PeriodRule.EndWeekday != 6 {
+		t.Fatalf("unexpected updated PeriodRule: %+v", updated.PeriodRule)
 	}
 }

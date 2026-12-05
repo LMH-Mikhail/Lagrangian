@@ -42,19 +42,30 @@ type LLMTestResult struct {
 
 // --- Configurable Report Engine ---
 
+// ReportPeriodRule defines custom statistical date-window resolution for
+// period_type="custom" report configs (both cron-triggered and manual).
+type ReportPeriodRule struct {
+	Mode         string `json:"mode,omitempty"`          // "rolling_days" | "natural"
+	Days         int    `json:"days,omitempty"`          // rolling_days: 1..365 (inclusive of end day)
+	Preset       string `json:"preset,omitempty"`        // natural: "this_week" | "last_week" | "this_month" | "last_month" | "weekday_range"
+	StartWeekday int    `json:"start_weekday,omitempty"` // weekday_range: 1=Mon..7=Sun
+	EndWeekday   int    `json:"end_weekday,omitempty"`   // weekday_range: 0=trigger day, 1=Mon..7=Sun
+}
+
 type ReportConfig struct {
-	ID           string    `json:"id"`
-	Name         string    `json:"name"`
-	PeriodType   string    `json:"period_type"` // "daily" | "weekly" | "custom"
-	Sources      []string  `json:"sources"`     // "tasks" | "commits" | "remote_links" | "agent_threads" | "knowledge"
-	Template     string    `json:"template"`
-	LLMProfileID string    `json:"llm_profile_id"`
-	VerifyFacts  bool      `json:"verify_facts"`
-	CronExpr     string    `json:"cron_expr"`
-	BotRole      string    `json:"bot_role"`
-	Enabled      bool      `json:"enabled"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ID           string            `json:"id"`
+	Name         string            `json:"name"`
+	PeriodType   string            `json:"period_type"` // "daily" | "weekly" | "custom"
+	PeriodRule   *ReportPeriodRule `json:"period_rule,omitempty"`
+	Sources      []string          `json:"sources"` // "tasks" | "commits" | "remote_links" | "agent_threads" | "knowledge"
+	Template     string            `json:"template"`
+	LLMProfileID string            `json:"llm_profile_id"`
+	VerifyFacts  bool              `json:"verify_facts"`
+	CronExpr     string            `json:"cron_expr"`
+	BotRole      string            `json:"bot_role"`
+	Enabled      bool              `json:"enabled"`
+	CreatedAt    time.Time         `json:"created_at"`
+	UpdatedAt    time.Time         `json:"updated_at"`
 }
 
 type ReportEvidenceSummary struct {
