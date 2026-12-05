@@ -450,6 +450,7 @@ input[type='radio'] {
   gap: 12px;
   padding: 16px 20px;
   border-bottom: 1px solid var(--hairline);
+  flex-shrink: 0;
 }
 
 .lg-modal-head h3 {
@@ -460,10 +461,16 @@ input[type='radio'] {
 
 .lg-modal-body {
   padding: 18px 20px;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.lg-modal-body > * {
+  flex-shrink: 0;
 }
 
 .lg-modal-foot {
@@ -474,12 +481,14 @@ input[type='radio'] {
   padding: 12px 20px;
   border-top: 1px solid var(--hairline);
   background: var(--bg-surface);
+  flex-shrink: 0;
 }
 
 .lg-disclosure {
   border: 1px solid var(--hairline);
   border-radius: var(--radius);
   background: var(--bg-surface);
+  flex-shrink: 0;
   overflow: hidden;
 }
 

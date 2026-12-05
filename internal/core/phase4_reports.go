@@ -420,6 +420,14 @@ func (s *Service) GenerateReport(ctx context.Context, in GenerateReportInput) (d
 	} else if llmExpected {
 		// Explicit or scenario-routed LLM failed or returned truncated/empty body -> clean deterministic template fallback
 		status = "fallback"
+		if isCustomTemplate && !strings.Contains(tpl, "{{tasks}}") && !strings.Contains(tpl, "{{commits}}") {
+			reason := "AI 模型调用失败或超时"
+			if llmErr != nil && strings.TrimSpace(llmErr.Error()) != "" {
+				reason = strings.TrimSpace(llmErr.Error())
+			}
+			renderedMD = fmt.Sprintf("> ⚠️ 本次报告 AI 合成未成功（%s），以下为原始模板与本周期事实证据草稿，可直接调整模型超时后重新生成。\n\n%s\n\n---\n\n%s",
+				reason, baselineMD, evidenceMD)
+		}
 	}
 
 	factCheck := domain.FactCheckResult{Enabled: verifyFacts, Passed: true}

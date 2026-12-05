@@ -340,7 +340,7 @@ async function copyMarkdown() {
               </label>
               <label class="field">
                 <span>自定义 Markdown 格式模板（留空使用标准模板）</span>
-                <textarea v-model="configForm.template" rows="3" placeholder="留空采用默认报告格式"></textarea>
+                <textarea v-model="configForm.template" rows="8" placeholder="留空采用默认报告格式"></textarea>
               </label>
             </div>
           </details>
