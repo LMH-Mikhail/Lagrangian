@@ -211,6 +211,7 @@ func (s *Service) GenerateReport(ctx context.Context, in GenerateReportInput) (d
 	if tpl == "" {
 		tpl = strings.TrimSpace(cfg.Template)
 	}
+	isCustomTemplate := tpl != ""
 	if tpl == "" {
 		tpl = DefaultReportTemplate
 	}
@@ -378,15 +379,11 @@ func (s *Service) GenerateReport(ctx context.Context, in GenerateReportInput) (d
 	if evidence.KnowledgeCount > 0 {
 		summaryText += fmt.Sprintf("　｜　知识库 %d 篇", evidence.KnowledgeCount)
 	}
-	baselineMD := tpl
-	baselineMD = strings.ReplaceAll(baselineMD, "{{title}}", title)
-	baselineMD = strings.ReplaceAll(baselineMD, "{{period}}", startDate+" ~ "+endDate)
-	baselineMD = strings.ReplaceAll(baselineMD, "{{summary}}", summaryText)
-	baselineMD = strings.ReplaceAll(baselineMD, "{{tasks}}", sections["tasks"])
-	baselineMD = strings.ReplaceAll(baselineMD, "{{commits}}", sections["commits"])
-	baselineMD = strings.ReplaceAll(baselineMD, "{{remote_links}}", sections["remote_links"])
-	baselineMD = strings.ReplaceAll(baselineMD, "{{agent_threads}}", sections["agent_threads"])
-	baselineMD = strings.ReplaceAll(baselineMD, "{{knowledge}}", sections["knowledge"])
+	baselineMD := renderReportTemplate(tpl, title, startDate, endDate, summaryText, sections)
+	evidenceMD := baselineMD
+	if isCustomTemplate {
+		evidenceMD = renderReportTemplate(DefaultReportTemplate, title, startDate, endDate, summaryText, sections)
+	}
 
 	renderedMD := baselineMD
 	usedProfileID := ""
@@ -394,13 +391,7 @@ func (s *Service) GenerateReport(ctx context.Context, in GenerateReportInput) (d
 	status := "completed"
 
 	// Optional LLM synthesis strictly grounded on collected evidence
-	llmPrompt := fmt.Sprintf(
-		"请基于以下已核实的工程证据草稿，整理生成精炼、客观、适合企业微信阅读的 Markdown 工程报告。\n"+
-			"严格约束：\n"+
-			"1. 只能陈述下方事实证据中存在的任务、提交哈希、工单编号、Agent 线索和知识库文档，禁止编造任何未出现的数据或编号。\n"+
-			"2. 采用清晰卡片式排版：顶部用 `### 📊 %s` 作标题，紧接 `>` 引用块给出统计周期与核心量化概览，随后按「**核心进展**」「**代码交付**」「**风险与下一步**」分节提炼重点，跳过无记录的空白小节。\n"+
-			"3. 结论前置、条目精炼（单条不超过 2 行），不使用深层嵌套列表，不要使用原始 HTML 标签，不要在整篇报告外层包裹 ```markdown 代码块。\n\n"+
-			"--- 事实证据草稿 ---\n%s", title, baselineMD)
+	llmPrompt := buildReportSynthesisPrompt(isCustomTemplate, tpl, title, startDate, endDate, summaryText, baselineMD, evidenceMD)
 
 	// Determine whether any LLM was explicitly requested or routed for "report"
 	llmExpected := llmProfileID != ""
@@ -539,6 +530,46 @@ func verifyReportFacts(markdown string, ev domain.ReportEvidenceSummary) domain.
 		res.Passed = false
 	}
 	return res
+}
+
+func renderReportTemplate(tpl, title, startDate, endDate, summaryText string, sections map[string]string) string {
+	out := tpl
+	out = strings.ReplaceAll(out, "{{title}}", title)
+	out = strings.ReplaceAll(out, "{{period}}", startDate+" ~ "+endDate)
+	out = strings.ReplaceAll(out, "{{date}}", endDate)
+	out = strings.ReplaceAll(out, "{{summary}}", summaryText)
+	out = strings.ReplaceAll(out, "{{tasks}}", sections["tasks"])
+	out = strings.ReplaceAll(out, "{{commits}}", sections["commits"])
+	out = strings.ReplaceAll(out, "{{remote_links}}", sections["remote_links"])
+	out = strings.ReplaceAll(out, "{{agent_threads}}", sections["agent_threads"])
+	out = strings.ReplaceAll(out, "{{knowledge}}", sections["knowledge"])
+	return out
+}
+
+func buildReportSynthesisPrompt(isCustomTemplate bool, rawTpl, title, startDate, endDate, summaryText, baselineMD, evidenceMD string) string {
+	if !isCustomTemplate {
+		return fmt.Sprintf(
+			"请基于以下已核实的工程证据草稿，整理生成精炼、客观、适合企业微信阅读的 Markdown 工程报告。\n"+
+				"严格约束：\n"+
+				"1. 只能陈述下方事实证据中存在的任务、提交哈希、工单编号、Agent 线索和知识库文档，禁止编造任何未出现的数据或编号。\n"+
+				"2. 采用清晰卡片式排版：顶部用 `### 📊 %s` 作标题，紧接 `>` 引用块给出统计周期与核心量化概览，随后按「**核心进展**」「**代码交付**」「**风险与下一步**」分节提炼重点，跳过无记录的空白小节。\n"+
+				"3. 结论前置、条目精炼（单条不超过 2 行），不使用深层嵌套列表，不要使用原始 HTML 标签，不要在整篇报告外层包裹 ```markdown 代码块。\n\n"+
+				"--- 事实证据草稿 ---\n%s", title, baselineMD)
+	}
+	tplSpec := rawTpl
+	tplSpec = strings.ReplaceAll(tplSpec, "{{title}}", title)
+	tplSpec = strings.ReplaceAll(tplSpec, "{{period}}", startDate+" ~ "+endDate)
+	tplSpec = strings.ReplaceAll(tplSpec, "{{date}}", endDate)
+	tplSpec = strings.ReplaceAll(tplSpec, "{{summary}}", summaryText)
+	return fmt.Sprintf(
+		"请严格按照下方【目标输出模板】的格式与规范，基于【本周期事实证据】生成最终工作报告。\n"+
+			"严格约束：\n"+
+			"1. 严格保留模板中的固定抬头、章节结构、标题格式、编号样式与行文语气，禁止改写为默认卡片式结构或增删固定抬头内容。\n"+
+			"2. 所有动态内容必须完全来源于下方【本周期事实证据】，严禁编造任何未出现在证据中的项目、版本号、提交哈希、工单号、量化数字或现场验收结论；严格区分「本地测试通过」「已提交/已合并」与「已完成现场验证」。\n"+
+			"3. 严格执行模板中标注的可选章节与裁剪规则（如无阻断时省略问题小节、无对应进展时省略专项并顺延编号）；输出最终正文时不要残留模板注释、编写说明或未替换占位符，也不要在整篇输出外层包裹 ```markdown 代码块。\n\n"+
+			"--- 目标输出模板 ---\n%s\n\n"+
+			"--- 本周期事实证据（%s ~ %s） ---\n%s",
+		tplSpec, startDate, endDate, evidenceMD)
 }
 
 func normalizePeriodType(raw string) string {
