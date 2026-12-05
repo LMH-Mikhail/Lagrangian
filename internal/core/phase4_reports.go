@@ -270,13 +270,25 @@ func (s *Service) GenerateReport(ctx context.Context, in GenerateReportInput) (d
 		if err != nil {
 			continue
 		}
-		if srcSet["tasks"] {
-			var inPeriodProg []domain.ProgressEntry
-			for _, p := range detail.Progress {
-				if dateInRange(p.OccurredOn, startDate, endDate) {
-					inPeriodProg = append(inPeriodProg, p)
-				}
+		var inPeriodProg []domain.ProgressEntry
+		for _, p := range detail.Progress {
+			if dateInRange(p.OccurredOn, startDate, endDate) {
+				inPeriodProg = append(inPeriodProg, p)
 			}
+		}
+		var inPeriodCommits []domain.CommitLink
+		for _, c := range detail.Commits {
+			cDate := extractDatePrefix(c.CommittedAt)
+			if cDate == "" {
+				cDate = c.CreatedAt.Format("2006-01-02")
+			}
+			if dateInRange(cDate, startDate, endDate) {
+				inPeriodCommits = append(inPeriodCommits, c)
+			}
+		}
+		taskActiveInPeriod := len(inPeriodProg) > 0 || len(inPeriodCommits) > 0
+
+		if srcSet["tasks"] {
 			taskUpdated := dateInRange(t.UpdatedAt.Format("2006-01-02"), startDate, endDate)
 			if len(inPeriodProg) > 0 || (taskUpdated && !t.Archived) {
 				evidence.TasksCount++
@@ -301,12 +313,8 @@ func (s *Service) GenerateReport(ctx context.Context, in GenerateReportInput) (d
 		}
 
 		if srcSet["commits"] {
-			for _, c := range detail.Commits {
-				cDate := extractDatePrefix(c.CommittedAt)
-				if cDate == "" {
-					cDate = c.CreatedAt.Format("2006-01-02")
-				}
-				if !dateInRange(cDate, startDate, endDate) || seenSHAs[c.SHA] {
+			for _, c := range inPeriodCommits {
+				if seenSHAs[c.SHA] {
 					continue
 				}
 				seenSHAs[c.SHA] = true
@@ -322,7 +330,13 @@ func (s *Service) GenerateReport(ctx context.Context, in GenerateReportInput) (d
 		}
 
 		if srcSet["remote_links"] {
+			if t.Archived && !taskActiveInPeriod {
+				continue
+			}
 			for _, rl := range detail.RemoteLinks {
+				if !taskActiveInPeriod && !dateInRange(rl.CreatedAt.Format("2006-01-02"), startDate, endDate) {
+					continue
+				}
 				if seenRemoteKeys[rl.RemoteKey] {
 					continue
 				}

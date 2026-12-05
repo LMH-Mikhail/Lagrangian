@@ -156,3 +156,94 @@ func TestReportConfigPeriodRulePersistence(t *testing.T) {
 		t.Fatalf("unexpected updated PeriodRule: %+v", updated.PeriodRule)
 	}
 }
+
+func TestGenerateReportExcludesArchivedTaskRemoteLinksWithoutPeriodActivity(t *testing.T) {
+	ctx := context.Background()
+	svc := setupAutoLinkTestService(t)
+	store, _, _ := svc.requireStore()
+
+	conn, err := store.CreateConnection(ctx, domain.IntegrationConnection{
+		ID:       "conn-test-1",
+		Kind:     "issue_tracker",
+		Driver:   "jira",
+		Name:     "Test-Jira",
+		BaseURL:  "http://jira.local",
+		AuthType: "pat",
+		Enabled:  true,
+	})
+	if err != nil {
+		t.Fatalf("CreateConnection: %v", err)
+	}
+
+	// Create an archived task with old remote link from last month
+	oldTask, err := svc.CreateTask(ctx, CreateTaskInput{Title: "归档历史项目", Status: "done"})
+	if err != nil {
+		t.Fatalf("CreateTask old: %v", err)
+	}
+	archived := true
+	if _, err := svc.UpdateTask(ctx, oldTask.ID, UpdateTaskInput{Archived: &archived}); err != nil {
+		t.Fatalf("UpdateTask archive: %v", err)
+	}
+	oldTime := time.Date(2026, 11, 10, 10, 0, 0, 0, time.UTC)
+	if _, err := store.UpsertRemoteLink(ctx, domain.RemoteLink{
+		ID:           "rl-old-archived",
+		TaskID:       oldTask.ID,
+		ConnectionID: conn.ID,
+		RemoteKind:   "issue",
+		RemoteKey:    "OLD-99",
+		Title:        "旧项目历史工单",
+		RemoteState:  "待办",
+		CreatedAt:    oldTime,
+		SyncedAt:     oldTime,
+	}); err != nil {
+		t.Fatalf("UpsertRemoteLink old: %v", err)
+	}
+
+	// Create an active task with a commit inside this week
+	curTask, err := svc.CreateTask(ctx, CreateTaskInput{Title: "当前进行中项目", Status: "in_progress"})
+	if err != nil {
+		t.Fatalf("CreateTask cur: %v", err)
+	}
+	if _, err := store.CreateCommitLink(ctx, domain.CommitLink{
+		ID:          "cl-cur-1",
+		TaskID:      curTask.ID,
+		RepoName:    "repo-a",
+		BranchName:  "feat/cur",
+		SHA:         "1234567890abcdef",
+		Title:       "feat: 本周新提交",
+		Author:      "alice",
+		CommittedAt: "2026-12-03T08:00:00Z",
+		Source:      "gitlab_remote",
+		CreatedAt:   time.Date(2026, 12, 3, 8, 0, 0, 0, time.UTC),
+	}); err != nil {
+		t.Fatalf("CreateCommitLink cur: %v", err)
+	}
+	if _, err := store.UpsertRemoteLink(ctx, domain.RemoteLink{
+		ID:           "rl-cur-1",
+		TaskID:       curTask.ID,
+		ConnectionID: conn.ID,
+		RemoteKind:   "issue",
+		RemoteKey:    "CUR-101",
+		Title:        "本周活跃工单",
+		RemoteState:  "解决中",
+		CreatedAt:    oldTime,
+		SyncedAt:     time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC),
+	}); err != nil {
+		t.Fatalf("UpsertRemoteLink cur: %v", err)
+	}
+
+	snap, err := svc.GenerateReport(ctx, GenerateReportInput{
+		PeriodStart: "2026-11-30",
+		PeriodEnd:   "2026-12-05",
+		Sources:     []string{"tasks", "commits", "remote_links"},
+	})
+	if err != nil {
+		t.Fatalf("GenerateReport: %v", err)
+	}
+	if strings.Contains(snap.RenderedMD, "OLD-99") || strings.Contains(snap.RenderedMD, "归档历史项目") {
+		t.Fatalf("archived inactive task remote link leaked into report: %s", snap.RenderedMD)
+	}
+	if !strings.Contains(snap.RenderedMD, "CUR-101") {
+		t.Fatalf("expected active period task remote link CUR-101 in report, got: %s", snap.RenderedMD)
+	}
+}
