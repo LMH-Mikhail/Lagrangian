@@ -234,11 +234,11 @@ func (s *Store) CreateTask(ctx context.Context, t domain.Task) (domain.Task, err
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO tasks (
 			id, title, description, status, priority, next_action, blocker,
-			resume_condition, tags_json, due_date, auto_scope_json, archived, created_at, updated_at, completed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			resume_condition, tags_json, due_date, product_line, auto_scope_json, archived, created_at, updated_at, completed_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		t.ID, t.Title, t.Description, t.Status, t.Priority, t.NextAction, t.Blocker,
-		t.ResumeCondition, string(tagsBytes), t.DueDate, scopeRaw, boolToInt(t.Archived),
+		t.ResumeCondition, string(tagsBytes), t.DueDate, t.ProductLine, scopeRaw, boolToInt(t.Archived),
 		t.CreatedAt.UTC().Format(time.RFC3339Nano),
 		t.UpdatedAt.UTC().Format(time.RFC3339Nano),
 		completedAt,
@@ -261,12 +261,12 @@ func (s *Store) UpdateTask(ctx context.Context, t domain.Task) (domain.Task, err
 		UPDATE tasks SET
 			title = ?, description = ?, status = ?, priority = ?,
 			next_action = ?, blocker = ?, resume_condition = ?,
-			tags_json = ?, due_date = ?, auto_scope_json = ?, archived = ?, updated_at = ?, completed_at = ?
+			tags_json = ?, due_date = ?, product_line = ?, auto_scope_json = ?, archived = ?, updated_at = ?, completed_at = ?
 		WHERE id = ?
 	`,
 		t.Title, t.Description, t.Status, t.Priority,
 		t.NextAction, t.Blocker, t.ResumeCondition,
-		string(tagsBytes), t.DueDate, scopeRaw, boolToInt(t.Archived),
+		string(tagsBytes), t.DueDate, t.ProductLine, scopeRaw, boolToInt(t.Archived),
 		t.UpdatedAt.UTC().Format(time.RFC3339Nano), completedAt, t.ID,
 	)
 	if err != nil {
@@ -302,7 +302,7 @@ func (s *Store) GetTask(ctx context.Context, id string) (domain.Task, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT
 			t.id, t.title, t.description, t.status, t.priority, t.next_action,
-			t.blocker, t.resume_condition, t.tags_json, t.due_date, t.auto_scope_json, t.archived,
+			t.blocker, t.resume_condition, t.tags_json, t.due_date, t.product_line, t.auto_scope_json, t.archived,
 			t.created_at, t.updated_at, t.completed_at,
 			(SELECT COUNT(1) FROM task_progress p WHERE p.task_id = t.id),
 			(SELECT COUNT(1) FROM commit_links c WHERE c.task_id = t.id AND c.superseded_by = ''),
@@ -343,7 +343,7 @@ func (s *Store) ListTasks(ctx context.Context, f TaskFilter) ([]domain.Task, err
 	query := fmt.Sprintf(`
 		SELECT
 			t.id, t.title, t.description, t.status, t.priority, t.next_action,
-			t.blocker, t.resume_condition, t.tags_json, t.due_date, t.auto_scope_json, t.archived,
+			t.blocker, t.resume_condition, t.tags_json, t.due_date, t.product_line, t.auto_scope_json, t.archived,
 			t.created_at, t.updated_at, t.completed_at,
 			(SELECT COUNT(1) FROM task_progress p WHERE p.task_id = t.id),
 			(SELECT COUNT(1) FROM commit_links c WHERE c.task_id = t.id AND c.superseded_by = ''),
@@ -748,7 +748,7 @@ func scanTask(row rowScanner) (domain.Task, error) {
 	var completedRaw sql.NullString
 	err := row.Scan(
 		&t.ID, &t.Title, &t.Description, &t.Status, &t.Priority, &t.NextAction,
-		&t.Blocker, &t.ResumeCondition, &tagsRaw, &t.DueDate, &scopeRaw, &archivedInt,
+		&t.Blocker, &t.ResumeCondition, &tagsRaw, &t.DueDate, &t.ProductLine, &scopeRaw, &archivedInt,
 		&createdRaw, &updatedRaw, &completedRaw,
 		&t.ProgressCount, &t.CommitCount, &t.RepoCount, &t.AttachmentCount,
 	)

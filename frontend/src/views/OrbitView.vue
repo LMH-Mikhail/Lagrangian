@@ -48,6 +48,9 @@ const projectMainBranchDraft = ref('')
 const projectBranchCustomMode = ref(false)
 const savingProjectBranch = ref(false)
 const projectBranchHint = ref('')
+const taskProductLineDraft = ref('')
+const savingTaskProductLine = ref(false)
+const taskProductLineHint = ref('')
 const recentTasks = ref<Task[]>([])
 const isOrbitRunning = ref(true)
 
@@ -413,11 +416,48 @@ const showAllRepos = ref(false)
 const hiddenLabelsCountRef = ref(0)
 
 const IDLE_REPO_CLUSTER_ID = '__cluster:idle_repos'
+const PRODUCT_CLUSTER_PREFIX = '__product:'
+const LAYER_HUB_PREFIX = '__layer:'
+
+type OrbitLayerKind = 'tasks' | 'issues' | 'repos' | 'components'
+type OrbitViewMode =
+  | { kind: 'universe' }
+  | { kind: 'product'; name: string }
+  | { kind: 'layer'; layer: OrbitLayerKind }
+  | { kind: 'classic' }
+
+const viewMode = ref<OrbitViewMode>({ kind: 'universe' })
+
+const LAYER_LABELS: Record<OrbitLayerKind, string> = {
+  tasks: '任务轨道',
+  issues: '工单轨道',
+  repos: '项目仓库',
+  components: '系统组件',
+}
 
 function truncateLabel(raw: string, max = 14): string {
   const chars = Array.from(raw.trim())
   if (chars.length <= max) return raw.trim()
   return chars.slice(0, max - 1).join('') + '…'
+}
+
+function splitCSV(raw?: string): string[] {
+  if (!raw) return []
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+interface ProductLineSummary {
+  name: string
+  taskNodes: OrbitNode[]
+  issueNodes: OrbitNode[]
+  repoNodes: OrbitNode[]
+  blockedCount: number
+  activeCount: number
+  color: string
+  status: string
 }
 
 const linkedProjectIds = computed<Set<string>>(() => {
@@ -428,6 +468,74 @@ const linkedProjectIds = computed<Set<string>>(() => {
     }
   }
   return set
+})
+
+const productLineSummaries = computed<ProductLineSummary[]>(() => {
+  if (!props.snapshot) return []
+  const byName = new Map<string, ProductLineSummary>()
+  const ensurePL = (raw: string): ProductLineSummary => {
+    const name = raw.trim() || '未分组'
+    let s = byName.get(name)
+    if (!s) {
+      s = {
+        name,
+        taskNodes: [],
+        issueNodes: [],
+        repoNodes: [],
+        blockedCount: 0,
+        activeCount: 0,
+        color: '#34d399',
+        status: 'in_progress',
+      }
+      byName.set(name, s)
+    }
+    return s
+  }
+
+  for (const n of props.snapshot.nodes) {
+    if (n.ring === 1) {
+      const pl = ensurePL(n.meta?.product_line || '未分组')
+      pl.taskNodes.push(n)
+      if (n.status === 'blocked') pl.blockedCount++
+      if (n.status === 'in_progress') pl.activeCount++
+    }
+  }
+  for (const n of props.snapshot.nodes) {
+    if (n.ring === 2) {
+      const pls = splitCSV(n.meta?.product_lines)
+      for (const plName of pls) {
+        const pl = byName.get(plName)
+        if (pl) pl.issueNodes.push(n)
+      }
+    } else if (n.ring === 3) {
+      const pls = splitCSV(n.meta?.product_lines)
+      for (const plName of pls) {
+        const pl = byName.get(plName)
+        if (pl) pl.repoNodes.push(n)
+      }
+    }
+  }
+
+  const list = Array.from(byName.values())
+  for (const pl of list) {
+    if (pl.blockedCount > 0) {
+      pl.color = '#f59e0b'
+      pl.status = 'blocked'
+    } else if (pl.activeCount > 0) {
+      pl.color = '#34d399'
+      pl.status = 'in_progress'
+    } else {
+      pl.color = '#38bdf8'
+      pl.status = 'in_review'
+    }
+  }
+  list.sort((a, b) => {
+    if (a.name === '未分组') return 1
+    if (b.name === '未分组') return -1
+    if (b.taskNodes.length !== a.taskNodes.length) return b.taskNodes.length - a.taskNodes.length
+    return a.name.localeCompare(b.name)
+  })
+  return list
 })
 
 const ring3IdleCount = computed<number>(() => {
@@ -442,8 +550,190 @@ const ring3IdleCount = computed<number>(() => {
   return idle >= 3 ? idle : 0
 })
 
+const viewCenterLabel = computed<string>(() => {
+  const m = viewMode.value
+  if (m.kind === 'product') return m.name
+  if (m.kind === 'layer') return LAYER_LABELS[m.layer]
+  return 'Lagrangian'
+})
+
+const viewLegendText = computed<string>(() => {
+  const m = viewMode.value
+  if (m.kind === 'universe') return '内圈：业务产品线星团（点击下钻） · 外圈：四层轨道入口'
+  if (m.kind === 'product') return `${m.name} 子星轨 · 内 → 外：任务 · Jira 工单 · 关联项目仓库`
+  if (m.kind === 'layer') {
+    if (m.layer === 'tasks') return '任务轨道 · 内圈：进行中/阻塞 · 外圈：待验收/待规划'
+    if (m.layer === 'issues') return '工单轨道 · 内圈：处理中/重开 · 外圈：待办及其他'
+    if (m.layer === 'repos') return '项目仓库 · 内圈：活跃任务关联仓库 · 中/外圈：其余分组仓库'
+    return '系统组件 · 内圈：核心运行引擎 · 外圈：外部连接与工作节点'
+  }
+  return '内 → 外：任务 · Jira 工单 · 项目 · 组件'
+})
+
+const activeVisibleRings = computed<number[]>(() => {
+  const m = viewMode.value
+  if (m.kind === 'universe') return [3, 1]
+  if (m.kind === 'product') return [3, 2, 1]
+  if (m.kind === 'layer') {
+    const present = new Set<number>()
+    for (const n of filteredRawNodes.value) present.add(n.ring)
+    return [4, 3, 2, 1].filter((r) => present.has(r))
+  }
+  return scope.value === 'all' ? [4, 3, 2, 1] : [3, 2, 1]
+})
+
+const activeRingRadii = computed<Record<number, number>>(() => {
+  const m = viewMode.value
+  if (m.kind === 'universe') {
+    return { 1: 0.44, 2: 0.66, 3: 0.88, 4: 1.06 }
+  }
+  if (m.kind === 'product') {
+    return { 1: 0.34, 2: 0.65, 3: 0.96, 4: 1.06 }
+  }
+  if (m.kind === 'layer') {
+    if (m.layer === 'repos') {
+      return { 1: 0.34, 2: 0.66, 3: 0.98, 4: 1.06 }
+    }
+    return { 1: 0.42, 2: 0.86, 3: 0.98, 4: 1.06 }
+  }
+  return RING_RADII
+})
+
 const filteredRawNodes = computed<OrbitNode[]>(() => {
   if (!props.snapshot) return []
+  const m = viewMode.value
+
+  // 1. Universe Overview: Product Line clusters on Ring 1 + 4 Orbital Layer hubs on Ring 3
+  if (m.kind === 'universe') {
+    const out: OrbitNode[] = []
+    for (const pl of productLineSummaries.value) {
+      out.push({
+        id: PRODUCT_CLUSTER_PREFIX + pl.name,
+        kind: 'product_cluster',
+        ring: 1,
+        label: pl.name,
+        subtitle: `${pl.taskNodes.length} 任务 · ${pl.issueNodes.length} 工单 · ${pl.repoNodes.length} 仓库`,
+        status: pl.status,
+        color: pl.color,
+        meta: {
+          product_line: pl.name,
+          task_count: String(pl.taskNodes.length),
+          issue_count: String(pl.issueNodes.length),
+          repo_count: String(pl.repoNodes.length),
+        },
+      })
+    }
+
+    const r1Count = props.snapshot.nodes.filter((n) => n.ring === 1).length
+    const r2Count = props.snapshot.nodes.filter((n) => n.ring === 2).length
+    const r3Count = props.snapshot.nodes.filter((n) => n.ring === 3).length
+    const r4Nodes = props.snapshot.nodes.filter((n) => n.ring === 4)
+    const r4Degraded = r4Nodes.filter((n) => n.status === 'degraded' || n.status === 'offline').length
+
+    out.push(
+      {
+        id: LAYER_HUB_PREFIX + 'tasks',
+        kind: 'layer_hub',
+        ring: 3,
+        label: `任务轨道 (${r1Count})`,
+        subtitle: '点击进入全量任务分布视图',
+        status: props.snapshot.stats.blocked_tasks > 0 ? 'blocked' : 'in_progress',
+        color: '#34d399',
+        meta: { layer: 'tasks' },
+      },
+      {
+        id: LAYER_HUB_PREFIX + 'issues',
+        kind: 'layer_hub',
+        ring: 3,
+        label: `Jira 工单 (${r2Count})`,
+        subtitle: '点击进入工单跟踪轨道视图',
+        status: 'open',
+        color: '#f59e0b',
+        meta: { layer: 'issues' },
+      },
+      {
+        id: LAYER_HUB_PREFIX + 'repos',
+        kind: 'layer_hub',
+        ring: 3,
+        label: `项目仓库 (${r3Count})`,
+        subtitle: '点击展开全量仓库分层视图',
+        status: 'remote',
+        color: '#38bdf8',
+        meta: { layer: 'repos' },
+      },
+      {
+        id: LAYER_HUB_PREFIX + 'components',
+        kind: 'layer_hub',
+        ring: 3,
+        label: `系统组件 (${r4Nodes.length})`,
+        subtitle: r4Degraded > 0 ? `${r4Degraded} 项组件异常或离线 · 点击查看` : '点击进入组件健康轨道视图',
+        status: r4Degraded > 0 ? 'degraded' : 'online',
+        color: r4Degraded > 0 ? '#fb923c' : '#a78bfa',
+        meta: { layer: 'components' },
+      },
+    )
+    return out
+  }
+
+  // 2. Product-Line Sub-Orbit: only this product line's tasks (Ring 1), issues (Ring 2), and repos (Ring 3)
+  if (m.kind === 'product') {
+    const pl = productLineSummaries.value.find((item) => item.name === m.name)
+    if (!pl) return []
+    return [...pl.taskNodes, ...pl.issueNodes, ...pl.repoNodes]
+  }
+
+  // 3. Orbital-Layer Sub-Orbit: spread one dimension across 2-3 spacious rings
+  if (m.kind === 'layer') {
+    if (m.layer === 'tasks') {
+      return props.snapshot.nodes
+        .filter((n) => n.ring === 1)
+        .map((n) => ({
+          ...n,
+          ring: (n.status === 'in_progress' || n.status === 'blocked' ? 1 : 2) as OrbitNode['ring'],
+        }))
+    }
+    if (m.layer === 'issues') {
+      return props.snapshot.nodes
+        .filter((n) => n.ring === 2)
+        .map((n) => {
+          const st = (n.meta?.remote_state || n.status || '').toLowerCase()
+          const isHot = st.includes('解决中') || st.includes('处理中') || st.includes('重') || st === 'in_progress'
+          return { ...n, ring: (isHot ? 1 : 2) as OrbitNode['ring'] }
+        })
+    }
+    if (m.layer === 'repos') {
+      const linked = linkedProjectIds.value
+      const allRepos = props.snapshot.nodes.filter((n) => n.ring === 3)
+      const activeRepos: OrbitNode[] = []
+      const otherRepos: OrbitNode[] = []
+      for (const n of allRepos) {
+        if (linked.has(n.id) || n.status === 'dirty') activeRepos.push(n)
+        else otherRepos.push(n)
+      }
+      otherRepos.sort((a, b) => {
+        const ga = a.meta?.repo_group || ''
+        const gb = b.meta?.repo_group || ''
+        if (ga !== gb) return ga.localeCompare(gb)
+        return a.label.localeCompare(b.label)
+      })
+      const mid = Math.ceil(otherRepos.length / 2)
+      return [
+        ...activeRepos.map((n) => ({ ...n, ring: 1 as const })),
+        ...otherRepos.slice(0, mid).map((n) => ({ ...n, ring: 2 as const })),
+        ...otherRepos.slice(mid).map((n) => ({ ...n, ring: 3 as const })),
+      ]
+    }
+    // components
+    const coreKinds = new Set(['llm_provider', 'bot_channel', 'auto_runner', 'mcp_gateway'])
+    return props.snapshot.nodes
+      .filter((n) => n.ring === 4)
+      .map((n) => ({
+        ...n,
+        ring: (coreKinds.has(n.meta?.kind || '') ? 1 : 2) as OrbitNode['ring'],
+      }))
+  }
+
+  // 4. Classic 4-ring overview
   const linked = linkedProjectIds.value
   const shouldFoldIdleRepos = !showAllRepos.value && ring3IdleCount.value >= 3
   const out: OrbitNode[] = []
@@ -471,6 +761,24 @@ const filteredRawNodes = computed<OrbitNode[]>(() => {
     })
   }
   return out
+})
+
+function switchViewMode(next: OrbitViewMode, focusNodeId = '') {
+  viewMode.value = next
+  hoveredId.value = ''
+  isHoveringNode = false
+  if (focusNodeId) {
+    selectedId.value = focusNodeId
+    inspectorOpen.value = true
+  } else {
+    selectedId.value = ''
+  }
+}
+
+watch(productLineSummaries, (list) => {
+  if (viewMode.value.kind === 'product' && !list.some((item) => item.name === (viewMode.value as { kind: 'product'; name: string }).name)) {
+    viewMode.value = { kind: 'universe' }
+  }
 })
 
 // Clear selection if selected node disappears after snapshot refresh; DO NOT auto-select on load
@@ -510,7 +818,7 @@ interface FocusConstellation {
   beams: ConstellationBeam[]
 }
 
-// Constellation target: preview immediately on hovering a Task/Jira Issue, or stay locked on clicked Task/Jira Issue
+// Constellation target: preview immediately on hovering a Task/Jira Issue/Product Cluster, or stay locked on clicked node
 const constellationTargetNode = computed<OrbitNode | null>(() => {
   if (!props.snapshot) return null
   const findNode = (id: string) =>
@@ -520,7 +828,7 @@ const constellationTargetNode = computed<OrbitNode | null>(() => {
 
   if (hoveredId.value) {
     const hov = findNode(hoveredId.value)
-    if (hov && (hov.kind === 'task' || hov.kind === 'issue')) {
+    if (hov && (hov.kind === 'task' || hov.kind === 'issue' || hov.kind === 'product_cluster')) {
       return hov
     }
   }
@@ -530,7 +838,7 @@ const constellationTargetNode = computed<OrbitNode | null>(() => {
   return null
 })
 
-// Active highlight constellation triggered when a Ring-1 Task or Ring-2 Jira Issue is hovered or selected
+// Active highlight constellation triggered when a Task, Jira Issue, or Universe Product Cluster is hovered or selected
 const focusConstellation = computed<FocusConstellation>(() => {
   const empty: FocusConstellation = {
     active: false,
@@ -563,7 +871,36 @@ const focusConstellation = computed<FocusConstellation>(() => {
     beams.push({ fromId, toId, kind, branch })
   }
 
-  if (sel.kind === 'task') {
+  if (sel.kind === 'product_cluster') {
+    const plName = sel.meta?.product_line || sel.label
+    const curPL = productLineSummaries.value.find((p) => p.name === plName)
+    if (curPL) {
+      if (curPL.taskNodes.length > 0) {
+        const hubId = LAYER_HUB_PREFIX + 'tasks'
+        highlightedIds.add(hubId)
+        addBeam(sel.id, hubId, 'task_project')
+      }
+      if (curPL.issueNodes.length > 0) {
+        const hubId = LAYER_HUB_PREFIX + 'issues'
+        highlightedIds.add(hubId)
+        addBeam(sel.id, hubId, 'task_issue')
+      }
+      if (curPL.repoNodes.length > 0) {
+        const hubId = LAYER_HUB_PREFIX + 'repos'
+        highlightedIds.add(hubId)
+        addBeam(sel.id, hubId, 'task_project')
+        const myRepos = new Set(curPL.repoNodes.map((r) => r.id))
+        for (const other of productLineSummaries.value) {
+          if (other.name === curPL.name) continue
+          if (other.repoNodes.some((r) => myRepos.has(r.id))) {
+            const otherId = PRODUCT_CLUSTER_PREFIX + other.name
+            highlightedIds.add(otherId)
+            addBeam(sel.id, otherId, 'issue_project')
+          }
+        }
+      }
+    }
+  } else if (sel.kind === 'task') {
     const taskId = sel.id
     for (const e of edges) {
       if (e.kind === 'task_issue' && e.from_id === taskId) {
@@ -620,9 +957,10 @@ function computeProjectedNodes(ctx: CanvasRenderingContext2D | null): ProjectedO
   const linked = linkedProjectIds.value
   const out: ProjectedOrbitNode[] = []
 
+  const radii = activeRingRadii.value
   for (const ring of [1, 2, 3, 4]) {
     const items = byRing[ring]
-    const r = RING_RADII[ring]
+    const r = radii[ring]
     const omega = RING_SPEED[ring]
     const count = Math.max(items.length, 1)
     items.forEach((node, idx) => {
@@ -630,7 +968,18 @@ function computeProjectedNodes(ctx: CanvasRenderingContext2D | null): ProjectedO
       const gx = r * Math.cos(angle)
       const gz = r * Math.sin(angle)
       const p = project3D(gx, 0, gz)
-      const baseR = ring === 1 ? 10.5 : ring === 2 ? 8.6 : ring === 3 ? 8.2 : 8.8
+      const baseR =
+        node.kind === 'product_cluster'
+          ? 12.6
+          : node.kind === 'layer_hub'
+            ? 10.6
+            : ring === 1
+              ? 10.5
+              : ring === 2
+                ? 8.6
+                : ring === 3
+                  ? 8.2
+                  : 8.8
       const planetRadius = baseR * p.scale
 
       const isHovered = hoveredId.value === node.id
@@ -638,10 +987,10 @@ function computeProjectedNodes(ctx: CanvasRenderingContext2D | null): ProjectedO
       const highlighted = fc.active && fc.highlightedIds.has(node.id)
       const dimmed = fc.active && !highlighted && !isHovered && !isSelected
 
-      // Ring 3 projects: show branch ONLY on hover, direct selection, or Task/Jira highlight
+      // Project nodes: show branch on hover, direct selection, or Task/Jira highlight
       let branchTag = ''
       let branchHighlighted = false
-      if (node.ring === 3 && node.id !== IDLE_REPO_CLUSTER_ID) {
+      if (node.kind === 'project' && node.id !== IDLE_REPO_CLUSTER_ID) {
         const boundBranches = fc.active ? fc.projectBranchMap.get(node.id) : undefined
         if (boundBranches && boundBranches.length > 0) {
           branchTag = boundBranches.join(', ')
@@ -651,9 +1000,19 @@ function computeProjectedNodes(ctx: CanvasRenderingContext2D | null): ProjectedO
         }
       }
 
-      const maxChars = isHovered || isSelected ? 40 : ring === 1 ? 14 : ring === 3 ? 15 : 12
+      const maxChars =
+        isHovered || isSelected
+          ? 40
+          : node.kind === 'product_cluster' || node.kind === 'layer_hub'
+            ? 24
+            : ring === 1
+              ? 14
+              : ring === 3
+                ? 15
+                : 12
       const displayLabel = isHovered || isSelected ? node.label : truncateLabel(node.label, maxChars)
-      const { hw, hh } = measureLabelBox(ctx, displayLabel, branchTag, ring, isHovered || isSelected || highlighted)
+      const measureSubTag = branchTag || (node.kind === 'product_cluster' ? node.subtitle || '' : '')
+      const { hw, hh } = measureLabelBox(ctx, displayLabel, measureSubTag, ring, isHovered || isSelected || highlighted)
 
       // Priority determines which labels stay visible when orbital density increases (LOD)
       let priority = 180
@@ -663,6 +1022,10 @@ function computeProjectedNodes(ctx: CanvasRenderingContext2D | null): ProjectedO
         priority = 1000
       } else if (highlighted) {
         priority = 850
+      } else if (node.kind === 'product_cluster') {
+        priority = 720
+      } else if (node.kind === 'layer_hub') {
+        priority = 680
       } else if (ring === 1) {
         priority = node.status === 'blocked' ? 660 : node.status === 'in_progress' ? 640 : 600
       } else if (ring === 2) {
@@ -881,11 +1244,12 @@ function drawGalaxyFrame(ctx: CanvasRenderingContext2D) {
     ctx.fill()
   }
 
-  // Subtle projected 3D concentric guide orbits (4 rings)
+  // Subtle projected 3D concentric guide orbits
   const steps = 96
-  const visibleRings = scope.value === 'all' ? [4, 3, 2, 1] : [3, 2, 1]
+  const visibleRings = activeVisibleRings.value
+  const radii = activeRingRadii.value
   for (const ring of visibleRings) {
-    const r = RING_RADII[ring]
+    const r = radii[ring]
     ctx.beginPath()
     for (let i = 0; i <= steps; i++) {
       const a = (i / steps) * Math.PI * 2
@@ -1210,11 +1574,47 @@ function onPointerMove(e: PointerEvent) {
 }
 
 function selectNode(nodeId: string) {
+  if (nodeId.startsWith(PRODUCT_CLUSTER_PREFIX)) {
+    const plName = nodeId.slice(PRODUCT_CLUSTER_PREFIX.length)
+    switchViewMode({ kind: 'product', name: plName })
+    return
+  }
+  if (nodeId.startsWith(LAYER_HUB_PREFIX)) {
+    const layer = nodeId.slice(LAYER_HUB_PREFIX.length) as OrbitLayerKind
+    switchViewMode({ kind: 'layer', layer })
+    return
+  }
   if (nodeId === IDLE_REPO_CLUSTER_ID) {
     showAllRepos.value = true
     hoveredId.value = ''
     isHoveringNode = false
     return
+  }
+  // Cross-view navigation: if the clicked related node isn't visible in the current sub-view, jump to an appropriate view containing it
+  if (!filteredRawNodes.value.some((n) => n.id === nodeId) && props.snapshot) {
+    const target = props.snapshot.nodes.find((n) => n.id === nodeId)
+    if (target) {
+      const targetPLs =
+        target.kind === 'task'
+          ? [target.meta?.product_line || '未分组']
+          : splitCSV(target.meta?.product_lines)
+      if (targetPLs.length > 0) {
+        const currentPL = viewMode.value.kind === 'product' ? viewMode.value.name : ''
+        const chosen = currentPL && targetPLs.includes(currentPL) ? currentPL : targetPLs[0]
+        switchViewMode({ kind: 'product', name: chosen }, nodeId)
+        return
+      }
+      if (target.kind === 'project') {
+        switchViewMode({ kind: 'layer', layer: 'repos' }, nodeId)
+        return
+      }
+      if (target.kind === 'component') {
+        switchViewMode({ kind: 'layer', layer: 'components' }, nodeId)
+        return
+      }
+      switchViewMode({ kind: 'classic' }, nodeId)
+      return
+    }
   }
   selectedId.value = nodeId
   inspectorOpen.value = true
@@ -1294,6 +1694,9 @@ const friendlyMetaEntries = computed(() => {
     status: '当前状态',
     priority: '优先级',
     due_date: '截止日期',
+    product_line: '所属产品线',
+    product_lines: '关联产品线',
+    repo_group: '仓库分组',
     default_branch: '默认主分支',
     source_mode: '仓库来源',
     branch: '关联分支',
@@ -1340,6 +1743,7 @@ const friendlyMetaEntries = computed(() => {
     'blocker',
     'folded_count',
     'default_branch_source',
+    'product_line_source',
     'branches',
   ])
   const entries = Object.entries(meta)
@@ -1527,6 +1931,14 @@ const selectedDestination = computed(() => resolveNodeDestination(selectedNode.v
 
 function openNodeDestination(node: OrbitNode | null) {
   if (!node) return
+  if (node.id.startsWith(PRODUCT_CLUSTER_PREFIX)) {
+    switchViewMode({ kind: 'product', name: node.id.slice(PRODUCT_CLUSTER_PREFIX.length) })
+    return
+  }
+  if (node.id.startsWith(LAYER_HUB_PREFIX)) {
+    switchViewMode({ kind: 'layer', layer: node.id.slice(LAYER_HUB_PREFIX.length) as OrbitLayerKind })
+    return
+  }
   if (node.id === IDLE_REPO_CLUSTER_ID) {
     showAllRepos.value = true
     return
@@ -1538,6 +1950,49 @@ function openNodeDestination(node: OrbitNode | null) {
   const dest = resolveNodeDestination(node)
   if (!dest) return
   emit('navigate', dest.tab, dest.target)
+}
+
+const existingProductLineNames = computed<string[]>(() =>
+  productLineSummaries.value.map((p) => p.name).filter((name) => name !== '未分组'),
+)
+
+const selectedNodeProductLines = computed<string[]>(() => {
+  const node = selectedNode.value
+  if (!node) return []
+  if (node.kind === 'task') {
+    const pl = (node.meta?.product_line || '').trim()
+    return pl ? [pl] : []
+  }
+  return splitCSV(node.meta?.product_lines)
+})
+
+const selectedNodeLayer = computed<OrbitLayerKind | null>(() => {
+  const node = selectedNode.value
+  if (!node) return null
+  if (node.kind === 'task') return 'tasks'
+  if (node.kind === 'issue') return 'issues'
+  if (node.kind === 'project') return 'repos'
+  if (node.kind === 'component') return 'components'
+  return null
+})
+
+function nodeLayerCaption(node: OrbitNode): string {
+  if (node.kind === 'task') return '核心任务'
+  if (node.kind === 'issue') return 'Jira 工单'
+  if (node.kind === 'project') return '项目仓库'
+  if (node.kind === 'component') return '实时组件'
+  if (node.kind === 'product_cluster') return '产品线星团'
+  if (node.kind === 'layer_hub') return '轨道入口'
+  return '星轨节点'
+}
+
+function onProductSelectChange(ev: Event) {
+  const val = (ev.target as HTMLSelectElement).value
+  if (!val) {
+    switchViewMode({ kind: 'universe' })
+  } else {
+    switchViewMode({ kind: 'product', name: val })
+  }
 }
 
 function statusLabel(st?: string): string {
@@ -1592,14 +2047,46 @@ watch(
   (node) => {
     projectBranchHint.value = ''
     projectBranchCustomMode.value = false
+    taskProductLineHint.value = ''
     if (node && node.kind === 'project') {
       projectMainBranchDraft.value = node.meta?.default_branch || node.subtitle || 'main'
     } else {
       projectMainBranchDraft.value = ''
     }
+    if (node && node.kind === 'task') {
+      taskProductLineDraft.value =
+        node.meta?.product_line_source === 'manual'
+          ? node.meta?.product_line || ''
+          : node.meta?.product_line && node.meta.product_line !== '未分组'
+            ? node.meta.product_line
+            : ''
+    } else {
+      taskProductLineDraft.value = ''
+    }
   },
   { immediate: true },
 )
+
+async function saveOrbitTaskProductLine(clearOverride = false) {
+  const node = selectedNode.value
+  if (!node || node.kind !== 'task' || !node.meta?.task_id) return
+  const target = clearOverride ? '' : taskProductLineDraft.value.trim()
+  if (!clearOverride && !target) {
+    taskProductLineHint.value = '产品线名称不能为空'
+    return
+  }
+  savingTaskProductLine.value = true
+  taskProductLineHint.value = ''
+  try {
+    await api.updateTask(node.meta.task_id, { product_line: target })
+    taskProductLineHint.value = clearOverride ? '已恢复自动归属' : `已归属到产品线：${target}`
+    emit('refresh')
+  } catch (err) {
+    taskProductLineHint.value = err instanceof Error ? err.message : '保存失败'
+  } finally {
+    savingTaskProductLine.value = false
+  }
+}
 
 function onOrbitBranchSelectChange(ev: Event) {
   const val = (ev.target as HTMLSelectElement).value
@@ -1660,37 +2147,92 @@ function handleRefresh() {
       <!-- Floating quiet top toolbar -->
       <div class="stage-toolbar">
         <div class="toolbar-left">
-          <div class="scope-switch" role="tablist" aria-label="轨道视图筛选">
+          <div class="scope-switch" role="tablist" aria-label="多视图星轨切换">
             <button
               class="plain-tab"
-              :class="{ active: scope === 'all' }"
-              @click="scope = 'all'"
+              :class="{ active: viewMode.kind === 'universe' }"
+              @click="switchViewMode({ kind: 'universe' })"
             >
-              全部四层轨道
+              星团总览
             </button>
-            <span class="sep">/</span>
+            <span class="sep">|</span>
+            <select
+              class="view-select"
+              :class="{ active: viewMode.kind === 'product' }"
+              aria-label="选择业务产品线子星轨"
+              :value="viewMode.kind === 'product' ? viewMode.name : ''"
+              @change="onProductSelectChange"
+            >
+              <option value="">产品线 ({{ productLineSummaries.length }})</option>
+              <option v-for="pl in productLineSummaries" :key="pl.name" :value="pl.name">
+                {{ pl.name }} · {{ pl.taskNodes.length }} 任务
+              </option>
+            </select>
+            <span class="sep">|</span>
             <button
               class="plain-tab"
-              :class="{ active: scope === 'active' }"
-              @click="scope = 'active'"
+              :class="{ active: viewMode.kind === 'layer' && viewMode.layer === 'tasks' }"
+              @click="switchViewMode({ kind: 'layer', layer: 'tasks' })"
             >
-              仅业务轨道
+              任务
+            </button>
+            <button
+              class="plain-tab"
+              :class="{ active: viewMode.kind === 'layer' && viewMode.layer === 'issues' }"
+              @click="switchViewMode({ kind: 'layer', layer: 'issues' })"
+            >
+              工单
+            </button>
+            <button
+              class="plain-tab"
+              :class="{ active: viewMode.kind === 'layer' && viewMode.layer === 'repos' }"
+              @click="switchViewMode({ kind: 'layer', layer: 'repos' })"
+            >
+              仓库
+            </button>
+            <button
+              class="plain-tab"
+              :class="{ active: viewMode.kind === 'layer' && viewMode.layer === 'components' }"
+              @click="switchViewMode({ kind: 'layer', layer: 'components' })"
+            >
+              组件
+            </button>
+            <span class="sep">|</span>
+            <button
+              class="plain-tab"
+              :class="{ active: viewMode.kind === 'classic' }"
+              @click="switchViewMode({ kind: 'classic' })"
+            >
+              全景
             </button>
           </div>
           <span class="ring-legend">
-            内 → 外：任务 · Jira 工单 · 项目 · 组件
+            {{ viewLegendText }}
           </span>
-          <button
-            v-if="ring3IdleCount > 0"
-            class="plain-ctrl"
-            :class="{ active: showAllRepos }"
-            :title="showAllRepos ? '折叠未关联活跃任务的仓库以减少拥挤' : '展开全部非活跃仓库'"
-            @click="showAllRepos = !showAllRepos"
+          <template v-if="viewMode.kind === 'classic'">
+            <button
+              class="plain-ctrl"
+              :class="{ active: scope === 'active' }"
+              @click="scope = scope === 'all' ? 'active' : 'all'"
+            >
+              <span>{{ scope === 'all' ? '隐藏组件层' : '显示组件层' }}</span>
+            </button>
+            <button
+              v-if="ring3IdleCount > 0"
+              class="plain-ctrl"
+              :class="{ active: showAllRepos }"
+              :title="showAllRepos ? '折叠未关联活跃任务的仓库以减少拥挤' : '展开全部非活跃仓库'"
+              @click="showAllRepos = !showAllRepos"
+            >
+              <span>{{ showAllRepos ? '仅看关联仓库' : `展开其余仓库 (+${ring3IdleCount})` }}</span>
+            </button>
+          </template>
+          <span
+            v-if="hiddenLabelsCountRef > 0"
+            class="ring-legend"
+            title="为避免文字重叠，低优先级标签已自动收敛，悬停节点或滚轮放大可查看"
           >
-            <span>{{ showAllRepos ? '仅看关联仓库' : `展开其余仓库 (+${ring3IdleCount})` }}</span>
-          </button>
-          <span v-if="hiddenLabelsCountRef > 0" class="ring-legend" title="为避免文字重叠，低优先级标签已自动收敛，悬停节点或滚轮放大可查看">
-            已自动防重叠隐藏 {{ hiddenLabelsCountRef }} 个次要标签（悬停/放大查看）
+            已防重叠收敛 {{ hiddenLabelsCountRef }} 个次要标签
           </span>
         </div>
 
@@ -1732,7 +2274,7 @@ function handleRefresh() {
             transform: `translate3d(${coreScreenRef.sx.toFixed(1)}px, ${(coreScreenRef.sy + 28 * coreScreenRef.scale).toFixed(1)}px, 0) translate(-50%, 0)`,
           }"
         >
-          Lagrangian
+          {{ viewCenterLabel }}
         </div>
 
         <button
@@ -1773,6 +2315,12 @@ function handleRefresh() {
             :class="{ emphasized: item.branchHighlighted }"
           >
             {{ item.branchTag }}
+          </span>
+          <span
+            v-else-if="item.node.kind === 'product_cluster' && item.node.subtitle"
+            class="label-cluster-sub"
+          >
+            {{ item.node.subtitle }}
           </span>
           <span
             v-else-if="hoveredId === item.node.id && item.node.subtitle && item.node.subtitle.trim() !== statusLabel(item.node.status)"
@@ -1825,10 +2373,7 @@ function handleRefresh() {
           <div class="focus-meta">
             <span class="dot" :style="{ background: selectedNode.color || 'var(--accent-emerald)' }"></span>
             <span>{{ statusLabel(selectedNode.status) }}</span>
-            <span v-if="selectedNode.ring === 1">· 第一层 · 核心任务</span>
-            <span v-else-if="selectedNode.ring === 2">· 第二层 · Jira 工单</span>
-            <span v-else-if="selectedNode.ring === 3">· 第三层 · 项目仓库</span>
-            <span v-else>· 第四层 · 实时组件</span>
+            <span>· {{ nodeLayerCaption(selectedNode) }}</span>
           </div>
 
           <p
@@ -1838,12 +2383,86 @@ function handleRefresh() {
             {{ selectedNode.subtitle }}
           </p>
 
+          <!-- Cross-view linked navigation pills -->
+          <div
+            v-if="selectedNodeProductLines.length > 0 || selectedNodeLayer || viewMode.kind !== 'universe'"
+            class="cross-view-box"
+          >
+            <div class="section-caption">跨视图联动</div>
+            <div class="cross-view-pills">
+              <button
+                v-for="pl in selectedNodeProductLines"
+                :key="pl"
+                v-show="!(viewMode.kind === 'product' && viewMode.name === pl)"
+                class="cross-view-pill"
+                @click="switchViewMode({ kind: 'product', name: pl }, selectedNode.id)"
+              >
+                进入 {{ pl }} 产品线星轨
+              </button>
+              <button
+                v-if="selectedNodeLayer && !(viewMode.kind === 'layer' && viewMode.layer === selectedNodeLayer)"
+                class="cross-view-pill"
+                @click="switchViewMode({ kind: 'layer', layer: selectedNodeLayer }, selectedNode.id)"
+              >
+                在{{ LAYER_LABELS[selectedNodeLayer] }}查看
+              </button>
+              <button
+                v-if="viewMode.kind !== 'universe'"
+                class="cross-view-pill muted-pill"
+                @click="switchViewMode({ kind: 'universe' })"
+              >
+                返回星团总览
+              </button>
+            </div>
+          </div>
+
           <dl v-if="friendlyMetaEntries.length > 0" class="kv-list">
             <div v-for="entry in friendlyMetaEntries" :key="entry.key" class="kv-row">
               <dt>{{ entry.label }}</dt>
               <dd>{{ entry.value }}</dd>
             </div>
           </dl>
+
+          <!-- Task-level Manual Product Line Editor -->
+          <div v-if="selectedNode.kind === 'task' && selectedNode.meta?.task_id" class="project-branch-box">
+            <div class="branch-box-head">
+              <span class="section-caption">所属产品线</span>
+              <span class="branch-source-tag">
+                {{ selectedNode.meta?.product_line_source === 'manual' ? '已手动指定' : '自动归属' }}
+              </span>
+            </div>
+            <div class="branch-box-row">
+              <input
+                v-model="taskProductLineDraft"
+                list="orbit-product-line-options"
+                placeholder="输入或选择产品线名称"
+                @keyup.enter="saveOrbitTaskProductLine(false)"
+              />
+              <datalist id="orbit-product-line-options">
+                <option v-for="pl in existingProductLineNames" :key="pl" :value="pl" />
+              </datalist>
+            </div>
+            <div class="branch-box-actions">
+              <button
+                class="primary"
+                style="padding: 5px 12px; font-size: 12.5px"
+                :disabled="savingTaskProductLine || !taskProductLineDraft.trim()"
+                @click="saveOrbitTaskProductLine(false)"
+              >
+                {{ savingTaskProductLine ? '保存中…' : '保存归属' }}
+              </button>
+              <button
+                v-if="selectedNode.meta?.product_line_source === 'manual'"
+                class="ghost"
+                style="padding: 5px 10px; font-size: 12.5px"
+                :disabled="savingTaskProductLine"
+                @click="saveOrbitTaskProductLine(true)"
+              >
+                恢复自动
+              </button>
+            </div>
+            <div v-if="taskProductLineHint" class="branch-hint">{{ taskProductLineHint }}</div>
+          </div>
 
           <!-- Project-level Manual Main Branch Editor -->
           <div v-if="selectedNode.kind === 'project'" class="project-branch-box">
@@ -1949,7 +2568,7 @@ function handleRefresh() {
         </template>
 
         <p v-else class="muted" style="margin: 8px 0 0; font-size: 13px">
-          点击星轨上的任务或 Jira 工单即可高亮关联项目并显示对应分支连线；点击空白处恢复全局视图。
+          在星团总览点击产品线或轨道入口可下钻对应子视图；在子视图中点击任意节点可跨视图跳转或查看关联分支。
         </p>
       </div>
 
@@ -2073,6 +2692,28 @@ function handleRefresh() {
 }
 
 .plain-tab.active {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.view-select {
+  background: transparent;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.view-select:hover {
+  border-color: var(--text-muted);
+  color: var(--text-primary);
+}
+
+.view-select.active {
+  border-color: var(--accent-primary);
   color: var(--text-primary);
   font-weight: 600;
 }
@@ -2264,6 +2905,52 @@ function handleRefresh() {
   line-height: 1.45;
   text-shadow: none;
   word-break: break-word;
+}
+
+.label-cluster-sub {
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.25;
+  color: rgba(203, 213, 225, 0.88);
+  letter-spacing: 0.01em;
+}
+
+.spatial-orbit.is-light .label-cluster-sub {
+  color: #475569;
+}
+
+.cross-view-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.cross-view-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cross-view-pill {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  background: var(--bg-surface);
+  color: var(--accent-primary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.cross-view-pill:hover {
+  background: var(--bg-active);
+  border-color: var(--accent-primary);
+}
+
+.cross-view-pill.muted-pill {
+  color: var(--text-secondary);
 }
 
 /* Right Collapsible Overlay Inspector */

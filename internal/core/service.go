@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -552,6 +553,7 @@ type CreateTaskInput struct {
 	ResumeCondition string                `json:"resume_condition"`
 	Tags            []string              `json:"tags"`
 	DueDate         string                `json:"due_date"`
+	ProductLine     string                `json:"product_line,omitempty"`
 	AutoScope       *domain.TaskAutoScope `json:"auto_scope,omitempty"`
 }
 
@@ -589,6 +591,7 @@ func (s *Service) CreateTask(ctx context.Context, in CreateTaskInput) (domain.Ta
 		ResumeCondition: strings.TrimSpace(in.ResumeCondition),
 		Tags:            cleanStrings(in.Tags),
 		DueDate:         strings.TrimSpace(in.DueDate),
+		ProductLine:     strings.TrimSpace(in.ProductLine),
 		AutoScope:       normalizeTaskAutoScope(in.AutoScope),
 		Archived:        false,
 		CreatedAt:       now,
@@ -608,6 +611,7 @@ type UpdateTaskInput struct {
 	ResumeCondition *string               `json:"resume_condition"`
 	Tags            *[]string             `json:"tags"`
 	DueDate         *string               `json:"due_date"`
+	ProductLine     *string               `json:"product_line"`
 	AutoScope       *domain.TaskAutoScope `json:"auto_scope,omitempty"`
 	Archived        *bool                 `json:"archived"`
 }
@@ -663,6 +667,9 @@ func (s *Service) UpdateTask(ctx context.Context, id string, in UpdateTaskInput)
 	}
 	if in.DueDate != nil {
 		task.DueDate = strings.TrimSpace(*in.DueDate)
+	}
+	if in.ProductLine != nil {
+		task.ProductLine = strings.TrimSpace(*in.ProductLine)
 	}
 	if in.AutoScope != nil {
 		task.AutoScope = normalizeTaskAutoScope(in.AutoScope)
@@ -1156,8 +1163,20 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		TotalComponents:       len(compStatuses),
 	}
 
+	issueKeysByTask := map[string][]string{}
+	for _, rl := range remoteLinks {
+		if rl.RemoteKind != "issue" {
+			continue
+		}
+		if k := strings.ToUpper(strings.TrimSpace(rl.RemoteKey)); k != "" {
+			issueKeysByTask[rl.TaskID] = append(issueKeysByTask[rl.TaskID], k)
+		}
+	}
+
 	// Ring 1: Active / Blocked / Open Tasks
 	activeTaskIDs := map[string]bool{}
+	taskProductLine := map[string]string{}
+	knownProductLines := map[string]string{} // lowercase -> canonical
 	for _, t := range tasks {
 		cat := cfg.StatusCategory(t.Status)
 		if cat == "active" {
@@ -1170,6 +1189,11 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 			continue
 		}
 		activeTaskIDs[t.ID] = true
+		plName, plSource := inferTaskProductLine(t, issueKeysByTask[t.ID])
+		taskProductLine[t.ID] = plName
+		if plName != "" && plName != "未分组" {
+			knownProductLines[strings.ToLower(plName)] = plName
+		}
 		color := statusColor[t.Status]
 		if color == "" {
 			color = "#58a6ff"
@@ -1187,9 +1211,11 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 			Status:   t.Status,
 			Color:    color,
 			Meta: map[string]string{
-				"task_id":  t.ID,
-				"priority": t.Priority,
-				"blocker":  t.Blocker,
+				"task_id":             t.ID,
+				"priority":            t.Priority,
+				"blocker":             t.Blocker,
+				"product_line":        plName,
+				"product_line_source": plSource,
 			},
 		})
 	}
@@ -1529,6 +1555,7 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 			Meta: map[string]string{
 				"repo_name":             p.name,
 				"repo_path":             p.repoPath,
+				"repo_group":            inferRepoGroup(p.repoPath),
 				"default_branch":        p.defaultBranch,
 				"default_branch_source": p.defaultBranchSource,
 				"branches":              strings.Join(branchList, ","),
@@ -1591,6 +1618,49 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		})
 	}
 
+	// Propagate product-line membership from Ring 1 tasks onto Ring 2 issues & Ring 3 projects
+	nodeProductLines := map[string]map[string]bool{}
+	addNodePL := func(nodeID, pl string) {
+		if nodeID == "" || pl == "" {
+			return
+		}
+		if nodeProductLines[nodeID] == nil {
+			nodeProductLines[nodeID] = map[string]bool{}
+		}
+		nodeProductLines[nodeID][pl] = true
+	}
+	for _, e := range edges {
+		if pl := taskProductLine[e.FromID]; pl != "" {
+			addNodePL(e.ToID, pl)
+		}
+	}
+	for i := range nodes {
+		if nodes[i].Ring != 2 && nodes[i].Ring != 3 {
+			continue
+		}
+		if nodes[i].Meta == nil {
+			nodes[i].Meta = map[string]string{}
+		}
+		if nodes[i].Ring == 2 && len(nodeProductLines[nodes[i].ID]) == 0 {
+			if ik := strings.TrimSpace(nodes[i].Meta["issue_key"]); ik != "" {
+				if dash := strings.IndexByte(ik, '-'); dash > 0 {
+					prefix := strings.ToLower(ik[:dash])
+					if canon, ok := knownProductLines[prefix]; ok {
+						addNodePL(nodes[i].ID, canon)
+					}
+				}
+			}
+		}
+		if set := nodeProductLines[nodes[i].ID]; len(set) > 0 {
+			pls := make([]string, 0, len(set))
+			for pl := range set {
+				pls = append(pls, pl)
+			}
+			sort.Strings(pls)
+			nodes[i].Meta["product_lines"] = strings.Join(pls, ",")
+		}
+	}
+
 	return domain.OrbitSnapshot{
 		CenterLabel: "Lagrangian Core",
 		Mode:        cfg.Server.Mode,
@@ -1599,6 +1669,52 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		Edges:       edges,
 		Stats:       stats,
 	}, nil
+}
+
+var (
+	reTitleProductCodePrefix = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9_-]{1,15}?)(?:\s*v?\d+(?:\.\d+)*|\s|[\p{Han}\(\[（【])`)
+	rePureLatinWord          = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._-]{1,23}$`)
+)
+
+func inferTaskProductLine(t domain.Task, linkedIssueKeys []string) (string, string) {
+	if manual := strings.TrimSpace(t.ProductLine); manual != "" {
+		return manual, "manual"
+	}
+	if t.AutoScope != nil && len(t.AutoScope.IssuePrefixes) > 0 {
+		if p := strings.ToUpper(strings.TrimSpace(t.AutoScope.IssuePrefixes[0])); p != "" {
+			return p, "auto"
+		}
+	}
+	title := strings.TrimSpace(t.Title)
+	if m := reTitleProductCodePrefix.FindStringSubmatch(title); len(m) == 2 {
+		tok := strings.TrimRight(m[1], "-_")
+		if tok != "" {
+			return tok, "auto"
+		}
+	}
+	if rePureLatinWord.MatchString(title) {
+		return title, "auto"
+	}
+	for _, k := range linkedIssueKeys {
+		if isPlaceholderIssueKey(k) {
+			continue
+		}
+		if dash := strings.IndexByte(k, '-'); dash > 0 {
+			return strings.ToUpper(k[:dash]), "auto"
+		}
+	}
+	return "未分组", "auto"
+}
+
+func inferRepoGroup(repoPath string) string {
+	p := strings.Trim(strings.TrimSpace(repoPath), "/")
+	if p == "" || strings.HasPrefix(repoPath, "/") {
+		return "local"
+	}
+	if slash := strings.IndexByte(p, '/'); slash > 0 {
+		return p[:slash]
+	}
+	return "default"
 }
 
 func inferOrbitMainBranch(r domain.WorkspaceRepo) string {

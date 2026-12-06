@@ -1,0 +1,1 @@
+ALTER TABLE tasks ADD COLUMN product_line TEXT NOT NULL DEFAULT '';

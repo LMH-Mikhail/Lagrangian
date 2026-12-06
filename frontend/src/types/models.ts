@@ -121,6 +121,7 @@ export interface Task {
   resume_condition: string
   tags: string[]
   due_date: string
+  product_line?: string
   auto_scope?: TaskAutoScope | null
   archived: boolean
   created_at: string
@@ -387,7 +388,7 @@ export interface KnowledgeGraph {
 export interface OrbitNode {
   id: string
   ring: 1 | 2 | 3 | 4
-  kind: 'task' | 'issue' | 'project' | 'component' | 'repo'
+  kind: 'task' | 'issue' | 'project' | 'component' | 'repo' | 'product_cluster' | 'layer_hub'
   label: string
   subtitle: string
   status: string

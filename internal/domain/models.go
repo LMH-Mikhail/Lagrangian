@@ -40,6 +40,7 @@ type Task struct {
 	ResumeCondition string         `json:"resume_condition"`
 	Tags            []string       `json:"tags"`
 	DueDate         string         `json:"due_date"` // YYYY-MM-DD or empty
+	ProductLine     string         `json:"product_line,omitempty"`
 	AutoScope       *TaskAutoScope `json:"auto_scope,omitempty"`
 	Archived        bool           `json:"archived"`
 	CreatedAt       time.Time      `json:"created_at"`
