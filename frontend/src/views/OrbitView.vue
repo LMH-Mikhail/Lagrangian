@@ -356,29 +356,63 @@ interface ProjectedOrbitNode {
   labelY: number
   labelHW: number
   labelHH: number
+  labelAlpha: number
+  labelPriority: number
   leaderNeeded: boolean
 }
 
-function estimateLabelBox(text: string, branchTag: string, ring: number): { hw: number; hh: number } {
-  const fontSize = ring === 1 ? 13 : ring === 4 ? 12 : 11.5
-  let textW = 0
-  for (const ch of text) {
-    textW += ch.charCodeAt(0) > 127 ? fontSize * 1.02 : fontSize * 0.62
+const textWidthCache = new Map<string, number>()
+const labelAlphaMap = new Map<string, number>()
+
+function measureLabelTextWidth(ctx: CanvasRenderingContext2D | null, text: string, font: string, fallbackFontSize: number): number {
+  const key = `${font}|${text}`
+  const cached = textWidthCache.get(key)
+  if (cached !== undefined) return cached
+  let w = 0
+  if (ctx) {
+    ctx.save()
+    ctx.font = font
+    w = ctx.measureText(text).width
+    ctx.restore()
+  } else {
+    for (const ch of text) {
+      w += ch.charCodeAt(0) > 127 ? fallbackFontSize * 1.02 : fallbackFontSize * 0.62
+    }
   }
+  if (textWidthCache.size > 2000) {
+    textWidthCache.clear()
+  }
+  textWidthCache.set(key, w)
+  return w
+}
+
+function measureLabelBox(
+  ctx: CanvasRenderingContext2D | null,
+  text: string,
+  branchTag: string,
+  ring: number,
+  emphasized: boolean,
+): { hw: number; hh: number } {
+  const fontSize = ring === 1 ? 13 : ring === 4 ? 12 : 11.5
+  const fontWeight = ring === 1 || emphasized ? 600 : 500
+  const mainFont = `${fontWeight} ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`
+  const textW = measureLabelTextWidth(ctx, text, mainFont, fontSize)
   let branchW = 0
   if (branchTag) {
-    for (const ch of branchTag) {
-      branchW += ch.charCodeAt(0) > 127 ? 10.5 : 6.8
-    }
-    branchW += 12
+    const branchFont = `500 10.5px ui-monospace, SFMono-Regular, Menlo, monospace`
+    branchW = measureLabelTextWidth(ctx, branchTag, branchFont, 10.5) + 14
   }
-  const w = Math.max(36, Math.max(textW, branchW) + 10)
-  const h = branchTag ? 34 : 20
+  const w = Math.max(40, Math.max(textW, branchW) + 16)
+  const h = branchTag ? 36 : 22
   return { hw: w * 0.5, hh: h * 0.5 }
 }
 
 const projectedNodesRef = ref<ProjectedOrbitNode[]>([])
 const coreScreenRef = ref<{ sx: number; sy: number; scale: number }>({ sx: 600, sy: 420, scale: 1 })
+const showAllRepos = ref(false)
+const hiddenLabelsCountRef = ref(0)
+
+const IDLE_REPO_CLUSTER_ID = '__cluster:idle_repos'
 
 function truncateLabel(raw: string, max = 14): string {
   const chars = Array.from(raw.trim())
@@ -386,12 +420,55 @@ function truncateLabel(raw: string, max = 14): string {
   return chars.slice(0, max - 1).join('') + '…'
 }
 
+const linkedProjectIds = computed<Set<string>>(() => {
+  const set = new Set<string>()
+  for (const e of props.snapshot?.edges || []) {
+    if (e.kind === 'task_project' && e.to_id) {
+      set.add(e.to_id)
+    }
+  }
+  return set
+})
+
+const ring3IdleCount = computed<number>(() => {
+  if (!props.snapshot) return 0
+  const allRing3 = props.snapshot.nodes.filter((n) => n.ring === 3)
+  if (allRing3.length <= 8) return 0
+  const linked = linkedProjectIds.value
+  let idle = 0
+  for (const n of allRing3) {
+    if (!linked.has(n.id) && n.status !== 'dirty') idle++
+  }
+  return idle >= 3 ? idle : 0
+})
+
 const filteredRawNodes = computed<OrbitNode[]>(() => {
   if (!props.snapshot) return []
+  const linked = linkedProjectIds.value
+  const shouldFoldIdleRepos = !showAllRepos.value && ring3IdleCount.value >= 3
   const out: OrbitNode[] = []
+  let foldedCount = 0
+
   for (const n of props.snapshot.nodes) {
     if (n.ring === 4 && scope.value === 'active') continue
+    if (n.ring === 3 && shouldFoldIdleRepos && !linked.has(n.id) && n.status !== 'dirty') {
+      foldedCount++
+      continue
+    }
     out.push(n)
+  }
+
+  if (foldedCount > 0) {
+    out.push({
+      id: IDLE_REPO_CLUSTER_ID,
+      kind: 'project',
+      ring: 3,
+      label: `其他仓库 (+${foldedCount})`,
+      subtitle: '未关联当前活跃任务的仓库 · 点击展开全部',
+      status: 'remote',
+      color: '#64748b',
+      meta: { folded_count: String(foldedCount) },
+    })
   }
   return out
 })
@@ -525,7 +602,7 @@ const focusConstellation = computed<FocusConstellation>(() => {
   }
 })
 
-function computeProjectedNodes(): ProjectedOrbitNode[] {
+function computeProjectedNodes(ctx: CanvasRenderingContext2D | null): ProjectedOrbitNode[] {
   const byRing: Record<number, OrbitNode[]> = { 1: [], 2: [], 3: [], 4: [] }
   for (const n of filteredRawNodes.value) {
     byRing[n.ring]?.push(n)
@@ -540,8 +617,8 @@ function computeProjectedNodes(): ProjectedOrbitNode[] {
   coreScreenRef.value = { sx: coreProj.sx, sy: coreProj.sy, scale: coreProj.scale }
 
   const fc = focusConstellation.value
+  const linked = linkedProjectIds.value
   const out: ProjectedOrbitNode[] = []
-  const anchors: Array<{ ax: number; ay: number }> = []
 
   for (const ring of [1, 2, 3, 4]) {
     const items = byRing[ring]
@@ -556,40 +633,48 @@ function computeProjectedNodes(): ProjectedOrbitNode[] {
       const baseR = ring === 1 ? 10.5 : ring === 2 ? 8.6 : ring === 3 ? 8.2 : 8.8
       const planetRadius = baseR * p.scale
 
+      const isHovered = hoveredId.value === node.id
+      const isSelected = selectedId.value === node.id
       const highlighted = fc.active && fc.highlightedIds.has(node.id)
-      const dimmed = fc.active && !highlighted && hoveredId.value !== node.id
+      const dimmed = fc.active && !highlighted && !isHovered && !isSelected
 
       // Ring 3 projects: show branch ONLY on hover, direct selection, or Task/Jira highlight
       let branchTag = ''
       let branchHighlighted = false
-      if (node.ring === 3) {
+      if (node.ring === 3 && node.id !== IDLE_REPO_CLUSTER_ID) {
         const boundBranches = fc.active ? fc.projectBranchMap.get(node.id) : undefined
         if (boundBranches && boundBranches.length > 0) {
           branchTag = boundBranches.join(', ')
           branchHighlighted = true
-        } else if (hoveredId.value === node.id || selectedId.value === node.id) {
+        } else if (isHovered || isSelected) {
           branchTag = node.meta?.default_branch || node.subtitle || 'main'
         }
       }
 
-      const displayLabel = truncateLabel(node.label, ring === 1 ? 15 : ring === 3 ? 16 : 13)
-      const { hw, hh } = estimateLabelBox(displayLabel, branchTag, ring)
+      const maxChars = isHovered || isSelected ? 40 : ring === 1 ? 14 : ring === 3 ? 15 : 12
+      const displayLabel = isHovered || isSelected ? node.label : truncateLabel(node.label, maxChars)
+      const { hw, hh } = measureLabelBox(ctx, displayLabel, branchTag, ring, isHovered || isSelected || highlighted)
 
-      // Initial outward radial placement with subtle alternating stagger on dense rings
-      const dx = p.sx - coreProj.sx
-      const dy = p.sy - coreProj.sy
-      const dist = Math.hypot(dx, dy) || 1
-      let ux = dx / dist
-      let uy = dy / dist
-      if (p.sx > canvasW - hw * 2 - 28 && ux > 0) ux = -ux
-      if (p.sx < hw * 2 + 28 && ux < 0) ux = -ux
-      if (p.sy > canvasH - hh * 2 - 28 && uy > 0) uy = -uy
-      if (p.sy < 64 + hh * 2 && uy < 0) uy = -uy
-
-      const stagger = count >= 12 ? (idx % 2 === 0 ? 0 : 12) : 0
-      const gap = planetRadius + 10 + stagger
-      const ax = p.sx + ux * (gap + hw * Math.abs(ux))
-      const ay = p.sy + uy * (gap + hh * Math.abs(uy))
+      // Priority determines which labels stay visible when orbital density increases (LOD)
+      let priority = 180
+      if (isHovered) {
+        priority = 1100
+      } else if (isSelected) {
+        priority = 1000
+      } else if (highlighted) {
+        priority = 850
+      } else if (ring === 1) {
+        priority = node.status === 'blocked' ? 660 : node.status === 'in_progress' ? 640 : 600
+      } else if (ring === 2) {
+        priority = 520
+      } else if (ring === 3) {
+        if (node.id === IDLE_REPO_CLUSTER_ID) priority = 430
+        else if (linked.has(node.id)) priority = 460
+        else if (node.status === 'dirty') priority = 360
+        else priority = 220
+      } else {
+        priority = node.status === 'degraded' || node.status === 'offline' ? 350 : 200
+      }
 
       out.push({
         node,
@@ -605,98 +690,144 @@ function computeProjectedNodes(): ProjectedOrbitNode[] {
         branchHighlighted,
         highlighted,
         dimmed,
-        labelX: Math.max(hw + 12, Math.min(canvasW - hw - 12, ax)),
-        labelY: Math.max(62 + hh, Math.min(canvasH - hh - 10, ay)),
+        labelX: p.sx,
+        labelY: p.sy - planetRadius - hh - 8,
         labelHW: hw,
         labelHH: hh,
+        labelAlpha: labelAlphaMap.get(node.id) ?? 1,
+        labelPriority: priority,
         leaderNeeded: false,
       })
-      anchors.push({ ax, ay })
     })
   }
 
-  // Real-time 2D label collision relaxation + strict planet sphere exclusion
-  const n = out.length
-  const iterations = 7
-  for (let iter = 0; iter < iterations; iter++) {
-    // 1. Label-vs-label AABB separation
-    for (let i = 0; i < n; i++) {
-      const a = out[i]
-      for (let j = i + 1; j < n; j++) {
-        const b = out[j]
-        const dx = b.labelX - a.labelX
-        const dy = b.labelY - a.labelY
-        const ox = a.labelHW + b.labelHW + 6 - Math.abs(dx)
-        const oy = a.labelHH + b.labelHH + 4 - Math.abs(dy)
-        if (ox > 0 && oy > 0) {
-          // Prefer vertical separation since text labels are wide rectangles
-          if (oy * 1.4 <= ox) {
-            const dir = dy === 0 ? (i % 2 === 0 ? 1 : -1) : Math.sign(dy)
-            const push = oy * 0.52
-            a.labelY -= dir * push
-            b.labelY += dir * push
-          } else {
-            const dir = dx === 0 ? (i % 2 === 0 ? 1 : -1) : Math.sign(dx)
-            const push = ox * 0.52
-            a.labelX -= dir * push
-            b.labelX += dir * push
-          }
+  // Strict zero-overlap priority-based multi-slot placement + LOD culling
+  interface PlacedBox {
+    x: number
+    y: number
+    hw: number
+    hh: number
+  }
+  const placedBoxes: PlacedBox[] = [
+    // Reserve the central "Lagrangian" core label box so no planet label collides with it
+    {
+      x: coreProj.sx,
+      y: coreProj.sy + 28 * coreProj.scale + 9,
+      hw: 44,
+      hh: 12,
+    },
+  ]
+
+  const boxOverlapsPlaced = (cx: number, cy: number, hw: number, hh: number): boolean => {
+    for (let i = 0; i < placedBoxes.length; i++) {
+      const b = placedBoxes[i]
+      if (Math.abs(cx - b.x) < hw + b.hw + 8 && Math.abs(cy - b.y) < hh + b.hh + 4) {
+        return true
+      }
+    }
+    return false
+  }
+
+  const boxOverlapsAnyPlanet = (cx: number, cy: number, hw: number, hh: number): boolean => {
+    for (let i = 0; i < out.length; i++) {
+      const pl = out[i]
+      const minClear = pl.planetRadius + 5
+      const qx = Math.max(cx - hw, Math.min(pl.sx, cx + hw))
+      const qy = Math.max(cy - hh, Math.min(pl.sy, cy + hh))
+      if (Math.hypot(qx - pl.sx, qy - pl.sy) < minClear) {
+        return true
+      }
+    }
+    return false
+  }
+
+  const order = out.map((_, i) => i)
+  order.sort((ia, ib) => {
+    const a = out[ia]
+    const b = out[ib]
+    if (b.labelPriority !== a.labelPriority) return b.labelPriority - a.labelPriority
+    return b.scale - a.scale
+  })
+
+  let hiddenCount = 0
+  const activeIds = new Set<string>()
+
+  for (const idx of order) {
+    const item = out[idx]
+    activeIds.add(item.node.id)
+    const isPinned = item.node.id === hoveredId.value || item.node.id === selectedId.value
+    const isolatedOut = fc.active && item.dimmed && !isPinned
+
+    const dx = item.sx - coreProj.sx
+    const dy = item.sy - coreProj.sy
+    const dist = Math.hypot(dx, dy) || 1
+    const ux = dx / dist
+    const uy = dy / dist
+    const hw = item.labelHW
+    const hh = item.labelHH
+    const baseGap = item.planetRadius + 9
+
+    const clampX = (x: number) => Math.max(hw + 10, Math.min(canvasW - hw - 10, x))
+    const clampY = (y: number) => Math.max(60 + hh, Math.min(canvasH - hh - 10, y))
+
+    // 7 candidate positions around the planet: outward radial -> staggered outward -> top -> bottom -> right -> left -> inward
+    const candidates: [number, number][] = [
+      [clampX(item.sx + ux * (baseGap + hw * Math.abs(ux))), clampY(item.sy + uy * (baseGap + hh * Math.abs(uy)))],
+      [clampX(item.sx + ux * (baseGap + 15 + hw * Math.abs(ux))), clampY(item.sy + uy * (baseGap + 15 + hh * Math.abs(uy)))],
+      [clampX(item.sx), clampY(item.sy - baseGap - hh)],
+      [clampX(item.sx), clampY(item.sy + baseGap + hh)],
+      [clampX(item.sx + baseGap + hw), clampY(item.sy)],
+      [clampX(item.sx - baseGap - hw), clampY(item.sy)],
+      [clampX(item.sx - ux * (baseGap + hw * Math.abs(ux))), clampY(item.sy - uy * (baseGap + hh * Math.abs(uy)))],
+    ]
+
+    let placed = false
+    if (!isolatedOut) {
+      for (const [cx, cy] of candidates) {
+        if (!boxOverlapsPlaced(cx, cy, hw, hh) && !boxOverlapsAnyPlanet(cx, cy, hw, hh)) {
+          item.labelX = cx
+          item.labelY = cy
+          placedBoxes.push({ x: cx, y: cy, hw, hh })
+          placed = true
+          break
         }
+      }
+      // Pinned (hovered/selected) node ALWAYS stays visible even in extreme zoom-out density
+      if (!placed && isPinned) {
+        const [cx, cy] = candidates[0]
+        item.labelX = cx
+        item.labelY = cy
+        placedBoxes.push({ x: cx, y: cy, hw, hh })
+        placed = true
       }
     }
 
-    // 2. Gentle tether back toward each label's ideal radial anchor (early passes only)
-    if (iter < 4) {
-      for (let i = 0; i < n; i++) {
-        out[i].labelX += (anchors[i].ax - out[i].labelX) * 0.08
-        out[i].labelY += (anchors[i].ay - out[i].labelY) * 0.08
-      }
+    if (!placed) {
+      item.labelX = candidates[0][0]
+      item.labelY = candidates[0][1]
+      if (!isolatedOut) hiddenCount++
     }
 
-    // 3. Strict planet sphere exclusion so NO label covers any planet circle
-    for (let i = 0; i < n; i++) {
-      const lbl = out[i]
-      for (let j = 0; j < n; j++) {
-        const pl = out[j]
-        const minClear = pl.planetRadius + 7
-        const qx = Math.max(lbl.labelX - lbl.labelHW, Math.min(pl.sx, lbl.labelX + lbl.labelHW))
-        const qy = Math.max(lbl.labelY - lbl.labelHH, Math.min(pl.sy, lbl.labelY + lbl.labelHH))
-        const vx = qx - pl.sx
-        const vy = qy - pl.sy
-        const d = Math.hypot(vx, vy)
-        if (d < minClear) {
-          let nx: number
-          let ny: number
-          if (d > 0.001) {
-            nx = vx / d
-            ny = vy / d
-          } else {
-            // Planet center is inside label box: push radially away from planet center
-            const rdx = lbl.labelX - pl.sx
-            const rdy = lbl.labelY - pl.sy
-            const rlen = Math.hypot(rdx, rdy) || 1
-            nx = rdx / rlen
-            ny = rdy / rlen
-          }
-          const push = minClear - d + 2
-          lbl.labelX += nx * push
-          lbl.labelY += ny * push
-        }
-      }
-      // Viewport boundary clamp
-      lbl.labelX = Math.max(lbl.labelHW + 10, Math.min(canvasW - lbl.labelHW - 10, lbl.labelX))
-      lbl.labelY = Math.max(60 + lbl.labelHH, Math.min(canvasH - lbl.labelHH - 8, lbl.labelY))
+    const targetAlpha = placed ? 1 : 0
+    const prevAlpha = labelAlphaMap.get(item.node.id) ?? targetAlpha
+    let nextAlpha = isPinned ? 1 : prevAlpha + (targetAlpha - prevAlpha) * 0.24
+    if (nextAlpha < 0.02) nextAlpha = 0
+    if (nextAlpha > 0.98) nextAlpha = 1
+    labelAlphaMap.set(item.node.id, nextAlpha)
+    item.labelAlpha = nextAlpha
+
+    if (nextAlpha > 0.05) {
+      const qx = Math.max(item.labelX - hw, Math.min(item.sx, item.labelX + hw))
+      const qy = Math.max(item.labelY - hh, Math.min(item.sy, item.labelY + hh))
+      const edgeGap = Math.hypot(qx - item.sx, qy - item.sy) - item.planetRadius
+      item.leaderNeeded = edgeGap > 14
     }
   }
 
-  // Flag labels displaced significantly from their planet so a subtle hairline leader connects them
-  for (let i = 0; i < n; i++) {
-    const item = out[i]
-    const qx = Math.max(item.labelX - item.labelHW, Math.min(item.sx, item.labelX + item.labelHW))
-    const qy = Math.max(item.labelY - item.labelHH, Math.min(item.sy, item.labelY + item.labelHH))
-    const edgeGap = Math.hypot(qx - item.sx, qy - item.sy) - item.planetRadius
-    item.leaderNeeded = edgeGap > 14
+  for (const key of labelAlphaMap.keys()) {
+    if (!activeIds.has(key)) labelAlphaMap.delete(key)
   }
+  hiddenLabelsCountRef.value = hiddenCount
 
   out.sort((a, b) => a.depth - b.depth)
   return out
@@ -847,7 +978,7 @@ function drawGalaxyFrame(ctx: CanvasRenderingContext2D) {
   ctx.globalCompositeOperation = 'source-over'
   ctx.globalAlpha = 1
 
-  const projected = computeProjectedNodes()
+  const projected = computeProjectedNodes(ctx)
   projectedNodesRef.value = projected
 
   const projById = new Map<string, ProjectedOrbitNode>()
@@ -907,7 +1038,7 @@ function drawGalaxyFrame(ctx: CanvasRenderingContext2D) {
 
   // Render subtle leader hairlines for labels pushed away by collision avoidance
   for (const item of projected) {
-    if (!item.leaderNeeded) continue
+    if (!item.leaderNeeded || item.labelAlpha <= 0.05) continue
     const isEmphasized = item.node.id === selectedId.value || item.node.id === hoveredId.value || item.highlighted
     const qx = Math.max(item.labelX - item.labelHW, Math.min(item.sx, item.labelX + item.labelHW))
     const qy = Math.max(item.labelY - item.labelHH, Math.min(item.sy, item.labelY + item.labelHH))
@@ -919,7 +1050,7 @@ function drawGalaxyFrame(ctx: CanvasRenderingContext2D) {
       : dark
         ? 'rgba(148, 163, 184, 0.34)'
         : 'rgba(100, 116, 139, 0.32)'
-    ctx.globalAlpha = item.dimmed ? 0.25 : 1
+    ctx.globalAlpha = (item.dimmed ? 0.25 : 1) * item.labelAlpha
     ctx.lineWidth = isEmphasized ? 1.1 : 0.8
     ctx.beginPath()
     ctx.moveTo(item.sx, item.sy)
@@ -1079,6 +1210,12 @@ function onPointerMove(e: PointerEvent) {
 }
 
 function selectNode(nodeId: string) {
+  if (nodeId === IDLE_REPO_CLUSTER_ID) {
+    showAllRepos.value = true
+    hoveredId.value = ''
+    isHoveringNode = false
+    return
+  }
   selectedId.value = nodeId
   inspectorOpen.value = true
 }
@@ -1110,7 +1247,7 @@ function onPointerLeave() {
 function onWheel(e: WheelEvent) {
   e.preventDefault()
   const delta = e.deltaY > 0 ? -0.06 : 0.06
-  cameraZoom.value = Math.max(0.75, Math.min(1.65, cameraZoom.value + delta))
+  cameraZoom.value = Math.max(0.75, Math.min(2.2, cameraZoom.value + delta))
 }
 
 function resetCamera() {
@@ -1390,6 +1527,10 @@ const selectedDestination = computed(() => resolveNodeDestination(selectedNode.v
 
 function openNodeDestination(node: OrbitNode | null) {
   if (!node) return
+  if (node.id === IDLE_REPO_CLUSTER_ID) {
+    showAllRepos.value = true
+    return
+  }
   if ((node.kind === 'task' || node.kind === 'issue' || node.kind === 'repo') && node.meta?.task_id) {
     emit('open-task', node.meta.task_id)
     return
@@ -1539,6 +1680,18 @@ function handleRefresh() {
           <span class="ring-legend">
             内 → 外：任务 · Jira 工单 · 项目 · 组件
           </span>
+          <button
+            v-if="ring3IdleCount > 0"
+            class="plain-ctrl"
+            :class="{ active: showAllRepos }"
+            :title="showAllRepos ? '折叠未关联活跃任务的仓库以减少拥挤' : '展开全部非活跃仓库'"
+            @click="showAllRepos = !showAllRepos"
+          >
+            <span>{{ showAllRepos ? '仅看关联仓库' : `展开其余仓库 (+${ring3IdleCount})` }}</span>
+          </button>
+          <span v-if="hiddenLabelsCountRef > 0" class="ring-legend" title="为避免文字重叠，低优先级标签已自动收敛，悬停节点或滚轮放大可查看">
+            已自动防重叠隐藏 {{ hiddenLabelsCountRef }} 个次要标签（悬停/放大查看）
+          </span>
         </div>
 
         <div class="stage-controls">
@@ -1602,6 +1755,9 @@ function handleRefresh() {
           :title="item.branchTag ? `${item.node.label} (${item.branchTag})` : item.node.label"
           :style="{
             transform: `translate3d(${item.labelX.toFixed(1)}px, ${item.labelY.toFixed(1)}px, 0) translate(-50%, -50%)`,
+            opacity: item.labelAlpha.toFixed(3),
+            pointerEvents: item.labelAlpha > 0.35 ? 'auto' : 'none',
+            zIndex: hoveredId === item.node.id ? 30 : selectedId === item.node.id ? 25 : item.highlighted ? 18 : 10,
           }"
           @click="selectNode(item.node.id)"
           @dblclick="openNodeDestination(item.node)"
