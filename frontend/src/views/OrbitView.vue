@@ -340,9 +340,20 @@ function project3D(gx: number, gy: number, gz: number): ProjectedPoint {
   }
 }
 
+interface MiniGalaxyVisual {
+  innerColors: string[]
+  outerColors: string[]
+  innerR: number
+  outerR: number
+  isProduct: boolean
+  seed: number
+}
+
 // Interactive projected nodes stored each frame for hit-testing & reactive label/inspector sync
 interface ProjectedOrbitNode {
   node: OrbitNode
+  gx: number
+  gz: number
   sx: number
   sy: number
   depth: number
@@ -350,6 +361,7 @@ interface ProjectedOrbitNode {
   angle: number
   ringRadius: number
   planetRadius: number
+  miniGalaxy?: MiniGalaxyVisual
   displayLabel: string
   branchTag: string
   branchHighlighted: boolean
@@ -550,6 +562,31 @@ const ring3IdleCount = computed<number>(() => {
   return idle >= 3 ? idle : 0
 })
 
+const MAIN_GALAXY_TASK_CAP = 7
+
+const mainGalaxyFocusTasks = computed<OrbitNode[]>(() => {
+  if (!props.snapshot) return []
+  const allTasks = props.snapshot.nodes.filter((n) => n.ring === 1)
+  if (allTasks.length === 0) return []
+
+  const priorityRank: Record<string, number> = { urgent: 0, high: 1, medium: 2, low: 3 }
+  const statusRank: Record<string, number> = { blocked: 0, in_progress: 1, in_review: 2, review: 2, ready: 3, backlog: 4, todo: 4 }
+  const sortTasks = (list: OrbitNode[]) =>
+    [...list].sort((a, b) => {
+      const sa = statusRank[a.status] ?? 5
+      const sb = statusRank[b.status] ?? 5
+      if (sa !== sb) return sa - sb
+      const pa = priorityRank[a.meta?.priority || ''] ?? 4
+      const pb = priorityRank[b.meta?.priority || ''] ?? 4
+      if (pa !== pb) return pa - pb
+      return a.label.localeCompare(b.label)
+    })
+
+  const hot = allTasks.filter((n) => n.status === 'blocked' || n.status === 'in_progress')
+  const pool = hot.length > 0 ? hot : allTasks
+  return sortTasks(pool).slice(0, MAIN_GALAXY_TASK_CAP)
+})
+
 const viewCenterLabel = computed<string>(() => {
   const m = viewMode.value
   if (m.kind === 'product') return m.name
@@ -559,8 +596,13 @@ const viewCenterLabel = computed<string>(() => {
 
 const viewLegendText = computed<string>(() => {
   const m = viewMode.value
-  if (m.kind === 'universe') return '内圈：业务产品线星团（点击下钻） · 外圈：四层轨道入口'
-  if (m.kind === 'product') return `${m.name} 子星轨 · 内 → 外：任务 · Jira 工单 · 关联项目仓库`
+  if (m.kind === 'universe') {
+    const totalTasks = props.snapshot ? props.snapshot.nodes.filter((n) => n.ring === 1).length : 0
+    const shown = mainGalaxyFocusTasks.value.length
+    const focusNote = totalTasks > shown ? `核心活跃焦点 ${shown}/${totalTasks}` : `核心活跃焦点 (${shown})`
+    return `主星系：${focusNote} · 外围小星系：业务产品线（内环）与四层轨道（外环），点击下钻`
+  }
+  if (m.kind === 'product') return `${m.name} 产品线星系 · 内 → 外：任务 · Jira 工单 · 关联项目仓库`
   if (m.kind === 'layer') {
     if (m.layer === 'tasks') return '任务轨道 · 内圈：进行中/阻塞 · 外圈：待验收/待规划'
     if (m.layer === 'issues') return '工单轨道 · 内圈：处理中/重开 · 外圈：待办及其他'
@@ -572,7 +614,7 @@ const viewLegendText = computed<string>(() => {
 
 const activeVisibleRings = computed<number[]>(() => {
   const m = viewMode.value
-  if (m.kind === 'universe') return [3, 1]
+  if (m.kind === 'universe') return [4, 3, 1]
   if (m.kind === 'product') return [3, 2, 1]
   if (m.kind === 'layer') {
     const present = new Set<number>()
@@ -585,7 +627,7 @@ const activeVisibleRings = computed<number[]>(() => {
 const activeRingRadii = computed<Record<number, number>>(() => {
   const m = viewMode.value
   if (m.kind === 'universe') {
-    return { 1: 0.44, 2: 0.66, 3: 0.88, 4: 1.06 }
+    return { 1: 0.31, 2: 0.54, 3: 0.77, 4: 1.08 }
   }
   if (m.kind === 'product') {
     return { 1: 0.34, 2: 0.65, 3: 0.96, 4: 1.06 }
@@ -603,14 +645,17 @@ const filteredRawNodes = computed<OrbitNode[]>(() => {
   if (!props.snapshot) return []
   const m = viewMode.value
 
-  // 1. Universe Overview: Product Line clusters on Ring 1 + 4 Orbital Layer hubs on Ring 3
+  // 1. Universe Galaxy Overview:
+  //    - Ring 1 (Main Galaxy): Top blocked/in-progress active focus tasks (capped to prevent overlap)
+  //    - Ring 3 (Inner Satellite Belt): Business Product-Line Mini-Galaxies
+  //    - Ring 4 (Outer Satellite Belt): 4 Orbital-Layer Mini-Galaxies
   if (m.kind === 'universe') {
-    const out: OrbitNode[] = []
+    const out: OrbitNode[] = [...mainGalaxyFocusTasks.value]
     for (const pl of productLineSummaries.value) {
       out.push({
         id: PRODUCT_CLUSTER_PREFIX + pl.name,
         kind: 'product_cluster',
-        ring: 1,
+        ring: 3,
         label: pl.name,
         subtitle: `${pl.taskNodes.length} 任务 · ${pl.issueNodes.length} 工单 · ${pl.repoNodes.length} 仓库`,
         status: pl.status,
@@ -634,8 +679,8 @@ const filteredRawNodes = computed<OrbitNode[]>(() => {
       {
         id: LAYER_HUB_PREFIX + 'tasks',
         kind: 'layer_hub',
-        ring: 3,
-        label: `任务轨道 (${r1Count})`,
+        ring: 4,
+        label: `任务星系 (${r1Count})`,
         subtitle: '点击进入全量任务分布视图',
         status: props.snapshot.stats.blocked_tasks > 0 ? 'blocked' : 'in_progress',
         color: '#34d399',
@@ -644,8 +689,8 @@ const filteredRawNodes = computed<OrbitNode[]>(() => {
       {
         id: LAYER_HUB_PREFIX + 'issues',
         kind: 'layer_hub',
-        ring: 3,
-        label: `Jira 工单 (${r2Count})`,
+        ring: 4,
+        label: `工单星系 (${r2Count})`,
         subtitle: '点击进入工单跟踪轨道视图',
         status: 'open',
         color: '#f59e0b',
@@ -654,8 +699,8 @@ const filteredRawNodes = computed<OrbitNode[]>(() => {
       {
         id: LAYER_HUB_PREFIX + 'repos',
         kind: 'layer_hub',
-        ring: 3,
-        label: `项目仓库 (${r3Count})`,
+        ring: 4,
+        label: `仓库星系 (${r3Count})`,
         subtitle: '点击展开全量仓库分层视图',
         status: 'remote',
         color: '#38bdf8',
@@ -664,8 +709,8 @@ const filteredRawNodes = computed<OrbitNode[]>(() => {
       {
         id: LAYER_HUB_PREFIX + 'components',
         kind: 'layer_hub',
-        ring: 3,
-        label: `系统组件 (${r4Nodes.length})`,
+        ring: 4,
+        label: `组件星系 (${r4Nodes.length})`,
         subtitle: r4Degraded > 0 ? `${r4Degraded} 项组件异常或离线 · 点击查看` : '点击进入组件健康轨道视图',
         status: r4Degraded > 0 ? 'degraded' : 'online',
         color: r4Degraded > 0 ? '#fb923c' : '#a78bfa',
@@ -818,7 +863,7 @@ interface FocusConstellation {
   beams: ConstellationBeam[]
 }
 
-// Constellation target: preview immediately on hovering a Task/Jira Issue/Product Cluster, or stay locked on clicked node
+// Constellation target: preview immediately on hovering a Task/Jira Issue/Satellite Galaxy, or stay locked on clicked node
 const constellationTargetNode = computed<OrbitNode | null>(() => {
   if (!props.snapshot) return null
   const findNode = (id: string) =>
@@ -828,7 +873,10 @@ const constellationTargetNode = computed<OrbitNode | null>(() => {
 
   if (hoveredId.value) {
     const hov = findNode(hoveredId.value)
-    if (hov && (hov.kind === 'task' || hov.kind === 'issue' || hov.kind === 'product_cluster')) {
+    if (
+      hov &&
+      (hov.kind === 'task' || hov.kind === 'issue' || hov.kind === 'product_cluster' || hov.kind === 'layer_hub')
+    ) {
       return hov
     }
   }
@@ -838,7 +886,7 @@ const constellationTargetNode = computed<OrbitNode | null>(() => {
   return null
 })
 
-// Active highlight constellation triggered when a Task, Jira Issue, or Universe Product Cluster is hovered or selected
+// Active highlight constellation triggered when a Task, Jira Issue, or Satellite Galaxy is hovered or selected
 const focusConstellation = computed<FocusConstellation>(() => {
   const empty: FocusConstellation = {
     active: false,
@@ -854,6 +902,8 @@ const focusConstellation = computed<FocusConstellation>(() => {
   const projectBranchMap = new Map<string, string[]>()
   const beams: ConstellationBeam[] = []
   const seenBeam = new Set<string>()
+  const isUniverse = viewMode.value.kind === 'universe'
+  const visibleIds = new Set(filteredRawNodes.value.map((n) => n.id))
 
   const addBranch = (projId: string, branch?: string) => {
     const b = (branch || '').trim()
@@ -875,6 +925,13 @@ const focusConstellation = computed<FocusConstellation>(() => {
     const plName = sel.meta?.product_line || sel.label
     const curPL = productLineSummaries.value.find((p) => p.name === plName)
     if (curPL) {
+      // Bridge to active focus tasks belonging to this product line inside the Main Galaxy
+      for (const t of curPL.taskNodes) {
+        if (visibleIds.has(t.id)) {
+          highlightedIds.add(t.id)
+          addBeam(sel.id, t.id, 'task_project')
+        }
+      }
       if (curPL.taskNodes.length > 0) {
         const hubId = LAYER_HUB_PREFIX + 'tasks'
         highlightedIds.add(hubId)
@@ -900,16 +957,75 @@ const focusConstellation = computed<FocusConstellation>(() => {
         }
       }
     }
+  } else if (sel.kind === 'layer_hub') {
+    const layer = sel.meta?.layer as OrbitLayerKind | undefined
+    if (layer === 'tasks') {
+      for (const t of mainGalaxyFocusTasks.value) {
+        highlightedIds.add(t.id)
+        addBeam(sel.id, t.id, 'task_project')
+      }
+      for (const pl of productLineSummaries.value) {
+        if (pl.taskNodes.length > 0) {
+          const cid = PRODUCT_CLUSTER_PREFIX + pl.name
+          highlightedIds.add(cid)
+          addBeam(sel.id, cid, 'task_project')
+        }
+      }
+    } else if (layer === 'issues') {
+      for (const pl of productLineSummaries.value) {
+        if (pl.issueNodes.length > 0) {
+          const cid = PRODUCT_CLUSTER_PREFIX + pl.name
+          highlightedIds.add(cid)
+          addBeam(sel.id, cid, 'task_issue')
+        }
+      }
+    } else if (layer === 'repos') {
+      for (const pl of productLineSummaries.value) {
+        if (pl.repoNodes.length > 0) {
+          const cid = PRODUCT_CLUSTER_PREFIX + pl.name
+          highlightedIds.add(cid)
+          addBeam(sel.id, cid, 'task_project')
+        }
+      }
+    }
   } else if (sel.kind === 'task') {
     const taskId = sel.id
-    for (const e of edges) {
-      if (e.kind === 'task_issue' && e.from_id === taskId) {
-        highlightedIds.add(e.to_id)
-        addBeam(taskId, e.to_id, 'task_issue')
-      } else if (e.kind === 'task_project' && e.from_id === taskId) {
-        highlightedIds.add(e.to_id)
-        addBranch(e.to_id, e.branch)
-        addBeam(taskId, e.to_id, 'task_project', e.branch)
+    if (isUniverse) {
+      const plName = (sel.meta?.product_line || '未分组').trim() || '未分组'
+      const clusterId = PRODUCT_CLUSTER_PREFIX + plName
+      if (visibleIds.has(clusterId)) {
+        highlightedIds.add(clusterId)
+        addBeam(taskId, clusterId, 'task_project')
+      }
+      const taskHub = LAYER_HUB_PREFIX + 'tasks'
+      if (visibleIds.has(taskHub)) {
+        highlightedIds.add(taskHub)
+        addBeam(taskId, taskHub, 'task_project')
+      }
+      let hasIssue = false
+      let hasProj = false
+      for (const e of edges) {
+        if (e.kind === 'task_issue' && e.from_id === taskId) hasIssue = true
+        if (e.kind === 'task_project' && e.from_id === taskId) hasProj = true
+      }
+      if (hasIssue && visibleIds.has(LAYER_HUB_PREFIX + 'issues')) {
+        highlightedIds.add(LAYER_HUB_PREFIX + 'issues')
+        addBeam(taskId, LAYER_HUB_PREFIX + 'issues', 'task_issue')
+      }
+      if (hasProj && visibleIds.has(LAYER_HUB_PREFIX + 'repos')) {
+        highlightedIds.add(LAYER_HUB_PREFIX + 'repos')
+        addBeam(taskId, LAYER_HUB_PREFIX + 'repos', 'task_project')
+      }
+    } else {
+      for (const e of edges) {
+        if (e.kind === 'task_issue' && e.from_id === taskId) {
+          highlightedIds.add(e.to_id)
+          addBeam(taskId, e.to_id, 'task_issue')
+        } else if (e.kind === 'task_project' && e.from_id === taskId) {
+          highlightedIds.add(e.to_id)
+          addBranch(e.to_id, e.branch)
+          addBeam(taskId, e.to_id, 'task_project', e.branch)
+        }
       }
     }
   } else if (sel.kind === 'issue') {
@@ -958,23 +1074,71 @@ function computeProjectedNodes(ctx: CanvasRenderingContext2D | null): ProjectedO
   const out: ProjectedOrbitNode[] = []
 
   const radii = activeRingRadii.value
+  const isUniverse = viewMode.value.kind === 'universe'
+  const plByName = new Map<string, ProductLineSummary>()
+  for (const pl of productLineSummaries.value) plByName.set(pl.name, pl)
+
+  const buildMiniGalaxy = (node: OrbitNode, idx: number): MiniGalaxyVisual | undefined => {
+    if (node.kind === 'product_cluster') {
+      const pl = plByName.get(node.meta?.product_line || node.label)
+      const innerColors = (pl?.taskNodes || [])
+        .slice(0, 8)
+        .map((n) => n.color || '#34d399')
+      const outerColors = [
+        ...(pl?.issueNodes || []).slice(0, 5).map((n) => n.color || '#f59e0b'),
+        ...(pl?.repoNodes || []).slice(0, 7).map((n) => n.color || '#38bdf8'),
+      ]
+      return {
+        innerColors: innerColors.length > 0 ? innerColors : [node.color || '#34d399'],
+        outerColors,
+        innerR: 0.056,
+        outerR: 0.098,
+        isProduct: true,
+        seed: idx * 1.37 + 0.4,
+      }
+    }
+    if (node.kind === 'layer_hub' && props.snapshot) {
+      const layer = node.meta?.layer as OrbitLayerKind | undefined
+      const ringNum = layer === 'tasks' ? 1 : layer === 'issues' ? 2 : layer === 'repos' ? 3 : 4
+      const nodesInLayer = props.snapshot.nodes.filter((n) => n.ring === ringNum)
+      const innerColors = nodesInLayer.slice(0, 6).map((n) => n.color || node.color || '#38bdf8')
+      const outerColors = nodesInLayer.slice(6, 16).map((n) => n.color || node.color || '#818cf8')
+      return {
+        innerColors: innerColors.length > 0 ? innerColors : [node.color || '#38bdf8'],
+        outerColors,
+        innerR: 0.048,
+        outerR: 0.084,
+        isProduct: false,
+        seed: idx * 1.91 + 1.1,
+      }
+    }
+    return undefined
+  }
+
   for (const ring of [1, 2, 3, 4]) {
     const items = byRing[ring]
     const r = radii[ring]
-    const omega = RING_SPEED[ring]
+    const omega = isUniverse
+      ? ring === 1
+        ? 0.072
+        : ring === 3
+          ? 0.015
+          : 0.009
+      : RING_SPEED[ring]
     const count = Math.max(items.length, 1)
     items.forEach((node, idx) => {
       const angle = baseOffsets[ring] + (2 * Math.PI * idx) / count + elapsedSec * omega
       const gx = r * Math.cos(angle)
       const gz = r * Math.sin(angle)
       const p = project3D(gx, 0, gz)
+      const miniGalaxy = buildMiniGalaxy(node, idx)
       const baseR =
         node.kind === 'product_cluster'
-          ? 12.6
+          ? 24
           : node.kind === 'layer_hub'
-            ? 10.6
+            ? 19
             : ring === 1
-              ? 10.5
+              ? 10.2
               : ring === 2
                 ? 8.6
                 : ring === 3
@@ -1012,7 +1176,8 @@ function computeProjectedNodes(ctx: CanvasRenderingContext2D | null): ProjectedO
                 : 12
       const displayLabel = isHovered || isSelected ? node.label : truncateLabel(node.label, maxChars)
       const measureSubTag = branchTag || (node.kind === 'product_cluster' ? node.subtitle || '' : '')
-      const { hw, hh } = measureLabelBox(ctx, displayLabel, measureSubTag, ring, isHovered || isSelected || highlighted)
+      const measureRing = node.kind === 'product_cluster' ? 1 : ring
+      const { hw, hh } = measureLabelBox(ctx, displayLabel, measureSubTag, measureRing, isHovered || isSelected || highlighted)
 
       // Priority determines which labels stay visible when orbital density increases (LOD)
       let priority = 180
@@ -1041,6 +1206,8 @@ function computeProjectedNodes(ctx: CanvasRenderingContext2D | null): ProjectedO
 
       out.push({
         node,
+        gx,
+        gz,
         sx: p.sx,
         sy: p.sy,
         depth: p.depth,
@@ -1048,6 +1215,7 @@ function computeProjectedNodes(ctx: CanvasRenderingContext2D | null): ProjectedO
         angle,
         ringRadius: r,
         planetRadius,
+        miniGalaxy,
         displayLabel,
         branchTag,
         branchHighlighted,
@@ -1196,9 +1364,115 @@ function computeProjectedNodes(ctx: CanvasRenderingContext2D | null): ProjectedO
   return out
 }
 
+function drawSatelliteMiniGalaxy(
+  ctx: CanvasRenderingContext2D,
+  item: ProjectedOrbitNode,
+  color: string,
+  dark: boolean,
+  isEmphasized: boolean,
+  isSelectedOrHovered: boolean,
+  finalAlpha: number,
+) {
+  const mg = item.miniGalaxy
+  if (!mg) return
+
+  ctx.save()
+
+  // 1. Mini-galaxy outer nebula bloom
+  const bloomR = (mg.isProduct ? 44 : 36) * item.scale * (isEmphasized ? 1.24 : 1.0)
+  const nebula = ctx.createRadialGradient(item.sx, item.sy, 0, item.sx, item.sy, bloomR)
+  nebula.addColorStop(0, dark ? `${color}88` : `${color}55`)
+  nebula.addColorStop(0.42, dark ? `${color}34` : `${color}22`)
+  nebula.addColorStop(1, dark ? 'rgba(20, 21, 24, 0)' : 'rgba(243, 245, 248, 0)')
+  ctx.globalAlpha = finalAlpha
+  ctx.fillStyle = nebula
+  ctx.beginPath()
+  ctx.arc(item.sx, item.sy, bloomR, 0, Math.PI * 2)
+  ctx.fill()
+
+  // 2. Mini 3D tilted orbit rings around this satellite galaxy's own center (gx, 0, gz)
+  const miniRings = mg.outerColors.length > 0 ? [mg.outerR, mg.innerR] : [mg.innerR]
+  const segs = 28
+  for (let ri = 0; ri < miniRings.length; ri++) {
+    const mr = miniRings[ri]
+    ctx.beginPath()
+    for (let s = 0; s <= segs; s++) {
+      const a = (s / segs) * Math.PI * 2
+      const p = project3D(item.gx + mr * Math.cos(a), 0, item.gz + mr * Math.sin(a))
+      if (s === 0) ctx.moveTo(p.sx, p.sy)
+      else ctx.lineTo(p.sx, p.sy)
+    }
+    ctx.strokeStyle = isSelectedOrHovered ? (dark ? '#ffffff' : '#0f172a') : color
+    ctx.globalAlpha = (isEmphasized ? 0.58 : ri === 0 ? 0.24 : 0.36) * finalAlpha
+    ctx.lineWidth = (isEmphasized ? 1.25 : 0.85) * item.scale
+    ctx.stroke()
+  }
+
+  // 3. Swirling mini spiral dust sparkles around this satellite galaxy
+  const dustCount = mg.isProduct ? 14 : 10
+  for (let i = 0; i < dustCount; i++) {
+    const t = (i + 0.5) / dustCount
+    const arm = i % 2
+    const dr = mg.innerR * 0.35 + t * (mg.outerR * 1.05 - mg.innerR * 0.35)
+    const da = mg.seed + t * 3.8 + arm * Math.PI + elapsedSec * (0.42 + (1 - t) * 0.35)
+    const dp = project3D(item.gx + dr * Math.cos(da), 0, item.gz + dr * Math.sin(da))
+    const dotR = (0.9 + (1 - t) * 0.7) * dp.scale
+    ctx.fillStyle = i % 3 === 0 ? (dark ? '#f8fafc' : color) : color
+    ctx.globalAlpha = (dark ? 0.52 : 0.42) * (0.65 + 0.35 * Math.sin(elapsedSec * 2 + i)) * finalAlpha
+    ctx.beginPath()
+    ctx.arc(dp.sx, dp.sy, dotR, 0, Math.PI * 2)
+    ctx.fill()
+  }
+
+  // 4. Revolving miniature satellite nodes (inner = tasks/core items, outer = issues/repos/secondary items)
+  const drawMiniDots = (colors: string[], orbitR: number, speed: number, baseDotR: number, phaseShift: number) => {
+    const cnt = colors.length
+    if (cnt === 0) return
+    for (let i = 0; i < cnt; i++) {
+      const a = mg.seed + phaseShift + (2 * Math.PI * i) / cnt + elapsedSec * speed
+      const dp = project3D(item.gx + orbitR * Math.cos(a), 0, item.gz + orbitR * Math.sin(a))
+      const dotR = baseDotR * dp.scale * (isEmphasized ? 1.18 : 1.0)
+      const dotColor = colors[i] || color
+      ctx.fillStyle = dotColor
+      ctx.globalAlpha = (isEmphasized ? 0.96 : 0.86) * finalAlpha
+      ctx.beginPath()
+      ctx.arc(dp.sx, dp.sy, dotR, 0, Math.PI * 2)
+      ctx.fill()
+    }
+  }
+  drawMiniDots(mg.innerColors, mg.innerR, 0.58, mg.isProduct ? 2.5 : 2.2, 0.2)
+  drawMiniDots(mg.outerColors, mg.outerR, 0.34, mg.isProduct ? 2.1 : 1.9, 1.35)
+
+  // 5. Radiant mini galactic core
+  const coreR = (mg.isProduct ? 9.5 : 7.8) * item.scale * (isEmphasized ? 1.2 : 1.0)
+  ctx.globalAlpha = finalAlpha
+  const coreGrad = ctx.createRadialGradient(item.sx, item.sy, 0, item.sx, item.sy, coreR * 2.1)
+  coreGrad.addColorStop(0, '#ffffff')
+  coreGrad.addColorStop(0.28, dark ? '#f0f9ff' : '#ffffff')
+  coreGrad.addColorStop(0.55, color)
+  coreGrad.addColorStop(1, dark ? 'rgba(20, 21, 24, 0)' : 'rgba(243, 245, 248, 0)')
+  ctx.fillStyle = coreGrad
+  ctx.beginPath()
+  ctx.arc(item.sx, item.sy, coreR * 2.1, 0, Math.PI * 2)
+  ctx.fill()
+
+  // Crisp highlight ring around mini-core when emphasized
+  if (isEmphasized) {
+    ctx.beginPath()
+    ctx.arc(item.sx, item.sy, coreR * 1.15, 0, Math.PI * 2)
+    ctx.strokeStyle = isSelectedOrHovered ? (dark ? '#ffffff' : '#0f172a') : color
+    ctx.globalAlpha = 0.92 * finalAlpha
+    ctx.lineWidth = 1.6
+    ctx.stroke()
+  }
+
+  ctx.restore()
+}
+
 function drawGalaxyFrame(ctx: CanvasRenderingContext2D) {
   const dark = isDark.value
   const activeSprites = dark ? darkStarSprites : lightStarSprites
+  const isUniverse = viewMode.value.kind === 'universe'
 
   ctx.save()
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
@@ -1207,9 +1481,9 @@ function drawGalaxyFrame(ctx: CanvasRenderingContext2D) {
   ctx.fillStyle = dark ? '#141518' : '#f3f5f8'
   ctx.fillRect(0, 0, canvasW, canvasH)
 
-  // Soft atmospheric nebula bloom behind the tilted galaxy disk
+  // Soft atmospheric nebula bloom behind the tilted central galaxy disk
   const coreProj = project3D(0, 0, 0)
-  const nebulaR = Math.min(canvasW, canvasH) * 0.56 * cameraZoom.value
+  const nebulaR = Math.min(canvasW, canvasH) * (isUniverse ? 0.36 : 0.56) * cameraZoom.value
   const bgNebula = ctx.createRadialGradient(
     coreProj.sx,
     coreProj.sy,
@@ -1219,12 +1493,12 @@ function drawGalaxyFrame(ctx: CanvasRenderingContext2D) {
     nebulaR,
   )
   if (dark) {
-    bgNebula.addColorStop(0, 'rgba(99, 128, 255, 0.22)')
+    bgNebula.addColorStop(0, isUniverse ? 'rgba(99, 138, 255, 0.28)' : 'rgba(99, 128, 255, 0.22)')
     bgNebula.addColorStop(0.38, 'rgba(88, 76, 188, 0.12)')
     bgNebula.addColorStop(0.72, 'rgba(30, 32, 62, 0.05)')
     bgNebula.addColorStop(1, 'rgba(20, 21, 24, 0)')
   } else {
-    bgNebula.addColorStop(0, 'rgba(59, 130, 246, 0.14)')
+    bgNebula.addColorStop(0, isUniverse ? 'rgba(59, 130, 246, 0.18)' : 'rgba(59, 130, 246, 0.14)')
     bgNebula.addColorStop(0.38, 'rgba(99, 102, 241, 0.075)')
     bgNebula.addColorStop(0.72, 'rgba(139, 92, 246, 0.03)')
     bgNebula.addColorStop(1, 'rgba(243, 245, 248, 0)')
@@ -1244,12 +1518,13 @@ function drawGalaxyFrame(ctx: CanvasRenderingContext2D) {
     ctx.fill()
   }
 
-  // Subtle projected 3D concentric guide orbits
+  // Subtle projected 3D concentric guide orbits (and Main Galaxy boundary rim in universe mode)
   const steps = 96
   const visibleRings = activeVisibleRings.value
   const radii = activeRingRadii.value
   for (const ring of visibleRings) {
     const r = radii[ring]
+    ctx.save()
     ctx.beginPath()
     for (let i = 0; i <= steps; i++) {
       const a = (i / steps) * Math.PI * 2
@@ -1257,23 +1532,53 @@ function drawGalaxyFrame(ctx: CanvasRenderingContext2D) {
       if (i === 0) ctx.moveTo(p.sx, p.sy)
       else ctx.lineTo(p.sx, p.sy)
     }
+    const isOuterSatelliteBelt = isUniverse && (ring === 3 || ring === 4)
+    if (isOuterSatelliteBelt) {
+      ctx.setLineDash([4, 8])
+    }
     if (dark) {
       ctx.strokeStyle =
-        ring === 1
-          ? 'rgba(165, 200, 255, 0.20)'
-          : ring === 3
-            ? 'rgba(125, 211, 252, 0.15)'
-            : 'rgba(148, 163, 235, 0.10)'
+        isOuterSatelliteBelt
+          ? ring === 3
+            ? 'rgba(125, 211, 252, 0.11)'
+            : 'rgba(167, 139, 250, 0.09)'
+          : ring === 1
+            ? 'rgba(165, 200, 255, 0.22)'
+            : ring === 3
+              ? 'rgba(125, 211, 252, 0.15)'
+              : 'rgba(148, 163, 235, 0.10)'
     } else {
       ctx.strokeStyle =
-        ring === 1
-          ? 'rgba(37, 99, 235, 0.26)'
-          : ring === 3
-            ? 'rgba(2, 132, 199, 0.20)'
-            : 'rgba(79, 70, 229, 0.13)'
+        isOuterSatelliteBelt
+          ? ring === 3
+            ? 'rgba(2, 132, 199, 0.14)'
+            : 'rgba(109, 40, 217, 0.11)'
+          : ring === 1
+            ? 'rgba(37, 99, 235, 0.26)'
+            : ring === 3
+              ? 'rgba(2, 132, 199, 0.20)'
+              : 'rgba(79, 70, 229, 0.13)'
     }
-    ctx.lineWidth = ring === 1 ? 1.15 : ring === 3 ? 1.0 : 0.85
+    ctx.lineWidth = isOuterSatelliteBelt ? 0.85 : ring === 1 ? 1.15 : ring === 3 ? 1.0 : 0.85
     ctx.stroke()
+    ctx.restore()
+  }
+
+  // Delicate Main Galaxy outer perimeter rim in universe mode to visually frame the central galaxy
+  if (isUniverse) {
+    const mainEdgeR = 0.455
+    ctx.save()
+    ctx.beginPath()
+    for (let i = 0; i <= steps; i++) {
+      const a = (i / steps) * Math.PI * 2
+      const p = project3D(mainEdgeR * Math.cos(a), 0, mainEdgeR * Math.sin(a))
+      if (i === 0) ctx.moveTo(p.sx, p.sy)
+      else ctx.lineTo(p.sx, p.sy)
+    }
+    ctx.strokeStyle = dark ? 'rgba(147, 197, 253, 0.14)' : 'rgba(37, 99, 235, 0.16)'
+    ctx.lineWidth = 1.0
+    ctx.stroke()
+    ctx.restore()
   }
 
   // Star particles: additive glow in dark mode, refined celestial ink in light mode
@@ -1284,17 +1589,20 @@ function drawGalaxyFrame(ctx: CanvasRenderingContext2D) {
     if (!sprite) return
     const depthFade = Math.max(0.32, Math.min(1.2, 0.72 + p.depth * 0.38))
     const twinkle = 0.76 + 0.24 * Math.sin(elapsedSec * 2.4 + sp.twinklePhase)
-    const drawR = sp.size * p.scale * (dark ? 2.1 : 1.85)
+    const drawR = sp.size * p.scale * (dark ? 2.1 : 1.85) * (isUniverse ? 0.88 : 1)
     ctx.globalAlpha = Math.min(1, sp.alpha * depthFade * twinkle * (dark ? 1 : 0.78))
     ctx.drawImage(sprite, p.sx - drawR, p.sy - drawR, drawR * 2, drawR * 2)
   }
 
-  // Pass A: Back-hemisphere stars (depth < 0)
+  // Pass A: Back-hemisphere stars (depth < 0); in universe mode compress spiral disk into the central Main Galaxy
+  const diskScale = isUniverse ? 0.44 : 1.0
+  const yScale = isUniverse ? 0.58 : 1.0
   const frontStars: { sp: StarParticle; p: ProjectedPoint }[] = []
   for (let i = 0; i < starParticles.length; i++) {
     const sp = starParticles[i]
     const a = sp.angle + elapsedSec * sp.speed
-    const p = project3D(sp.r * Math.cos(a), sp.y, sp.r * Math.sin(a))
+    const pr = sp.r * diskScale
+    const p = project3D(pr * Math.cos(a), sp.y * yScale, pr * Math.sin(a))
     if (p.depth < 0) {
       renderParticle(sp, p)
     } else {
@@ -1423,7 +1731,7 @@ function drawGalaxyFrame(ctx: CanvasRenderingContext2D) {
     ctx.restore()
   }
 
-  // Render each interactive planet with curved 3D wake trail and shaded sphere
+  // Render each interactive planet OR satellite mini-galaxy
   for (const item of projected) {
     const isSelected = item.node.id === selectedId.value
     const isHovered = item.node.id === hoveredId.value
@@ -1438,6 +1746,11 @@ function drawGalaxyFrame(ctx: CanvasRenderingContext2D) {
           ? '#94a3b8'
           : '#475569'
         : rawColor
+
+    if (item.miniGalaxy) {
+      drawSatelliteMiniGalaxy(ctx, item, color, dark, isEmphasized, isSelected || isHovered, finalAlpha)
+      continue
+    }
 
     // 3D curved wake arc behind planet along its exact inclined circular trajectory
     const wakeSpan = item.node.ring === 1 ? 0.52 : item.node.ring === 2 ? 0.38 : item.node.ring === 3 ? 0.30 : 0.24
@@ -1536,14 +1849,15 @@ function hitTestNode(clientX: number, clientY: number): ProjectedOrbitNode | nul
   // Check front-to-back
   const nodes = projectedNodesRef.value
   let best: ProjectedOrbitNode | null = null
-  let bestDist = 24
+  let bestScore = Infinity
   for (let i = nodes.length - 1; i >= 0; i--) {
     const item = nodes[i]
     const dx = mx - item.sx
     const dy = my - item.sy
     const dist = Math.hypot(dx, dy)
-    if (dist <= bestDist) {
-      bestDist = dist
+    const hitR = item.miniGalaxy ? Math.max(26, item.planetRadius + 8) : 24
+    if (dist <= hitR && dist < bestScore) {
+      bestScore = dist
       best = item
     }
   }
@@ -2153,7 +2467,7 @@ function handleRefresh() {
               :class="{ active: viewMode.kind === 'universe' }"
               @click="switchViewMode({ kind: 'universe' })"
             >
-              星团总览
+              星系总览
             </button>
             <span class="sep">|</span>
             <select
@@ -2288,7 +2602,7 @@ function handleRefresh() {
               highlighted: item.highlighted,
               dimmed: item.dimmed,
               hovered: hoveredId === item.node.id,
-              primary: item.node.ring === 1,
+              primary: item.node.ring === 1 || item.node.kind === 'product_cluster',
             },
           ]"
           :data-node-id="item.node.id"
@@ -2411,7 +2725,7 @@ function handleRefresh() {
                 class="cross-view-pill muted-pill"
                 @click="switchViewMode({ kind: 'universe' })"
               >
-                返回星团总览
+                返回星系总览
               </button>
             </div>
           </div>
@@ -2568,7 +2882,7 @@ function handleRefresh() {
         </template>
 
         <p v-else class="muted" style="margin: 8px 0 0; font-size: 13px">
-          在星团总览点击产品线或轨道入口可下钻对应子视图；在子视图中点击任意节点可跨视图跳转或查看关联分支。
+          中心主星系展示当前核心活跃焦点；外围环绕各业务产品线与四层轨道小星系，点击小星系可下钻查看全量无重叠星轨。
         </p>
       </div>
 
