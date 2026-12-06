@@ -25,6 +25,10 @@ func (s *Server) registerPhase4Routes() {
 	s.mux.HandleFunc("PATCH /api/v1/reports/configs/{id}", s.auth(s.handleUpdateReportConfig))
 	s.mux.HandleFunc("DELETE /api/v1/reports/configs/{id}", s.auth(s.handleDeleteReportConfig))
 	s.mux.HandleFunc("POST /api/v1/reports/generate", s.auth(s.handleGenerateReport))
+	s.mux.HandleFunc("POST /api/v1/reports/jobs", s.auth(s.handleStartReportJob))
+	s.mux.HandleFunc("GET /api/v1/reports/jobs", s.auth(s.handleListReportJobs))
+	s.mux.HandleFunc("GET /api/v1/reports/jobs/{id}", s.auth(s.handleGetReportJob))
+	s.mux.HandleFunc("POST /api/v1/reports/jobs/{id}/cancel", s.auth(s.handleCancelReportJob))
 	s.mux.HandleFunc("GET /api/v1/reports/snapshots", s.auth(s.handleListReportSnapshots))
 	s.mux.HandleFunc("GET /api/v1/reports/snapshots/{id}", s.auth(s.handleGetReportSnapshot))
 	s.mux.HandleFunc("DELETE /api/v1/reports/snapshots/{id}", s.auth(s.handleDeleteReportSnapshot))
@@ -195,6 +199,51 @@ func (s *Server) handleGenerateReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, snap)
+}
+
+func (s *Server) handleStartReportJob(w http.ResponseWriter, r *http.Request) {
+	var in core.GenerateReportInput
+	if r.Body != nil {
+		_ = decodeJSON(r, &in)
+	}
+	if strings.TrimSpace(in.Trigger) == "" {
+		in.Trigger = "manual"
+	}
+	job, err := s.svc.StartReportGenerationJob(r.Context(), in)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, job)
+}
+
+func (s *Server) handleListReportJobs(w http.ResponseWriter, r *http.Request) {
+	limit := 20
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	items := s.svc.ListReportJobs(limit)
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": items})
+}
+
+func (s *Server) handleGetReportJob(w http.ResponseWriter, r *http.Request) {
+	job, err := s.svc.GetReportJob(r.PathValue("id"))
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *Server) handleCancelReportJob(w http.ResponseWriter, r *http.Request) {
+	job, err := s.svc.CancelReportJob(r.PathValue("id"))
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
 }
 
 func (s *Server) handleListReportSnapshots(w http.ResponseWriter, r *http.Request) {

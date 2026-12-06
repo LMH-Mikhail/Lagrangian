@@ -50,8 +50,9 @@ type ReportConfigInput struct {
 type GenerateReportInput struct {
 	ConfigID        string   `json:"config_id"`
 	Title           string   `json:"title"`
-	PeriodStart     string   `json:"period_start"` // YYYY-MM-DD
-	PeriodEnd       string   `json:"period_end"`   // YYYY-MM-DD
+	Trigger         string   `json:"trigger,omitempty"` // "manual" | "cron" | "bot" | "api"
+	PeriodStart     string   `json:"period_start"`      // YYYY-MM-DD
+	PeriodEnd       string   `json:"period_end"`        // YYYY-MM-DD
 	Sources         []string `json:"sources"`
 	Template        string   `json:"template"`
 	LLMProfileID    string   `json:"llm_profile_id"`
@@ -193,8 +194,22 @@ func (s *Service) DeleteReportSnapshot(ctx context.Context, id string) error {
 // renders via custom template + optional LLM Router synthesis, runs fact-checking
 // when enabled, persists a snapshot, and optionally dispatches to matching bots.
 func (s *Service) GenerateReport(ctx context.Context, in GenerateReportInput) (domain.ReportSnapshot, error) {
+	trig := strings.TrimSpace(in.Trigger)
+	if trig == "" {
+		trig = "api"
+	}
+	jobCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	job := s.registerReportJob(strings.TrimSpace(in.Title), in.ConfigID, trig, in.PeriodStart, in.PeriodEnd, cancel)
+	return s.generateReportTracked(jobCtx, in, job.ID)
+}
+
+func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportInput, jobID string) (domain.ReportSnapshot, error) {
+	s.startReportJobStep(jobID, "prepare", 10, "加载模板与统计区间")
 	store, _, err := s.requireStore()
 	if err != nil {
+		s.finishReportJobStep(jobID, "prepare", "failed", 10, err.Error())
+		s.finalizeReportJob(jobID, "failed", "", "", err.Error())
 		return domain.ReportSnapshot{}, err
 	}
 
@@ -202,6 +217,8 @@ func (s *Service) GenerateReport(ctx context.Context, in GenerateReportInput) (d
 	if cid := strings.TrimSpace(in.ConfigID); cid != "" {
 		cfg, err = store.GetReportConfig(ctx, cid)
 		if err != nil {
+			s.finishReportJobStep(jobID, "prepare", "failed", 10, err.Error())
+			s.finalizeReportJob(jobID, "failed", "", "", err.Error())
 			return domain.ReportSnapshot{}, err
 		}
 	}
@@ -235,6 +252,26 @@ func (s *Service) GenerateReport(ctx context.Context, in GenerateReportInput) (d
 			title = fmt.Sprintf("工程工作报告（%s ~ %s）", startDate, endDate)
 		}
 	}
+
+	s.mutateReportJob(jobID, func(e *reportJobEntry) {
+		e.job.Title = title
+		e.job.PeriodStart = startDate
+		e.job.PeriodEnd = endDate
+	})
+	tplLabel := "标准模板"
+	if isCustomTemplate {
+		tplLabel = "自定义模板"
+	}
+	prepDetail := fmt.Sprintf("%s ~ %s · %s（数据源 %d 项）", startDate, endDate, tplLabel, len(sources))
+	s.finishReportJobStep(jobID, "prepare", "done", 15, prepDetail)
+	s.appendReportJobLog(jobID, "准备完成："+prepDetail)
+
+	if isReportJobCanceled(ctx, nil) {
+		s.finalizeReportJob(jobID, "canceled", "", "", "已手动取消")
+		return domain.ReportSnapshot{}, context.Canceled
+	}
+
+	s.startReportJobStep(jobID, "collect", 20, "正在扫描任务、提交、工单与对话证据…")
 
 	verifyFacts := cfg.VerifyFacts
 	if in.VerifyFacts != nil {
@@ -404,6 +441,23 @@ func (s *Service) GenerateReport(ctx context.Context, in GenerateReportInput) (d
 	if evidence.KnowledgeCount > 0 {
 		summaryText += fmt.Sprintf("　｜　知识库 %d 篇", evidence.KnowledgeCount)
 	}
+	s.mutateReportJob(jobID, func(e *reportJobEntry) {
+		evCopy := evidence
+		e.job.Evidence = &evCopy
+	})
+	collectDetail := fmt.Sprintf("任务 %d · 进展 %d · 提交 %d · 工单/MR %d · 对话 %d",
+		evidence.TasksCount, evidence.ProgressCount, evidence.CommitsCount, evidence.RemoteLinksCount, evidence.AgentThreadsCount)
+	if evidence.KnowledgeCount > 0 {
+		collectDetail += fmt.Sprintf(" · 知识库 %d", evidence.KnowledgeCount)
+	}
+	s.finishReportJobStep(jobID, "collect", "done", 40, collectDetail)
+	s.appendReportJobLog(jobID, "证据采集完成："+collectDetail)
+
+	if isReportJobCanceled(ctx, nil) {
+		s.finalizeReportJob(jobID, "canceled", "", "", "已手动取消")
+		return domain.ReportSnapshot{}, context.Canceled
+	}
+
 	baselineMD := renderReportTemplate(tpl, title, startDate, endDate, summaryText, sections)
 	evidenceMD := baselineMD
 	if isCustomTemplate {
@@ -431,35 +485,87 @@ func (s *Service) GenerateReport(ctx context.Context, in GenerateReportInput) (d
 		}
 	}
 
-	out, usedProfile, llmErr := s.GenerateWithLLM(ctx, "report", llmProfileID, llmPrompt, components.GenerateOptions{
+	if llmExpected {
+		s.startReportJobStep(jobID, "synthesize", 50, "准备调用 AI 模型合成…")
+	} else {
+		s.startReportJobStep(jobID, "synthesize", 50, "未配置报告模型，跳过 AI 合成")
+	}
+	attemptIdx := 0
+	out, usedProfile, llmErr := s.GenerateWithLLMObserved(ctx, "report", llmProfileID, llmPrompt, components.GenerateOptions{
 		System:      "你是严谨的个人工程台账报告助手，必须完全基于提供的事实证据输出 Markdown 报告，严禁臆测。",
 		Temperature: 0.2,
 		MaxTokens:   4096,
+	}, func(event, profileName, model, detail string) {
+		switch event {
+		case "trying":
+			attemptIdx++
+			label := fmt.Sprintf("%s (%s)", profileName, model)
+			if attemptIdx == 1 {
+				s.updateReportJobStepDetail(jobID, "synthesize", 58, "正在调用主模型 "+label+"…")
+				s.appendReportJobLog(jobID, "开始调用模型："+label)
+			} else {
+				s.updateReportJobStepDetail(jobID, "synthesize", 70, "已切换备用模型 "+label+"…")
+				s.appendReportJobLog(jobID, "主模型失败，自动切换备用模型："+label)
+			}
+		case "failed":
+			shortErr := detail
+			if len([]rune(shortErr)) > 120 {
+				shortErr = string([]rune(shortErr)[:120]) + "…"
+			}
+			s.appendReportJobLog(jobID, fmt.Sprintf("模型 %s (%s) 失败：%s", profileName, model, shortErr))
+		case "succeeded":
+			s.appendReportJobLog(jobID, fmt.Sprintf("模型 %s (%s) 生成成功", profileName, model))
+		}
 	})
+
+	if isReportJobCanceled(ctx, llmErr) {
+		s.finishReportJobStep(jobID, "synthesize", "canceled", 70, "已手动取消")
+		s.finalizeReportJob(jobID, "canceled", "", "", "已手动取消")
+		return domain.ReportSnapshot{}, context.Canceled
+	}
+
 	cleanedOut := stripOuterMarkdownFence(out)
 	substantiveOut := strings.TrimSpace(strings.Trim(cleanedOut, "#*-_`> \t\r\n"))
 	if llmErr == nil && len([]rune(substantiveOut)) >= 12 {
 		renderedMD = cleanedOut
 		usedProfileID = usedProfile.ID
 		usedModel = usedProfile.Model
+		s.finishReportJobStep(jobID, "synthesize", "done", 85, fmt.Sprintf("已由 %s (%s) 完成合成", usedProfile.Name, usedProfile.Model))
 	} else if llmExpected {
 		// Explicit or scenario-routed LLM failed or returned truncated/empty body -> clean deterministic template fallback
 		status = "fallback"
+		reason := "AI 模型调用失败或超时"
+		if llmErr != nil && strings.TrimSpace(llmErr.Error()) != "" {
+			reason = strings.TrimSpace(llmErr.Error())
+		}
 		if isCustomTemplate && !strings.Contains(tpl, "{{tasks}}") && !strings.Contains(tpl, "{{commits}}") {
-			reason := "AI 模型调用失败或超时"
-			if llmErr != nil && strings.TrimSpace(llmErr.Error()) != "" {
-				reason = strings.TrimSpace(llmErr.Error())
-			}
 			renderedMD = fmt.Sprintf("> ⚠️ 本次报告 AI 合成未成功（%s），以下为原始模板与本周期事实证据草稿，可直接调整模型超时后重新生成。\n\n%s\n\n---\n\n%s",
 				reason, baselineMD, evidenceMD)
 		}
+		shortReason := reason
+		if len([]rune(shortReason)) > 100 {
+			shortReason = string([]rune(shortReason)[:100]) + "…"
+		}
+		s.finishReportJobStep(jobID, "synthesize", "failed", 85, "AI 合成失败，回退模板直出："+shortReason)
+		s.appendReportJobLog(jobID, "回退模板直出："+shortReason)
+	} else {
+		s.finishReportJobStep(jobID, "synthesize", "skipped", 85, "未配置报告模型，使用模板直出")
 	}
 
 	factCheck := domain.FactCheckResult{Enabled: verifyFacts, Passed: true}
 	if verifyFacts {
+		s.startReportJobStep(jobID, "verify", 90, "核对工单号、提交哈希与任务标题…")
 		factCheck = verifyReportFacts(renderedMD, evidence)
+		if factCheck.Passed {
+			s.finishReportJobStep(jobID, "verify", "done", 94, fmt.Sprintf("核验通过（已验证 %d 项）", factCheck.VerifiedItems))
+		} else {
+			s.finishReportJobStep(jobID, "verify", "done", 94, fmt.Sprintf("存在 %d 条待核查项（已验证 %d 项）", len(factCheck.Warnings), factCheck.VerifiedItems))
+		}
+	} else {
+		s.finishReportJobStep(jobID, "verify", "skipped", 94, "未开启事实核验")
 	}
 
+	s.startReportJobStep(jobID, "save", 96, "写入历史快照…")
 	snap, err := store.CreateReportSnapshot(ctx, domain.ReportSnapshot{
 		ID:           "snap-" + uuid.NewString()[:8],
 		ConfigID:     cfg.ID,
@@ -475,6 +581,8 @@ func (s *Service) GenerateReport(ctx context.Context, in GenerateReportInput) (d
 		Status:       status,
 	})
 	if err != nil {
+		s.finishReportJobStep(jobID, "save", "failed", 96, err.Error())
+		s.finalizeReportJob(jobID, "failed", "", usedModel, err.Error())
 		return domain.ReportSnapshot{}, err
 	}
 
@@ -482,9 +590,14 @@ func (s *Service) GenerateReport(ctx context.Context, in GenerateReportInput) (d
 	if dispatchRole == "" {
 		dispatchRole = strings.TrimSpace(cfg.BotRole)
 	}
+	saveDetail := "已保存快照 " + snap.ID
 	if dispatchRole != "" {
 		_, _ = s.EnqueueOutboxByRole(ctx, dispatchRole, "", snap.Title, snap.RenderedMD, "report:"+snap.ID)
+		saveDetail += "（已入队推送机器人：" + dispatchRole + "）"
 	}
+	s.finishReportJobStep(jobID, "save", "done", 100, saveDetail)
+	s.appendReportJobLog(jobID, saveDetail)
+	s.finalizeReportJob(jobID, status, snap.ID, usedModel, "")
 	return snap, nil
 }
 

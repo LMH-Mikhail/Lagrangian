@@ -1,12 +1,20 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import DOMPurify from 'dompurify'
 import { marked } from 'marked'
 import { api } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
 import SchedulePicker from '../components/SchedulePicker.vue'
 import { describeCronExpr } from '../utils/schedule'
-import type { BotInstance, LLMProfile, ReportConfig, ReportPeriodRule, ReportSnapshot } from '../types/models'
+import type {
+  BotInstance,
+  LLMProfile,
+  ReportConfig,
+  ReportGenerationJob,
+  ReportGenerationStep,
+  ReportPeriodRule,
+  ReportSnapshot,
+} from '../types/models'
 
 const emit = defineEmits<{
   (e: 'changed'): void
@@ -123,6 +131,11 @@ function describePeriod(periodType: string, rule?: ReportPeriodRule | null): str
 
 const configs = ref<ReportConfig[]>([])
 const snapshots = ref<ReportSnapshot[]>([])
+const reportJobs = ref<ReportGenerationJob[]>([])
+const dismissedJobIds = ref<Record<string, boolean>>({})
+const trackedRunningIds = ref<Record<string, boolean>>({})
+const cancelingJobId = ref('')
+const nowTick = ref(Date.now())
 const llmProfiles = ref<LLMProfile[]>([])
 const bots = ref<BotInstance[]>([])
 const selectedSnapshot = ref<ReportSnapshot | null>(null)
@@ -132,6 +145,75 @@ const generating = ref(false)
 const dispatching = ref(false)
 const msg = ref('')
 const errMsg = ref('')
+
+let pollTimer: ReturnType<typeof setTimeout> | null = null
+let tickTimer: ReturnType<typeof setInterval> | null = null
+
+const runningJobs = computed(() => reportJobs.value.filter((j) => j.status === 'running'))
+
+const visibleJobs = computed(() => {
+  const out: ReportGenerationJob[] = []
+  for (const j of reportJobs.value) {
+    if (j.status === 'running') {
+      out.push(j)
+    } else if (!dismissedJobIds.value[j.id] && trackedRunningIds.value[j.id]) {
+      out.push(j)
+    }
+  }
+  return out
+})
+
+function triggerLabel(t: string): string {
+  if (t === 'cron') return '定时 Cron'
+  if (t === 'bot') return '机器人'
+  if (t === 'api') return 'API'
+  return '手动'
+}
+
+function jobStatusLabel(s: string): string {
+  if (s === 'running') return '生成中'
+  if (s === 'completed') return '已完成'
+  if (s === 'fallback') return '模板回退'
+  if (s === 'canceled') return '已取消'
+  if (s === 'failed') return '失败'
+  return s
+}
+
+function stepGlyph(s: ReportGenerationStep['status']): string {
+  if (s === 'done') return '✓'
+  if (s === 'running') return '●'
+  if (s === 'failed') return '✕'
+  if (s === 'canceled') return '⊘'
+  if (s === 'skipped') return '–'
+  return '○'
+}
+
+function formatDurationMs(ms?: number): string {
+  if (!ms || ms < 0) return ''
+  if (ms < 1000) return `${ms}ms`
+  return `${(ms / 1000).toFixed(1)}s`
+}
+
+function formatElapsed(job: ReportGenerationJob): string {
+  const start = Date.parse(job.started_at)
+  if (!Number.isFinite(start)) return ''
+  const end = job.finished_at ? Date.parse(job.finished_at) : nowTick.value
+  const sec = Math.max(0, Math.floor((end - start) / 1000))
+  if (sec < 60) return `${sec}s`
+  const m = Math.floor(sec / 60)
+  const s = sec % 60
+  return `${m}m ${s}s`
+}
+
+function dismissJob(id: string) {
+  dismissedJobIds.value = { ...dismissedJobIds.value, [id]: true }
+}
+
+function selectSnapshotById(snapId?: string) {
+  if (!snapId) return
+  const found = snapshots.value.find((s) => s.id === snapId)
+  if (found) selectedSnapshot.value = found
+}
 
 const todayStr = formatLocalDate(new Date())
 const genForm = reactive({
@@ -205,26 +287,93 @@ const renderedHTML = computed(() => {
   return DOMPurify.sanitize(marked.parse(md, { async: false }) as string)
 })
 
-onMounted(loadAll)
+onMounted(() => {
+  loadAll()
+  tickTimer = setInterval(() => {
+    if (runningJobs.value.length > 0) {
+      nowTick.value = Date.now()
+    }
+  }, 1000)
+})
+
+onUnmounted(() => {
+  if (pollTimer) {
+    clearTimeout(pollTimer)
+    pollTimer = null
+  }
+  if (tickTimer) {
+    clearInterval(tickTimer)
+    tickTimer = null
+  }
+})
+
+function scheduleNextPoll() {
+  if (pollTimer) {
+    clearTimeout(pollTimer)
+    pollTimer = null
+  }
+  const interval = runningJobs.value.length > 0 ? 1500 : 10000
+  pollTimer = setTimeout(pollReportJobs, interval)
+}
+
+async function pollReportJobs() {
+  try {
+    const prevRunning = new Set(runningJobs.value.map((j) => j.id))
+    const res = await api.listReportJobs(15)
+    const jobs = res.jobs || []
+    reportJobs.value = jobs
+
+    let newlyFinishedSnapId = ''
+    for (const j of jobs) {
+      if (j.status === 'running') {
+        trackedRunningIds.value = { ...trackedRunningIds.value, [j.id]: true }
+      } else if (prevRunning.has(j.id)) {
+        trackedRunningIds.value = { ...trackedRunningIds.value, [j.id]: true }
+        if ((j.status === 'completed' || j.status === 'fallback') && j.snapshot_id) {
+          newlyFinishedSnapId = j.snapshot_id
+        }
+      }
+    }
+
+    if (newlyFinishedSnapId) {
+      const snapRes = await api.listReportSnapshots('', 30)
+      snapshots.value = snapRes.snapshots || []
+      selectSnapshotById(newlyFinishedSnapId)
+      emit('changed')
+    }
+  } catch {
+    // Non-fatal background polling failure
+  } finally {
+    scheduleNextPoll()
+  }
+}
 
 async function loadAll() {
   try {
-    const [cfgRes, snapRes, llmRes, botRes] = await Promise.all([
+    const [cfgRes, snapRes, llmRes, botRes, jobRes] = await Promise.all([
       api.listReportConfigs(),
       api.listReportSnapshots('', 30),
       api.listLLMProfiles().catch(() => ({ profiles: [] as LLMProfile[] })),
       api.listBots().catch(() => ({ bots: [] as BotInstance[] })),
+      api.listReportJobs(15).catch(() => ({ jobs: [] as ReportGenerationJob[] })),
     ])
     configs.value = cfgRes.configs || []
     snapshots.value = snapRes.snapshots || []
     llmProfiles.value = llmRes.profiles || []
     bots.value = botRes.bots || []
+    reportJobs.value = jobRes.jobs || []
+    for (const j of reportJobs.value) {
+      if (j.status === 'running') {
+        trackedRunningIds.value = { ...trackedRunningIds.value, [j.id]: true }
+      }
+    }
     if (!genForm.config_id && configs.value.length > 0) {
       genForm.config_id = configs.value[0].id
     }
     if (!selectedSnapshot.value && snapshots.value.length > 0) {
       selectedSnapshot.value = snapshots.value[0]
     }
+    scheduleNextPoll()
   } catch (err) {
     errMsg.value = err instanceof Error ? err.message : '加载报告数据失败'
   }
@@ -326,20 +475,38 @@ async function runGenerate() {
   msg.value = ''
   errMsg.value = ''
   try {
-    const snap = await api.generateReport({
+    const job = await api.startReportJob({
       config_id: genForm.config_id || undefined,
+      trigger: 'manual',
       period_start: genForm.period_start || undefined,
       period_end: genForm.period_end || undefined,
       dispatch_bot_role: genForm.dispatch_bot_role || undefined,
     })
-    await loadAll()
-    selectedSnapshot.value = snap
-    emit('changed')
-    msg.value = `报告已生成（证据：任务 ${snap.evidence.tasks_count} · 提交 ${snap.evidence.commits_count} · 对话 ${snap.evidence.agent_threads_count}）。`
+    trackedRunningIds.value = { ...trackedRunningIds.value, [job.id]: true }
+    const nextDismissed = { ...dismissedJobIds.value }
+    delete nextDismissed[job.id]
+    dismissedJobIds.value = nextDismissed
+    reportJobs.value = [job, ...reportJobs.value.filter((j) => j.id !== job.id)]
+    nowTick.value = Date.now()
+    scheduleNextPoll()
+    msg.value = `已启动后台报告生成任务「${job.title}」，右侧可实时查看各阶段进展。`
   } catch (err) {
-    errMsg.value = err instanceof Error ? err.message : '生成报告失败'
+    errMsg.value = err instanceof Error ? err.message : '启动报告生成失败'
   } finally {
     generating.value = false
+  }
+}
+
+async function cancelJob(id: string) {
+  cancelingJobId.value = id
+  try {
+    const updated = await api.cancelReportJob(id)
+    reportJobs.value = reportJobs.value.map((j) => (j.id === id ? updated : j))
+    msg.value = '已取消该报告生成任务。'
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : '取消任务失败'
+  } finally {
+    cancelingJobId.value = ''
   }
 }
 
@@ -609,7 +776,13 @@ async function copyMarkdown() {
             </label>
           </div>
           <button class="primary" :disabled="generating" @click="runGenerate">
-            {{ generating ? '正在采集证据并生成…' : '生成报告快照' }}
+            {{
+              generating
+                ? '正在提交生成任务…'
+                : runningJobs.length > 0
+                  ? `生成报告快照（后台 ${runningJobs.length} 项运行中）`
+                  : '生成报告快照'
+            }}
           </button>
         </div>
 
@@ -656,8 +829,85 @@ async function copyMarkdown() {
         </div>
       </aside>
 
-      <!-- Right: Snapshot Viewer -->
-      <section class="card stack" style="gap: 12px; min-height: 520px">
+      <!-- Right: Live Progress + Snapshot Viewer -->
+      <div class="stack" style="gap: 12px; min-width: 0">
+        <section v-if="visibleJobs.length > 0" class="card stack report-job-panel" style="gap: 12px">
+          <div
+            v-for="job in visibleJobs"
+            :key="job.id"
+            class="report-job-card stack"
+            :class="`job-${job.status}`"
+            style="gap: 10px"
+          >
+            <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+              <div class="row" style="gap: 8px; flex-wrap: wrap">
+                <strong>{{ job.title }}</strong>
+                <span class="badge">{{ triggerLabel(job.trigger) }}</span>
+                <span class="badge" :class="`job-badge-${job.status}`">{{ jobStatusLabel(job.status) }}</span>
+                <span class="muted" style="font-size: 12px">
+                  {{ job.period_start }} ~ {{ job.period_end }} · 已耗时 {{ formatElapsed(job) }}
+                </span>
+              </div>
+              <div class="row" style="gap: 6px">
+                <button
+                  v-if="job.status === 'running'"
+                  class="danger"
+                  style="padding: 4px 10px; font-size: 12px"
+                  :disabled="cancelingJobId === job.id"
+                  @click="cancelJob(job.id)"
+                >
+                  {{ cancelingJobId === job.id ? '取消中…' : '取消生成' }}
+                </button>
+                <button
+                  v-if="job.snapshot_id"
+                  style="padding: 4px 10px; font-size: 12px"
+                  @click="selectSnapshotById(job.snapshot_id)"
+                >
+                  查看快照
+                </button>
+                <button
+                  v-if="job.status !== 'running'"
+                  class="ghost"
+                  style="padding: 4px 10px; font-size: 12px"
+                  @click="dismissJob(job.id)"
+                >
+                  收起
+                </button>
+              </div>
+            </div>
+
+            <div class="job-progress-track">
+              <div
+                class="job-progress-fill"
+                :class="`fill-${job.status}`"
+                :style="{ width: `${Math.min(100, Math.max(5, job.progress_pct))}%` }"
+              ></div>
+            </div>
+
+            <div class="job-steps-list">
+              <div
+                v-for="st in job.steps"
+                :key="st.key"
+                class="job-step-row"
+                :class="`step-${st.status}`"
+              >
+                <span class="job-step-glyph">{{ stepGlyph(st.status) }}</span>
+                <span class="job-step-label">{{ st.label }}</span>
+                <span class="job-step-detail muted">{{ st.detail || (st.status === 'pending' ? '等待中' : '') }}</span>
+                <span v-if="st.duration_ms" class="job-step-dur muted">{{ formatDurationMs(st.duration_ms) }}</span>
+              </div>
+            </div>
+
+            <details v-if="job.logs && job.logs.length > 0" class="lg-disclosure" :open="job.status === 'running' || job.status === 'fallback' || job.status === 'failed'">
+              <summary>实时执行日志（{{ job.logs.length }}）</summary>
+              <div class="lg-disclosure-body job-log-box">
+                <div v-for="(line, idx) in job.logs" :key="idx" class="job-log-line">{{ line }}</div>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section class="card stack" style="gap: 12px; min-height: 520px">
         <template v-if="selectedSnapshot">
           <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
             <div>
@@ -705,7 +955,8 @@ async function copyMarkdown() {
         <div v-else class="muted" style="padding: 40px; text-align: center">
           请从左侧选择历史报告快照，或点击「生成报告快照」。
         </div>
-      </section>
+        </section>
+      </div>
     </div>
   </div>
 </template>
@@ -741,6 +992,104 @@ async function copyMarkdown() {
   border-radius: 8px;
   border: 1px solid var(--hairline);
   background: var(--bg-surface);
+}
+.report-job-card {
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  background: var(--bg-surface);
+}
+.report-job-card.job-running {
+  border-color: var(--accent-primary);
+}
+.job-badge-running {
+  color: var(--accent-primary);
+}
+.job-badge-completed {
+  color: var(--accent-emerald);
+}
+.job-badge-fallback,
+.job-badge-canceled {
+  color: var(--accent-amber);
+}
+.job-badge-failed {
+  color: var(--accent-rose);
+}
+.job-progress-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--hairline);
+  overflow: hidden;
+}
+.job-progress-fill {
+  height: 100%;
+  background: var(--accent-primary);
+  transition: width 0.35s ease;
+}
+.job-progress-fill.fill-completed {
+  background: var(--accent-emerald);
+}
+.job-progress-fill.fill-fallback,
+.job-progress-fill.fill-canceled {
+  background: var(--accent-amber);
+}
+.job-progress-fill.fill-failed {
+  background: var(--accent-rose);
+}
+.job-steps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.job-step-row {
+  display: grid;
+  grid-template-columns: 18px 112px 1fr auto;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+.job-step-glyph {
+  text-align: center;
+  font-weight: 700;
+}
+.step-done .job-step-glyph {
+  color: var(--accent-emerald);
+}
+.step-running .job-step-glyph {
+  color: var(--accent-primary);
+}
+.step-failed .job-step-glyph {
+  color: var(--accent-rose);
+}
+.step-canceled .job-step-glyph {
+  color: var(--accent-amber);
+}
+.step-pending .job-step-glyph,
+.step-skipped .job-step-glyph {
+  color: var(--text-muted);
+}
+.job-step-label {
+  font-weight: 500;
+}
+.job-step-detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.job-step-dur {
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+}
+.job-log-box {
+  max-height: 140px;
+  overflow-y: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  gap: 4px;
+}
+.job-log-line {
+  color: var(--text-secondary);
+  word-break: break-word;
 }
 .fact-box {
   padding: 12px 14px;

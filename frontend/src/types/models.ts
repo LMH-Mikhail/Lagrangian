@@ -651,6 +651,37 @@ export interface ReportSnapshot {
   created_at: string
 }
 
+export interface ReportGenerationStep {
+  key: string
+  label: string
+  status: 'pending' | 'running' | 'done' | 'skipped' | 'failed' | 'canceled' | string
+  detail?: string
+  started_at?: string
+  finished_at?: string
+  duration_ms?: number
+}
+
+export interface ReportGenerationJob {
+  id: string
+  config_id?: string
+  title: string
+  trigger: 'manual' | 'cron' | 'bot' | 'api' | string
+  period_start?: string
+  period_end?: string
+  status: 'running' | 'completed' | 'fallback' | 'failed' | 'canceled' | string
+  current_stage: string
+  progress_pct: number
+  steps: ReportGenerationStep[]
+  logs?: string[]
+  evidence?: ReportEvidenceSummary | null
+  llm_model?: string
+  snapshot_id?: string
+  error?: string
+  started_at: string
+  updated_at: string
+  finished_at?: string | null
+}
+
 export interface BotInstance {
   id: string
   name: string

@@ -69,6 +69,9 @@ type Service struct {
 	codeHostUserCache map[string]cachedCodeHostUser
 	orbitIssuesCache  []orbitTrackedIssue
 	orbitIssuesAt     time.Time
+	reportJobsMu      sync.RWMutex
+	reportJobs        map[string]*reportJobEntry
+	reportJobOrder    []string
 }
 
 func NewService(layout paths.Layout, configPath string, secretStore secrets.Store) (*Service, error) {

@@ -703,6 +703,31 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  startReportJob: (body: {
+    config_id?: string
+    title?: string
+    trigger?: string
+    period_start?: string
+    period_end?: string
+    sources?: string[]
+    template?: string
+    llm_profile_id?: string
+    verify_facts?: boolean
+    dispatch_bot_role?: string
+  }) =>
+    request<import('../types/models').ReportGenerationJob>('/api/v1/reports/jobs', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  listReportJobs: (limit = 15) =>
+    request<{ jobs: import('../types/models').ReportGenerationJob[] }>(
+      `/api/v1/reports/jobs?limit=${limit}`,
+    ),
+  cancelReportJob: (id: string) =>
+    request<import('../types/models').ReportGenerationJob>(
+      `/api/v1/reports/jobs/${encodeURIComponent(id)}/cancel`,
+      { method: 'POST' },
+    ),
   listReportSnapshots: (configId?: string, limit = 30) => {
     const qs = new URLSearchParams({ limit: String(limit) })
     if (configId) qs.set('config_id', configId)

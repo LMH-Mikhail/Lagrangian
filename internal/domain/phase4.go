@@ -103,6 +103,37 @@ type ReportSnapshot struct {
 	CreatedAt    time.Time             `json:"created_at"`
 }
 
+type ReportGenerationStep struct {
+	Key        string `json:"key"`
+	Label      string `json:"label"`
+	Status     string `json:"status"` // "pending" | "running" | "done" | "skipped" | "failed" | "canceled"
+	Detail     string `json:"detail,omitempty"`
+	StartedAt  string `json:"started_at,omitempty"`
+	FinishedAt string `json:"finished_at,omitempty"`
+	DurationMS int64  `json:"duration_ms,omitempty"`
+}
+
+type ReportGenerationJob struct {
+	ID           string                 `json:"id"`
+	ConfigID     string                 `json:"config_id,omitempty"`
+	Title        string                 `json:"title"`
+	Trigger      string                 `json:"trigger"` // "manual" | "cron" | "bot" | "api"
+	PeriodStart  string                 `json:"period_start,omitempty"`
+	PeriodEnd    string                 `json:"period_end,omitempty"`
+	Status       string                 `json:"status"` // "running" | "completed" | "fallback" | "failed" | "canceled"
+	CurrentStage string                 `json:"current_stage"`
+	ProgressPct  int                    `json:"progress_pct"`
+	Steps        []ReportGenerationStep `json:"steps"`
+	Logs         []string               `json:"logs,omitempty"`
+	Evidence     *ReportEvidenceSummary `json:"evidence,omitempty"`
+	LLMModel     string                 `json:"llm_model,omitempty"`
+	SnapshotID   string                 `json:"snapshot_id,omitempty"`
+	Error        string                 `json:"error,omitempty"`
+	StartedAt    time.Time              `json:"started_at"`
+	UpdatedAt    time.Time              `json:"updated_at"`
+	FinishedAt   *time.Time             `json:"finished_at,omitempty"`
+}
+
 // --- Multi-Bot Channel, Router & Outbox ---
 
 type BotInstance struct {

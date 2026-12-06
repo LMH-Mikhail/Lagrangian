@@ -247,3 +247,84 @@ func TestGenerateReportExcludesArchivedTaskRemoteLinksWithoutPeriodActivity(t *t
 		t.Fatalf("expected active period task remote link CUR-101 in report, got: %s", snap.RenderedMD)
 	}
 }
+
+func TestStartAndCancelReportGenerationJob(t *testing.T) {
+	ctx := context.Background()
+	svc := setupAutoLinkTestService(t)
+
+	// 1. Fast async job completes with all 5 stages and links to a persisted snapshot
+	job, err := svc.StartReportGenerationJob(ctx, GenerateReportInput{
+		Trigger:     "manual",
+		PeriodStart: "2026-12-01",
+		PeriodEnd:   "2026-12-05",
+		Sources:     []string{"tasks"},
+	})
+	if err != nil {
+		t.Fatalf("StartReportGenerationJob: %v", err)
+	}
+	if len(job.Steps) != 5 {
+		t.Fatalf("expected 5 steps, got %d", len(job.Steps))
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	var finalJob domain.ReportGenerationJob
+	for time.Now().Before(deadline) {
+		cur, gerr := svc.GetReportJob(job.ID)
+		if gerr != nil {
+			t.Fatalf("GetReportJob: %v", gerr)
+		}
+		finalJob = cur
+		if cur.Status != "running" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if finalJob.Status != "completed" || finalJob.SnapshotID == "" || finalJob.ProgressPct != 100 {
+		t.Fatalf("expected completed job with snapshot, got %+v", finalJob)
+	}
+
+	// 2. Slow CLI LLM profile can be canceled mid-run without creating a bogus snapshot
+	slowLLM, err := svc.CreateLLMProfile(ctx, LLMProfileInput{
+		Name:            "Slow-CLI",
+		Driver:          "cli_command",
+		Model:           "slow-mock",
+		CommandTemplate: "sh -c 'sleep 10'",
+	})
+	if err != nil {
+		t.Fatalf("CreateLLMProfile slow: %v", err)
+	}
+	snapsBefore, _ := svc.ListReportSnapshots(ctx, "", 50)
+
+	slowJob, err := svc.StartReportGenerationJob(ctx, GenerateReportInput{
+		Trigger:      "cron",
+		PeriodStart:  "2026-12-01",
+		PeriodEnd:    "2026-12-05",
+		Sources:      []string{"tasks"},
+		LLMProfileID: slowLLM.ID,
+	})
+	if err != nil {
+		t.Fatalf("StartReportGenerationJob slow: %v", err)
+	}
+	// Wait briefly for it to reach synthesize stage
+	synthDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(synthDeadline) {
+		cur, _ := svc.GetReportJob(slowJob.ID)
+		if cur.CurrentStage == "synthesize" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	canceled, err := svc.CancelReportJob(slowJob.ID)
+	if err != nil {
+		t.Fatalf("CancelReportJob: %v", err)
+	}
+	if canceled.Status != "canceled" || canceled.Trigger != "cron" {
+		t.Fatalf("expected canceled cron job, got %+v", canceled)
+	}
+	time.Sleep(150 * time.Millisecond)
+	snapsAfter, _ := svc.ListReportSnapshots(ctx, "", 50)
+	if len(snapsAfter) != len(snapsBefore) {
+		t.Fatalf("canceled report job should not persist a snapshot: before=%d after=%d", len(snapsBefore), len(snapsAfter))
+	}
+}

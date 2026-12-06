@@ -275,6 +275,17 @@ func (s *Service) UpdateLLMRoutes(ctx context.Context, routes []domain.LLMRoute)
 // GenerateWithLLM resolves the effective LLMProfile (explicit -> scenario primary ->
 // scenario fallback) and invokes it. Returns (output, usedProfile, err).
 func (s *Service) GenerateWithLLM(ctx context.Context, scenario, explicitProfileID, prompt string, opts components.GenerateOptions) (string, domain.LLMProfile, error) {
+	return s.GenerateWithLLMObserved(ctx, scenario, explicitProfileID, prompt, opts, nil)
+}
+
+// GenerateWithLLMObserved behaves like GenerateWithLLM and emits attempt lifecycle
+// callbacks ("trying", "succeeded", "failed") for real-time progress reporting.
+func (s *Service) GenerateWithLLMObserved(
+	ctx context.Context,
+	scenario, explicitProfileID, prompt string,
+	opts components.GenerateOptions,
+	onAttempt func(event, profileName, model, detail string),
+) (string, domain.LLMProfile, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
 		return "", domain.LLMProfile{}, err
@@ -302,6 +313,9 @@ func (s *Service) GenerateWithLLM(ctx context.Context, scenario, explicitProfile
 
 	var lastErr error
 	for _, pid := range candidates {
+		if ctx.Err() != nil {
+			return "", domain.LLMProfile{}, ctx.Err()
+		}
 		p, err := store.GetLLMProfile(ctx, pid)
 		if err != nil || !p.Enabled {
 			continue
@@ -309,7 +323,13 @@ func (s *Service) GenerateWithLLM(ctx context.Context, scenario, explicitProfile
 		prov, err := s.buildLLMProvider(p)
 		if err != nil {
 			lastErr = err
+			if onAttempt != nil {
+				onAttempt("failed", p.Name, p.Model, err.Error())
+			}
 			continue
+		}
+		if onAttempt != nil {
+			onAttempt("trying", p.Name, p.Model, "")
 		}
 		out, err := prov.Generate(ctx, prompt, opts)
 		if err == nil {
@@ -319,9 +339,18 @@ func (s *Service) GenerateWithLLM(ctx context.Context, scenario, explicitProfile
 					return nil
 				})
 			}
+			if onAttempt != nil {
+				onAttempt("succeeded", p.Name, p.Model, "")
+			}
 			return out, p, nil
 		}
+		if ctx.Err() != nil {
+			return "", domain.LLMProfile{}, ctx.Err()
+		}
 		lastErr = err
+		if onAttempt != nil {
+			onAttempt("failed", p.Name, p.Model, err.Error())
+		}
 		_, _ = store.UpdateLLMProfile(ctx, p.ID, func(cur *domain.LLMProfile) error {
 			cur.LastError = err.Error()
 			return nil

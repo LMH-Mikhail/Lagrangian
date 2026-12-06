@@ -1088,7 +1088,7 @@ func (s *Service) runCronTick(ctx context.Context, now time.Time) {
 				if already {
 					continue
 				}
-				if _, err := s.GenerateReport(ctx, GenerateReportInput{ConfigID: rc.ID}); err != nil {
+				if _, err := s.StartReportGenerationJob(ctx, GenerateReportInput{ConfigID: rc.ID, Trigger: "cron"}); err != nil {
 					log.Printf("[cron] report config %s failed: %v", rc.Name, err)
 				}
 			}
