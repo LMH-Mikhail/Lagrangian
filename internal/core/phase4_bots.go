@@ -742,6 +742,7 @@ func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText s
 			res.Handled = true
 			return res, nil
 		}
+		bot.EmitStreamProgress(ctx, "**正在执行实时巡检…**\n- ⏳ 拉取任务、外部工单与合并请求状态")
 		_, md := s.buildInspectionMarkdown(ctx, s.resolveBotInspectionFilter(ctx, b))
 		res.ReplyMD = md
 		res.Handled = true
@@ -784,6 +785,7 @@ func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText s
 			req.PeriodStart = start
 			req.PeriodEnd = end
 		}
+		bot.EmitStreamProgress(ctx, "**正在生成工作报告…**\n- ⏳ 汇聚周期事实证据并撰写报告")
 		snap, err := s.GenerateReport(ctx, req)
 		if err != nil {
 			return res, err

@@ -7,13 +7,253 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lagrangian-dev/lagrangian/internal/components"
+	"github.com/lagrangian-dev/lagrangian/internal/components/bot"
 	"github.com/lagrangian-dev/lagrangian/internal/components/llm"
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
+
+// --- Real-Time Bot Stream Progress Tracker (Protocol-Neutral L1 Helper) ---
+
+type botProgressStep struct {
+	Label string
+	Done  bool
+}
+
+type botProgressTracker struct {
+	ctx         context.Context
+	active      bool
+	startedAt   time.Time
+	mu          sync.Mutex
+	phase       string
+	steps       []botProgressStep
+	stopCh      chan struct{}
+	closed      bool
+	totalRounds int
+	totalTools  int
+}
+
+func newBotProgressTracker(ctx context.Context, initialPhase string) *botProgressTracker {
+	t := &botProgressTracker{
+		ctx:       ctx,
+		active:    bot.HasStreamProgress(ctx),
+		startedAt: time.Now(),
+		phase:     initialPhase,
+	}
+	if !t.active {
+		return t
+	}
+	t.stopCh = make(chan struct{})
+	t.emitLocked()
+	go func() {
+		ticker := time.NewTicker(8 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-t.stopCh:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				t.mu.Lock()
+				if !t.closed {
+					t.emitLocked()
+				}
+				t.mu.Unlock()
+			}
+		}
+	}()
+	return t
+}
+
+func (t *botProgressTracker) Close() {
+	if !t.active {
+		return
+	}
+	t.mu.Lock()
+	if !t.closed {
+		t.closed = true
+		close(t.stopCh)
+	}
+	t.mu.Unlock()
+}
+
+func (t *botProgressTracker) SetPhase(phase string) {
+	t.mu.Lock()
+	t.phase = phase
+	if t.active && !t.closed {
+		t.emitLocked()
+	}
+	t.mu.Unlock()
+}
+
+func (t *botProgressTracker) BeginRound(round int) {
+	t.mu.Lock()
+	t.totalRounds = round
+	if round <= 1 {
+		t.phase = "第 1 轮分析中，正在规划查询步骤…"
+	} else {
+		t.phase = fmt.Sprintf("第 %d 轮综合分析中（已收集 %d 项实时数据）…", round, t.totalTools)
+	}
+	if t.active && !t.closed {
+		t.emitLocked()
+	}
+	t.mu.Unlock()
+}
+
+func (t *botProgressTracker) StartTool(label string) int {
+	t.mu.Lock()
+	t.steps = append(t.steps, botProgressStep{Label: label, Done: false})
+	t.totalTools++
+	idx := len(t.steps) - 1
+	t.phase = ""
+	if t.active && !t.closed {
+		t.emitLocked()
+	}
+	t.mu.Unlock()
+	return idx
+}
+
+func (t *botProgressTracker) FinishTool(idx int) {
+	t.mu.Lock()
+	if idx >= 0 && idx < len(t.steps) {
+		t.steps[idx].Done = true
+	}
+	if t.active && !t.closed {
+		t.emitLocked()
+	}
+	t.mu.Unlock()
+}
+
+func (t *botProgressTracker) SummaryFooter() string {
+	t.mu.Lock()
+	rounds := t.totalRounds
+	tools := t.totalTools
+	elapsed := time.Since(t.startedAt)
+	t.mu.Unlock()
+	if tools == 0 || elapsed < 2*time.Second {
+		return ""
+	}
+	return fmt.Sprintf("\n\n---\n> 已完成 · 共 %d 轮分析、调用 %d 次工具，耗时 %s", maxInt(rounds, 1), tools, formatBotElapsed(elapsed))
+}
+
+func (t *botProgressTracker) emitLocked() {
+	elapsed := formatBotElapsed(time.Since(t.startedAt))
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("**正在处理请求…**（已耗时 %s）\n", elapsed))
+
+	const maxVisibleSteps = 8
+	startIdx := 0
+	if len(t.steps) > maxVisibleSteps {
+		startIdx = len(t.steps) - maxVisibleSteps
+		b.WriteString(fmt.Sprintf("- ✅ 前置 %d 项查询已完成\n", startIdx))
+	}
+	for i := startIdx; i < len(t.steps); i++ {
+		st := t.steps[i]
+		if st.Done {
+			b.WriteString("- ✅ " + st.Label + "\n")
+		} else {
+			b.WriteString("- ⏳ " + st.Label + "\n")
+		}
+	}
+	if strings.TrimSpace(t.phase) != "" {
+		b.WriteString("- ⏳ " + t.phase)
+	}
+	bot.EmitStreamProgress(t.ctx, strings.TrimSpace(b.String()))
+}
+
+func formatBotElapsed(d time.Duration) string {
+	sec := int(d.Round(time.Second).Seconds())
+	if sec < 0 {
+		sec = 0
+	}
+	if sec < 60 {
+		return fmt.Sprintf("%ds", sec)
+	}
+	return fmt.Sprintf("%dm%02ds", sec/60, sec%60)
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func formatBotToolProgressLabel(toolName, rawArgs string) string {
+	var args map[string]any
+	_ = json.Unmarshal([]byte(rawArgs), &args)
+	argStr := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := args[k]; ok {
+				s := strings.TrimSpace(fmt.Sprintf("%v", v))
+				if s != "" && s != "<nil>" {
+					return truncateRunes(s, 36)
+				}
+			}
+		}
+		return ""
+	}
+
+	baseMap := map[string]string{
+		"get_orbit_snapshot":                  "读取全局星轨态势",
+		"list_tasks":                          "查询任务台账",
+		"get_task_detail":                     "查看任务详情",
+		"create_task":                         "新建任务",
+		"update_task":                         "更新任务信息",
+		"add_task_progress":                   "追加任务进展",
+		"delete_task_progress":                "删除任务进展",
+		"delete_task":                         "准备删除任务预览",
+		"manage_task_bindings":                "管理任务关联绑定",
+		"sync_task_remote_links":              "同步外部工单与 MR 状态",
+		"get_issue_detail":                    "查询外部工单详情",
+		"query_issues":                        "查询外部工单列表",
+		"list_issue_followups":                "查询工单本地跟进状态",
+		"update_issue_followup":               "更新工单跟进状态",
+		"query_merge_requests":                "查询合并请求 MR/PR",
+		"query_codehost_branches":             "查询远端代码分支",
+		"query_remote_commits":                "查询远端提交记录",
+		"list_repos":                          "查询代码仓库列表",
+		"browse_repo_code":                    "浏览代码仓库源码",
+		"manage_repo_branches":                "执行仓库分支操作",
+		"manage_repo_and_workstation_sources": "管理仓库与工作站采集源",
+		"list_auto_runs":                      "查询自主执行队列",
+		"get_auto_run_detail":                 "查看自主执行详情与日志",
+		"enqueue_auto_run":                    "提交自主执行任务",
+		"manage_auto_runs":                    "管理自主执行运行",
+		"reply_pending_decision":              "回复待决策问题",
+		"preflight_and_runner_health":         "检查执行器健康与预检",
+		"manage_workflow_templates":           "管理工作流模板",
+		"manage_pickup_rules":                 "管理自动接单规则",
+		"search_knowledge":                    "检索知识库",
+		"manage_knowledge":                    "操作知识库文档",
+		"run_inspection":                      "执行实时多源巡检",
+		"generate_report":                     "生成工作报告",
+		"manage_reports":                      "管理报告配置与快照",
+		"manage_agent_threads":                "查询 AI 对话记录",
+		"manage_system_overview":              "读取系统组件概览",
+		"manage_integrations":                 "查询/测试外部连接",
+		"manage_llm_routing":                  "查询 LLM 模型路由",
+		"manage_bots_and_outbox":              "查询机器人与发件箱状态",
+		"confirm_pending_action":              "确认执行待确认操作",
+		"cancel_pending_action":               "取消待确认操作",
+	}
+
+	label := baseMap[toolName]
+	if label == "" {
+		label = "调用工具 " + toolName
+	}
+
+	hint := argStr("issue_key", "key", "project", "repo", "repo_name", "path", "file_path", "task_id", "run_id", "query", "search", "branch", "action")
+	if hint != "" {
+		return fmt.Sprintf("%s（`%s`）", label, hint)
+	}
+	return label
+}
 
 // canBotWriteTools evaluates the per-bot tool write policy.
 // Policies:
@@ -56,12 +296,17 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 		history, _ = store.ListBotChatMessages(ctx, b.ID, sender, historyLimit)
 	}
 
+	tracker := newBotProgressTracker(ctx, "正在理解问题并规划查询步骤…")
+	defer tracker.Close()
+
 	mode := strings.ToLower(strings.TrimSpace(b.Options["conversation_mode"]))
 	if mode == "external_runner" {
+		tracker.SetPhase("正在交由外部 Agent Runner 处理…")
 		if reply, rerr := s.runBotExternalRunner(ctx, b, sender, history, userText); rerr == nil && strings.TrimSpace(reply) != "" {
 			return reply, "external_runner", nil
 		} else if rerr != nil {
 			log.Printf("[bot_agent] bot=%s external_runner failed, falling back to builtin_tools: %v", b.ID, rerr)
+			tracker.SetPhase("外部 Runner 不可用，已切换内置工具链继续处理…")
 		}
 	}
 
@@ -115,6 +360,7 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 	const maxToolRounds = 8
 	usedTools := false
 	for round := 0; round < maxToolRounds; round++ {
+		tracker.BeginRound(round + 1)
 		resp, _, err := s.ChatWithToolsLLM(ctx, "bot", "", messages, tools, opts)
 		if err != nil {
 			// Fallback to single-shot GenerateWithLLM if the bound LLM does not support tools.
@@ -130,7 +376,7 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 				if usedTools {
 					intent = "agent_tool_chat"
 				}
-				return strings.TrimSpace(resp.Content), intent, nil
+				return strings.TrimSpace(resp.Content) + tracker.SummaryFooter(), intent, nil
 			}
 			break
 		}
@@ -141,7 +387,9 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 			ToolCalls: resp.ToolCalls,
 		})
 		for _, tc := range resp.ToolCalls {
+			stepIdx := tracker.StartTool(formatBotToolProgressLabel(tc.Name, tc.Arguments))
 			toolOut := s.executeBotTool(ctx, b, sender, allowWrite, allowDecisionReply, tc.Name, tc.Arguments)
+			tracker.FinishTool(stepIdx)
 			log.Printf("[bot_agent] bot=%s tool=%s out_bytes=%d", b.ID, tc.Name, len(toolOut))
 			messages = append(messages, components.ChatMessage{
 				Role:       "tool",
@@ -153,6 +401,7 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 	}
 
 	// Fallback path: plain GenerateWithLLM with recent conversation + knowledge hits.
+	tracker.SetPhase("正在检索知识库并整理最终回复…")
 	hits, _ := s.SearchKnowledge(ctx, userText, "", 5)
 	var kbCtx strings.Builder
 	for _, h := range hits {

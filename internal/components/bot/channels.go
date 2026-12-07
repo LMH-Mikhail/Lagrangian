@@ -24,9 +24,57 @@ import (
 )
 
 const (
-	DefaultWeComAIBotWSURL = "wss://openws.work.weixin.qq.com"
-	maxWeComChunkBytes     = 3800
+	DefaultWeComAIBotWSURL   = "wss://openws.work.weixin.qq.com"
+	maxWeComChunkBytes       = 3800
+	maxWeComStreamBytes      = 19000 // safely under WeCom AI Bot 20480-byte per-frame stream cap
+	minWeComStreamInterval   = 1200 * time.Millisecond
 )
+
+// StreamProgressFunc publishes an intermediate in-place Markdown progress update
+// for an active inbound bot request (used by channels that support native streaming
+// bubble updates such as WeCom AI Bot WebSocket).
+type StreamProgressFunc func(contentMD string)
+
+type streamProgressCtxKey struct{}
+
+// WithStreamProgress attaches a protocol-neutral progress emitter to ctx.
+func WithStreamProgress(ctx context.Context, fn StreamProgressFunc) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, streamProgressCtxKey{}, fn)
+}
+
+// HasStreamProgress reports whether ctx carries a live streaming progress channel.
+func HasStreamProgress(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	fn, _ := ctx.Value(streamProgressCtxKey{}).(StreamProgressFunc)
+	return fn != nil
+}
+
+// EmitStreamProgress delivers an intermediate Markdown progress update when the
+// active channel supports streaming; no-op otherwise.
+func EmitStreamProgress(ctx context.Context, contentMD string) {
+	if ctx == nil || strings.TrimSpace(contentMD) == "" {
+		return
+	}
+	if fn, ok := ctx.Value(streamProgressCtxKey{}).(StreamProgressFunc); ok && fn != nil {
+		fn(contentMD)
+	}
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && (s[cut]&0xC0) == 0x80 {
+		cut--
+	}
+	return strings.TrimSpace(s[:cut]) + "\n…（内容过长已截断）"
+}
 
 // SenderHub allows outbox delivery to route proactive messages through live
 // WebSocket sessions (e.g. wecom_aibot) managed by the background scheduler.
@@ -746,29 +794,86 @@ func (h *AIBotHub) handleCallback(ctx context.Context, sess *aiBotSession, frame
 		log.Printf("[wecom_aibot] bot=%s ignored callback msgtype=%s from=%s (empty text)", sess.botID, body.MsgType, body.From.UserID)
 		return
 	}
-	reply, err := h.handler(ctx, sess.botID, body.From.UserID, content)
-	if err != nil {
-		reply = "处理消息失败：" + err.Error()
-	}
-	if strings.TrimSpace(reply) == "" {
-		return
-	}
 	reqID := frame.Headers["req_id"]
-	respBody, _ := json.Marshal(map[string]any{
-		"msgtype": "stream",
-		"stream": map[string]any{
-			"id":      uuid.NewString(),
-			"finish":  true,
-			"content": reply,
-		},
-	})
-	if err := sess.writeFrame(aibotFrame{
-		Cmd:     "aibot_respond_msg",
-		Headers: map[string]string{"req_id": reqID},
-		Body:    respBody,
-	}); err != nil {
+	streamID := uuid.NewString()
+
+	var (
+		streamMu       sync.Mutex
+		streamFinished bool
+		streamSent     bool
+		lastContent    string
+		lastSentAt     time.Time
+	)
+
+	writeStreamFrame := func(contentMD string, finish bool) error {
+		payload := truncateUTF8Bytes(strings.TrimSpace(contentMD), maxWeComStreamBytes)
+		respBody, _ := json.Marshal(map[string]any{
+			"msgtype": "stream",
+			"stream": map[string]any{
+				"id":      streamID,
+				"finish":  finish,
+				"content": payload,
+			},
+		})
+		return sess.writeFrame(aibotFrame{
+			Cmd:     "aibot_respond_msg",
+			Headers: map[string]string{"req_id": reqID},
+			Body:    respBody,
+		})
+	}
+
+	emitProgress := func(progressMD string) {
+		trimmed := strings.TrimSpace(progressMD)
+		if trimmed == "" {
+			return
+		}
+		streamMu.Lock()
+		if streamFinished || trimmed == lastContent {
+			streamMu.Unlock()
+			return
+		}
+		// Always allow the first progress frame immediately; throttle subsequent
+		// frames to stay safely under WeCom's per-conversation rate limit.
+		if streamSent && time.Since(lastSentAt) < minWeComStreamInterval {
+			streamMu.Unlock()
+			return
+		}
+		lastContent = trimmed
+		lastSentAt = time.Now()
+		streamSent = true
+		streamMu.Unlock()
+
+		if err := writeStreamFrame(trimmed, false); err != nil {
+			log.Printf("[wecom_aibot] bot=%s send progress stream failed req_id=%s err=%v", sess.botID, reqID, err)
+		} else {
+			log.Printf("[wecom_aibot] bot=%s sent progress stream req_id=%s stream_id=%s len=%d", sess.botID, reqID, streamID, len(trimmed))
+		}
+	}
+
+	cbCtx := WithStreamProgress(ctx, emitProgress)
+	reply, err := h.handler(cbCtx, sess.botID, body.From.UserID, content)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			reply = "服务正在重启或连接中断，本次处理未完成，请稍后重试。"
+		} else {
+			reply = "处理消息失败：" + err.Error()
+		}
+	}
+
+	streamMu.Lock()
+	streamFinished = true
+	hadProgress := streamSent
+	streamMu.Unlock()
+
+	if strings.TrimSpace(reply) == "" {
+		if !hadProgress {
+			return
+		}
+		reply = "处理已完成。"
+	}
+	if err := writeStreamFrame(reply, true); err != nil {
 		log.Printf("[wecom_aibot] bot=%s send aibot_respond_msg failed req_id=%s err=%v", sess.botID, reqID, err)
 	} else {
-		log.Printf("[wecom_aibot] bot=%s sent aibot_respond_msg req_id=%s from=%s len=%d", sess.botID, reqID, body.From.UserID, len(reply))
+		log.Printf("[wecom_aibot] bot=%s sent aibot_respond_msg req_id=%s stream_id=%s from=%s len=%d", sess.botID, reqID, streamID, body.From.UserID, len(reply))
 	}
 }

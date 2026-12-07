@@ -9,9 +9,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+	"github.com/lagrangian-dev/lagrangian/internal/components/bot"
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 	"github.com/lagrangian-dev/lagrangian/internal/platform/paths"
 	"github.com/lagrangian-dev/lagrangian/internal/platform/secrets"
@@ -748,5 +751,168 @@ func TestBotPhase2_HighRiskConfirmAndSecurityGuards(t *testing.T) {
 	roDeny := decodeToolResult(t, svc.executeBotTool(ctx, botRO, "u3", false, false, "manage_system_overview", `{"action":"update_git_config","author_aliases":["hacker"]}`))
 	if roDeny["error"] == nil || !strings.Contains(roDeny["error"].(string), "未开启写入权限") {
 		t.Fatalf("expected read_only write rejection: %+v", roDeny)
+	}
+}
+
+func TestBotStreamProgress_WeComAIBotInPlaceFrames(t *testing.T) {
+	if got := formatBotToolProgressLabel("get_issue_detail", `{"issue_key":"PROJ-42"}`); !strings.Contains(got, "查询外部工单详情") || !strings.Contains(got, "PROJ-42") {
+		t.Fatalf("unexpected tool progress label: %q", got)
+	}
+
+	svc := setupPhase1BotTestService(t)
+	ctx := context.Background()
+
+	// Mock OpenAI-compatible LLM that calls list_tasks on round 1 and answers on round 2
+	var llmMu sync.Mutex
+	llmRound := 0
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmMu.Lock()
+		llmRound++
+		round := llmRound
+		llmMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if round == 1 {
+			// Pause slightly so the initial progress frame + tool progress frame both pass the throttle window
+			time.Sleep(100 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"tc_1","type":"function","function":{"name":"list_tasks","arguments":"{}"}}]}}]}`))
+			return
+		}
+		time.Sleep(1300 * time.Millisecond)
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"已核查：当前任务列表已确认。"}}]}`))
+	}))
+	defer llmSrv.Close()
+
+	prof, err := svc.CreateLLMProfile(ctx, LLMProfileInput{
+		Name:    "StreamTestLLM",
+		Driver:  "openai_compat",
+		BaseURL: llmSrv.URL + "/v1",
+		Model:   "test-model",
+	})
+	if err != nil {
+		t.Fatalf("CreateLLMProfile: %v", err)
+	}
+	if _, err := svc.UpdateLLMRoutes(ctx, []domain.LLMRoute{{Scenario: "bot", ProfileID: prof.ID}}); err != nil {
+		t.Fatalf("UpdateLLMRoutes: %v", err)
+	}
+
+	type streamFrame struct {
+		ReqID    string
+		StreamID string
+		Finish   bool
+		Content  string
+	}
+	framesCh := make(chan streamFrame, 16)
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			var f struct {
+				Cmd     string            `json:"cmd"`
+				Headers map[string]string `json:"headers"`
+				Body    map[string]any    `json:"body"`
+			}
+			if err := conn.ReadJSON(&f); err != nil {
+				return
+			}
+			switch f.Cmd {
+			case "aibot_subscribe":
+				_ = conn.WriteJSON(map[string]any{"headers": f.Headers, "errcode": 0, "errmsg": "ok"})
+				_ = conn.WriteJSON(map[string]any{
+					"cmd":     "aibot_msg_callback",
+					"headers": map[string]string{"req_id": "req-stream-1"},
+					"body": map[string]any{
+						"msgid":    "msg-1",
+						"chattype": "single",
+						"from":     map[string]string{"userid": "tester-1"},
+						"msgtype":  "text",
+						"text":     map[string]string{"content": "帮我看看当前任务进度"},
+					},
+				})
+			case "aibot_respond_msg":
+				if sm, ok := f.Body["stream"].(map[string]any); ok {
+					id, _ := sm["id"].(string)
+					fin, _ := sm["finish"].(bool)
+					content, _ := sm["content"].(string)
+					framesCh <- streamFrame{
+						ReqID:    f.Headers["req_id"],
+						StreamID: id,
+						Finish:   fin,
+						Content:  content,
+					}
+				}
+			}
+		}
+	}))
+	defer wsSrv.Close()
+
+	botInst, err := svc.CreateBotInstance(ctx, BotInstanceInput{
+		Name:   "StreamProgressBot",
+		Driver: "wecom_aibot",
+		Secret: "sec-123",
+		Roles:  []string{"all"},
+		Options: map[string]string{
+			"bot_id":       "aibot-stream-test",
+			"owner_userid": "tester-1",
+			"ws_url":       "ws" + strings.TrimPrefix(wsSrv.URL, "http"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateBotInstance: %v", err)
+	}
+
+	hubCtx, hubCancel := context.WithCancel(context.Background())
+	defer hubCancel()
+	hub := bot.NewAIBotHub(
+		func(hctx context.Context, botID, sender, text string) (string, error) {
+			r, herr := svc.HandleBotInbound(hctx, botID, sender, text)
+			return r.ReplyMD, herr
+		},
+		nil,
+	)
+	hub.Sync(hubCtx, []domain.BotInstance{botInst}, map[string]string{botInst.ID: "sec-123"})
+
+	var gotFrames []streamFrame
+	deadline := time.After(8 * time.Second)
+	for {
+		select {
+		case sf := <-framesCh:
+			gotFrames = append(gotFrames, sf)
+			if sf.Finish {
+				goto Verify
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for final finish=true frame, got %d frames: %+v", len(gotFrames), gotFrames)
+		}
+	}
+
+Verify:
+	if len(gotFrames) < 2 {
+		t.Fatalf("expected at least 1 intermediate progress frame (finish=false) + 1 final frame (finish=true), got %d: %+v", len(gotFrames), gotFrames)
+	}
+	wantStreamID := gotFrames[0].StreamID
+	if wantStreamID == "" {
+		t.Fatalf("expected non-empty stream.id")
+	}
+	for i, f := range gotFrames {
+		if f.ReqID != "req-stream-1" {
+			t.Fatalf("frame %d req_id=%q, want req-stream-1", i, f.ReqID)
+		}
+		if f.StreamID != wantStreamID {
+			t.Fatalf("frame %d stream.id=%q, want %q (must reuse same stream.id for in-place update)", i, f.StreamID, wantStreamID)
+		}
+		if i < len(gotFrames)-1 && f.Finish {
+			t.Fatalf("frame %d prematurely finished", i)
+		}
+	}
+	if !strings.Contains(gotFrames[0].Content, "正在处理请求") {
+		t.Fatalf("expected initial progress frame to contain 正在处理请求, got %q", gotFrames[0].Content)
+	}
+	final := gotFrames[len(gotFrames)-1]
+	if !final.Finish || !strings.Contains(final.Content, "已核查：当前任务列表已确认") {
+		t.Fatalf("unexpected final frame: %+v", final)
 	}
 }
