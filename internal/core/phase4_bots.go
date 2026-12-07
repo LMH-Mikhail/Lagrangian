@@ -346,7 +346,8 @@ func (s *Service) TriggerBotRoute(ctx context.Context, routeID string, dedupeSuf
 				memSender = strings.TrimSpace(botInst.Options["owner_userid"])
 			}
 			if memSender != "" {
-				_ = store.AppendBotChatMessage(ctx, botInst.ID, memSender, "assistant", "[主动推送·"+title+"]\n"+contentMD, botMemoryLimit(botInst)*2)
+				prefix := "[主动推送·" + title + "]"
+				_ = store.UpsertProactiveBotChatMessage(ctx, botInst.ID, memSender, prefix, prefix+"\n"+contentMD, botMemoryLimit(botInst)*2)
 			}
 		}
 	}

@@ -582,6 +582,28 @@ func (s *Store) AppendBotChatMessage(ctx context.Context, botID, senderID, role,
 	return nil
 }
 
+// UpsertProactiveBotChatMessage records a proactive push (e.g. scheduled
+// inspection/report) while replacing older snapshots sharing the same prefix,
+// preventing periodic pushes from flooding conversation memory and evicting
+// real user dialogue turns.
+func (s *Store) UpsertProactiveBotChatMessage(ctx context.Context, botID, senderID, prefix, content string, maxKeep int) error {
+	botID = strings.TrimSpace(botID)
+	senderID = strings.TrimSpace(senderID)
+	prefix = strings.TrimSpace(prefix)
+	content = strings.TrimSpace(content)
+	if botID == "" || senderID == "" || content == "" {
+		return nil
+	}
+	if prefix != "" {
+		_, _ = s.db.ExecContext(ctx, `
+			DELETE FROM bot_chat_messages
+			WHERE bot_id = ? AND sender_id = ? AND role = 'assistant'
+			  AND substr(content, 1, ?) = ?
+		`, botID, senderID, len([]rune(prefix)), prefix)
+	}
+	return s.AppendBotChatMessage(ctx, botID, senderID, "assistant", content, maxKeep)
+}
+
 func (s *Store) ListBotChatMessages(ctx context.Context, botID, senderID string, limit int) ([]domain.BotChatMessage, error) {
 	if limit <= 0 {
 		limit = 16

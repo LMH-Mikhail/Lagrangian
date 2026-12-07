@@ -12,6 +12,7 @@ import (
 	"log"
 	"net/http"
 	"os/exec"
+	"sort"
 	"strings"
 	"time"
 
@@ -737,11 +738,13 @@ func (p *cliProvider) ChatWithTools(
 	opts components.GenerateOptions,
 ) (components.ChatResponse, error) {
 	prompt := buildCLIToolChatPrompt(messages, tools, opts.System)
+	start := time.Now()
 	raw, err := p.Generate(ctx, prompt, components.GenerateOptions{
 		Model:       opts.Model,
 		Temperature: opts.Temperature,
 		MaxTokens:   opts.MaxTokens,
 	})
+	elapsedMS := time.Since(start).Milliseconds()
 	if err != nil {
 		return components.ChatResponse{}, err
 	}
@@ -751,9 +754,11 @@ func (p *cliProvider) ChatWithTools(
 		model = strings.TrimSpace(p.profile.Model)
 	}
 	log.Printf(
-		"[llm/cli_command/tools] profile=%s model=%s finish_reason=%q tool_calls=%d content_bytes=%d",
+		"[llm/cli_command/tools] profile=%s model=%s prompt_bytes=%d elapsed_ms=%d finish_reason=%q tool_calls=%d content_bytes=%d",
 		p.profile.Name,
 		model,
+		len(prompt),
+		elapsedMS,
 		resp.FinishReason,
 		len(resp.ToolCalls),
 		len(resp.Content),
@@ -789,11 +794,9 @@ func buildCLIToolChatPrompt(messages []components.ChatMessage, tools []component
 		b.WriteString(`{"tool_calls":[{"name":"工具名","arguments":{...}}]}` + "\n")
 		b.WriteString("2. 当信息已足够、可以直接回复用户时，输出：\n")
 		b.WriteString(`{"content":"给用户的最终 Markdown 回复"}` + "\n\n")
-		b.WriteString("## 可用工具列表\n")
-		if rawTools, err := json.Marshal(tools); err == nil {
-			b.Write(rawTools)
-			b.WriteString("\n\n")
-		}
+		b.WriteString("## 可用工具列表（`*` 为必填参数，`[a|b]` 为枚举值）\n")
+		b.WriteString(formatCompactCLITools(tools))
+		b.WriteString("\n")
 	}
 
 	b.WriteString("# 对话与工具执行记录\n")
@@ -842,6 +845,96 @@ func buildCLIToolChatPrompt(messages []components.ChatMessage, tools []component
 		b.WriteString("请根据以上记录输出下一步的单个 JSON 对象：")
 	}
 	return b.String()
+}
+
+// formatCompactCLITools serializes tool definitions into a compact one-line-per-tool
+// catalog (~80% smaller than raw JSON schemas) while preserving exact tool names,
+// parameter names, required markers, and enum values.
+func formatCompactCLITools(tools []components.ToolDefinition) string {
+	var b strings.Builder
+	for _, t := range tools {
+		name := strings.TrimSpace(t.Name)
+		if name == "" {
+			continue
+		}
+		reqSet := map[string]bool{}
+		if reqRaw, ok := t.Parameters["required"]; ok {
+			switch rv := reqRaw.(type) {
+			case []string:
+				for _, r := range rv {
+					reqSet[r] = true
+				}
+			case []any:
+				for _, r := range rv {
+					if s, ok := r.(string); ok {
+						reqSet[s] = true
+					}
+				}
+			}
+		}
+		var reqParams, optParams []string
+		if props, ok := t.Parameters["properties"].(map[string]any); ok && len(props) > 0 {
+			keys := make([]string, 0, len(props))
+			for k := range props {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				token := k
+				if reqSet[k] {
+					token += "*"
+				}
+				if pmap, ok := props[k].(map[string]any); ok {
+					if enumStr := formatToolParamEnum(pmap["enum"]); enumStr != "" {
+						token += "[" + enumStr + "]"
+					}
+				}
+				if reqSet[k] {
+					reqParams = append(reqParams, token)
+				} else {
+					optParams = append(optParams, token)
+				}
+			}
+		}
+		allParams := append(reqParams, optParams...)
+		desc := strings.TrimSpace(t.Description)
+		if runes := []rune(desc); len(runes) > 96 {
+			desc = string(runes[:96]) + "…"
+		}
+		b.WriteString("- ")
+		b.WriteString(name)
+		b.WriteByte('(')
+		b.WriteString(strings.Join(allParams, ", "))
+		b.WriteByte(')')
+		if desc != "" {
+			b.WriteString(": ")
+			b.WriteString(desc)
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func formatToolParamEnum(raw any) string {
+	if raw == nil {
+		return ""
+	}
+	var vals []string
+	switch ev := raw.(type) {
+	case []string:
+		vals = ev
+	case []any:
+		for _, item := range ev {
+			s := strings.TrimSpace(fmt.Sprint(item))
+			if s != "" && s != "<nil>" {
+				vals = append(vals, s)
+			}
+		}
+	}
+	if len(vals) == 0 {
+		return ""
+	}
+	return strings.Join(vals, "|")
 }
 
 type cliToolCallWire struct {

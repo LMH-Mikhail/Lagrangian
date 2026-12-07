@@ -74,6 +74,8 @@ type Service struct {
 	reportJobsMu      sync.RWMutex
 	reportJobs        map[string]*reportJobEntry
 	reportJobOrder    []string
+	llmCooldownMu     sync.RWMutex
+	llmCooldownUntil  map[string]time.Time
 }
 
 func NewService(layout paths.Layout, configPath string, secretStore secrets.Store) (*Service, error) {

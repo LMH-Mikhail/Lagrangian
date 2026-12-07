@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -14,6 +15,62 @@ import (
 )
 
 var DefaultLLMScenarios = []string{"report", "bot", "digest", "knowledge_qa"}
+
+const llmFailureCooldown = 5 * time.Minute
+
+func (s *Service) isLLMProfileCoolingDown(profileID string, now time.Time) bool {
+	if profileID == "" {
+		return false
+	}
+	s.llmCooldownMu.RLock()
+	until, ok := s.llmCooldownUntil[profileID]
+	s.llmCooldownMu.RUnlock()
+	return ok && now.Before(until)
+}
+
+func (s *Service) markLLMProfileFailed(profileID string, now time.Time) {
+	if profileID == "" {
+		return
+	}
+	s.llmCooldownMu.Lock()
+	if s.llmCooldownUntil == nil {
+		s.llmCooldownUntil = make(map[string]time.Time)
+	}
+	s.llmCooldownUntil[profileID] = now.Add(llmFailureCooldown)
+	s.llmCooldownMu.Unlock()
+}
+
+func (s *Service) clearLLMProfileCooldown(profileID string) {
+	if profileID == "" {
+		return
+	}
+	s.llmCooldownMu.Lock()
+	delete(s.llmCooldownUntil, profileID)
+	s.llmCooldownMu.Unlock()
+}
+
+// orderLLMCandidates prioritizes healthy profiles ahead of recently failed ones
+// in cooldown, while retaining cooling profiles at the tail as a last-resort
+// fallback so requests still attempt recovery if all profiles are degraded.
+func (s *Service) orderLLMCandidates(candidates []string, explicitProfileID string) []string {
+	if len(candidates) <= 1 || strings.TrimSpace(explicitProfileID) != "" {
+		return candidates
+	}
+	now := time.Now()
+	healthy := make([]string, 0, len(candidates))
+	cooling := make([]string, 0, len(candidates))
+	for _, pid := range candidates {
+		if s.isLLMProfileCoolingDown(pid, now) {
+			cooling = append(cooling, pid)
+		} else {
+			healthy = append(healthy, pid)
+		}
+	}
+	if len(healthy) == 0 || len(cooling) == 0 {
+		return candidates
+	}
+	return append(healthy, cooling...)
+}
 
 type LLMProfileInput struct {
 	Name            string            `json:"name"`
@@ -159,6 +216,7 @@ func (s *Service) UpdateLLMProfile(ctx context.Context, id string, in LLMProfile
 				return fmt.Errorf("更新 LLM 凭据失败: %w", err)
 			}
 		}
+		s.clearLLMProfileCooldown(p.ID)
 		return nil
 	})
 }
@@ -175,6 +233,7 @@ func (s *Service) DeleteLLMProfile(ctx context.Context, id string) error {
 	if err := store.DeleteLLMProfile(ctx, p.ID); err != nil {
 		return err
 	}
+	s.clearLLMProfileCooldown(p.ID)
 	if p.SecretRef != "" {
 		_ = s.secretStore.Delete(p.SecretRef)
 	}
@@ -215,8 +274,10 @@ func (s *Service) TestLLMProfile(ctx context.Context, id, prompt string) (domain
 		return nil
 	})
 	if genErr != nil {
+		s.markLLMProfileFailed(p.ID, time.Now())
 		return domain.LLMTestResult{OK: false, Model: p.Model, LatencyMS: elapsed, Error: genErr.Error()}, nil
 	}
+	s.clearLLMProfileCooldown(p.ID)
 	preview := out
 	if len([]rune(preview)) > 200 {
 		preview = string([]rune(preview)[:200]) + "…"
@@ -310,6 +371,7 @@ func (s *Service) GenerateWithLLMObserved(
 	if len(candidates) == 0 {
 		return "", domain.LLMProfile{}, fmt.Errorf("%w: 场景 %q 尚未绑定可用模型", ErrValidation, scenario)
 	}
+	candidates = s.orderLLMCandidates(candidates, explicitProfileID)
 
 	var lastErr error
 	for _, pid := range candidates {
@@ -333,6 +395,7 @@ func (s *Service) GenerateWithLLMObserved(
 		}
 		out, err := prov.Generate(ctx, prompt, opts)
 		if err == nil {
+			s.clearLLMProfileCooldown(p.ID)
 			if p.LastError != "" {
 				_, _ = store.UpdateLLMProfile(ctx, p.ID, func(cur *domain.LLMProfile) error {
 					cur.LastError = ""
@@ -348,6 +411,8 @@ func (s *Service) GenerateWithLLMObserved(
 			return "", domain.LLMProfile{}, ctx.Err()
 		}
 		lastErr = err
+		s.markLLMProfileFailed(p.ID, time.Now())
+		log.Printf("[llm] scenario=%s profile=%s failed (%v); cooling down %s", scenario, p.Name, err, llmFailureCooldown)
 		if onAttempt != nil {
 			onAttempt("failed", p.Name, p.Model, err.Error())
 		}
@@ -395,9 +460,13 @@ func (s *Service) ChatWithToolsLLM(
 	if len(candidates) == 0 {
 		return components.ChatResponse{}, domain.LLMProfile{}, fmt.Errorf("%w: 场景 %q 尚未绑定可用模型", ErrValidation, scenario)
 	}
+	candidates = s.orderLLMCandidates(candidates, explicitProfileID)
 
 	var lastErr error
 	for _, pid := range candidates {
+		if ctx.Err() != nil {
+			return components.ChatResponse{}, domain.LLMProfile{}, ctx.Err()
+		}
 		p, err := store.GetLLMProfile(ctx, pid)
 		if err != nil || !p.Enabled {
 			continue
@@ -414,6 +483,7 @@ func (s *Service) ChatWithToolsLLM(
 		}
 		resp, err := tcProv.ChatWithTools(ctx, messages, tools, opts)
 		if err == nil {
+			s.clearLLMProfileCooldown(p.ID)
 			if p.LastError != "" {
 				_, _ = store.UpdateLLMProfile(ctx, p.ID, func(cur *domain.LLMProfile) error {
 					cur.LastError = ""
@@ -422,7 +492,12 @@ func (s *Service) ChatWithToolsLLM(
 			}
 			return resp, p, nil
 		}
+		if ctx.Err() != nil {
+			return components.ChatResponse{}, domain.LLMProfile{}, ctx.Err()
+		}
 		lastErr = err
+		s.markLLMProfileFailed(p.ID, time.Now())
+		log.Printf("[llm] scenario=%s profile=%s chat_with_tools failed (%v); cooling down %s", scenario, p.Name, err, llmFailureCooldown)
 		_, _ = store.UpdateLLMProfile(ctx, p.ID, func(cur *domain.LLMProfile) error {
 			cur.LastError = err.Error()
 			return nil

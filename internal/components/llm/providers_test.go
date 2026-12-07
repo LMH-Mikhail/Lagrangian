@@ -171,3 +171,40 @@ func TestCLIProviderChatWithTools_ProtocolAndFallbacks(t *testing.T) {
 		t.Fatalf("expected plain text fallback, got %+v", plain)
 	}
 }
+
+func TestFormatCompactCLITools_PreservesEnumsAndReducesSize(t *testing.T) {
+	tools := []components.ToolDefinition{
+		{
+			Name:        "manage_agent_threads",
+			Description: "管理 AI 对话历史：查询对话列表、查看详情、同步与关联任务。",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":  map[string]any{"type": "string", "enum": []string{"list", "detail", "sync_local"}, "description": "操作类型说明"},
+					"ignored": map[string]any{"type": "string", "enum": []string{"exclude", "only", "all"}, "description": "忽略状态"},
+					"search":  map[string]any{"type": "string", "description": "关键词过滤"},
+				},
+				"required": []string{"action"},
+			},
+		},
+	}
+	compact := formatCompactCLITools(tools)
+	rawJSON, _ := json.Marshal(tools)
+	if len(compact) >= len(rawJSON) {
+		t.Fatalf("expected compact tool catalog (%dB) to be smaller than raw JSON (%dB): %s", len(compact), len(rawJSON), compact)
+	}
+	if want := "manage_agent_threads(action*[list|detail|sync_local], ignored[exclude|only|all], search)"; !bytesContains(compact, want) {
+		t.Fatalf("compact output missing expected signature %q, got:\n%s", want, compact)
+	}
+}
+
+func bytesContains(haystack, needle string) bool {
+	return len(needle) == 0 || (len(haystack) >= len(needle) && func() bool {
+		for i := 0; i <= len(haystack)-len(needle); i++ {
+			if haystack[i:i+len(needle)] == needle {
+				return true
+			}
+		}
+		return false
+	}())
+}

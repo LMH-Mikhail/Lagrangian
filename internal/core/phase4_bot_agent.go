@@ -184,6 +184,99 @@ func maxInt(a, b int) int {
 	return b
 }
 
+func isProactiveBotPushMessage(m domain.BotChatMessage) bool {
+	return m.Role == "assistant" && strings.HasPrefix(strings.TrimSpace(m.Content), "[主动推送·")
+}
+
+// filterBotConversationHistory isolates real user/assistant dialogue from
+// periodic proactive pushes: at most the single latest proactive push is kept
+// (truncated to 900 runes) so repeated scheduled inspections never bloat the
+// prompt or evict genuine multi-turn conversation context.
+func filterBotConversationHistory(history []domain.BotChatMessage, maxMessages int) []components.ChatMessage {
+	if maxMessages <= 0 || maxMessages > 12 {
+		maxMessages = 12
+	}
+	latestProactiveIdx := -1
+	for i := len(history) - 1; i >= 0; i-- {
+		if isProactiveBotPushMessage(history[i]) {
+			latestProactiveIdx = i
+			break
+		}
+	}
+	dialogueIndices := make([]int, 0, len(history))
+	for i, h := range history {
+		if h.Role != "user" && h.Role != "assistant" {
+			continue
+		}
+		if isProactiveBotPushMessage(h) {
+			continue
+		}
+		dialogueIndices = append(dialogueIndices, i)
+	}
+	if len(dialogueIndices) > maxMessages {
+		dialogueIndices = dialogueIndices[len(dialogueIndices)-maxMessages:]
+	}
+	keep := make(map[int]bool, len(dialogueIndices)+1)
+	for _, idx := range dialogueIndices {
+		keep[idx] = true
+	}
+	if latestProactiveIdx >= 0 {
+		keep[latestProactiveIdx] = true
+	}
+
+	out := make([]components.ChatMessage, 0, len(keep))
+	for i, h := range history {
+		if !keep[i] {
+			continue
+		}
+		capRunes := 1600
+		if i == latestProactiveIdx {
+			capRunes = 900
+		}
+		out = append(out, components.ChatMessage{
+			Role:    h.Role,
+			Content: truncateRunes(h.Content, capRunes),
+		})
+	}
+	return out
+}
+
+func capBotToolOutput(out string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return out
+	}
+	runes := []rune(out)
+	if len(runes) <= maxRunes {
+		return out
+	}
+	return fmt.Sprintf("%s\n...[工具返回已截断，原长 %d 字符]", string(runes[:maxRunes]), len(runes))
+}
+
+func isBotToolBatchParallelSafe(calls []components.ToolCall) bool {
+	readOnlyTools := map[string]bool{
+		"get_orbit_snapshot":     true,
+		"list_tasks":             true,
+		"get_task_detail":        true,
+		"get_issue_detail":       true,
+		"query_issues":           true,
+		"list_issue_followups":   true,
+		"query_merge_requests":   true,
+		"query_codehost_branches": true,
+		"query_remote_commits":   true,
+		"list_repos":             true,
+		"browse_repo_code":       true,
+		"list_auto_runs":         true,
+		"get_auto_run_detail":    true,
+		"search_knowledge":       true,
+	}
+	for _, tc := range calls {
+		if !readOnlyTools[tc.Name] {
+			return false
+		}
+	}
+	return true
+}
+
 func formatBotToolProgressLabel(toolName, rawArgs string) string {
 	var args map[string]any
 	_ = json.Unmarshal([]byte(rawArgs), &args)
@@ -291,9 +384,10 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 		return "", "", err
 	}
 	historyLimit := botMemoryLimit(b)
+	rawFetchLimit := maxInt(historyLimit*3, 60)
 	var history []domain.BotChatMessage
 	if sender != "" {
-		history, _ = store.ListBotChatMessages(ctx, b.ID, sender, historyLimit)
+		history, _ = store.ListBotChatMessages(ctx, b.ID, sender, rawFetchLimit)
 	}
 
 	tracker := newBotProgressTracker(ctx, "正在理解问题并规划查询步骤…")
@@ -335,17 +429,7 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 	tools := buildDynamicBotTools(b, hasIssueTracker, hasCodeHost, hasKB, allowWrite, allowDecisionReply)
 	sysPrompt := buildBotSystemPrompt(b, hasIssueTracker, hasCodeHost, hasKB, allowWrite, allowDecisionReply, openDecisions, pendingActions)
 
-	messages := make([]components.ChatMessage, 0, len(history)+2)
-	for _, h := range history {
-		role := h.Role
-		if role != "user" && role != "assistant" {
-			continue
-		}
-		messages = append(messages, components.ChatMessage{
-			Role:    role,
-			Content: truncateRunes(h.Content, 2400),
-		})
-	}
+	messages := filterBotConversationHistory(history, historyLimit)
 	messages = append(messages, components.ChatMessage{
 		Role:    "user",
 		Content: userText,
@@ -357,7 +441,10 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 		MaxTokens:   4096,
 	}
 
-	const maxToolRounds = 8
+	const (
+		maxToolRounds         = 8
+		maxBotToolOutputRunes = 6000
+	)
 	usedTools := false
 	for round := 0; round < maxToolRounds; round++ {
 		tracker.BeginRound(round + 1)
@@ -386,16 +473,38 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 			Content:   resp.Content,
 			ToolCalls: resp.ToolCalls,
 		})
-		for _, tc := range resp.ToolCalls {
-			stepIdx := tracker.StartTool(formatBotToolProgressLabel(tc.Name, tc.Arguments))
-			toolOut := s.executeBotTool(ctx, b, sender, allowWrite, allowDecisionReply, tc.Name, tc.Arguments)
-			tracker.FinishTool(stepIdx)
+		results := make([]string, len(resp.ToolCalls))
+		if len(resp.ToolCalls) > 1 && isBotToolBatchParallelSafe(resp.ToolCalls) {
+			stepIndices := make([]int, len(resp.ToolCalls))
+			for i, tc := range resp.ToolCalls {
+				stepIndices[i] = tracker.StartTool(formatBotToolProgressLabel(tc.Name, tc.Arguments))
+			}
+			var wg sync.WaitGroup
+			for i, tc := range resp.ToolCalls {
+				wg.Add(1)
+				go func(idx int, call components.ToolCall) {
+					defer wg.Done()
+					out := s.executeBotTool(ctx, b, sender, allowWrite, allowDecisionReply, call.Name, call.Arguments)
+					tracker.FinishTool(stepIndices[idx])
+					results[idx] = out
+				}(i, tc)
+			}
+			wg.Wait()
+		} else {
+			for i, tc := range resp.ToolCalls {
+				stepIdx := tracker.StartTool(formatBotToolProgressLabel(tc.Name, tc.Arguments))
+				results[i] = s.executeBotTool(ctx, b, sender, allowWrite, allowDecisionReply, tc.Name, tc.Arguments)
+				tracker.FinishTool(stepIdx)
+			}
+		}
+		for i, tc := range resp.ToolCalls {
+			toolOut := results[i]
 			log.Printf("[bot_agent] bot=%s tool=%s out_bytes=%d", b.ID, tc.Name, len(toolOut))
 			messages = append(messages, components.ChatMessage{
 				Role:       "tool",
 				ToolCallID: tc.ID,
 				ToolName:   tc.Name,
-				Content:    toolOut,
+				Content:    capBotToolOutput(toolOut, maxBotToolOutputRunes),
 			})
 		}
 	}
@@ -408,7 +517,7 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 		kbCtx.WriteString(fmt.Sprintf("- [%s/%s] %s: %s\n", h.KBName, h.RelPath, h.Title, h.Snippet))
 	}
 	var histCtx strings.Builder
-	for _, h := range history {
+	for _, h := range filterBotConversationHistory(history, historyLimit) {
 		histCtx.WriteString(fmt.Sprintf("[%s]: %s\n", h.Role, truncateRunes(h.Content, 600)))
 	}
 	prompt := fmt.Sprintf("最近对话历史：\n%s\n当前用户消息（发送人 %s）：%s\n\n相关知识库检索片段：\n%s\n请用简洁、完整、客观的中文回复。",
@@ -461,9 +570,10 @@ func (s *Service) runBotExternalRunner(ctx context.Context, b domain.BotInstance
 	if custom := strings.TrimSpace(b.Options["system_prompt"]); custom != "" {
 		bld.WriteString("## 机器人角色配置\n" + custom + "\n\n")
 	}
-	if len(history) > 0 {
+	filteredHist := filterBotConversationHistory(history, botMemoryLimit(b))
+	if len(filteredHist) > 0 {
 		bld.WriteString("## 最近会话上下文\n")
-		for _, h := range history {
+		for _, h := range filteredHist {
 			bld.WriteString(fmt.Sprintf("- %s: %s\n", h.Role, truncateRunes(h.Content, 800)))
 		}
 		bld.WriteString("\n")

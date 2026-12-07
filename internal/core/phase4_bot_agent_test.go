@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/lagrangian-dev/lagrangian/internal/components"
 	"github.com/lagrangian-dev/lagrangian/internal/components/bot"
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 	"github.com/lagrangian-dev/lagrangian/internal/platform/paths"
@@ -914,5 +916,126 @@ Verify:
 	final := gotFrames[len(gotFrames)-1]
 	if !final.Finish || !strings.Contains(final.Content, "已核查：当前任务列表已确认") {
 		t.Fatalf("unexpected final frame: %+v", final)
+	}
+}
+
+func TestBotHistoryIsolationAndProactiveUpsert(t *testing.T) {
+	ctx := context.Background()
+	svc := setupPhase1BotTestService(t)
+	store, _, err := svc.requireStore()
+	if err != nil {
+		t.Fatalf("requireStore: %v", err)
+	}
+
+	// Simulate real conversation followed by repeated proactive pushes of the same kind.
+	_ = store.AppendBotChatMessage(ctx, "bot-1", "u1", "user", "查看任务状态", 24)
+	_ = store.AppendBotChatMessage(ctx, "bot-1", "u1", "assistant", "当前有 2 条进行中任务。", 24)
+	for i := 1; i <= 15; i++ {
+		body := fmt.Sprintf("[主动推送·例行巡检]\n第 %d 次巡检结果：%s", i, strings.Repeat("巡检条目内容", 400))
+		if err := store.UpsertProactiveBotChatMessage(ctx, "bot-1", "u1", "[主动推送·例行巡检]", body, 24); err != nil {
+			t.Fatalf("UpsertProactiveBotChatMessage: %v", err)
+		}
+	}
+
+	raw, err := store.ListBotChatMessages(ctx, "bot-1", "u1", 60)
+	if err != nil {
+		t.Fatalf("ListBotChatMessages: %v", err)
+	}
+	if len(raw) != 3 {
+		t.Fatalf("expected 3 messages (user + assistant + 1 deduplicated proactive push), got %d", len(raw))
+	}
+	if !strings.Contains(raw[2].Content, "第 15 次巡检结果") {
+		t.Fatalf("expected latest proactive push kept, got %q", raw[2].Content[:80])
+	}
+
+	// Also verify read-side filter protects against legacy DBs with 24 stacked proactive pushes.
+	var legacy []domain.BotChatMessage
+	legacy = append(legacy, domain.BotChatMessage{Role: "user", Content: "真实提问1"})
+	legacy = append(legacy, domain.BotChatMessage{Role: "assistant", Content: "真实回答1"})
+	for i := 1; i <= 24; i++ {
+		legacy = append(legacy, domain.BotChatMessage{
+			Role:    "assistant",
+			Content: fmt.Sprintf("[主动推送·例行巡检]\n旧巡检 #%d %s", i, strings.Repeat("长文本", 600)),
+		})
+	}
+	filtered := filterBotConversationHistory(legacy, 24)
+	if len(filtered) != 3 {
+		t.Fatalf("expected 3 filtered messages (2 dialogue + 1 latest proactive), got %d", len(filtered))
+	}
+	if filtered[0].Content != "真实提问1" || filtered[1].Content != "真实回答1" {
+		t.Fatalf("real dialogue turns were not preserved: %+v", filtered[:2])
+	}
+	if !strings.Contains(filtered[2].Content, "旧巡检 #24") || len([]rune(filtered[2].Content)) > 910 {
+		t.Fatalf("proactive push not truncated or not latest: len=%d", len([]rune(filtered[2].Content)))
+	}
+
+	// Verify tool output capping.
+	capped := capBotToolOutput(strings.Repeat("甲", 8000), 6000)
+	if !strings.Contains(capped, "工具返回已截断，原长 8000 字符") {
+		t.Fatalf("expected truncation notice, got tail=%q", capped[len(capped)-60:])
+	}
+}
+
+func TestLLMRouteCircuitBreakerFastFailover(t *testing.T) {
+	ctx := context.Background()
+	svc := setupPhase1BotTestService(t)
+
+	var primaryHits, fallbackHits int
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryHits++
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"code":"model_not_found","message":"No available channel"}}`))
+	}))
+	defer primarySrv.Close()
+
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackHits++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": "备选模型快速响应"},
+			}},
+		})
+	}))
+	defer fallbackSrv.Close()
+
+	p1, err := svc.CreateLLMProfile(ctx, LLMProfileInput{
+		Name:    "Primary-Down",
+		Driver:  "openai_compat",
+		BaseURL: primarySrv.URL + "/v1",
+		Model:   "primary-m",
+		Secret:  "k1",
+	})
+	if err != nil {
+		t.Fatalf("CreateLLMProfile primary: %v", err)
+	}
+	p2, err := svc.CreateLLMProfile(ctx, LLMProfileInput{
+		Name:    "Fallback-Healthy",
+		Driver:  "openai_compat",
+		BaseURL: fallbackSrv.URL + "/v1",
+		Model:   "fallback-m",
+		Secret:  "k2",
+	})
+	if err != nil {
+		t.Fatalf("CreateLLMProfile fallback: %v", err)
+	}
+	if _, err := svc.UpdateLLMRoutes(ctx, []domain.LLMRoute{
+		{Scenario: "bot", ProfileID: p1.ID, FallbackProfileID: p2.ID},
+	}); err != nil {
+		t.Fatalf("UpdateLLMRoutes: %v", err)
+	}
+
+	msgs := []components.ChatMessage{{Role: "user", Content: "hi"}}
+	resp1, used1, err := svc.ChatWithToolsLLM(ctx, "bot", "", msgs, nil, components.GenerateOptions{})
+	if err != nil || used1.ID != p2.ID || resp1.Content != "备选模型快速响应" {
+		t.Fatalf("call 1 expected fallback success, got resp=%+v used=%s err=%v", resp1, used1.ID, err)
+	}
+	resp2, used2, err := svc.ChatWithToolsLLM(ctx, "bot", "", msgs, nil, components.GenerateOptions{})
+	if err != nil || used2.ID != p2.ID || resp2.Content != "备选模型快速响应" {
+		t.Fatalf("call 2 expected fallback success, got resp=%+v used=%s err=%v", resp2, used2.ID, err)
+	}
+	if primaryHits != 1 || fallbackHits != 2 {
+		t.Fatalf("expected primary to be hit only once before cooldown and skipped on call 2; got primaryHits=%d fallbackHits=%d", primaryHits, fallbackHits)
 	}
 }
