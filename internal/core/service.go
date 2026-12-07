@@ -76,6 +76,8 @@ type Service struct {
 	reportJobOrder    []string
 	llmCooldownMu     sync.RWMutex
 	llmCooldownUntil  map[string]time.Time
+	botInFlightMu     sync.Mutex
+	botInFlight       map[string]map[string]context.CancelFunc
 }
 
 func NewService(layout paths.Layout, configPath string, secretStore secrets.Store) (*Service, error) {

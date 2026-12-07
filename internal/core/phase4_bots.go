@@ -539,7 +539,7 @@ func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText s
 
 	if text == "" {
 		res.Intent = "empty"
-		res.ReplyMD = "请输入指令或自然语言问题（快捷控制命令：`/help`、`/id`、`/clear`、`/tasks`、`/decisions`、`/decide`、`/confirm`、`/cancel-action`、`/inspect`、`/report`）。"
+		res.ReplyMD = "请输入指令或自然语言问题（快捷控制命令：`/help`、`/id`、`/clear`、`/stop`、`/tasks`、`/decisions`、`/decide`、`/confirm`、`/cancel-action`、`/inspect`、`/report`）。"
 		res.Handled = true
 		return res, nil
 	}
@@ -557,7 +557,7 @@ func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText s
 			"- **知识库**：全文检索、查库/目录/读全文/双向链接、同步知识库、新建/覆写文档、挂载或删除知识库",
 			"- **工作报告与 AI 对话**：按配置或自定义周期生成报告、管理报告配置/历史快照/推送；查/同步/忽略恢复 AI 对话并关联任务",
 			"- **系统运维（非凭据）**：查组件与配置、测试外部连接与模型、切换 LLM 路由、管理与触发机器人定时路由、刷新/重发发件箱（明文密钥与当前机器人启停受安全保护，需在白屏操作）",
-			"- **快捷指令**：`/tasks`、`/new 标题`、`/progress 任务：进展`、`/run 任务 [模板]`、`/decisions`、`/decide D1 结论`、`/confirm [C1]`、`/cancel-action [C1]`、`/inspect`、`/report`、`/clear`",
+			"- **快捷指令**：`/tasks`、`/new 标题`、`/progress 任务：进展`、`/run 任务 [模板]`、`/decisions`、`/decide D1 结论`、`/confirm [C1]`、`/cancel-action [C1]`、`/inspect`、`/report`、`/clear`、`/stop`",
 			"高风险操作会先返回预览与编号 `C#`，回复 `/confirm C#` 或「确认」后执行。",
 		}, "\n")
 		res.Handled = true
@@ -575,12 +575,28 @@ func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText s
 		return res, nil
 	}
 
+	// 0.1 Abort any in-flight request for this (bot, sender) immediately.
+	if strings.EqualFold(text, "/stop") || strings.EqualFold(text, "/cancel") || text == "停止" || text == "终止" {
+		res.Intent = "stop"
+		if n := s.cancelBotInFlight(b.ID, sender); n > 0 {
+			res.ReplyMD = fmt.Sprintf("已中止当前正在处理的 %d 条请求。", n)
+		} else {
+			res.ReplyMD = "当前没有正在执行中的请求。"
+		}
+		res.Handled = true
+		return res, nil
+	}
+
+	parentCtx := ctx
+	ctx, releaseInFlight := s.registerBotInFlight(parentCtx, b.ID, sender)
+	defer releaseInFlight()
+
 	// Persist inbound user + assistant turns into multi-turn memory on exit.
 	defer func() {
-		if sender != "" && res.Handled && strings.TrimSpace(res.ReplyMD) != "" {
+		if sender != "" && res.Handled && res.Intent != "error" && res.Intent != "cancelled" && strings.TrimSpace(res.ReplyMD) != "" {
 			maxKeep := botMemoryLimit(b) * 2
-			_ = store.AppendBotChatMessage(ctx, b.ID, sender, "user", text, maxKeep)
-			_ = store.AppendBotChatMessage(ctx, b.ID, sender, "assistant", res.ReplyMD, maxKeep)
+			_ = store.AppendBotChatMessage(parentCtx, b.ID, sender, "user", text, maxKeep)
+			_ = store.AppendBotChatMessage(parentCtx, b.ID, sender, "assistant", res.ReplyMD, maxKeep)
 		}
 	}()
 
@@ -1007,8 +1023,13 @@ func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText s
 	// 6. General conversational agent (multi-turn memory + dynamic generic Tool Calling / optional external Runner bridge)
 	replyMD, intent, convErr := s.runBotConversation(ctx, b, sender, text)
 	if convErr != nil {
-		res.Intent = "error"
-		res.ReplyMD = "对话处理失败：" + convErr.Error()
+		if ctx.Err() != nil && parentCtx.Err() == nil {
+			res.Intent = "cancelled"
+			res.ReplyMD = "已按指令中止本次请求。"
+		} else {
+			res.Intent = "error"
+			res.ReplyMD = "对话处理失败：" + convErr.Error()
+		}
 		res.Handled = true
 		return res, nil
 	}
@@ -1557,6 +1578,53 @@ func normalizeRoles(in []string) []string {
 		}
 	}
 	return out
+}
+
+func botInFlightKey(botID, sender string) string {
+	return strings.TrimSpace(botID) + "|" + normalizeBotSenderKey(sender)
+}
+
+func (s *Service) registerBotInFlight(parent context.Context, botID, sender string) (context.Context, func()) {
+	reqCtx, cancel := context.WithCancel(parent)
+	key := botInFlightKey(botID, sender)
+	token := uuid.NewString()
+
+	s.botInFlightMu.Lock()
+	if s.botInFlight == nil {
+		s.botInFlight = make(map[string]map[string]context.CancelFunc)
+	}
+	if s.botInFlight[key] == nil {
+		s.botInFlight[key] = make(map[string]context.CancelFunc)
+	}
+	s.botInFlight[key][token] = cancel
+	s.botInFlightMu.Unlock()
+
+	release := func() {
+		s.botInFlightMu.Lock()
+		if m := s.botInFlight[key]; m != nil {
+			delete(m, token)
+			if len(m) == 0 {
+				delete(s.botInFlight, key)
+			}
+		}
+		s.botInFlightMu.Unlock()
+		cancel()
+	}
+	return reqCtx, release
+}
+
+func (s *Service) cancelBotInFlight(botID, sender string) int {
+	key := botInFlightKey(botID, sender)
+	s.botInFlightMu.Lock()
+	m := s.botInFlight[key]
+	delete(s.botInFlight, key)
+	s.botInFlightMu.Unlock()
+	for _, fn := range m {
+		if fn != nil {
+			fn()
+		}
+	}
+	return len(m)
 }
 
 func botSupportsOwnerAutoBind(b domain.BotInstance) bool {

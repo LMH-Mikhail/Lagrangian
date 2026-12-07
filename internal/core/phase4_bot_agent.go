@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -252,6 +253,30 @@ func capBotToolOutput(out string, maxRunes int) string {
 	return fmt.Sprintf("%s\n...[工具返回已截断，原长 %d 字符]", string(runes[:maxRunes]), len(runes))
 }
 
+func shouldFallbackToPlainLLM(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrValidation) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"不支持原生 tool calling",
+		"尚未绑定可用模型",
+		"均未启用",
+		"does not support tools",
+		"tools is not supported",
+		"tool_choice",
+		"function calling is not supported",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 func isBotToolBatchParallelSafe(calls []components.ToolCall) bool {
 	readOnlyTools := map[string]bool{
 		"get_orbit_snapshot":     true,
@@ -450,9 +475,11 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 		tracker.BeginRound(round + 1)
 		resp, _, err := s.ChatWithToolsLLM(ctx, "bot", "", messages, tools, opts)
 		if err != nil {
-			// Fallback to single-shot GenerateWithLLM if the bound LLM does not support tools.
-			if round == 0 {
-				log.Printf("[bot_agent] bot=%s ChatWithTools failed (%v), falling back to GenerateWithLLM", b.ID, err)
+			// Only fall back to single-shot GenerateWithLLM when the route has no
+			// model configured or the model explicitly does not support tools.
+			// Do NOT re-run the same upstream model on transient 503/timeout/CLI errors.
+			if round == 0 && shouldFallbackToPlainLLM(err) {
+				log.Printf("[bot_agent] bot=%s ChatWithTools unsupported (%v), falling back to GenerateWithLLM", b.ID, err)
 				break
 			}
 			return "", "", err

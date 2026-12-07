@@ -1039,3 +1039,126 @@ func TestLLMRouteCircuitBreakerFastFailover(t *testing.T) {
 		t.Fatalf("expected primary to be hit only once before cooldown and skipped on call 2; got primaryHits=%d fallbackHits=%d", primaryHits, fallbackHits)
 	}
 }
+
+func TestBotUpstream503DoesNotDoubleRetryFallback(t *testing.T) {
+	ctx := context.Background()
+	svc := setupPhase1BotTestService(t)
+
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"No capacity available"}}`))
+	}))
+	defer srv.Close()
+
+	p, err := svc.CreateLLMProfile(ctx, LLMProfileInput{
+		Name:    "Upstream-503",
+		Driver:  "openai_compat",
+		BaseURL: srv.URL + "/v1",
+		Model:   "test-m",
+		Secret:  "k1",
+	})
+	if err != nil {
+		t.Fatalf("CreateLLMProfile: %v", err)
+	}
+	if _, err := svc.UpdateLLMRoutes(ctx, []domain.LLMRoute{
+		{Scenario: "bot", ProfileID: p.ID},
+	}); err != nil {
+		t.Fatalf("UpdateLLMRoutes: %v", err)
+	}
+	botInst, err := svc.CreateBotInstance(ctx, BotInstanceInput{
+		Name:   "TestBot503",
+		Driver: "wecom_aibot",
+		Roles:  []string{"all"},
+	})
+	if err != nil {
+		t.Fatalf("CreateBotInstance: %v", err)
+	}
+
+	res, err := svc.HandleBotInbound(ctx, botInst.ID, "u1", "测试响应速度")
+	if err != nil {
+		t.Fatalf("HandleBotInbound: %v", err)
+	}
+	if hits != 1 {
+		t.Fatalf("expected upstream 503 to be called exactly once (no double fallback retry), got hits=%d", hits)
+	}
+	if res.Intent != "error" || !strings.Contains(res.ReplyMD, "503") {
+		t.Fatalf("expected immediate error reply with 503, got %+v", res)
+	}
+}
+
+func TestBotStopCancelsInFlightRequest(t *testing.T) {
+	ctx := context.Background()
+	svc := setupPhase1BotTestService(t)
+
+	started := make(chan struct{}, 1)
+	releaseSrv := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-releaseSrv:
+		}
+	}))
+	defer func() {
+		close(releaseSrv)
+		srv.Close()
+	}()
+
+	p, err := svc.CreateLLMProfile(ctx, LLMProfileInput{
+		Name:    "Slow-Model",
+		Driver:  "openai_compat",
+		BaseURL: srv.URL + "/v1",
+		Model:   "slow-m",
+		Secret:  "k1",
+	})
+	if err != nil {
+		t.Fatalf("CreateLLMProfile: %v", err)
+	}
+	if _, err := svc.UpdateLLMRoutes(ctx, []domain.LLMRoute{
+		{Scenario: "bot", ProfileID: p.ID},
+	}); err != nil {
+		t.Fatalf("UpdateLLMRoutes: %v", err)
+	}
+	botInst, err := svc.CreateBotInstance(ctx, BotInstanceInput{
+		Name:   "StopBot",
+		Driver: "wecom_aibot",
+		Roles:  []string{"all"},
+	})
+	if err != nil {
+		t.Fatalf("CreateBotInstance: %v", err)
+	}
+
+	inFlightDone := make(chan domain.BotInboundResult, 1)
+	go func() {
+		r, _ := svc.HandleBotInbound(ctx, botInst.ID, "u1", "查一下全部进度")
+		inFlightDone <- r
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for in-flight LLM request to start")
+	}
+
+	stopRes, err := svc.HandleBotInbound(ctx, botInst.ID, "u1", "停止")
+	if err != nil {
+		t.Fatalf("HandleBotInbound stop: %v", err)
+	}
+	if stopRes.Intent != "stop" || !strings.Contains(stopRes.ReplyMD, "已中止") {
+		t.Fatalf("unexpected stop reply: %+v", stopRes)
+	}
+
+	select {
+	case aborted := <-inFlightDone:
+		if aborted.Intent != "cancelled" || !strings.Contains(aborted.ReplyMD, "已按指令中止") {
+			t.Fatalf("expected cancelled result for aborted request, got %+v", aborted)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for in-flight request to abort after /stop")
+	}
+}
