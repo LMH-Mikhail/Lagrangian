@@ -501,8 +501,8 @@ const sectorHeader = computed<{ eyebrow: string; title: string; hint: string }>(
   if (s === 'repos') {
     return {
       eyebrow: 'REPOSITORIES STAR MAP',
-      title: `${activeRepoNodes.value.length} 个活跃关联仓库 · 共索引 ${repoNodes.value.length} 个`,
-      hint: '星体大小代表被多少个活跃任务共同修改；外围点阵为其余待命仓库，可点击检索全量仓库',
+      title: `全部 ${repoNodes.value.length} 个代码仓库 · 活跃关联 ${activeRepoNodes.value.length} 个`,
+      hint: '全部已索引仓库均按自定义层级与加入时间排布，星体大小代表活跃关联任务数',
     }
   }
   if (s === 'components') {
@@ -918,12 +918,12 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
     }
   }
 
-  // --- 4. CODE REPOSITORIES STAR MAP (Active Linked Repos + Outer Asteroid Belt for Idle Repos) ---
+  // --- 4. CODE REPOSITORIES STAR MAP (All Indexed Repos Arranged by Configured Layers) ---
   if (s === 'repos') {
     const plFilter = selectedProductLine.value
     const list = plFilter
       ? repoNodes.value.filter((n) => splitCSV(n.meta?.product_lines).includes(plFilter))
-      : activeRepoNodes.value
+      : repoNodes.value
 
     const repoCfg = getOrbitSectorConfig(props.config, 'repos')
     const repoAssign = assignOrbitRings(
@@ -938,7 +938,7 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
         label: truncateText(rep.label, 16),
         sublabel: `${rep.meta?.default_branch || rep.subtitle || 'main'}${deg > 0 ? ` · ${deg} 任务` : ''}`,
         ring: repoAssign.get(rep.id)?.ring ?? 1,
-        radius: 12 + Math.min(10, deg * 3),
+        radius: 11 + Math.min(10, deg * 3),
         colorDark: rep.status === 'dirty' ? '#fbbf24' : '#60a5fa',
         colorLight: rep.status === 'dirty' ? '#d97706' : '#2563eb',
         hasRing: deg >= 2,
@@ -956,13 +956,12 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
 
     return {
       centerLabel: plFilter || '代码仓库',
-      centerSub: `活跃 ${list.length} / 共 ${repoNodes.value.length}`,
+      centerSub: `共 ${list.length} 个`,
       centerColorDark: '#60a5fa',
       centerColorLight: '#2563eb',
       stars,
       links,
       ringCount: repoCfg.ring_count,
-      showAsteroidBelt: !plFilter && idleRepoCount.value > 0,
     }
   }
 
@@ -2465,10 +2464,10 @@ onUnmounted(() => {
       <template v-if="!activeSector">
         5 颗主星体积反映实体规模 · 环绕微星代表实时挂载资产 · 点击主星进入稳态星图
       </template>
-      <template v-else-if="activeSector === 'repos' && idleRepoCount > 0">
+      <template v-else-if="activeSector === 'repos' && repoNodes.length > 0">
         <button type="button" class="inline-catalog-btn" @click="showCatalogOverlay = true">
           <PhMagnifyingGlass :size="13" />
-          <span>检索全部 {{ repoNodes.length }} 个代码仓库（含外围 {{ idleRepoCount }} 个待命仓）</span>
+          <span>检索全部 {{ repoNodes.length }} 个代码仓库</span>
         </button>
       </template>
       <template v-else>

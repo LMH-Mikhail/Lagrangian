@@ -12,7 +12,7 @@ export const ORBIT_SECTORS: OrbitSectorMeta[] = [
   { key: 'tasks', title: '活跃任务', subtitle: '未归档任务节点（默认按任务创建时间排布）' },
   { key: 'products', title: '业务产品线', subtitle: '按任务与仓库聚合的产品线星系' },
   { key: 'components', title: '系统组件', subtitle: '工作站节点、外部连接、知识库与平台核心模块' },
-  { key: 'repos', title: '代码仓库', subtitle: '活跃关联代码仓库（待命仓保留在左下角检索）' },
+  { key: 'repos', title: '代码仓库', subtitle: '全部已索引代码仓库（默认按加入时间排布，可按层分配）' },
   { key: 'issues', title: '外部工单', subtitle: '待跟进外部工单节点（关联任务保持引力连线）' },
 ]
 
@@ -217,14 +217,8 @@ export function extractSectorNodes(
   }
 
   if (sector === 'repos') {
-    const linked = new Set<string>()
-    for (const e of edges) {
-      if (e.kind === 'task_project' && e.to_id) linked.add(e.to_id)
-    }
     const repos = nodes.filter((n) => n.ring === 3)
-    const active = repos.filter((n) => linked.has(n.id) || n.status === 'dirty')
-    const list = active.length > 0 ? active : repos.slice(0, 12)
-    return list.map((n) => ({
+    return repos.map((n) => ({
       id: n.id,
       label: n.label,
       subtitle: n.meta?.default_branch || n.subtitle || 'main',
