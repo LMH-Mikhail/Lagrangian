@@ -1405,6 +1405,10 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 			return nil
 		}
 		candidates := []string{strings.ToLower(n)}
+		mirrorSlug, mirrorShort := normalizeMirrorRepoIdentity(n, repoPath)
+		if mirrorSlug != "" {
+			candidates = append(candidates, strings.ToLower(mirrorSlug))
+		}
 		if rp := extractGitRemoteRepoPath(remoteURL); rp != "" {
 			candidates = append(candidates, rp)
 		}
@@ -1420,13 +1424,20 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 			}
 		}
 		// Fallback: match unambiguous short name only when the existing project shares the same remote path or lacks a conflicting namespace
-		if sn := shortRepoName(strings.ToLower(n)); sn != "" {
-			if target := shortOwner[sn]; target != "" {
+		shortLookup := shortRepoName(strings.ToLower(n))
+		if mirrorShort != "" {
+			shortLookup = strings.ToLower(mirrorShort)
+		}
+		if shortLookup != "" {
+			if target := shortOwner[shortLookup]; target != "" {
 				if p, exists := projectMap[target]; exists {
 					registerProjectAliases(target, n, remoteURL, webURL)
 					return p
 				}
 			}
+		}
+		if mirrorShort != "" && strings.Contains(repoPath, "repo-mirrors") {
+			n = mirrorShort
 		}
 
 		canon := strings.ToLower(n)
@@ -1956,4 +1967,28 @@ func shortRepoName(pathOrName string) string {
 		s = s[idx+1:]
 	}
 	return strings.ToLower(strings.TrimSpace(s))
+}
+
+// normalizeMirrorRepoIdentity recovers the original "group/repo" slug and short
+// repository name from managed repo-mirrors directory names where "/" was
+// encoded as "__" (e.g. ".../repo-mirrors/org__service" -> "org/service", "service").
+func normalizeMirrorRepoIdentity(name, repoPath string) (slug string, shortName string) {
+	raw := strings.TrimSpace(name)
+	if raw == "" && strings.TrimSpace(repoPath) != "" {
+		raw = filepath.Base(strings.TrimRight(strings.TrimSpace(repoPath), "/"))
+	}
+	if !strings.Contains(raw, "__") {
+		return "", ""
+	}
+	parts := strings.Split(raw, "__")
+	clean := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			clean = append(clean, t)
+		}
+	}
+	if len(clean) < 2 {
+		return "", ""
+	}
+	return strings.Join(clean, "/"), clean[len(clean)-1]
 }

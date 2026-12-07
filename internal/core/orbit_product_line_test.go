@@ -148,3 +148,59 @@ func TestOrbitSnapshotPropagatesProductLineAndManualOverride(t *testing.T) {
 		}
 	}
 }
+
+func TestOrbitSnapshotDeduplicatesRepoMirrorSlugBindings(t *testing.T) {
+	ctx := context.Background()
+	svc := setupAutoLinkTestService(t)
+	store, _, err := svc.requireStore()
+	if err != nil {
+		t.Fatalf("requireStore: %v", err)
+	}
+
+	if _, err := store.ReplaceWorkstationRepos(ctx, "remote:conn-1", []domain.WorkspaceRepo{{
+		ID:         "wrepo-1",
+		Name:       "svc-core",
+		RelPath:    "platform/svc-core",
+		RepoPath:   "platform/svc-core",
+		Branch:     "master",
+		RemoteURL:  "https://git.example.com/platform/svc-core",
+		WebURL:     "https://git.example.com/platform/svc-core",
+		SourceMode: "remote_host",
+	}}, false); err != nil {
+		t.Fatalf("ReplaceWorkstationRepos: %v", err)
+	}
+
+	t1, err := svc.CreateTask(ctx, CreateTaskInput{Title: "ALPHA核心修复", Status: "in_progress"})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	if _, err := svc.BindRepo(ctx, t1.ID, BindRepoInput{
+		RepoName:   "svc-core",
+		RepoPath:   "platform/svc-core",
+		BranchName: "fix/issue-1",
+		RemoteURL:  "https://git.example.com/platform/svc-core",
+	}); err != nil {
+		t.Fatalf("BindRepo canonical: %v", err)
+	}
+	if _, err := svc.BindRepo(ctx, t1.ID, BindRepoInput{
+		RepoName:   "platform__svc-core",
+		RepoPath:   "/var/lib/lagrangian/data/repo-mirrors/platform__svc-core",
+		BranchName: "fix/issue-2",
+	}); err != nil {
+		t.Fatalf("BindRepo mirror slug: %v", err)
+	}
+
+	snap, err := svc.OrbitSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("OrbitSnapshot: %v", err)
+	}
+	var projNodes []domain.OrbitNode
+	for _, n := range snap.Nodes {
+		if n.Ring == 3 {
+			projNodes = append(projNodes, n)
+		}
+	}
+	if len(projNodes) != 1 || projNodes[0].Label != "svc-core" {
+		t.Fatalf("expected mirror slug binding to merge into single svc-core node, got %+v", projNodes)
+	}
+}

@@ -430,10 +430,17 @@ func (s *Service) syncAutoRunBacklinksToTask(ctx context.Context, run domain.Aut
 		}
 		remoteURL := ""
 		wsID := ""
+		mirrorSlug, mirrorShort := normalizeMirrorRepoIdentity(rn, rp)
 		if w, ok := wrByPath[strings.ToLower(rp)]; ok {
 			if rn == "" {
 				rn = w.Name
 			}
+			rp = remoteRepoProjectSlug(w)
+			remoteURL = w.RemoteURL
+			wsID = w.WorkstationID
+		} else if mirrorSlug != "" && wrByPath[strings.ToLower(mirrorSlug)].ID != "" {
+			w := wrByPath[strings.ToLower(mirrorSlug)]
+			rn = w.Name
 			rp = remoteRepoProjectSlug(w)
 			remoteURL = w.RemoteURL
 			wsID = w.WorkstationID
@@ -444,6 +451,15 @@ func (s *Service) syncAutoRunBacklinksToTask(ctx context.Context, run domain.Aut
 			}
 			remoteURL = w.RemoteURL
 			wsID = w.WorkstationID
+		} else if mirrorShort != "" && wrByName[strings.ToLower(mirrorShort)].ID != "" {
+			w := wrByName[strings.ToLower(mirrorShort)]
+			rn = w.Name
+			rp = remoteRepoProjectSlug(w)
+			remoteURL = w.RemoteURL
+			wsID = w.WorkstationID
+		} else if mirrorShort != "" && strings.Contains(rp, "repo-mirrors") {
+			rn = mirrorShort
+			rp = mirrorSlug
 		}
 		k := strings.ToLower(rn) + "|" + br
 		if boundKey[k] {
