@@ -15,7 +15,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/lagrangian-dev/lagrangian/internal/components"
-	"github.com/lagrangian-dev/lagrangian/internal/components/codehost/gitlab"
 	"github.com/lagrangian-dev/lagrangian/internal/config"
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
@@ -256,19 +255,11 @@ func (s *Service) resolveCodeHostCurrentUser(ctx context.Context, conn domain.In
 	)
 	uCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	switch conn.Driver {
-	case "gitlab":
-		client, cerr := s.buildGitLabClient(uCtx, conn)
-		if cerr != nil {
-			return components.CodeHostUser{}, false
-		}
-		user, err = client.GetCurrentUser(uCtx)
-	case "github":
-		client := s.buildGitHubClient(conn)
-		user, err = client.GetCurrentUser(uCtx)
-	default:
+	client, cerr := s.openCodeHost(uCtx, conn)
+	if cerr != nil {
 		return components.CodeHostUser{}, false
 	}
+	user, err = client.GetCurrentUser(uCtx)
 	if err != nil {
 		if uname := strings.TrimSpace(conn.Username); uname != "" {
 			user = components.CodeHostUser{Username: uname}
@@ -595,23 +586,23 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 		return true
 	}
 
-	// Cache GitLab clients per connection for this task run to reuse HTTP connections and avoid repeated secret lookups
-	var glClientMu sync.Mutex
-	glClientCache := map[string]*gitlab.Client{}
-	getGitLabClient := func(cCtx context.Context, conn domain.IntegrationConnection) (*gitlab.Client, error) {
-		glClientMu.Lock()
-		if cl, ok := glClientCache[conn.ID]; ok {
-			glClientMu.Unlock()
+	// Cache CodeHost clients per connection for this task run to reuse HTTP connections and avoid repeated secret lookups
+	var codeHostMu sync.Mutex
+	codeHostCache := map[string]components.CodeHost{}
+	getCodeHostClient := func(cCtx context.Context, conn domain.IntegrationConnection) (components.CodeHost, error) {
+		codeHostMu.Lock()
+		if cl, ok := codeHostCache[conn.ID]; ok {
+			codeHostMu.Unlock()
 			return cl, nil
 		}
-		glClientMu.Unlock()
-		cl, cerr := s.buildGitLabClient(cCtx, conn)
+		codeHostMu.Unlock()
+		cl, cerr := s.openCodeHost(cCtx, conn)
 		if cerr != nil {
 			return nil, cerr
 		}
-		glClientMu.Lock()
-		glClientCache[conn.ID] = cl
-		glClientMu.Unlock()
+		codeHostMu.Lock()
+		codeHostCache[conn.ID] = cl
+		codeHostMu.Unlock()
 		return cl, nil
 	}
 
@@ -644,7 +635,7 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 					continue
 				}
 				conn := connByID[w.ConnectionID]
-				if conn.Driver != "gitlab" {
+				if conn.Kind != "code_host" || !conn.Enabled {
 					continue
 				}
 				curUser, ok := s.resolveCodeHostCurrentUser(ctx, conn)
@@ -662,11 +653,11 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 					}
 					qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 					defer cancel()
-					client, cerr := getGitLabClient(qCtx, connCopy)
+					client, cerr := getCodeHostClient(qCtx, connCopy)
 					if cerr != nil {
 						return
 					}
-					branches, berr := client.QueryBranches(qCtx, remoteRepoProjectSlug(wCopy), gitlab.BranchQueryOptions{
+					branches, berr := client.QueryBranches(qCtx, remoteRepoProjectSlug(wCopy), components.BranchQueryOptions{
 						Limit:  20,
 						Sort:   "updated_desc",
 						Search: brCopy,
@@ -750,7 +741,7 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 		for _, issueKey := range realIssues {
 			for _, w := range candidateRepos {
 				conn := connByID[w.ConnectionID]
-				if conn.Driver != "gitlab" {
+				if conn.Kind != "code_host" || !conn.Enabled {
 					continue
 				}
 				curUser, ok := s.resolveCodeHostCurrentUser(ctx, conn)
@@ -758,12 +749,12 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 					continue
 				}
 				qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-				client, cerr := getGitLabClient(qCtx, conn)
+				client, cerr := getCodeHostClient(qCtx, conn)
 				if cerr != nil {
 					cancel()
 					continue
 				}
-				branches, berr := client.QueryBranches(qCtx, remoteRepoProjectSlug(w), gitlab.BranchQueryOptions{
+				branches, berr := client.QueryBranches(qCtx, remoteRepoProjectSlug(w), components.BranchQueryOptions{
 					Limit:  30,
 					Sort:   "updated_desc",
 					Search: issueKey,
@@ -802,7 +793,7 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 	// Loop 5: Auto-bind exclusive self-authored commits from bound remote feature branches
 	// (using MR commits first, falling back to three-dot Compare API against closest base branch)
 	refreshedBindings, _ := store.ListRepoBindings(ctx, task.ID)
-	boundCommits, upgradedCommits := s.syncTaskRemoteCommits(ctx, store, task, refreshedBindings, runs, connByID, remoteRepos, authorAliases, getGitLabClient)
+	boundCommits, upgradedCommits := s.syncTaskRemoteCommits(ctx, store, task, refreshedBindings, runs, connByID, remoteRepos, authorAliases, getCodeHostClient)
 	res.RemoteCommitsBound = boundCommits
 	res.RemoteCommitsUpgraded = upgradedCommits
 
@@ -834,7 +825,7 @@ func (s *Service) syncTaskRemoteCommits(
 	connByID map[string]domain.IntegrationConnection,
 	remoteRepos []domain.WorkspaceRepo,
 	authorAliases []string,
-	getGitLabClient func(context.Context, domain.IntegrationConnection) (*gitlab.Client, error),
+	getCodeHostClient func(context.Context, domain.IntegrationConnection) (components.CodeHost, error),
 ) (boundCount, upgradedCount int) {
 	if len(bindings) == 0 || len(remoteRepos) == 0 {
 		return 0, 0
@@ -958,26 +949,28 @@ func (s *Service) syncTaskRemoteCommits(
 			}
 		}
 
-		// Priority A: Exact commits from self-authored MRs for this source branch
-		if conn.Driver == "gitlab" {
+		// Priority A: Exact commits from self-authored MRs for this source branch (when supported by driver)
+		{
 			gCtx, gCancel := context.WithTimeout(ctx, 12*time.Second)
-			client, cerr := getGitLabClient(gCtx, conn)
+			client, cerr := getCodeHostClient(gCtx, conn)
 			if cerr == nil {
-				mrs, merr := client.ListMergeRequestsByBranch(gCtx, projSlug, br)
-				if merr == nil && len(mrs) > 0 {
-					for _, mr := range mrs {
-						if tb := strings.TrimSpace(mr.TargetBranch); tb != "" {
-							addBaseHint(matchedRepo.Name, tb)
-							addBaseHint(projSlug, tb)
-						}
-						if strings.TrimSpace(mr.AuthorUsername) != "" || strings.TrimSpace(mr.AuthorName) != "" {
-							if !matchesCodeHostIdentity(curUser, conn.Username, authorAliases, mr.AuthorUsername, mr.AuthorName) {
-								continue
+				if mrCommitLister, ok := client.(components.MergeRequestCommitLister); ok {
+					mrs, merr := client.ListMergeRequestsByBranch(gCtx, projSlug, br)
+					if merr == nil && len(mrs) > 0 {
+						for _, mr := range mrs {
+							if tb := strings.TrimSpace(mr.TargetBranch); tb != "" {
+								addBaseHint(matchedRepo.Name, tb)
+								addBaseHint(projSlug, tb)
 							}
-						}
-						if iid := extractMRIID(mr.ID); iid > 0 {
-							if mrCommits, cmErr := client.ListMergeRequestCommits(gCtx, projSlug, iid); cmErr == nil {
-								appendCommits(mrCommits)
+							if strings.TrimSpace(mr.AuthorUsername) != "" || strings.TrimSpace(mr.AuthorName) != "" {
+								if !matchesCodeHostIdentity(curUser, conn.Username, authorAliases, mr.AuthorUsername, mr.AuthorName) {
+									continue
+								}
+							}
+							if iid := extractMRIID(mr.ID); iid > 0 {
+								if mrCommits, cmErr := mrCommitLister.ListMergeRequestCommits(gCtx, projSlug, iid); cmErr == nil {
+									appendCommits(mrCommits)
+								}
 							}
 						}
 					}
@@ -1014,15 +1007,10 @@ func (s *Service) syncTaskRemoteCommits(
 				cCtx, cCancel := context.WithTimeout(ctx, 8*time.Second)
 				var cmpCommits []components.RemoteCommit
 				var cmpErr error
-				switch conn.Driver {
-				case "gitlab":
-					if client, cerr := getGitLabClient(cCtx, conn); cerr == nil {
-						cmpCommits, cmpErr = client.CompareBranchCommits(cCtx, projSlug, baseRef, br)
-					} else {
-						cmpErr = cerr
-					}
-				case "github":
-					cmpCommits, cmpErr = s.buildGitHubClient(conn).CompareBranchCommits(cCtx, projSlug, baseRef, br)
+				if client, cerr := getCodeHostClient(cCtx, conn); cerr == nil {
+					cmpCommits, cmpErr = client.CompareBranchCommits(cCtx, projSlug, baseRef, br)
+				} else {
+					cmpErr = cerr
 				}
 				cCancel()
 				if cmpErr != nil || len(cmpCommits) == 0 {
@@ -1134,14 +1122,14 @@ func (s *Service) runJiraAutoTriage(ctx context.Context, activeTasks []domain.Ta
 
 	now := time.Now().UTC()
 	for _, conn := range issueConns {
-		if !conn.Enabled || conn.Driver != "jira" {
+		if !conn.Enabled {
 			continue
 		}
 		qCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		tracker, cerr := s.buildIssueTracker(conn)
 		if cerr != nil {
 			cancel()
-			warnings = append(warnings, fmt.Sprintf("Jira %s 初始化失败: %v", conn.Name, cerr))
+			warnings = append(warnings, fmt.Sprintf("工单系统 %s 初始化失败: %v", conn.Name, cerr))
 			continue
 		}
 		items, serr := tracker.SearchIssues(qCtx, components.IssueQuery{
@@ -1150,7 +1138,7 @@ func (s *Service) runJiraAutoTriage(ctx context.Context, activeTasks []domain.Ta
 		})
 		cancel()
 		if serr != nil {
-			warnings = append(warnings, fmt.Sprintf("Jira %s 拉取本人未关闭工单失败: %v", conn.Name, serr))
+			warnings = append(warnings, fmt.Sprintf("工单系统 %s 拉取本人未关闭工单失败: %v", conn.Name, serr))
 			continue
 		}
 
@@ -1176,16 +1164,17 @@ func (s *Service) runJiraAutoTriage(ctx context.Context, activeTasks []domain.Ta
 
 			// 1. Always bind issue into matched parent task's remote_links
 			if _, uerr := store.UpsertRemoteLink(ctx, domain.RemoteLink{
-				ID:           uuid.NewString(),
-				TaskID:       matched.ID,
-				ConnectionID: conn.ID,
-				RemoteKind:   "issue",
-				RemoteKey:    key,
-				Title:        strings.TrimSpace(item.Title),
-				RemoteState:  strings.TrimSpace(item.Status),
-				WebURL:       strings.TrimSpace(item.WebURL),
-				SyncedAt:     now,
-				CreatedAt:    now,
+				ID:            uuid.NewString(),
+				TaskID:        matched.ID,
+				ConnectionID:  conn.ID,
+				RemoteKind:    "issue",
+				RemoteKey:     key,
+				Title:         strings.TrimSpace(item.Title),
+				RemoteState:   strings.TrimSpace(item.Status),
+				StateCategory: strings.TrimSpace(item.StatusCategory),
+				WebURL:        strings.TrimSpace(item.WebURL),
+				SyncedAt:      now,
+				CreatedAt:     now,
 			}); uerr != nil {
 				continue
 			}
@@ -1229,7 +1218,7 @@ func (s *Service) runJiraAutoTriage(ctx context.Context, activeTasks []domain.Ta
 				if staged, serr := s.stageAutoTriageBotConfirmation(ctx, store, cfg, *matched, item, enqIn); serr == nil && staged {
 					confirmStaged++
 				} else if serr != nil {
-					warnings = append(warnings, fmt.Sprintf("工单 %s 企微确认推送失败: %v", key, serr))
+					warnings = append(warnings, fmt.Sprintf("工单 %s 机器人确认推送失败: %v", key, serr))
 				}
 			}
 		}

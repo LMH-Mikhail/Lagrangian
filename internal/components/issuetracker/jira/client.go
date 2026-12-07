@@ -34,6 +34,26 @@ type Client struct {
 	http *http.Client
 }
 
+var _ components.IssueTracker = (*Client)(nil)
+
+func init() {
+	components.RegisterIssueTrackerDriver(components.IssueTrackerDriverSpec{
+		Driver:             "jira",
+		SupportedAuthTypes: []string{"pat", "basic"},
+		DefaultAuthType:    "pat",
+		NewClient: func(cfg components.DriverConfig) components.IssueTracker {
+			return New(Config{
+				ID:       cfg.ID,
+				Name:     cfg.Name,
+				BaseURL:  cfg.BaseURL,
+				AuthType: cfg.AuthType,
+				Username: cfg.Username,
+				Secret:   cfg.Secret,
+			})
+		},
+	})
+}
+
 func New(cfg Config) *Client {
 	cfg.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	return &Client{
@@ -133,7 +153,11 @@ func (c *Client) SearchIssues(ctx context.Context, query components.IssueQuery) 
 			Fields struct {
 				Summary string `json:"summary"`
 				Status  struct {
-					Name string `json:"name"`
+					Name           string `json:"name"`
+					StatusCategory *struct {
+						Key  string `json:"key"`
+						Name string `json:"name"`
+					} `json:"statusCategory"`
 				} `json:"status"`
 				Assignee *struct {
 					DisplayName string `json:"displayName"`
@@ -155,12 +179,17 @@ func (c *Client) SearchIssues(ctx context.Context, query components.IssueQuery) 
 				assignee = it.Fields.Assignee.Name
 			}
 		}
+		cat := ""
+		if it.Fields.Status.StatusCategory != nil {
+			cat = normalizeJiraStatusCategory(it.Fields.Status.StatusCategory.Key, it.Fields.Status.StatusCategory.Name)
+		}
 		items = append(items, components.IssueItem{
-			Key:      it.Key,
-			Title:    it.Fields.Summary,
-			Status:   it.Fields.Status.Name,
-			Assignee: assignee,
-			WebURL:   c.cfg.BaseURL + "/browse/" + it.Key,
+			Key:            it.Key,
+			Title:          it.Fields.Summary,
+			Status:         it.Fields.Status.Name,
+			StatusCategory: cat,
+			Assignee:       assignee,
+			WebURL:         c.cfg.BaseURL + "/browse/" + it.Key,
 		})
 	}
 	return items, nil
@@ -182,7 +211,11 @@ func (c *Client) GetIssueDetail(ctx context.Context, key string) (components.Iss
 			Summary     string `json:"summary"`
 			Description string `json:"description"`
 			Status      struct {
-				Name string `json:"name"`
+				Name           string `json:"name"`
+				StatusCategory *struct {
+					Key  string `json:"key"`
+					Name string `json:"name"`
+				} `json:"statusCategory"`
 			} `json:"status"`
 			Priority *struct {
 				Name string `json:"name"`
@@ -232,13 +265,18 @@ func (c *Client) GetIssueDetail(ctx context.Context, key string) (components.Iss
 		return strings.TrimSpace(u.Name)
 	}
 
+	detCat := ""
+	if resp.Fields.Status.StatusCategory != nil {
+		detCat = normalizeJiraStatusCategory(resp.Fields.Status.StatusCategory.Key, resp.Fields.Status.StatusCategory.Name)
+	}
 	det := components.IssueDetail{
 		IssueItem: components.IssueItem{
-			Key:      resp.Key,
-			Title:    resp.Fields.Summary,
-			Status:   resp.Fields.Status.Name,
-			Assignee: pickUser(resp.Fields.Assignee),
-			WebURL:   c.cfg.BaseURL + "/browse/" + resp.Key,
+			Key:            resp.Key,
+			Title:          resp.Fields.Summary,
+			Status:         resp.Fields.Status.Name,
+			StatusCategory: detCat,
+			Assignee:       pickUser(resp.Fields.Assignee),
+			WebURL:         c.cfg.BaseURL + "/browse/" + resp.Key,
 		},
 		ConnectionID: c.cfg.ID,
 		Reporter:     pickUser(resp.Fields.Reporter),
@@ -366,6 +404,26 @@ func BuildJQL(query components.IssueQuery) string {
 		return "ORDER BY updated DESC"
 	}
 	return strings.Join(clauses, " AND ") + " ORDER BY updated DESC"
+}
+
+func normalizeJiraStatusCategory(key, name string) string {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "new":
+		return "todo"
+	case "indeterminate":
+		return "in_progress"
+	case "done":
+		return "done"
+	}
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "to do":
+		return "todo"
+	case "in progress":
+		return "in_progress"
+	case "done":
+		return "done"
+	}
+	return ""
 }
 
 func quoteJQL(v string) string {

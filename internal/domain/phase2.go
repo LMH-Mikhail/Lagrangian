@@ -23,16 +23,17 @@ type IntegrationConnection struct {
 }
 
 type RemoteLink struct {
-	ID           string    `json:"id"`
-	TaskID       string    `json:"task_id"`
-	ConnectionID string    `json:"connection_id"`
-	RemoteKind   string    `json:"remote_kind"` // "issue" | "merge_request"
-	RemoteKey    string    `json:"remote_key"`
-	Title        string    `json:"title"`
-	RemoteState  string    `json:"remote_state"`
-	WebURL       string    `json:"web_url"`
-	SyncedAt     time.Time `json:"synced_at"`
-	CreatedAt    time.Time `json:"created_at"`
+	ID            string    `json:"id"`
+	TaskID        string    `json:"task_id"`
+	ConnectionID  string    `json:"connection_id"`
+	RemoteKind    string    `json:"remote_kind"` // "issue" | "merge_request"
+	RemoteKey     string    `json:"remote_key"`
+	Title         string    `json:"title"`
+	RemoteState   string    `json:"remote_state"`
+	StateCategory string    `json:"state_category,omitempty"` // normalized: "todo" | "in_progress" | "done"
+	WebURL        string    `json:"web_url"`
+	SyncedAt      time.Time `json:"synced_at"`
+	CreatedAt     time.Time `json:"created_at"`
 }
 
 // IssueFollowup records local-only tracking state (paused / pending_retest / verified)

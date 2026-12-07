@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -13,16 +12,13 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/lagrangian-dev/lagrangian/internal/components"
-	"github.com/lagrangian-dev/lagrangian/internal/components/codehost/github"
-	"github.com/lagrangian-dev/lagrangian/internal/components/codehost/gitlab"
-	"github.com/lagrangian-dev/lagrangian/internal/components/issuetracker/jira"
 	"github.com/lagrangian-dev/lagrangian/internal/components/knowledge"
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 	"github.com/lagrangian-dev/lagrangian/internal/platform/secrets"
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
-// --- External Integration Connections (GitLab / Jira) ---
+// --- External Integration Connections (CodeHost / IssueTracker via L2 Registry) ---
 
 type CreateConnectionInput struct {
 	ConnectionID string            `json:"connection_id,omitempty"` // optional: used by TestConnectionDraft when editing an existing connection
@@ -55,31 +51,162 @@ func (s *Service) ListConnections(ctx context.Context, kind string) ([]domain.In
 	return store.ListConnections(ctx, strings.TrimSpace(kind))
 }
 
+func inferDriverKind(kind, driver string) (string, error) {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	d := strings.ToLower(strings.TrimSpace(driver))
+	if k == "" {
+		if _, ok := components.GetCodeHostDriver(d); ok {
+			k = "code_host"
+		} else if _, ok := components.GetIssueTrackerDriver(d); ok {
+			k = "issue_tracker"
+		}
+	}
+	switch k {
+	case "code_host":
+		if _, ok := components.GetCodeHostDriver(d); ok {
+			return k, nil
+		}
+	case "issue_tracker":
+		if _, ok := components.GetIssueTrackerDriver(d); ok {
+			return k, nil
+		}
+	}
+	return "", fmt.Errorf("%w: 当前支持 code_host(%s) 与 issue_tracker(%s)",
+		ErrValidation,
+		strings.Join(components.SupportedCodeHostDrivers(), "/"),
+		strings.Join(components.SupportedIssueTrackerDrivers(), "/"))
+}
+
+func normalizeDriverBaseURL(kind, driver, raw string) string {
+	u := strings.TrimRight(strings.TrimSpace(raw), "/")
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "code_host":
+		if spec, ok := components.GetCodeHostDriver(driver); ok && spec.NormalizeBaseURL != nil {
+			return spec.NormalizeBaseURL(u)
+		}
+	case "issue_tracker":
+		if spec, ok := components.GetIssueTrackerDriver(driver); ok && spec.NormalizeBaseURL != nil {
+			return spec.NormalizeBaseURL(u)
+		}
+	}
+	return u
+}
+
+func (s *Service) verifyConnectionDraft(
+	ctx context.Context,
+	kind, driver, baseURL, authType, username, rawSecret string,
+	existingConn *domain.IntegrationConnection,
+	includeStatuses bool,
+) (identity string, secretToStore string, statuses []string, err error) {
+	switch kind {
+	case "code_host":
+		spec, ok := components.GetCodeHostDriver(driver)
+		if !ok {
+			return "", "", nil, fmt.Errorf("不支持的代码托管驱动 %q", driver)
+		}
+		if authType == "oauth_password" {
+			if spec.ExchangePasswordToken == nil {
+				return "", "", nil, fmt.Errorf("驱动 %s 不支持 oauth_password 认证", driver)
+			}
+			if rawSecret == "" && existingConn != nil && existingConn.AuthType == "oauth_password" {
+				testConn := *existingConn
+				testConn.BaseURL = baseURL
+				testConn.Username = username
+				client, berr := s.openCodeHost(ctx, testConn)
+				if berr != nil {
+					return "", "", nil, berr
+				}
+				ident, terr := client.TestConnection(ctx)
+				return ident, "", nil, terr
+			}
+			if username == "" || rawSecret == "" {
+				return "", "", nil, fmt.Errorf("%s OAuth2 密码登录需填写用户名和密码", driver)
+			}
+			sess, xerr := spec.ExchangePasswordToken(ctx, baseURL, username, rawSecret)
+			if xerr != nil {
+				return "", "", nil, xerr
+			}
+			client := spec.NewClient(components.DriverConfig{
+				BaseURL:  baseURL,
+				AuthType: authType,
+				Username: username,
+				Secret:   sess.AccessToken,
+			})
+			ident, terr := client.TestConnection(ctx)
+			if terr != nil {
+				return "", "", nil, terr
+			}
+			enc, merr := sess.MarshalString()
+			if merr != nil {
+				return "", "", nil, merr
+			}
+			return ident, enc, nil, nil
+		}
+		effectiveSec := rawSecret
+		if effectiveSec == "" && existingConn != nil {
+			effectiveSec, _ = s.resolveSecret(existingConn.SecretRef)
+		}
+		if effectiveSec == "" {
+			return "", "", nil, fmt.Errorf("请填写 %s Personal Access Token", driver)
+		}
+		client := spec.NewClient(components.DriverConfig{
+			BaseURL:  baseURL,
+			AuthType: authType,
+			Username: username,
+			Secret:   effectiveSec,
+		})
+		ident, terr := client.TestConnection(ctx)
+		if terr != nil {
+			return "", "", nil, terr
+		}
+		return ident, rawSecret, nil, nil
+
+	case "issue_tracker":
+		spec, ok := components.GetIssueTrackerDriver(driver)
+		if !ok {
+			return "", "", nil, fmt.Errorf("不支持的外部工单驱动 %q", driver)
+		}
+		effectiveSec := rawSecret
+		if effectiveSec == "" && existingConn != nil {
+			effectiveSec, _ = s.resolveSecret(existingConn.SecretRef)
+		}
+		if authType == "basic" && (username == "" || effectiveSec == "") {
+			return "", "", nil, fmt.Errorf("%s Basic 认证需填写用户名和密码/Token", driver)
+		}
+		if authType == "pat" && effectiveSec == "" {
+			return "", "", nil, fmt.Errorf("请填写 %s PAT", driver)
+		}
+		tracker := spec.NewClient(components.DriverConfig{
+			BaseURL:  baseURL,
+			AuthType: authType,
+			Username: username,
+			Secret:   effectiveSec,
+		})
+		ident, terr := tracker.TestConnection(ctx)
+		if terr != nil {
+			return "", "", nil, terr
+		}
+		if includeStatuses {
+			statuses, _ = tracker.ListStatuses(ctx)
+		}
+		return ident, rawSecret, statuses, nil
+	default:
+		return "", "", nil, fmt.Errorf("不支持的连接类型 %q", kind)
+	}
+}
+
 func (s *Service) CreateConnection(ctx context.Context, in CreateConnectionInput) (domain.IntegrationConnection, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
 		return domain.IntegrationConnection{}, err
 	}
-	kind := strings.TrimSpace(in.Kind)
 	driver := strings.ToLower(strings.TrimSpace(in.Driver))
-	if kind == "" {
-		switch driver {
-		case "gitlab", "github":
-			kind = "code_host"
-		case "jira":
-			kind = "issue_tracker"
-		}
-	}
-	validCombo := (kind == "code_host" && (driver == "gitlab" || driver == "github")) ||
-		(kind == "issue_tracker" && driver == "jira")
-	if !validCombo {
-		return domain.IntegrationConnection{}, fmt.Errorf("%w: 当前支持 code_host(gitlab/github) 与 issue_tracker(jira)", ErrValidation)
+	kind, err := inferDriverKind(in.Kind, driver)
+	if err != nil {
+		return domain.IntegrationConnection{}, err
 	}
 	name := strings.TrimSpace(in.Name)
-	baseURL := strings.TrimRight(strings.TrimSpace(in.BaseURL), "/")
-	if driver == "github" {
-		baseURL = github.NormalizeBaseURL(baseURL)
-	}
+	baseURL := normalizeDriverBaseURL(kind, driver, in.BaseURL)
 	if name == "" || baseURL == "" {
 		return domain.IntegrationConnection{}, fmt.Errorf("%w: 连接名称与服务地址不能为空", ErrValidation)
 	}
@@ -87,78 +214,17 @@ func (s *Service) CreateConnection(ctx context.Context, in CreateConnectionInput
 	if authType == "" {
 		authType = "pat"
 	}
-	if err := validateConnectionAuthType(driver, authType); err != nil {
+	if err := validateConnectionAuthType(kind, driver, authType); err != nil {
 		return domain.IntegrationConnection{}, err
 	}
 	username := strings.TrimSpace(in.Username)
 	rawSecret := strings.TrimSpace(in.Secret)
-	secretToStore := rawSecret
 
 	// Always verify remote connectivity before persisting any connection or secret.
 	now := time.Now().UTC()
-	switch driver {
-	case "gitlab":
-		if authType == "oauth_password" {
-			if username == "" || rawSecret == "" {
-				return domain.IntegrationConnection{}, fmt.Errorf("%w: GitLab OAuth2 密码登录需填写用户名和密码", ErrValidation)
-			}
-			session, err := gitlab.New(gitlab.Config{BaseURL: baseURL}).ExchangePasswordToken(ctx, username, rawSecret)
-			if err != nil {
-				return domain.IntegrationConnection{}, fmt.Errorf("%w: %v", ErrValidation, err)
-			}
-			if _, err := gitlab.New(gitlab.Config{
-				BaseURL:  baseURL,
-				AuthType: authType,
-				Username: username,
-				Secret:   session.AccessToken,
-			}).TestConnection(ctx); err != nil {
-				return domain.IntegrationConnection{}, fmt.Errorf("%w: 连通性校验未通过，未保存连接：%v", ErrValidation, err)
-			}
-			enc, err := json.Marshal(session)
-			if err != nil {
-				return domain.IntegrationConnection{}, err
-			}
-			secretToStore = string(enc)
-		} else {
-			if rawSecret == "" {
-				return domain.IntegrationConnection{}, fmt.Errorf("%w: GitLab PAT 不能为空", ErrValidation)
-			}
-			if _, err := gitlab.New(gitlab.Config{
-				BaseURL:  baseURL,
-				AuthType: authType,
-				Username: username,
-				Secret:   rawSecret,
-			}).TestConnection(ctx); err != nil {
-				return domain.IntegrationConnection{}, fmt.Errorf("%w: 连通性校验未通过，未保存连接：%v", ErrValidation, err)
-			}
-		}
-	case "github":
-		if rawSecret == "" {
-			return domain.IntegrationConnection{}, fmt.Errorf("%w: GitHub PAT 不能为空", ErrValidation)
-		}
-		if _, err := github.New(github.Config{
-			BaseURL:  baseURL,
-			AuthType: authType,
-			Username: username,
-			Secret:   rawSecret,
-		}).TestConnection(ctx); err != nil {
-			return domain.IntegrationConnection{}, fmt.Errorf("%w: 连通性校验未通过，未保存连接：%v", ErrValidation, err)
-		}
-	case "jira":
-		if authType == "basic" && (username == "" || rawSecret == "") {
-			return domain.IntegrationConnection{}, fmt.Errorf("%w: Jira Basic 认证需填写用户名和密码/Token", ErrValidation)
-		}
-		if authType == "pat" && rawSecret == "" {
-			return domain.IntegrationConnection{}, fmt.Errorf("%w: Jira PAT 不能为空", ErrValidation)
-		}
-		if _, err := jira.New(jira.Config{
-			BaseURL:  baseURL,
-			AuthType: authType,
-			Username: username,
-			Secret:   rawSecret,
-		}).TestConnection(ctx); err != nil {
-			return domain.IntegrationConnection{}, fmt.Errorf("%w: 连通性校验未通过，未保存连接：%v", ErrValidation, err)
-		}
+	_, secretToStore, _, verr := s.verifyConnectionDraft(ctx, kind, driver, baseURL, authType, username, rawSecret, nil, false)
+	if verr != nil {
+		return domain.IntegrationConnection{}, fmt.Errorf("%w: 连通性校验未通过，未保存连接：%v", ErrValidation, verr)
 	}
 
 	id := uuid.NewString()
@@ -223,16 +289,13 @@ func (s *Service) UpdateConnection(ctx context.Context, id string, in UpdateConn
 		}
 	}
 	if in.BaseURL != nil {
-		if v := strings.TrimRight(strings.TrimSpace(*in.BaseURL), "/"); v != "" {
-			if conn.Driver == "github" {
-				v = github.NormalizeBaseURL(v)
-			}
+		if v := normalizeDriverBaseURL(conn.Kind, conn.Driver, *in.BaseURL); v != "" {
 			conn.BaseURL = v
 		}
 	}
 	if in.AuthType != nil {
 		v := strings.ToLower(strings.TrimSpace(*in.AuthType))
-		if err := validateConnectionAuthType(conn.Driver, v); err != nil {
+		if err := validateConnectionAuthType(conn.Kind, conn.Driver, v); err != nil {
 			return domain.IntegrationConnection{}, err
 		}
 		conn.AuthType = v
@@ -256,92 +319,13 @@ func (s *Service) UpdateConnection(ctx context.Context, id string, in UpdateConn
 
 	if credChanged {
 		nowStr := time.Now().UTC().Format(time.RFC3339)
-		switch conn.Driver {
-		case "gitlab":
-			if conn.AuthType == "oauth_password" {
-				if newRawSecret != "" {
-					if conn.Username == "" {
-						return domain.IntegrationConnection{}, fmt.Errorf("%w: GitLab OAuth2 密码登录需填写用户名", ErrValidation)
-					}
-					session, err := gitlab.New(gitlab.Config{BaseURL: conn.BaseURL}).ExchangePasswordToken(ctx, conn.Username, newRawSecret)
-					if err != nil {
-						return domain.IntegrationConnection{}, fmt.Errorf("%w: %v", ErrValidation, err)
-					}
-					if _, err := gitlab.New(gitlab.Config{
-						BaseURL:  conn.BaseURL,
-						AuthType: conn.AuthType,
-						Username: conn.Username,
-						Secret:   session.AccessToken,
-					}).TestConnection(ctx); err != nil {
-						return domain.IntegrationConnection{}, fmt.Errorf("%w: 连通性校验未通过，未保存修改：%v", ErrValidation, err)
-					}
-					enc, err := json.Marshal(session)
-					if err != nil {
-						return domain.IntegrationConnection{}, err
-					}
-					secretToStore = string(enc)
-				} else {
-					client, err := s.buildGitLabClient(ctx, conn)
-					if err != nil {
-						return domain.IntegrationConnection{}, fmt.Errorf("%w: %v", ErrValidation, err)
-					}
-					if _, err := client.TestConnection(ctx); err != nil {
-						return domain.IntegrationConnection{}, fmt.Errorf("%w: 连通性校验未通过，未保存修改：%v", ErrValidation, err)
-					}
-				}
-			} else {
-				effectiveSec := newRawSecret
-				if effectiveSec == "" {
-					effectiveSec, _ = s.resolveSecret(conn.SecretRef)
-				}
-				if effectiveSec == "" {
-					return domain.IntegrationConnection{}, fmt.Errorf("%w: GitLab PAT 不能为空", ErrValidation)
-				}
-				if _, err := gitlab.New(gitlab.Config{
-					BaseURL:  conn.BaseURL,
-					AuthType: conn.AuthType,
-					Username: conn.Username,
-					Secret:   effectiveSec,
-				}).TestConnection(ctx); err != nil {
-					return domain.IntegrationConnection{}, fmt.Errorf("%w: 连通性校验未通过，未保存修改：%v", ErrValidation, err)
-				}
-			}
-		case "github":
-			effectiveSec := newRawSecret
-			if effectiveSec == "" {
-				effectiveSec, _ = s.resolveSecret(conn.SecretRef)
-			}
-			if effectiveSec == "" {
-				return domain.IntegrationConnection{}, fmt.Errorf("%w: GitHub PAT 不能为空", ErrValidation)
-			}
-			if _, err := github.New(github.Config{
-				BaseURL:  conn.BaseURL,
-				AuthType: conn.AuthType,
-				Username: conn.Username,
-				Secret:   effectiveSec,
-			}).TestConnection(ctx); err != nil {
-				return domain.IntegrationConnection{}, fmt.Errorf("%w: 连通性校验未通过，未保存修改：%v", ErrValidation, err)
-			}
-		case "jira":
-			effectiveSec := newRawSecret
-			if effectiveSec == "" {
-				effectiveSec, _ = s.resolveSecret(conn.SecretRef)
-			}
-			if conn.AuthType == "basic" && (conn.Username == "" || effectiveSec == "") {
-				return domain.IntegrationConnection{}, fmt.Errorf("%w: Jira Basic 认证需填写用户名和密码/Token", ErrValidation)
-			}
-			if conn.AuthType == "pat" && effectiveSec == "" {
-				return domain.IntegrationConnection{}, fmt.Errorf("%w: Jira PAT 不能为空", ErrValidation)
-			}
-			if _, err := jira.New(jira.Config{
-				BaseURL:  conn.BaseURL,
-				AuthType: conn.AuthType,
-				Username: conn.Username,
-				Secret:   effectiveSec,
-			}).TestConnection(ctx); err != nil {
-				return domain.IntegrationConnection{}, fmt.Errorf("%w: 连通性校验未通过，未保存修改：%v", ErrValidation, err)
-			}
+		existing := conn
+		existing.AuthType = origAuthType
+		_, preparedSecret, _, verr := s.verifyConnectionDraft(ctx, conn.Kind, conn.Driver, conn.BaseURL, conn.AuthType, conn.Username, newRawSecret, &existing, false)
+		if verr != nil {
+			return domain.IntegrationConnection{}, fmt.Errorf("%w: 连通性校验未通过，未保存修改：%v", ErrValidation, verr)
 		}
+		secretToStore = preparedSecret
 		conn.LastCheckedAt = nowStr
 		conn.LastError = ""
 	}
@@ -393,10 +377,11 @@ type ConnectionTestResult struct {
 // the instance's available localized status names to assist whitelist selection.
 func (s *Service) TestConnectionDraft(ctx context.Context, in CreateConnectionInput) (ConnectionTestResult, error) {
 	driver := strings.ToLower(strings.TrimSpace(in.Driver))
-	baseURL := strings.TrimRight(strings.TrimSpace(in.BaseURL), "/")
-	if driver == "github" {
-		baseURL = github.NormalizeBaseURL(baseURL)
+	kind, err := inferDriverKind(in.Kind, driver)
+	if err != nil {
+		return ConnectionTestResult{}, err
 	}
+	baseURL := normalizeDriverBaseURL(kind, driver, in.BaseURL)
 	if baseURL == "" {
 		return ConnectionTestResult{}, fmt.Errorf("%w: 服务地址不能为空", ErrValidation)
 	}
@@ -404,7 +389,7 @@ func (s *Service) TestConnectionDraft(ctx context.Context, in CreateConnectionIn
 	if authType == "" {
 		authType = "pat"
 	}
-	if err := validateConnectionAuthType(driver, authType); err != nil {
+	if err := validateConnectionAuthType(kind, driver, authType); err != nil {
 		return ConnectionTestResult{}, err
 	}
 	username := strings.TrimSpace(in.Username)
@@ -421,104 +406,11 @@ func (s *Service) TestConnectionDraft(ctx context.Context, in CreateConnectionIn
 		}
 	}
 
-	switch driver {
-	case "gitlab":
-		if authType == "oauth_password" {
-			if rawSecret == "" && existingConn != nil && existingConn.AuthType == "oauth_password" {
-				testConn := *existingConn
-				testConn.BaseURL = baseURL
-				testConn.Username = username
-				client, err := s.buildGitLabClient(ctx, testConn)
-				if err != nil {
-					return ConnectionTestResult{OK: false, Error: err.Error(), CheckedAt: nowStr}, nil
-				}
-				identity, err := client.TestConnection(ctx)
-				if err != nil {
-					return ConnectionTestResult{OK: false, Error: err.Error(), CheckedAt: nowStr}, nil
-				}
-				return ConnectionTestResult{OK: true, Identity: identity, CheckedAt: nowStr}, nil
-			}
-			if username == "" || rawSecret == "" {
-				return ConnectionTestResult{OK: false, Error: "GitLab OAuth2 密码登录需填写用户名和密码", CheckedAt: nowStr}, nil
-			}
-			session, err := gitlab.New(gitlab.Config{BaseURL: baseURL}).ExchangePasswordToken(ctx, username, rawSecret)
-			if err != nil {
-				return ConnectionTestResult{OK: false, Error: err.Error(), CheckedAt: nowStr}, nil
-			}
-			identity, err := gitlab.New(gitlab.Config{
-				BaseURL:  baseURL,
-				AuthType: authType,
-				Username: username,
-				Secret:   session.AccessToken,
-			}).TestConnection(ctx)
-			if err != nil {
-				return ConnectionTestResult{OK: false, Error: err.Error(), CheckedAt: nowStr}, nil
-			}
-			return ConnectionTestResult{OK: true, Identity: identity, CheckedAt: nowStr}, nil
-		}
-		effectiveSec := rawSecret
-		if effectiveSec == "" && existingConn != nil {
-			effectiveSec, _ = s.resolveSecret(existingConn.SecretRef)
-		}
-		if effectiveSec == "" {
-			return ConnectionTestResult{OK: false, Error: "请填写 Personal Access Token", CheckedAt: nowStr}, nil
-		}
-		identity, err := gitlab.New(gitlab.Config{
-			BaseURL:  baseURL,
-			AuthType: authType,
-			Username: username,
-			Secret:   effectiveSec,
-		}).TestConnection(ctx)
-		if err != nil {
-			return ConnectionTestResult{OK: false, Error: err.Error(), CheckedAt: nowStr}, nil
-		}
-		return ConnectionTestResult{OK: true, Identity: identity, CheckedAt: nowStr}, nil
-
-	case "github":
-		effectiveSec := rawSecret
-		if effectiveSec == "" && existingConn != nil {
-			effectiveSec, _ = s.resolveSecret(existingConn.SecretRef)
-		}
-		if effectiveSec == "" {
-			return ConnectionTestResult{OK: false, Error: "请填写 GitHub Personal Access Token", CheckedAt: nowStr}, nil
-		}
-		identity, err := github.New(github.Config{
-			BaseURL:  baseURL,
-			AuthType: authType,
-			Username: username,
-			Secret:   effectiveSec,
-		}).TestConnection(ctx)
-		if err != nil {
-			return ConnectionTestResult{OK: false, Error: err.Error(), CheckedAt: nowStr}, nil
-		}
-		return ConnectionTestResult{OK: true, Identity: identity, CheckedAt: nowStr}, nil
-
-	case "jira":
-		effectiveSec := rawSecret
-		if effectiveSec == "" && existingConn != nil {
-			effectiveSec, _ = s.resolveSecret(existingConn.SecretRef)
-		}
-		if authType == "basic" && (username == "" || effectiveSec == "") {
-			return ConnectionTestResult{OK: false, Error: "Jira Basic 认证需填写用户名和密码/Token", CheckedAt: nowStr}, nil
-		}
-		if authType == "pat" && effectiveSec == "" {
-			return ConnectionTestResult{OK: false, Error: "请填写 Jira PAT", CheckedAt: nowStr}, nil
-		}
-		client := jira.New(jira.Config{
-			BaseURL:  baseURL,
-			AuthType: authType,
-			Username: username,
-			Secret:   effectiveSec,
-		})
-		identity, err := client.TestConnection(ctx)
-		if err != nil {
-			return ConnectionTestResult{OK: false, Error: err.Error(), CheckedAt: nowStr}, nil
-		}
-		statuses, _ := client.ListStatuses(ctx)
-		return ConnectionTestResult{OK: true, Identity: identity, CheckedAt: nowStr, Statuses: statuses}, nil
-	default:
-		return ConnectionTestResult{}, fmt.Errorf("%w: 不支持的驱动 %q", ErrValidation, driver)
+	identity, _, statuses, terr := s.verifyConnectionDraft(ctx, kind, driver, baseURL, authType, username, rawSecret, existingConn, true)
+	if terr != nil {
+		return ConnectionTestResult{OK: false, Error: terr.Error(), CheckedAt: nowStr}, nil
 	}
+	return ConnectionTestResult{OK: true, Identity: identity, CheckedAt: nowStr, Statuses: statuses}, nil
 }
 
 func (s *Service) TestConnection(ctx context.Context, id string) (ConnectionTestResult, error) {
@@ -530,42 +422,28 @@ func (s *Service) TestConnection(ctx context.Context, id string) (ConnectionTest
 	if err != nil {
 		return ConnectionTestResult{}, err
 	}
-	secretVal, _ := s.resolveSecret(conn.SecretRef)
 
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 	var identity string
 	var testErr error
 
-	switch conn.Driver {
-	case "gitlab":
-		client, err := s.buildGitLabClient(ctx, conn)
-		if err != nil {
-			testErr = err
+	switch conn.Kind {
+	case "code_host":
+		client, cerr := s.openCodeHost(ctx, conn)
+		if cerr != nil {
+			testErr = cerr
 		} else {
 			identity, testErr = client.TestConnection(ctx)
 		}
-	case "github":
-		client := github.New(github.Config{
-			ID:       conn.ID,
-			Name:     conn.Name,
-			BaseURL:  conn.BaseURL,
-			AuthType: conn.AuthType,
-			Username: conn.Username,
-			Secret:   secretVal,
-		})
-		identity, testErr = client.TestConnection(ctx)
-	case "jira":
-		client := jira.New(jira.Config{
-			ID:       conn.ID,
-			Name:     conn.Name,
-			BaseURL:  conn.BaseURL,
-			AuthType: conn.AuthType,
-			Username: conn.Username,
-			Secret:   secretVal,
-		})
-		identity, testErr = client.TestConnection(ctx)
+	case "issue_tracker":
+		tracker, terr := s.buildIssueTracker(conn)
+		if terr != nil {
+			testErr = terr
+		} else {
+			identity, testErr = tracker.TestConnection(ctx)
+		}
 	default:
-		testErr = fmt.Errorf("不支持的驱动 %q", conn.Driver)
+		testErr = fmt.Errorf("不支持的连接类型 %q", conn.Kind)
 	}
 
 	conn.LastCheckedAt = nowStr
@@ -580,54 +458,56 @@ func (s *Service) TestConnection(ctx context.Context, id string) (ConnectionTest
 	return ConnectionTestResult{OK: true, Identity: identity, CheckedAt: nowStr}, nil
 }
 
-// --- GitLab Remote Queries ---
+// --- Unified CodeHost & IssueTracker L2 Helpers ---
 
-func validateConnectionAuthType(driver, authType string) error {
-	switch driver {
-	case "gitlab":
-		if authType != "pat" && authType != "oauth_password" {
-			return fmt.Errorf("%w: GitLab REST API v4 不支持账号密码 Basic Auth，请使用 pat 或 oauth_password", ErrValidation)
-		}
-	case "github":
-		if authType != "pat" {
-			return fmt.Errorf("%w: GitHub REST API 仅支持 Personal Access Token (pat)", ErrValidation)
-		}
-	case "jira":
-		if authType != "pat" && authType != "basic" {
-			return fmt.Errorf("%w: Jira 认证方式仅支持 pat 或 basic", ErrValidation)
-		}
-	default:
-		return fmt.Errorf("%w: 不支持的驱动 %q", ErrValidation, driver)
+func validateConnectionAuthType(kind, driver, authType string) error {
+	if err := components.ValidateDriverAuth(kind, driver, authType); err != nil {
+		return fmt.Errorf("%w: %v", ErrValidation, err)
 	}
 	return nil
 }
 
-func (s *Service) buildGitLabClient(ctx context.Context, conn domain.IntegrationConnection) (*gitlab.Client, error) {
+func (s *Service) resolveCodeHostEffectiveSecret(ctx context.Context, conn domain.IntegrationConnection, spec components.CodeHostDriverSpec) (string, error) {
 	sec, _ := s.resolveSecret(conn.SecretRef)
 	if conn.AuthType == "oauth_password" {
 		if strings.TrimSpace(sec) == "" {
-			return nil, fmt.Errorf("GitLab OAuth2 会话不存在，请重新配置密码登录或改用 PAT")
+			return "", fmt.Errorf("%s OAuth2 会话不存在，请重新配置密码登录或改用 PAT", spec.Driver)
 		}
-		var session gitlab.OAuthSession
-		if err := json.Unmarshal([]byte(sec), &session); err != nil || session.AccessToken == "" {
-			return nil, fmt.Errorf("GitLab OAuth2 会话数据无效，请重新配置连接")
+		session, err := components.ParseOAuthSessionPayload(sec)
+		if err != nil || session.AccessToken == "" {
+			return "", fmt.Errorf("%s OAuth2 会话数据无效，请重新配置连接", spec.Driver)
 		}
 		if session.ExpiresAt > 0 && time.Now().Unix()+30 >= session.ExpiresAt {
-			if session.RefreshToken == "" {
-				return nil, fmt.Errorf("GitLab OAuth2 令牌已过期且无 refresh_token，请重新登录或改用 PAT")
+			if session.RefreshToken == "" || spec.RefreshOAuthToken == nil {
+				return "", fmt.Errorf("%s OAuth2 令牌已过期且无 refresh_token，请重新登录或改用 PAT", spec.Driver)
 			}
-			refreshed, err := gitlab.New(gitlab.Config{BaseURL: conn.BaseURL}).RefreshOAuthToken(ctx, session.RefreshToken)
-			if err != nil {
-				return nil, err
+			refreshed, rerr := spec.RefreshOAuthToken(ctx, conn.BaseURL, session.RefreshToken)
+			if rerr != nil {
+				return "", rerr
 			}
 			session = refreshed
-			if enc, err := json.Marshal(session); err == nil && s.secretStore != nil && conn.SecretRef != "" {
-				_ = s.secretStore.Set(conn.SecretRef, string(enc))
+			if enc, merr := session.MarshalString(); merr == nil && s.secretStore != nil && conn.SecretRef != "" {
+				_ = s.secretStore.Set(conn.SecretRef, enc)
 			}
 		}
-		sec = session.AccessToken
+		return session.AccessToken, nil
 	}
-	return gitlab.New(gitlab.Config{
+	return sec, nil
+}
+
+func (s *Service) openCodeHost(ctx context.Context, conn domain.IntegrationConnection) (components.CodeHost, error) {
+	if conn.Kind != "code_host" {
+		return nil, fmt.Errorf("%w: 该连接不是代码托管实例", ErrValidation)
+	}
+	spec, ok := components.GetCodeHostDriver(conn.Driver)
+	if !ok {
+		return nil, fmt.Errorf("%w: 不支持的代码托管驱动 %q", ErrValidation, conn.Driver)
+	}
+	sec, err := s.resolveCodeHostEffectiveSecret(ctx, conn, spec)
+	if err != nil {
+		return nil, err
+	}
+	return spec.NewClient(components.DriverConfig{
 		ID:       conn.ID,
 		Name:     conn.Name,
 		BaseURL:  conn.BaseURL,
@@ -635,18 +515,6 @@ func (s *Service) buildGitLabClient(ctx context.Context, conn domain.Integration
 		Username: conn.Username,
 		Secret:   sec,
 	}), nil
-}
-
-func (s *Service) buildGitHubClient(conn domain.IntegrationConnection) *github.Client {
-	sec, _ := s.resolveSecret(conn.SecretRef)
-	return github.New(github.Config{
-		ID:       conn.ID,
-		Name:     conn.Name,
-		BaseURL:  conn.BaseURL,
-		AuthType: conn.AuthType,
-		Username: conn.Username,
-		Secret:   sec,
-	})
 }
 
 func (s *Service) getCodeHostConn(ctx context.Context, connID string) (domain.IntegrationConnection, error) {
@@ -658,67 +526,39 @@ func (s *Service) getCodeHostConn(ctx context.Context, connID string) (domain.In
 	if err != nil {
 		return domain.IntegrationConnection{}, err
 	}
-	if conn.Kind != "code_host" || (conn.Driver != "gitlab" && conn.Driver != "github") {
-		return conn, fmt.Errorf("%w: 该连接不是支持的代码托管实例 (gitlab/github)", ErrValidation)
+	if _, ok := components.GetCodeHostDriver(conn.Driver); conn.Kind != "code_host" || !ok {
+		return conn, fmt.Errorf("%w: 该连接不是支持的代码托管实例 (%s)", ErrValidation, strings.Join(components.SupportedCodeHostDrivers(), "/"))
 	}
 	return conn, nil
 }
 
-// CodeHostProjects lists repositories/projects from either a GitLab or GitHub connection.
-func (s *Service) CodeHostProjects(ctx context.Context, connID, search string) ([]gitlab.Project, error) {
+// CodeHostProjects lists repositories/projects from any registered CodeHost connection.
+func (s *Service) CodeHostProjects(ctx context.Context, connID, search string) ([]components.CodeHostProject, error) {
 	conn, err := s.getCodeHostConn(ctx, connID)
 	if err != nil {
 		return nil, err
 	}
-	switch conn.Driver {
-	case "gitlab":
-		client, err := s.buildGitLabClient(ctx, conn)
-		if err != nil {
-			return nil, err
-		}
-		return client.ListProjects(ctx, search, 30)
-	case "github":
-		ghProjects, err := s.buildGitHubClient(conn).ListProjects(ctx, search, 30)
-		if err != nil {
-			return nil, err
-		}
-		out := make([]gitlab.Project, 0, len(ghProjects))
-		for _, p := range ghProjects {
-			out = append(out, gitlab.Project{
-				ID:                p.ID,
-				Name:              p.Name,
-				PathWithNamespace: p.PathWithNamespace,
-				DefaultBranch:     p.DefaultBranch,
-				WebURL:            p.WebURL,
-			})
-		}
-		return out, nil
-	default:
-		return nil, fmt.Errorf("%w: 不支持的代码托管驱动 %q", ErrValidation, conn.Driver)
+	client, err := s.openCodeHost(ctx, conn)
+	if err != nil {
+		return nil, err
 	}
+	return client.ListProjects(ctx, search, 30)
 }
 
-// CodeHostMergeRequests lists GitLab MRs or GitHub PRs using a unified contract.
+// CodeHostMergeRequests lists MRs/PRs from any registered CodeHost connection using a unified contract.
 func (s *Service) CodeHostMergeRequests(ctx context.Context, connID, project, scope, state, search string) ([]components.MergeRequest, error) {
 	conn, err := s.getCodeHostConn(ctx, connID)
 	if err != nil {
 		return nil, err
 	}
-	switch conn.Driver {
-	case "gitlab":
-		client, err := s.buildGitLabClient(ctx, conn)
-		if err != nil {
-			return nil, err
-		}
-		return client.QueryMergeRequests(ctx, project, scope, state, search, 20)
-	case "github":
-		return s.buildGitHubClient(conn).QueryPullRequests(ctx, project, scope, state, search, 20)
-	default:
-		return nil, fmt.Errorf("%w: 不支持的代码托管驱动 %q", ErrValidation, conn.Driver)
+	client, err := s.openCodeHost(ctx, conn)
+	if err != nil {
+		return nil, err
 	}
+	return client.QueryMergeRequests(ctx, project, scope, state, search, 20)
 }
 
-// CodeHostRemoteCommits lists remote branch/merged-PR commits from GitLab or GitHub.
+// CodeHostRemoteCommits lists remote branch/merged-PR commits from any registered CodeHost connection.
 func (s *Service) CodeHostRemoteCommits(ctx context.Context, connID, project, branch string) ([]components.RemoteCommit, error) {
 	conn, err := s.getCodeHostConn(ctx, connID)
 	if err != nil {
@@ -728,21 +568,14 @@ func (s *Service) CodeHostRemoteCommits(ctx context.Context, connID, project, br
 	if len(authors) == 0 {
 		authors = s.Config().Git.AuthorAliases
 	}
-	switch conn.Driver {
-	case "gitlab":
-		client, err := s.buildGitLabClient(ctx, conn)
-		if err != nil {
-			return nil, err
-		}
-		return client.ListRemoteCommits(ctx, project, branch, authors)
-	case "github":
-		return s.buildGitHubClient(conn).ListRemoteCommits(ctx, project, branch, authors)
-	default:
-		return nil, fmt.Errorf("%w: 不支持的代码托管驱动 %q", ErrValidation, conn.Driver)
+	client, err := s.openCodeHost(ctx, conn)
+	if err != nil {
+		return nil, err
 	}
+	return client.ListRemoteCommits(ctx, project, branch, authors)
 }
 
-// CodeHostBranches searches/lists remote branches for a project on GitLab or GitHub
+// CodeHostBranches searches/lists remote branches for a project on any registered CodeHost
 // honoring the connection's branch_limit & branch_sort options (with optional override).
 func (s *Service) CodeHostBranches(ctx context.Context, connID, project, search string, limitOverride int) ([]string, error) {
 	conn, err := s.getCodeHostConn(ctx, connID)
@@ -756,42 +589,27 @@ func (s *Service) CodeHostBranches(ctx context.Context, connID, project, search 
 			limit = 1000
 		}
 	}
-	switch conn.Driver {
-	case "gitlab":
-		client, err := s.buildGitLabClient(ctx, conn)
-		if err != nil {
-			return nil, err
-		}
-		items, err := client.QueryBranches(ctx, project, gitlab.BranchQueryOptions{
-			Limit:  limit,
-			Sort:   sortMode,
-			Search: search,
-		})
-		if err != nil {
-			return nil, err
-		}
-		out := make([]string, 0, len(items))
-		for _, b := range items {
-			out = append(out, b.Name)
-		}
-		return out, nil
-	case "github":
-		items, err := s.buildGitHubClient(conn).QueryBranches(ctx, project, search, sortMode, limit)
-		if err != nil {
-			return nil, err
-		}
-		out := make([]string, 0, len(items))
-		for _, b := range items {
-			out = append(out, b.Name)
-		}
-		return out, nil
-	default:
-		return nil, fmt.Errorf("%w: 不支持的代码托管驱动 %q", ErrValidation, conn.Driver)
+	client, err := s.openCodeHost(ctx, conn)
+	if err != nil {
+		return nil, err
 	}
+	items, err := client.QueryBranches(ctx, project, components.BranchQueryOptions{
+		Limit:  limit,
+		Sort:   sortMode,
+		Search: search,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(items))
+	for _, b := range items {
+		out = append(out, b.Name)
+	}
+	return out, nil
 }
 
-// Backward-compatible GitLab-named wrappers delegating to unified CodeHost methods.
-func (s *Service) GitLabProjects(ctx context.Context, connID, search string) ([]gitlab.Project, error) {
+// Backward-compatible wrappers delegating to unified CodeHost methods.
+func (s *Service) GitLabProjects(ctx context.Context, connID, search string) ([]components.CodeHostProject, error) {
 	return s.CodeHostProjects(ctx, connID, search)
 }
 
@@ -803,7 +621,7 @@ func (s *Service) GitLabRemoteCommits(ctx context.Context, connID, project, bran
 	return s.CodeHostRemoteCommits(ctx, connID, project, branch)
 }
 
-// --- Jira Remote Queries & Local Followups ---
+// --- IssueTracker Remote Queries & Local Followups ---
 
 type JiraIssueWithFollowup struct {
 	components.IssueItem
@@ -836,20 +654,9 @@ func (s *Service) SearchIssues(ctx context.Context, connID string, q components.
 		q.ProjectKey = strings.TrimSpace(conn.Options["default_project"])
 	}
 
-	sec, _ := s.resolveSecret(conn.SecretRef)
-	var tracker components.IssueTracker
-	switch conn.Driver {
-	case "jira":
-		tracker = jira.New(jira.Config{
-			ID:       conn.ID,
-			Name:     conn.Name,
-			BaseURL:  conn.BaseURL,
-			AuthType: conn.AuthType,
-			Username: conn.Username,
-			Secret:   sec,
-		})
-	default:
-		return nil, fmt.Errorf("%w: 不支持的工单系统驱动 %q", ErrValidation, conn.Driver)
+	tracker, err := s.buildIssueTracker(conn)
+	if err != nil {
+		return nil, err
 	}
 	issues, err := tracker.SearchIssues(ctx, q)
 	if err != nil {
@@ -869,7 +676,7 @@ func (s *Service) SearchIssues(ctx context.Context, connID string, q components.
 	out := make([]IssueWithFollowup, 0, len(issues))
 	for _, item := range issues {
 		// Passively keep any task remote_links for this issue up to date
-		_, _ = store.UpdateRemoteLinkStateByKey(ctx, connID, "issue", item.Key, item.Title, item.Status, item.WebURL, nowSync)
+		_, _ = store.UpdateRemoteLinkStateByKey(ctx, connID, "issue", item.Key, item.Title, item.Status, item.StatusCategory, item.WebURL, nowSync)
 		localState := "active"
 		reason := ""
 		if f, ok := byKey[item.Key]; ok {
@@ -893,20 +700,19 @@ func (s *Service) buildIssueTracker(conn domain.IntegrationConnection) (componen
 	if conn.Kind != "issue_tracker" {
 		return nil, fmt.Errorf("%w: 该连接不是外部工单系统实例", ErrValidation)
 	}
-	sec, _ := s.resolveSecret(conn.SecretRef)
-	switch conn.Driver {
-	case "jira":
-		return jira.New(jira.Config{
-			ID:       conn.ID,
-			Name:     conn.Name,
-			BaseURL:  conn.BaseURL,
-			AuthType: conn.AuthType,
-			Username: conn.Username,
-			Secret:   sec,
-		}), nil
-	default:
+	spec, ok := components.GetIssueTrackerDriver(conn.Driver)
+	if !ok {
 		return nil, fmt.Errorf("%w: 不支持的工单系统驱动 %q", ErrValidation, conn.Driver)
 	}
+	sec, _ := s.resolveSecret(conn.SecretRef)
+	return spec.NewClient(components.DriverConfig{
+		ID:       conn.ID,
+		Name:     conn.Name,
+		BaseURL:  conn.BaseURL,
+		AuthType: conn.AuthType,
+		Username: conn.Username,
+		Secret:   sec,
+	}), nil
 }
 
 func extractIssueKeyFromInput(raw string) string {
@@ -989,7 +795,7 @@ func (s *Service) GetIssueDetail(ctx context.Context, connID, keyOrURL string) (
 		return components.IssueDetail{}, err
 	}
 	det.ConnectionID = conn.ID
-	_, _ = store.UpdateRemoteLinkStateByKey(ctx, conn.ID, "issue", det.Key, det.Title, det.Status, det.WebURL, time.Now().UTC())
+	_, _ = store.UpdateRemoteLinkStateByKey(ctx, conn.ID, "issue", det.Key, det.Title, det.Status, det.StatusCategory, det.WebURL, time.Now().UTC())
 	return det, nil
 }
 
@@ -1066,12 +872,24 @@ func (s *Service) ListIssueFollowups(ctx context.Context, connID, localState str
 // --- Task Remote Links ---
 
 type CreateRemoteLinkInput struct {
-	ConnectionID string `json:"connection_id"`
-	RemoteKind   string `json:"remote_kind"` // "issue" | "merge_request"
-	RemoteKey    string `json:"remote_key"`
-	Title        string `json:"title"`
-	RemoteState  string `json:"remote_state"`
-	WebURL       string `json:"web_url"`
+	ConnectionID  string `json:"connection_id"`
+	RemoteKind    string `json:"remote_kind"` // "issue" | "merge_request"
+	RemoteKey     string `json:"remote_key"`
+	Title         string `json:"title"`
+	RemoteState   string `json:"remote_state"`
+	StateCategory string `json:"state_category"`
+	WebURL        string `json:"web_url"`
+}
+
+func normalizeMRStateCategory(state string) string {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "opened", "open":
+		return "in_progress"
+	case "merged", "closed":
+		return "done"
+	default:
+		return ""
+	}
 }
 
 func (s *Service) LinkRemote(ctx context.Context, taskID string, in CreateRemoteLinkInput) (domain.RemoteLink, error) {
@@ -1088,18 +906,23 @@ func (s *Service) LinkRemote(ctx context.Context, taskID string, in CreateRemote
 	if in.RemoteKind != "issue" && in.RemoteKind != "merge_request" {
 		return domain.RemoteLink{}, fmt.Errorf("%w: remote_kind 仅支持 issue 或 merge_request", ErrValidation)
 	}
+	cat := strings.TrimSpace(in.StateCategory)
+	if cat == "" && in.RemoteKind == "merge_request" {
+		cat = normalizeMRStateCategory(in.RemoteState)
+	}
 	now := time.Now().UTC()
 	return store.UpsertRemoteLink(ctx, domain.RemoteLink{
-		ID:           uuid.NewString(),
-		TaskID:       taskID,
-		ConnectionID: in.ConnectionID,
-		RemoteKind:   in.RemoteKind,
-		RemoteKey:    strings.TrimSpace(in.RemoteKey),
-		Title:        strings.TrimSpace(in.Title),
-		RemoteState:  strings.TrimSpace(in.RemoteState),
-		WebURL:       strings.TrimSpace(in.WebURL),
-		SyncedAt:     now,
-		CreatedAt:    now,
+		ID:            uuid.NewString(),
+		TaskID:        taskID,
+		ConnectionID:  in.ConnectionID,
+		RemoteKind:    in.RemoteKind,
+		RemoteKey:     strings.TrimSpace(in.RemoteKey),
+		Title:         strings.TrimSpace(in.Title),
+		RemoteState:   strings.TrimSpace(in.RemoteState),
+		StateCategory: cat,
+		WebURL:        strings.TrimSpace(in.WebURL),
+		SyncedAt:      now,
+		CreatedAt:     now,
 	})
 }
 
@@ -1177,17 +1000,22 @@ func (s *Service) SyncTaskRemoteLinks(ctx context.Context, taskID string, discov
 				if newURL == "" {
 					newURL = rl.WebURL
 				}
+				newCat := strings.TrimSpace(det.StatusCategory)
+				if newCat == "" {
+					newCat = rl.StateCategory
+				}
 				if _, uerr := store.UpsertRemoteLink(ctx, domain.RemoteLink{
-					ID:           rl.ID,
-					TaskID:       taskID,
-					ConnectionID: rl.ConnectionID,
-					RemoteKind:   "issue",
-					RemoteKey:    rl.RemoteKey,
-					Title:        newTitle,
-					RemoteState:  newState,
-					WebURL:       newURL,
-					SyncedAt:     now,
-					CreatedAt:    rl.CreatedAt,
+					ID:            rl.ID,
+					TaskID:        taskID,
+					ConnectionID:  rl.ConnectionID,
+					RemoteKind:    "issue",
+					RemoteKey:     rl.RemoteKey,
+					Title:         newTitle,
+					RemoteState:   newState,
+					StateCategory: newCat,
+					WebURL:        newURL,
+					SyncedAt:      now,
+					CreatedAt:     rl.CreatedAt,
 				}); uerr == nil {
 					if newState != rl.RemoteState || newTitle != rl.Title {
 						res.IssuesUpdated++
@@ -1217,16 +1045,17 @@ func (s *Service) SyncTaskRemoteLinks(ctx context.Context, taskID string, discov
 					newURL = rl.WebURL
 				}
 				if _, uerr := store.UpsertRemoteLink(ctx, domain.RemoteLink{
-					ID:           rl.ID,
-					TaskID:       taskID,
-					ConnectionID: rl.ConnectionID,
-					RemoteKind:   "merge_request",
-					RemoteKey:    rl.RemoteKey,
-					Title:        newTitle,
-					RemoteState:  newState,
-					WebURL:       newURL,
-					SyncedAt:     now,
-					CreatedAt:    rl.CreatedAt,
+					ID:            rl.ID,
+					TaskID:        taskID,
+					ConnectionID:  rl.ConnectionID,
+					RemoteKind:    "merge_request",
+					RemoteKey:     rl.RemoteKey,
+					Title:         newTitle,
+					RemoteState:   newState,
+					StateCategory: normalizeMRStateCategory(newState),
+					WebURL:        newURL,
+					SyncedAt:      now,
+					CreatedAt:     rl.CreatedAt,
 				}); uerr == nil {
 					if newState != rl.RemoteState || newTitle != rl.Title {
 						res.MRsUpdated++
@@ -1340,16 +1169,17 @@ func (s *Service) SyncTaskRemoteLinks(ctx context.Context, taskID string, discov
 					mapKey := strings.ToUpper(conn.ID + "|" + rk)
 					isNew := !existingMRKeys[mapKey]
 					if _, uerr := store.UpsertRemoteLink(ctx, domain.RemoteLink{
-						ID:           uuid.NewString(),
-						TaskID:       taskID,
-						ConnectionID: conn.ID,
-						RemoteKind:   "merge_request",
-						RemoteKey:    rk,
-						Title:        strings.TrimSpace(mr.Title),
-						RemoteState:  strings.TrimSpace(mr.State),
-						WebURL:       strings.TrimSpace(mr.WebURL),
-						SyncedAt:     now,
-						CreatedAt:    now,
+						ID:            uuid.NewString(),
+						TaskID:        taskID,
+						ConnectionID:  conn.ID,
+						RemoteKind:    "merge_request",
+						RemoteKey:     rk,
+						Title:         strings.TrimSpace(mr.Title),
+						RemoteState:   strings.TrimSpace(mr.State),
+						StateCategory: normalizeMRStateCategory(mr.State),
+						WebURL:        strings.TrimSpace(mr.WebURL),
+						SyncedAt:      now,
+						CreatedAt:     now,
 					}); uerr == nil {
 						existingMRKeys[mapKey] = true
 						if isNew {
@@ -1375,35 +1205,19 @@ func (s *Service) SyncTaskRemoteLinks(ctx context.Context, taskID string, discov
 }
 
 func (s *Service) listCodeHostMRsByBranch(ctx context.Context, conn domain.IntegrationConnection, project, branch string) ([]components.MergeRequest, error) {
-	switch conn.Driver {
-	case "gitlab":
-		client, err := s.buildGitLabClient(ctx, conn)
-		if err != nil {
-			return nil, err
-		}
-		return client.ListMergeRequestsByBranch(ctx, project, branch)
-	case "github":
-		client := s.buildGitHubClient(conn)
-		return client.ListMergeRequestsByBranch(ctx, project, branch)
-	default:
-		return nil, fmt.Errorf("不支持的代码托管驱动 %q", conn.Driver)
+	client, err := s.openCodeHost(ctx, conn)
+	if err != nil {
+		return nil, err
 	}
+	return client.ListMergeRequestsByBranch(ctx, project, branch)
 }
 
 func (s *Service) fetchSingleCodeHostMR(ctx context.Context, conn domain.IntegrationConnection, remoteKey, webURL string) (*components.MergeRequest, error) {
-	switch conn.Driver {
-	case "gitlab":
-		client, err := s.buildGitLabClient(ctx, conn)
-		if err != nil {
-			return nil, err
-		}
-		return client.GetMergeRequestByKeyOrURL(ctx, remoteKey, webURL)
-	case "github":
-		client := s.buildGitHubClient(conn)
-		return client.GetMergeRequestByKeyOrURL(ctx, remoteKey, webURL)
-	default:
-		return nil, fmt.Errorf("不支持的代码托管驱动 %q", conn.Driver)
+	client, err := s.openCodeHost(ctx, conn)
+	if err != nil {
+		return nil, err
 	}
+	return client.GetMergeRequestByKeyOrURL(ctx, remoteKey, webURL)
 }
 
 // --- Generic Knowledge Bases (Local Dir & Remote Git + FTS5) ---

@@ -346,15 +346,16 @@ async function syncRemoteLinks(taskId?: string, discoverMRs = true, silent = fal
   }
 }
 
-function remoteStateBadgeStyle(kind: string, state?: string): Record<string, string> {
+function remoteStateBadgeStyle(kind: string, state?: string, stateCategory?: string): Record<string, string> {
+  const cat = (stateCategory || '').trim().toLowerCase()
   const s = (state || '').trim().toLowerCase()
-  if (s === 'merged' || s === '已解决' || s === '已完成' || s === 'done' || s === 'resolved') {
+  if (cat === 'done' || s === 'merged' || s === 'done' || s === 'resolved') {
     return { background: 'var(--ok-bg)', color: 'var(--accent-emerald)' }
   }
-  if (s === 'opened' || s === 'open' || s === '解决中' || s === '处理中' || s === 'in progress') {
+  if (cat === 'in_progress' || s === 'opened' || s === 'open' || s === 'in progress') {
     return { background: 'var(--bg-active)', color: 'var(--accent-primary)' }
   }
-  if (s === 'closed' || s === '已关闭') {
+  if (s === 'closed') {
     return { opacity: '0.75' }
   }
   if (kind === 'merge_request') {
@@ -1070,7 +1071,7 @@ async function unlinkAgentThread(threadId: string) {
           <button
             class="ghost"
             :disabled="autoSyncingAll"
-            title="扫描全部活跃任务：自动归组 Jira 新工单、反写执行分支/工单、跨仓补齐同名分支并发现本人 MR"
+            title="扫描全部活跃任务：自动归组外部新工单、反写执行分支/工单、跨仓补齐同名分支并发现本人 MR/PR"
             @click="runAutoSyncAllTasks"
           >
             {{ autoSyncingAll ? '同步中…' : '自动同步' }}
@@ -1392,7 +1393,7 @@ async function unlinkAgentThread(threadId: string) {
             </a>
             <code v-else style="white-space: nowrap">{{ rl.remote_key }}</code>
             <span style="flex: 1; min-width: 0">{{ rl.title }}</span>
-            <span class="badge" :style="remoteStateBadgeStyle(rl.remote_kind, rl.remote_state)">
+            <span class="badge" :style="remoteStateBadgeStyle(rl.remote_kind, rl.remote_state, rl.state_category)">
               {{ remoteStateLabel(rl.remote_kind, rl.remote_state) }}
             </span>
             <button class="ghost danger" @click="unlinkRemote(rl.id)">解绑</button>
@@ -1685,9 +1686,9 @@ async function unlinkAgentThread(threadId: string) {
           <div class="auto-scope-box stack" style="gap: 10px">
             <div class="row" style="justify-content: space-between; align-items: center">
               <div class="stack" style="gap: 2px">
-                <strong style="font-size: 13px">Jira 自动归集与联动规则（专项范围）</strong>
+                <strong style="font-size: 13px">外部工单自动归集与联动规则（专项范围）</strong>
                 <span class="muted" style="font-size: 11.5px">
-                  后台每 5 分钟扫描指派给本人的未关闭 Jira（自动忽略 PROJ-000 等占位号），命中后自动归入本任务。
+                  后台每 5 分钟扫描指派给本人的未关闭工单（自动忽略 PROJ-000 等占位号），命中后自动归入本任务。
                 </span>
               </div>
               <label class="row" style="gap: 6px; cursor: pointer; font-size: 12.5px">
@@ -1752,7 +1753,7 @@ async function unlinkAgentThread(threadId: string) {
                   <textarea
                     v-model="taskMetaDraft.scopeExtraContext"
                     rows="2"
-                    placeholder="例如：测试环境 10.10.x.x，部署与复现说明…"
+                    placeholder="例如：测试环境地址、部署与复现说明…"
                   ></textarea>
                 </label>
               </div>

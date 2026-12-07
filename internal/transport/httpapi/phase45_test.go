@@ -1704,9 +1704,9 @@ echo "已完成日志定位与补丁准备。当前需要人工确认是否允�
 func TestPhase45RemoteHostRepoAutoMirrorAndRemoteBranchWorktree(t *testing.T) {
 	srv, _, token := setupAuthedPhase3Server(t)
 
-	// Create a bare remote git repo with a non-default branch "qdata-master"
-	seedDir := filepath.Join(t.TempDir(), "seed-q-fnd")
-	bareDir := filepath.Join(t.TempDir(), "bare-q-fnd.git")
+	// Create a bare remote git repo with a non-default branch "release-main"
+	seedDir := filepath.Join(t.TempDir(), "seed-web-app")
+	bareDir := filepath.Join(t.TempDir(), "bare-web-app.git")
 	runGit := func(dir string, args ...string) {
 		cmd := exec.Command("git", args...)
 		if dir != "" {
@@ -1725,13 +1725,13 @@ func TestPhase45RemoteHostRepoAutoMirrorAndRemoteBranchWorktree(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(seedDir, "index.ts"), []byte("export const v = 1;\n"), 0o644)
 	runGit(seedDir, "add", ".")
 	runGit(seedDir, "commit", "-m", "init master")
-	runGit(seedDir, "checkout", "-b", "qdata-master")
-	_ = os.WriteFile(filepath.Join(seedDir, "qdata.ts"), []byte("export const q = 'qdata';\n"), 0o644)
+	runGit(seedDir, "checkout", "-b", "release-main")
+	_ = os.WriteFile(filepath.Join(seedDir, "app.ts"), []byte("export const v = 'release';\n"), 0o644)
 	runGit(seedDir, "add", ".")
-	runGit(seedDir, "commit", "-m", "init qdata-master")
+	runGit(seedDir, "commit", "-m", "init release-main")
 	runGit("", "clone", "--bare", seedDir, bareDir)
 
-	// Register a remote_host workspace_repo whose repo_path is a GitLab-style slug ("cloud/q-fnd")
+	// Register a remote_host workspace_repo whose repo_path is a GitLab-style slug ("acme/web-app")
 	// and remote_url points to the bare repo (file:// URL)
 	syncRR := doAuthedJSON(t, srv, token, http.MethodPost, "/api/v1/workstations/sync", map[string]any{
 		"workstation": map[string]any{
@@ -1742,8 +1742,8 @@ func TestPhase45RemoteHostRepoAutoMirrorAndRemoteBranchWorktree(t *testing.T) {
 		"workspace_repos": []map[string]any{
 			{
 				"source_mode": "remote_host",
-				"name":        "q-fnd",
-				"repo_path":   "cloud/q-fnd",
+				"name":        "web-app",
+				"repo_path":   "acme/web-app",
 				"branch":      "master",
 				"remote_url":  "file://" + bareDir,
 			},
@@ -1759,8 +1759,8 @@ func TestPhase45RemoteHostRepoAutoMirrorAndRemoteBranchWorktree(t *testing.T) {
 	var task domain.Task
 	_ = json.Unmarshal(taskRR.Body.Bytes(), &task)
 
-	agentScript := filepath.Join(t.TempDir(), "edit_qdata.sh")
-	if err := os.WriteFile(agentScript, []byte("#!/bin/sh\nset -e\ntest -f qdata.ts\necho 'export const fixed = true;' >> qdata.ts\n"), 0o755); err != nil {
+	agentScript := filepath.Join(t.TempDir(), "edit_app.sh")
+	if err := os.WriteFile(agentScript, []byte("#!/bin/sh\nset -e\ntest -f app.ts\necho 'export const fixed = true;' >> app.ts\n"), 0o755); err != nil {
 		t.Fatalf("write script: %v", err)
 	}
 	rRR := doAuthedJSON(t, srv, token, http.MethodPost, "/api/v1/runner/agents", map[string]any{
@@ -1772,16 +1772,16 @@ func TestPhase45RemoteHostRepoAutoMirrorAndRemoteBranchWorktree(t *testing.T) {
 	var ag domain.AgentRunner
 	_ = json.Unmarshal(rRR.Body.Bytes(), &ag)
 
-	// Submit AutoRun using the remote_host slug "cloud/q-fnd" + remote branch "qdata-master"
+	// Submit AutoRun using the remote_host slug "acme/web-app" + remote branch "release-main"
 	enqRR := doAuthedJSON(t, srv, token, http.MethodPost, "/api/v1/runner/runs", map[string]any{
 		"task_id":     task.ID,
 		"template_id": "bugfix",
 		"runner_id":   ag.ID,
 		"contract": map[string]any{
-			"goal":           "自动克隆远端仓库并基于 qdata-master 修复",
+			"goal":           "自动克隆远端仓库并基于 release-main 修复",
 			"workspace_mode": "worktree",
 			"repos": []map[string]any{
-				{"repo_name": "q-fnd", "repo_path": "cloud/q-fnd", "base_branch": "qdata-master"},
+				{"repo_name": "web-app", "repo_path": "acme/web-app", "base_branch": "release-main"},
 			},
 			"stages": []string{"context_gather", "plan_contract", "execute", "scope_guard", "deliver"},
 		},
@@ -1831,17 +1831,17 @@ func TestPhase45DetachedWorktreeNoPreCreatedBranches(t *testing.T) {
 	var task domain.Task
 	_ = json.Unmarshal(taskRR.Body.Bytes(), &task)
 
-	// AI creates custom branch fix/KDM-999 ONLY in repo-touched, never touches repo-untouched
+	// AI creates custom branch fix/PROJ-999 ONLY in repo-touched, never touches repo-untouched
 	agentScript := filepath.Join(t.TempDir(), "selective_branch.sh")
 	scriptBody := `#!/bin/sh
 set -e
 # Verify both worktrees start on detached HEAD (no pre-created ai/* branch)
 [ "$(git -C ./repo-touched rev-parse --abbrev-ref HEAD)" = "HEAD" ]
 [ "$(git -C ./repo-untouched rev-parse --abbrev-ref HEAD)" = "HEAD" ]
-git -C ./repo-touched checkout -b fix/KDM-999
+git -C ./repo-touched checkout -b fix/PROJ-999
 echo "fixed" >> ./repo-touched/README.md
 git -C ./repo-touched add .
-git -C ./repo-touched commit -m "fix: 【KDM-999】仅修复目标仓库"
+git -C ./repo-touched commit -m "fix: 【PROJ-999】仅修复目标仓库"
 `
 	if err := os.WriteFile(agentScript, []byte(scriptBody), 0o755); err != nil {
 		t.Fatalf("write script: %v", err)
@@ -1861,7 +1861,7 @@ git -C ./repo-touched commit -m "fix: 【KDM-999】仅修复目标仓库"
 		"template_id": "",
 		"runner_id":   ag.ID,
 		"contract": map[string]any{
-			"goal":                "仅在需要修改的仓库创建 fix/KDM-999 分支",
+			"goal":                "仅在需要修改的仓库创建 fix/PROJ-999 分支",
 			"workspace_mode":      "worktree",
 			"step_execution_mode": "single_session",
 			"repos": []map[string]any{
@@ -1882,13 +1882,13 @@ git -C ./repo-touched commit -m "fix: 【KDM-999】仅修复目标仓库"
 	if res.Run.Status != "succeeded" {
 		t.Fatalf("expected succeeded, got status=%s err=%s", res.Run.Status, res.Run.ErrorMsg)
 	}
-	if res.Run.WorkBranch != "fix/KDM-999" || res.Run.CommitSHA == "" || res.Run.DiffSummary == "" {
-		t.Fatalf("expected detected branch fix/KDM-999, commit & diff summary, got branch=%q sha=%q diff=%q",
+	if res.Run.WorkBranch != "fix/PROJ-999" || res.Run.CommitSHA == "" || res.Run.DiffSummary == "" {
+		t.Fatalf("expected detected branch fix/PROJ-999, commit & diff summary, got branch=%q sha=%q diff=%q",
 			res.Run.WorkBranch, res.Run.CommitSHA, res.Run.DiffSummary)
 	}
 	for _, rt := range res.Run.Contract.Repos {
-		if rt.RepoName == "repo-touched" && (rt.WorkBranch != "fix/KDM-999" || rt.CommitSHA == "" || rt.DiffSummary == "") {
-			t.Fatalf("expected repo-touched branch fix/KDM-999, commit & diff, got %+v", rt)
+		if rt.RepoName == "repo-touched" && (rt.WorkBranch != "fix/PROJ-999" || rt.CommitSHA == "" || rt.DiffSummary == "") {
+			t.Fatalf("expected repo-touched branch fix/PROJ-999, commit & diff, got %+v", rt)
 		}
 		if rt.RepoName == "repo-untouched" && (rt.WorkBranch != "" || rt.CommitSHA != "") {
 			t.Fatalf("expected repo-untouched to have NO branch/commit, got %+v", rt)
@@ -1939,7 +1939,7 @@ git -C ./repo-touched commit -m "fix: 【KDM-999】仅修复目标仓库"
 	if reRes.Run.Status != "succeeded" {
 		t.Fatalf("reused worktree run failed: status=%s err=%s", reRes.Run.Status, reRes.Run.ErrorMsg)
 	}
-	if reRes.Run.WorkBranch != "fix/KDM-999" || reRes.Run.CommitSHA != res.Run.CommitSHA || reRes.Run.DiffSummary == "" {
+	if reRes.Run.WorkBranch != "fix/PROJ-999" || reRes.Run.CommitSHA != res.Run.CommitSHA || reRes.Run.DiffSummary == "" {
 		t.Fatalf("expected reused worktree to preserve commit %s & diff summary, got branch=%q sha=%q diff=%q",
 			res.Run.CommitSHA, reRes.Run.WorkBranch, reRes.Run.CommitSHA, reRes.Run.DiffSummary)
 	}

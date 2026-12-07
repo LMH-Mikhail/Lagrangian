@@ -33,12 +33,31 @@ type Client struct {
 	http *http.Client
 }
 
-type Project struct {
-	ID                int    `json:"id"`
-	Name              string `json:"name"`
-	PathWithNamespace string `json:"path_with_namespace"`
-	DefaultBranch     string `json:"default_branch"`
-	WebURL            string `json:"web_url"`
+type Project = components.CodeHostProject
+
+var _ components.CodeHost = (*Client)(nil)
+
+func init() {
+	components.RegisterCodeHostDriver(components.CodeHostDriverSpec{
+		Driver:             "github",
+		SupportedAuthTypes: []string{"pat"},
+		DefaultAuthType:    "pat",
+		GitHTTPUsername:    "x-access-token",
+		NormalizeBaseURL:   NormalizeBaseURL,
+		ProjectWebURL: func(baseURL, fullPath string) string {
+			return "https://github.com/" + strings.TrimLeft(strings.TrimSpace(fullPath), "/")
+		},
+		NewClient: func(cfg components.DriverConfig) components.CodeHost {
+			return New(Config{
+				ID:       cfg.ID,
+				Name:     cfg.Name,
+				BaseURL:  cfg.BaseURL,
+				AuthType: cfg.AuthType,
+				Username: cfg.Username,
+				Secret:   cfg.Secret,
+			})
+		},
+	})
 }
 
 func NormalizeBaseURL(raw string) string {
@@ -146,6 +165,11 @@ func (c *Client) ListProjects(ctx context.Context, search string, perPage int) (
 // ListMergeRequests satisfies components.CodeHost using GitHub Pull Requests.
 func (c *Client) ListMergeRequests(ctx context.Context, project string, state string) ([]components.MergeRequest, error) {
 	return c.QueryPullRequests(ctx, project, "all", state, "", 20)
+}
+
+// QueryMergeRequests adapts GitHub pull request queries to the unified components.CodeHost contract.
+func (c *Client) QueryMergeRequests(ctx context.Context, project, scope, state, search string, limit int) ([]components.MergeRequest, error) {
+	return c.QueryPullRequests(ctx, project, scope, state, search, limit)
 }
 
 // QueryPullRequests lists PRs for a specific owner/repo or searches PRs across repositories.
@@ -427,19 +451,19 @@ func (c *Client) getJSON(ctx context.Context, apiPath string, query url.Values, 
 	return nil
 }
 
-type BranchInfo struct {
-	Name      string
-	CommitSHA string
-}
+type BranchInfo = components.CodeHostBranch
 
 // ListBranches returns up to perPage branches for a GitHub repository (owner/repo or bare repo name).
 func (c *Client) ListBranches(ctx context.Context, project string, perPage int) ([]BranchInfo, error) {
-	return c.QueryBranches(ctx, project, "", "name_asc", perPage)
+	return c.QueryBranches(ctx, project, components.BranchQueryOptions{Sort: "name_asc", Limit: perPage})
 }
 
 // QueryBranches fetches GitHub repository branches (paginated up to limit) with optional
 // case-insensitive substring search and sort order.
-func (c *Client) QueryBranches(ctx context.Context, project, search, sortMode string, limit int) ([]BranchInfo, error) {
+func (c *Client) QueryBranches(ctx context.Context, project string, opts components.BranchQueryOptions) ([]BranchInfo, error) {
+	search := opts.Search
+	sortMode := opts.Sort
+	limit := opts.Limit
 	owner, repoName, ok := splitRepo(project)
 	if !ok {
 		return nil, fmt.Errorf("GitHub 仓库路径无效: %q", project)
@@ -835,12 +859,7 @@ func parseGitHubPRRef(remoteKey, webURL string) (repo, num string) {
 	return "", ""
 }
 
-type TreeEntry struct {
-	Name string `json:"name"`
-	Path string `json:"path"`
-	Type string `json:"type"` // "dir" | "file"
-	Size int64  `json:"size,omitempty"`
-}
+type TreeEntry = components.CodeHostTreeEntry
 
 func encodeGitHubContentPath(p string) string {
 	clean := strings.Trim(strings.TrimSpace(p), "/")

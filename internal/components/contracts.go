@@ -55,8 +55,59 @@ type Component interface {
 // CodeHost abstracts remote Git platforms (GitLab, GitHub, Gitea, etc.).
 type CodeHost interface {
 	Component
-	ListRemoteCommits(ctx context.Context, project, branch string, authors []string) ([]RemoteCommit, error)
+	TestConnection(ctx context.Context) (string, error)
+	GetCurrentUser(ctx context.Context) (CodeHostUser, error)
+	ListProjects(ctx context.Context, search string, limit int) ([]CodeHostProject, error)
 	ListMergeRequests(ctx context.Context, project string, state string) ([]MergeRequest, error)
+	QueryMergeRequests(ctx context.Context, project, scope, state, search string, limit int) ([]MergeRequest, error)
+	ListMergeRequestsByBranch(ctx context.Context, project, branchName string) ([]MergeRequest, error)
+	GetMergeRequestByKeyOrURL(ctx context.Context, remoteKey, webURL string) (*MergeRequest, error)
+	ListRemoteCommits(ctx context.Context, project, branch string, authors []string) ([]RemoteCommit, error)
+	CompareBranchCommits(ctx context.Context, project, fromRef, toRef string) ([]RemoteCommit, error)
+	QueryBranches(ctx context.Context, project string, opts BranchQueryOptions) ([]CodeHostBranch, error)
+	CreateBranch(ctx context.Context, project, newBranch, baseRef string) (CodeHostBranch, error)
+	ListTree(ctx context.Context, project, ref, dirPath string) ([]CodeHostTreeEntry, error)
+	GetFileRaw(ctx context.Context, project, ref, filePath string, maxBytes int64) ([]byte, bool, error)
+}
+
+// MergeRequestCommitLister is an optional CodeHost extension for platforms
+// that expose direct per-MR/PR commit listings by numeric identifier.
+type MergeRequestCommitLister interface {
+	ListMergeRequestCommits(ctx context.Context, project string, iid int) ([]RemoteCommit, error)
+}
+
+type CodeHostProject struct {
+	ID                int    `json:"id"`
+	Name              string `json:"name"`
+	PathWithNamespace string `json:"path_with_namespace"`
+	DefaultBranch     string `json:"default_branch"`
+	WebURL            string `json:"web_url"`
+}
+
+type BranchQueryOptions struct {
+	Limit  int    // max branches to fetch (default 100, clamped 1..1000)
+	Sort   string // "updated_desc" (default) | "name_asc"
+	Search string // optional fuzzy search keyword
+}
+
+type CodeHostBranch struct {
+	Name           string
+	Default        bool
+	CommitSHA      string
+	CommitDate     string
+	CommitSubject  string
+	AuthorName     string
+	AuthorEmail    string
+	CommitterName  string
+	CommitterEmail string
+}
+
+type CodeHostTreeEntry struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+	Type string `json:"type"` // "dir" | "file"
+	Size int64  `json:"size,omitempty"`
+	Mode string `json:"mode,omitempty"`
 }
 
 type RemoteCommit struct {
@@ -89,6 +140,8 @@ type CodeHostUser struct {
 // IssueTracker abstracts external issue systems (Jira, Linear, GitHub Issues, etc.).
 type IssueTracker interface {
 	Component
+	TestConnection(ctx context.Context) (string, error)
+	ListStatuses(ctx context.Context) ([]string, error)
 	SearchIssues(ctx context.Context, query IssueQuery) ([]IssueItem, error)
 	GetIssueDetail(ctx context.Context, key string) (IssueDetail, error)
 	DownloadAttachment(ctx context.Context, contentURL string, maxBytes int64) ([]byte, string, error)
@@ -103,11 +156,12 @@ type IssueQuery struct {
 }
 
 type IssueItem struct {
-	Key      string `json:"key"`
-	Title    string `json:"title"`
-	Status   string `json:"status"`
-	Assignee string `json:"assignee"`
-	WebURL   string `json:"web_url"`
+	Key            string `json:"key"`
+	Title          string `json:"title"`
+	Status         string `json:"status"`
+	StatusCategory string `json:"status_category,omitempty"` // normalized: "todo" | "in_progress" | "done"
+	Assignee       string `json:"assignee"`
+	WebURL         string `json:"web_url"`
 }
 
 type IssueComment struct {

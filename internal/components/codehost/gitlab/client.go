@@ -39,12 +39,55 @@ type Client struct {
 	http *http.Client
 }
 
-type Project struct {
-	ID                int    `json:"id"`
-	Name              string `json:"name"`
-	PathWithNamespace string `json:"path_with_namespace"`
-	DefaultBranch     string `json:"default_branch"`
-	WebURL            string `json:"web_url"`
+type Project = components.CodeHostProject
+
+var (
+	_ components.CodeHost                 = (*Client)(nil)
+	_ components.MergeRequestCommitLister = (*Client)(nil)
+)
+
+func init() {
+	components.RegisterCodeHostDriver(components.CodeHostDriverSpec{
+		Driver:             "gitlab",
+		SupportedAuthTypes: []string{"pat", "oauth_password"},
+		DefaultAuthType:    "pat",
+		GitHTTPUsername:    "oauth2",
+		ProjectWebURL: func(baseURL, fullPath string) string {
+			return strings.TrimRight(strings.TrimSpace(baseURL), "/") + "/" + strings.TrimLeft(strings.TrimSpace(fullPath), "/")
+		},
+		NewClient: func(cfg components.DriverConfig) components.CodeHost {
+			return New(Config{
+				ID:       cfg.ID,
+				Name:     cfg.Name,
+				BaseURL:  cfg.BaseURL,
+				AuthType: cfg.AuthType,
+				Username: cfg.Username,
+				Secret:   cfg.Secret,
+			})
+		},
+		ExchangePasswordToken: func(ctx context.Context, baseURL, username, password string) (components.OAuthSessionPayload, error) {
+			sess, err := New(Config{BaseURL: baseURL}).ExchangePasswordToken(ctx, username, password)
+			if err != nil {
+				return components.OAuthSessionPayload{}, err
+			}
+			return components.OAuthSessionPayload{
+				AccessToken:  sess.AccessToken,
+				RefreshToken: sess.RefreshToken,
+				ExpiresAt:    sess.ExpiresAt,
+			}, nil
+		},
+		RefreshOAuthToken: func(ctx context.Context, baseURL, refreshToken string) (components.OAuthSessionPayload, error) {
+			sess, err := New(Config{BaseURL: baseURL}).RefreshOAuthToken(ctx, refreshToken)
+			if err != nil {
+				return components.OAuthSessionPayload{}, err
+			}
+			return components.OAuthSessionPayload{
+				AccessToken:  sess.AccessToken,
+				RefreshToken: sess.RefreshToken,
+				ExpiresAt:    sess.ExpiresAt,
+			}, nil
+		},
+	})
 }
 
 func New(cfg Config) *Client {
@@ -133,7 +176,7 @@ func (c *Client) ListMergeRequests(ctx context.Context, project, state string) (
 // resolveProjectIdentifier normalizes a GitLab project input:
 // - Full HTTP/SSH URL (e.g. https://gitlab.example.com/group/repo.git or /-/tree/...) -> "group/repo"
 // - Numeric ID or "group/repo" -> kept as-is
-// - Bare short repo name (e.g. "q-fnd") -> resolved via /api/v4/projects search to "group/repo".
+// - Bare short repo name (e.g. "web-app") -> resolved via /api/v4/projects search to "group/repo".
 func (c *Client) resolveProjectIdentifier(ctx context.Context, raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -533,17 +576,7 @@ func (c *Client) getJSON(ctx context.Context, apiPath string, query url.Values, 
 	return nil
 }
 
-type BranchInfo struct {
-	Name           string
-	Default        bool
-	CommitSHA      string
-	CommitDate     string
-	CommitSubject  string
-	AuthorName     string
-	AuthorEmail    string
-	CommitterName  string
-	CommitterEmail string
-}
+type BranchInfo = components.CodeHostBranch
 
 // GetCurrentUser resolves the authenticated GitLab user identity for this connection's token.
 func (c *Client) GetCurrentUser(ctx context.Context) (components.CodeHostUser, error) {
@@ -567,11 +600,7 @@ func (c *Client) GetCurrentUser(ctx context.Context) (components.CodeHostUser, e
 	}, nil
 }
 
-type BranchQueryOptions struct {
-	Limit  int    // max branches to fetch (default 100, clamped 1..1000)
-	Sort   string // "updated_desc" (default) | "name_asc"
-	Search string // optional fuzzy search keyword passed to GitLab API
-}
+type BranchQueryOptions = components.BranchQueryOptions
 
 // ListBranches returns up to limit branches sorted by most recently updated first.
 func (c *Client) ListBranches(ctx context.Context, project string, limit int) ([]BranchInfo, error) {
@@ -849,7 +878,7 @@ func (c *Client) ListMergeRequestsByBranch(ctx context.Context, project, branchN
 }
 
 // GetMergeRequestByKeyOrURL fetches a single GitLab MR by its remote_key
-// (e.g. "cloud/q-fnd!123") or web_url (".../cloud/q-fnd/-/merge_requests/123").
+// (e.g. "acme/web-app!123") or web_url (".../acme/web-app/-/merge_requests/123").
 func (c *Client) GetMergeRequestByKeyOrURL(ctx context.Context, remoteKey, webURL string) (*components.MergeRequest, error) {
 	proj, iid := parseGitLabMRRef(remoteKey, webURL)
 	if proj == "" || iid == "" {
@@ -911,12 +940,7 @@ func parseGitLabMRRef(remoteKey, webURL string) (project, iid string) {
 	return "", ""
 }
 
-type TreeEntry struct {
-	Name string `json:"name"`
-	Path string `json:"path"`
-	Type string `json:"type"` // "dir" | "file"
-	Mode string `json:"mode,omitempty"`
-}
+type TreeEntry = components.CodeHostTreeEntry
 
 func (c *Client) ListTree(ctx context.Context, project, ref, dirPath string) ([]TreeEntry, error) {
 	projID := c.resolveProjectIdentifier(ctx, project)

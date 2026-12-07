@@ -642,14 +642,14 @@ const viewLegendText = computed<string>(() => {
   if (m.kind === 'universe') {
     return `活跃业务主星系（内→外）：任务 ${layerCounts.value.tasks} · 工单 ${layerCounts.value.issues} · 活跃仓库 ${activeMainRepos.value.length} · 周边伴星系：代码仓库库 / 系统组件`
   }
-  if (m.kind === 'product') return `${m.name} 产品线星系 · 内 → 外：任务 · Jira 工单 · 关联项目仓库`
+  if (m.kind === 'product') return `${m.name} 产品线星系 · 内 → 外：任务 · 外部工单 · 关联项目仓库`
   if (m.kind === 'layer') {
     if (m.layer === 'tasks') return '任务轨道 · 内圈：进行中/阻塞 · 外圈：待验收/待规划'
-    if (m.layer === 'issues') return '工单轨道 · 内圈：处理中/重开 · 外圈：待办及其他'
+    if (m.layer === 'issues') return '工单轨道 · 内圈：进行中 / 已关联任务 · 外圈：待办及其他'
     if (m.layer === 'repos') return '项目仓库 · 内圈：活跃任务关联仓库 · 中/外圈：其余分组仓库'
     return '系统组件 · 内圈：核心运行引擎 · 外圈：外部连接与工作节点'
   }
-  return '内 → 外：任务 · Jira 工单 · 项目 · 组件'
+  return '内 → 外：任务 · 外部工单 · 项目 · 组件'
 })
 
 const activeVisibleRings = computed<number[]>(() => {
@@ -776,11 +776,15 @@ const filteredRawNodes = computed<OrbitNode[]>(() => {
         }))
     }
     if (m.layer === 'issues') {
+      const linkedIssueIds = new Set<string>()
+      for (const e of props.snapshot.edges || []) {
+        if (e.kind === 'task_issue' && e.to_id) linkedIssueIds.add(e.to_id)
+      }
       return props.snapshot.nodes
         .filter((n) => n.ring === 2)
         .map((n) => {
-          const st = (n.meta?.remote_state || n.status || '').toLowerCase()
-          const isHot = st.includes('解决中') || st.includes('处理中') || st.includes('重') || st === 'in_progress'
+          const cat = (n.meta?.state_category || '').toLowerCase()
+          const isHot = cat === 'in_progress' || linkedIssueIds.has(n.id)
           return { ...n, ring: (isHot ? 1 : 2) as OrbitNode['ring'] }
         })
     }
@@ -2170,6 +2174,7 @@ const friendlyMetaEntries = computed(() => {
     'workstation_id',
     'repo_path',
     'remote_kind',
+    'state_category',
     'blocker',
     'folded_count',
     'default_branch_source',
@@ -2200,7 +2205,7 @@ const friendlyMetaEntries = computed(() => {
         edges.filter((e) => e.kind === 'task_project' && e.from_id === sel.id).map((e) => e.to_id),
       ).size
       const parts: string[] = []
-      if (issueCnt > 0) parts.push(`${issueCnt} 个 Jira 工单`)
+      if (issueCnt > 0) parts.push(`${issueCnt} 个外部工单`)
       if (projCnt > 0) parts.push(`${projCnt} 个项目`)
       entries.push({
         key: 'linked_summary',
@@ -2227,7 +2232,7 @@ const inspectorRelatedItems = computed<
     for (const e of edges) {
       if (e.kind === 'task_issue' && e.from_id === sel.id) {
         const n = nodeById.get(e.to_id)
-        if (n) out.push({ id: n.id, title: n.label, badge: 'Jira', kind: 'issue' })
+        if (n) out.push({ id: n.id, title: n.label, badge: '工单', kind: 'issue' })
       } else if (e.kind === 'task_project' && e.from_id === sel.id) {
         const n = nodeById.get(e.to_id)
         if (n) out.push({ id: n.id, title: n.label, badge: e.branch || 'main', kind: 'project' })
@@ -2408,7 +2413,7 @@ const selectedNodeLayer = computed<OrbitLayerKind | null>(() => {
 
 function nodeLayerCaption(node: OrbitNode): string {
   if (node.kind === 'task') return '核心任务'
-  if (node.kind === 'issue') return 'Jira 工单'
+  if (node.kind === 'issue') return '外部工单'
   if (node.kind === 'project') return '项目仓库'
   if (node.kind === 'component') return '实时组件'
   if (node.kind === 'product_cluster') return '产品线星团'

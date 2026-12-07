@@ -42,11 +42,12 @@ const (
 )
 
 type orbitTrackedIssue struct {
-	Key          string
-	Title        string
-	RemoteState  string
-	WebURL       string
-	ConnectionID string
+	Key           string
+	Title         string
+	RemoteState   string
+	StateCategory string
+	WebURL        string
+	ConnectionID  string
 }
 
 type Service struct {
@@ -1223,14 +1224,15 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 	// Ring 2: Active tracked external issues (aligned with "工单跟踪": assigned to me, non-done, local_state=active)
 	// Falls back to non-terminal remote_links only when no issue_tracker connection is enabled or reachable.
 	type issueAgg struct {
-		nodeID       string
-		key          string
-		title        string
-		remoteState  string
-		webURL       string
-		connectionID string
-		taskIDs      []string
-		taskSeen     map[string]bool
+		nodeID        string
+		key           string
+		title         string
+		remoteState   string
+		stateCategory string
+		webURL        string
+		connectionID  string
+		taskIDs       []string
+		taskSeen      map[string]bool
 	}
 	linkedTasksByIssue := map[string][]string{}
 	for _, rl := range remoteLinks {
@@ -1272,13 +1274,14 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 				continue
 			}
 			agg := &issueAgg{
-				nodeID:       "issue:" + key,
-				key:          key,
-				title:        item.Title,
-				remoteState:  item.RemoteState,
-				webURL:       item.WebURL,
-				connectionID: item.ConnectionID,
-				taskSeen:     map[string]bool{},
+				nodeID:        "issue:" + key,
+				key:           key,
+				title:         item.Title,
+				remoteState:   item.RemoteState,
+				stateCategory: item.StateCategory,
+				webURL:        item.WebURL,
+				connectionID:  item.ConnectionID,
+				taskSeen:      map[string]bool{},
 			}
 			issueMap[canon] = agg
 			issueOrder = append(issueOrder, canon)
@@ -1289,7 +1292,7 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 			if !activeTaskIDs[rl.TaskID] || rl.RemoteKind != "issue" {
 				continue
 			}
-			if isTerminalIssueState(rl.RemoteState) {
+			if isTerminalIssueState(rl.RemoteState, rl.StateCategory) {
 				continue
 			}
 			key := strings.TrimSpace(rl.RemoteKey)
@@ -1300,13 +1303,14 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 			agg, ok := issueMap[canon]
 			if !ok {
 				agg = &issueAgg{
-					nodeID:       "issue:" + key,
-					key:          key,
-					title:        rl.Title,
-					remoteState:  rl.RemoteState,
-					webURL:       rl.WebURL,
-					connectionID: rl.ConnectionID,
-					taskSeen:     map[string]bool{},
+					nodeID:        "issue:" + key,
+					key:           key,
+					title:         rl.Title,
+					remoteState:   rl.RemoteState,
+					stateCategory: rl.StateCategory,
+					webURL:        rl.WebURL,
+					connectionID:  rl.ConnectionID,
+					taskSeen:      map[string]bool{},
 				}
 				issueMap[canon] = agg
 				issueOrder = append(issueOrder, canon)
@@ -1327,6 +1331,9 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 			"web_url":     agg.webURL,
 			"task_id":     firstTask,
 			"task_ids":    strings.Join(agg.taskIDs, ","),
+		}
+		if agg.stateCategory != "" {
+			meta["state_category"] = agg.stateCategory
 		}
 		if agg.connectionID != "" {
 			meta["connection_id"] = agg.connectionID
@@ -1672,7 +1679,9 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 }
 
 var (
-	reTitleProductCodePrefix = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9_-]{1,15}?)(?:\s*v?\d+(?:\.\d+)*|\s|[\p{Han}\(\[（【])`)
+	reBracketedProductPrefix = regexp.MustCompile(`^[\[\(【（]([A-Za-z][A-Za-z0-9_-]{1,15})[\]\)】）]`)
+	reColonProductPrefix     = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9_-]{1,15})\s*[:：]\s*`)
+	reVersionedProductPrefix = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9_-]{1,15}?)(?:\s*v?\d+\.\d+)`)
 	rePureLatinWord          = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._-]{1,23}$`)
 )
 
@@ -1686,10 +1695,12 @@ func inferTaskProductLine(t domain.Task, linkedIssueKeys []string) (string, stri
 		}
 	}
 	title := strings.TrimSpace(t.Title)
-	if m := reTitleProductCodePrefix.FindStringSubmatch(title); len(m) == 2 {
-		tok := strings.TrimRight(m[1], "-_")
-		if tok != "" {
-			return tok, "auto"
+	for _, re := range []*regexp.Regexp{reBracketedProductPrefix, reColonProductPrefix, reVersionedProductPrefix} {
+		if m := re.FindStringSubmatch(title); len(m) == 2 {
+			tok := strings.TrimRight(m[1], "-_")
+			if tok != "" {
+				return tok, "auto"
+			}
 		}
 	}
 	if rePureLatinWord.MatchString(title) {
@@ -1870,11 +1881,12 @@ func (s *Service) loadOrbitActiveTrackedIssues(ctx context.Context, store *stora
 			}
 			seen[canon] = true
 			out = append(out, orbitTrackedIssue{
-				Key:          key,
-				Title:        item.Title,
-				RemoteState:  item.Status,
-				WebURL:       item.WebURL,
-				ConnectionID: conn.ID,
+				Key:           key,
+				Title:         item.Title,
+				RemoteState:   item.Status,
+				StateCategory: item.StatusCategory,
+				WebURL:        item.WebURL,
+				ConnectionID:  conn.ID,
 			})
 		}
 	}
@@ -1891,11 +1903,18 @@ func (s *Service) loadOrbitActiveTrackedIssues(ctx context.Context, store *stora
 	return nil, true, false
 }
 
-func isTerminalIssueState(state string) bool {
-	s := strings.ToLower(strings.TrimSpace(state))
-	switch s {
-	case "done", "closed", "resolved", "verified", "rejected", "canceled", "cancelled", "won't fix", "wontfix",
-		"已完成", "完成", "已关闭", "关闭", "已解决", "验证通过", "已验收", "拒绝", "已拒绝", "已取消":
+// isTerminalIssueState evaluates issue completion using the protocol-neutral
+// state_category normalized by L2 issue tracker adapters ("done" / "in_progress" / "todo"),
+// falling back only to universal English protocol tokens for legacy rows.
+func isTerminalIssueState(state, stateCategory string) bool {
+	switch strings.ToLower(strings.TrimSpace(stateCategory)) {
+	case "done":
+		return true
+	case "todo", "in_progress":
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "done", "closed", "resolved", "verified", "rejected", "canceled", "cancelled", "won't fix", "wontfix":
 		return true
 	default:
 		return false

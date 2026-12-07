@@ -3,7 +3,6 @@ package core
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -11,9 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 
-	"github.com/lagrangian-dev/lagrangian/internal/components/codehost/gitlab"
+	"github.com/lagrangian-dev/lagrangian/internal/components"
 	"github.com/lagrangian-dev/lagrangian/internal/config"
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
@@ -96,29 +94,21 @@ func normalizeCloneURL(raw string) string {
 }
 
 func (s *Service) resolveCodeHostGitCredentials(ctx context.Context, conn domain.IntegrationConnection) (username, secret string, err error) {
+	if spec, ok := components.GetCodeHostDriver(conn.Driver); ok {
+		sec, rerr := s.resolveCodeHostEffectiveSecret(ctx, conn, spec)
+		if rerr != nil {
+			return "", "", rerr
+		}
+		if strings.TrimSpace(conn.Username) != "" && conn.AuthType == "basic" {
+			return conn.Username, sec, nil
+		}
+		user := strings.TrimSpace(spec.GitHTTPUsername)
+		if user == "" {
+			user = "oauth2"
+		}
+		return user, sec, nil
+	}
 	sec, _ := s.resolveSecret(conn.SecretRef)
-	driver := strings.ToLower(strings.TrimSpace(conn.Driver))
-	if driver == "gitlab" && conn.AuthType == "oauth_password" {
-		if strings.TrimSpace(sec) == "" {
-			return "", "", fmt.Errorf("GitLab OAuth2 会话不存在，请重新配置连接")
-		}
-		var session gitlab.OAuthSession
-		if uerr := json.Unmarshal([]byte(sec), &session); uerr != nil || session.AccessToken == "" {
-			return "", "", fmt.Errorf("GitLab OAuth2 会话数据无效")
-		}
-		if session.ExpiresAt > 0 && time.Now().Unix()+30 >= session.ExpiresAt && session.RefreshToken != "" {
-			if refreshed, rerr := gitlab.New(gitlab.Config{BaseURL: conn.BaseURL}).RefreshOAuthToken(ctx, session.RefreshToken); rerr == nil {
-				session = refreshed
-				if enc, merr := json.Marshal(session); merr == nil && s.secretStore != nil && conn.SecretRef != "" {
-					_ = s.secretStore.Set(conn.SecretRef, string(enc))
-				}
-			}
-		}
-		return "oauth2", session.AccessToken, nil
-	}
-	if driver == "github" {
-		return "x-access-token", sec, nil
-	}
 	if strings.TrimSpace(conn.Username) != "" && conn.AuthType == "basic" {
 		return conn.Username, sec, nil
 	}

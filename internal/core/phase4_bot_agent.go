@@ -266,7 +266,7 @@ func buildBotSystemPrompt(b domain.BotInstance, hasIssueTracker, hasCodeHost, ha
 		}
 		parts = append(parts, strings.Join(alines, "\n"))
 	}
-	parts = append(parts, "回答要求：简洁、准确、客观，输出适合企业微信阅读的 Markdown；若用户询问上一轮巡检或追问某条记录，请结合会话历史并调用工具查证。")
+	parts = append(parts, "回答要求：简洁、准确、客观，输出结构清晰的 Markdown；若用户询问上一轮巡检或追问某条记录，请结合会话历史并调用工具查证。")
 	if custom := strings.TrimSpace(b.Options["system_prompt"]); custom != "" {
 		parts = append(parts, "\n用户自定义机器人规则与偏好：\n"+custom)
 	}

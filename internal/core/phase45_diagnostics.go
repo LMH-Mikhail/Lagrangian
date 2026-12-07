@@ -618,7 +618,7 @@ func (s *Service) PreflightAutoRun(ctx context.Context, in RunPreflightInput) (R
 	lowerText := strings.ToLower(allText.String())
 
 	needsBrowser := false
-	for _, kw := range []string{"截图", "白屏", "浏览器", "playwright", "页面复现", "登录页面", "screenshot"} {
+	for _, kw := range []string{"playwright", "chromium", "headless", "screenshot", "browser", "浏览器", "截图"} {
 		if strings.Contains(lowerText, kw) {
 			needsBrowser = true
 			break
@@ -655,9 +655,9 @@ func (s *Service) PreflightAutoRun(ctx context.Context, in RunPreflightInput) (R
 		}
 	}
 
-	mentionsBot := strings.Contains(lowerText, "企业微信") ||
-		strings.Contains(lowerText, "企微") ||
-		strings.Contains(lowerText, "wecom") ||
+	mentionsBot := strings.Contains(lowerText, "webhook") ||
+		strings.Contains(lowerText, "bot notify") ||
+		strings.Contains(lowerText, "bot notification") ||
 		strings.Contains(lowerText, "机器人通知") ||
 		strings.Contains(lowerText, "群机器人")
 	if mentionsBot {

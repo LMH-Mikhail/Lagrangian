@@ -93,8 +93,11 @@ func TestPhase2GitLabJiraAndRemoteLinks(t *testing.T) {
 					{
 						"key": "ENG-101",
 						"fields": map[string]any{
-							"summary":  "Support pluggable Jira adapter",
-							"status":   map[string]string{"name": "In Progress"},
+							"summary": "Support pluggable Jira adapter",
+							"status": map[string]any{
+								"name":           "处理中",
+								"statusCategory": map[string]string{"key": "indeterminate", "name": "In Progress"},
+							},
 							"assignee": map[string]string{"displayName": "Alice Dev"},
 						},
 					},
@@ -303,8 +306,8 @@ func TestPhase2GitLabJiraAndRemoteLinks(t *testing.T) {
 	if !strings.Contains(capturedJQL, `status in ("Open", "In Progress")`) || !strings.Contains(capturedJQL, "assignee = currentUser()") {
 		t.Fatalf("unexpected generated JQL: %s", capturedJQL)
 	}
-	if len(issuePayload.Issues) != 1 || issuePayload.Issues[0].LocalState != "paused" {
-		t.Fatalf("expected paused local_state on ENG-101, got %+v", issuePayload.Issues)
+	if len(issuePayload.Issues) != 1 || issuePayload.Issues[0].LocalState != "paused" || issuePayload.Issues[0].StatusCategory != "in_progress" {
+		t.Fatalf("expected paused local_state and status_category=in_progress on ENG-101, got %+v", issuePayload.Issues)
 	}
 
 	// Link ENG-101 to a task and confirm it appears in task detail and OrbitSnapshot
@@ -367,6 +370,9 @@ func TestPhase2GitLabJiraAndRemoteLinks(t *testing.T) {
 	foundRing2 := false
 	for _, n := range orbActive.Nodes {
 		if n.Kind == "issue" && n.Label == "ENG-101" && n.Ring == 2 {
+			if n.Meta["state_category"] != "in_progress" {
+				t.Fatalf("expected Ring 2 ENG-101 state_category=in_progress, got meta=%+v", n.Meta)
+			}
 			foundRing2 = true
 		}
 	}
@@ -736,6 +742,7 @@ func TestPhase2GitHubCodeHostAdapter(t *testing.T) {
 
 func TestPhase2SyncTaskRemoteLinksAndAutoDiscoverBranchMR(t *testing.T) {
 	jiraStatus := "解决中"
+	jiraCategory := "indeterminate"
 	mrState := "opened"
 
 	jiraSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -743,22 +750,22 @@ func TestPhase2SyncTaskRemoteLinksAndAutoDiscoverBranchMR(t *testing.T) {
 		switch {
 		case r.URL.Path == "/rest/api/2/myself":
 			_ = json.NewEncoder(w).Encode(map[string]any{"displayName": "Mock User", "name": "mock"})
-		case r.URL.Path == "/rest/api/2/issue/KDM-1474":
+		case r.URL.Path == "/rest/api/2/issue/PROJ-1474":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"key": "KDM-1474",
+				"key": "PROJ-1474",
 				"fields": map[string]any{
 					"summary": "日志上下文重复行修复",
-					"status":  map[string]any{"name": jiraStatus},
+					"status":  map[string]any{"name": jiraStatus, "statusCategory": map[string]any{"key": jiraCategory}},
 				},
 			})
 		case r.URL.Path == "/rest/api/2/search":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"issues": []map[string]any{
 					{
-						"key": "KDM-1474",
+						"key": "PROJ-1474",
 						"fields": map[string]any{
 							"summary": "日志上下文重复行修复",
-							"status":  map[string]any{"name": jiraStatus},
+							"status":  map[string]any{"name": jiraStatus, "statusCategory": map[string]any{"key": jiraCategory}},
 						},
 					},
 				},
@@ -774,31 +781,31 @@ func TestPhase2SyncTaskRemoteLinksAndAutoDiscoverBranchMR(t *testing.T) {
 		switch {
 		case r.URL.Path == "/api/v4/user":
 			_ = json.NewEncoder(w).Encode(map[string]any{"username": "dev.mock"})
-		case r.URL.Path == "/api/v4/projects" && r.URL.Query().Get("search") == "q-fnd":
+		case r.URL.Path == "/api/v4/projects" && r.URL.Query().Get("search") == "web-app":
 			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"id": 102, "name": "q-fnd", "path_with_namespace": "cloud/q-fnd"},
+				{"id": 102, "name": "web-app", "path_with_namespace": "acme/web-app"},
 			})
-		case strings.Contains(r.URL.EscapedPath(), "cloud%2Fq-fnd/merge_requests") && r.URL.Query().Get("source_branch") == "fix/KDM-1474":
+		case strings.Contains(r.URL.EscapedPath(), "acme%2Fweb-app/merge_requests") && r.URL.Query().Get("source_branch") == "fix/PROJ-1474":
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{
 					"iid":           77,
-					"title":         "fix: 【KDM-1474】修复日志上下文重复行",
+					"title":         "fix: 【PROJ-1474】修复日志上下文重复行",
 					"state":         mrState,
-					"source_branch": "fix/KDM-1474",
-					"target_branch": "qdata-master",
-					"web_url":       "https://gitlab.example/cloud/q-fnd/-/merge_requests/77",
-					"references":    map[string]any{"full": "cloud/q-fnd!77"},
+					"source_branch": "fix/PROJ-1474",
+					"target_branch": "release-main",
+					"web_url":       "https://gitlab.example/acme/web-app/-/merge_requests/77",
+					"references":    map[string]any{"full": "acme/web-app!77"},
 				},
 			})
-		case strings.Contains(r.URL.EscapedPath(), "cloud%2Fq-fnd/merge_requests/77"):
+		case strings.Contains(r.URL.EscapedPath(), "acme%2Fweb-app/merge_requests/77"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"iid":           77,
-				"title":         "fix: 【KDM-1474】修复日志上下文重复行",
+				"title":         "fix: 【PROJ-1474】修复日志上下文重复行",
 				"state":         mrState,
-				"source_branch": "fix/KDM-1474",
-				"target_branch": "qdata-master",
-				"web_url":       "https://gitlab.example/cloud/q-fnd/-/merge_requests/77",
-				"references":    map[string]any{"full": "cloud/q-fnd!77"},
+				"source_branch": "fix/PROJ-1474",
+				"target_branch": "release-main",
+				"web_url":       "https://gitlab.example/acme/web-app/-/merge_requests/77",
+				"references":    map[string]any{"full": "acme/web-app!77"},
 			})
 		default:
 			_ = json.NewEncoder(w).Encode([]any{})
@@ -828,14 +835,14 @@ func TestPhase2SyncTaskRemoteLinksAndAutoDiscoverBranchMR(t *testing.T) {
 	_ = json.NewDecoder(gResp.Body).Decode(&gConn)
 	_ = gResp.Body.Close()
 
-	// Create task, bind stale Jira issue ("待解决") + repo branch ("q-fnd @ fix/KDM-1474")
-	tResp := doJSON(t, "POST", ts.URL+"/api/v1/tasks", "", map[string]any{"title": "KDM缺陷修复", "status": "in_progress"})
+	// Create task, bind stale issue ("待解决") + repo branch ("web-app @ fix/PROJ-1474")
+	tResp := doJSON(t, "POST", ts.URL+"/api/v1/tasks", "", map[string]any{"title": "Alpha 缺陷修复", "status": "in_progress"})
 	var task domain.Task
 	_ = json.NewDecoder(tResp.Body).Decode(&task)
 	_ = tResp.Body.Close()
 
 	lr := doJSON(t, "POST", ts.URL+"/api/v1/tasks/"+task.ID+"/remote-links", "", map[string]any{
-		"connection_id": jConn.ID, "remote_kind": "issue", "remote_key": "KDM-1474",
+		"connection_id": jConn.ID, "remote_kind": "issue", "remote_key": "PROJ-1474",
 		"title": "旧标题", "remote_state": "待解决",
 	})
 	if lr.StatusCode != http.StatusCreated {
@@ -846,7 +853,7 @@ func TestPhase2SyncTaskRemoteLinksAndAutoDiscoverBranchMR(t *testing.T) {
 	_ = lr.Body.Close()
 
 	rr := doJSON(t, "POST", ts.URL+"/api/v1/tasks/"+task.ID+"/repos", "", map[string]any{
-		"repo_name": "q-fnd", "branch_name": "fix/KDM-1474",
+		"repo_name": "web-app", "branch_name": "fix/PROJ-1474",
 	})
 	if rr.StatusCode != http.StatusCreated {
 		var errBody map[string]any
@@ -855,7 +862,7 @@ func TestPhase2SyncTaskRemoteLinksAndAutoDiscoverBranchMR(t *testing.T) {
 	}
 	_ = rr.Body.Close()
 
-	// 1. Sync remote links -> refreshes Jira status to "解决中" AND auto-discovers MR cloud/q-fnd!77 ("opened")
+	// 1. Sync remote links -> refreshes issue status to "解决中" AND auto-discovers MR acme/web-app!77 ("opened")
 	sResp := doJSON(t, "POST", ts.URL+"/api/v1/tasks/"+task.ID+"/remote-links/sync", "", map[string]any{"discover_mrs": true})
 	if sResp.StatusCode != http.StatusOK {
 		t.Fatalf("sync status=%d", sResp.StatusCode)
@@ -872,10 +879,10 @@ func TestPhase2SyncTaskRemoteLinksAndAutoDiscoverBranchMR(t *testing.T) {
 	}
 	var gotIssueState, gotMRState string
 	for _, rl := range syncRes.RemoteLinks {
-		if rl.RemoteKind == "issue" && rl.RemoteKey == "KDM-1474" {
+		if rl.RemoteKind == "issue" && rl.RemoteKey == "PROJ-1474" {
 			gotIssueState = rl.RemoteState
 		}
-		if rl.RemoteKind == "merge_request" && rl.RemoteKey == "cloud/q-fnd!77" {
+		if rl.RemoteKind == "merge_request" && rl.RemoteKey == "acme/web-app!77" {
 			gotMRState = rl.RemoteState
 		}
 	}
@@ -883,8 +890,9 @@ func TestPhase2SyncTaskRemoteLinksAndAutoDiscoverBranchMR(t *testing.T) {
 		t.Fatalf("unexpected synced states: issue=%q mr=%q", gotIssueState, gotMRState)
 	}
 
-	// 2. MR merges remotely + Jira transitions to "已完成" -> passive Jira search updates issue & sync updates MR to "merged"
+	// 2. MR merges remotely + issue transitions to "已完成" -> passive search updates issue & sync updates MR to "merged"
 	jiraStatus = "已完成"
+	jiraCategory = "done"
 	mrState = "merged"
 	pResp := doJSON(t, "GET", ts.URL+"/api/v1/integrations/connections/"+jConn.ID+"/jira/issues", "", nil)
 	_ = pResp.Body.Close()

@@ -11,10 +11,10 @@ reading issue details...
 [[STEP_DONE:1:passed]] 已提取 PROJ-1489 复现条件与验收标准
 [[STEP_START:2]]
 reproducing...
-[[STEP_DONE:2:passed]] 已定位问题仓库 log-hub (match_path VARCHAR(256) 溢出)
+[[STEP_DONE:2:passed]] 已定位问题仓库 backend-svc (match_path VARCHAR(256) 溢出)
 [[STEP_START:3]]
 creating branch...
-[[STEP_DONE:3:skipped]] 无需修改 q-fnd
+[[STEP_DONE:3:skipped]] 无需修改 web-app
 
 PROJ-1489 已完成修复、推送与验收。
 
@@ -22,17 +22,17 @@ PROJ-1489 已完成修复、推送与验收。
 - 工单描述：日志分析接口 500
 
 ## 步骤 2：复现定位
-- log-hub 中 match_path 列长度超限
+- backend-svc 中 match_path 列长度超限
 
 ## 步骤 3：分支说明
-- q-fnd 未创建分支
+- web-app 未创建分支
 `
 
 	prog := parseStepMarkers(raw, 3)
 	if prog.Done[1].Status != "passed" || !strings.Contains(prog.Done[1].Summary, "PROJ-1489") {
 		t.Fatalf("unexpected step 1 marker: %+v", prog.Done[1])
 	}
-	if prog.Done[2].Status != "passed" || !strings.Contains(prog.Done[2].Summary, "log-hub") {
+	if prog.Done[2].Status != "passed" || !strings.Contains(prog.Done[2].Summary, "backend-svc") {
 		t.Fatalf("unexpected step 2 marker: %+v", prog.Done[2])
 	}
 	if prog.Done[3].Status != "skipped" {
@@ -48,7 +48,7 @@ PROJ-1489 已完成修复、推送与验收。
 	if len(secs) != 3 {
 		t.Fatalf("expected 3 extracted markdown sections, got %+v", secs)
 	}
-	if !strings.Contains(secs[2].Summary, "log-hub") {
+	if !strings.Contains(secs[2].Summary, "backend-svc") {
 		t.Fatalf("expected step 2 summary from markdown body, got %+v", secs[2])
 	}
 

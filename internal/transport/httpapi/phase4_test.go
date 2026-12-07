@@ -269,23 +269,35 @@ func TestPhase4_LLMRouter_ReportEngine_MultiBotOutbox(t *testing.T) {
 		t.Fatalf("expected inspect bot to receive 1 message, got %d", gotInspect)
 	}
 
-	// Inbound role isolation: bot1 (inspection only) rejects create_task; bot2 (task_entry) creates task!
+	// Inbound role isolation:
+	// 1) Explicit slash command `/new` deterministically enforces role permissions even when LLM is configured.
 	in1RR := doAuthedJSON(t, srv, token, http.MethodPost, "/api/v1/bots/"+bot1.ID+"/inbound", map[string]any{
-		"sender": "user1", "text": "新建任务 不应成功",
+		"sender": "user1", "text": "/new 不应成功",
 	})
 	var in1 domain.BotInboundResult
 	_ = json.Unmarshal(in1RR.Body.Bytes(), &in1)
 	if !strings.Contains(in1.ReplyMD, "未授予") {
-		t.Fatalf("expected inspection-only bot to reject create_task, got %+v", in1)
+		t.Fatalf("expected inspection-only bot to reject /new, got %+v", in1)
 	}
 
 	in2RR := doAuthedJSON(t, srv, token, http.MethodPost, "/api/v1/bots/"+bot2.ID+"/inbound", map[string]any{
-		"sender": "user1", "text": "新建任务 机器人创建的任务",
+		"sender": "user1", "text": "/new 机器人创建的任务",
 	})
 	var in2 domain.BotInboundResult
 	_ = json.Unmarshal(in2RR.Body.Bytes(), &in2)
 	if !strings.Contains(in2.ReplyMD, "已创建任务") {
-		t.Fatalf("expected task_entry bot to create task, got %+v", in2)
+		t.Fatalf("expected task_entry bot to create task via /new, got %+v", in2)
+	}
+
+	// 2) Natural language flows into dynamic Tool Calling (agent_chat) when an LLM is configured,
+	// rather than being intercepted by legacy zero-LLM Chinese phrase shortcuts.
+	inLLM := doAuthedJSON(t, srv, token, http.MethodPost, "/api/v1/bots/"+bot1.ID+"/inbound", map[string]any{
+		"sender": "user1", "text": "新建任务 走LLM路由",
+	})
+	var inLLMRes domain.BotInboundResult
+	_ = json.Unmarshal(inLLM.Body.Bytes(), &inLLMRes)
+	if inLLMRes.Intent != "agent_chat" {
+		t.Fatalf("expected natural language with configured LLM to route to agent_chat, got %+v", inLLMRes)
 	}
 
 	// --- 4. WeCom AI Bot WebSocket Long-Connection End-to-End Test ---
@@ -319,7 +331,7 @@ func TestPhase4_LLMRouter_ReportEngine_MultiBotOutbox(t *testing.T) {
 						"chattype": "single",
 						"from":     map[string]string{"userid": "owner-1"},
 						"msgtype":  "text",
-						"text":     map[string]string{"content": "我的任务"},
+						"text":     map[string]string{"content": "/tasks"},
 					},
 				})
 			case "aibot_respond_msg":
@@ -437,7 +449,7 @@ func TestPhase4_LLMRouter_ReportEngine_MultiBotOutbox(t *testing.T) {
 	}
 
 	inInspectRR := doAuthedJSON(t, srv, token, http.MethodPost, "/api/v1/bots/"+bot1.ID+"/inbound", map[string]any{
-		"sender": "user1", "text": "立即巡检",
+		"sender": "user1", "text": "/inspect",
 	})
 	var inInspect domain.BotInboundResult
 	_ = json.Unmarshal(inInspectRR.Body.Bytes(), &inInspect)

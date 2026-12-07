@@ -606,10 +606,31 @@ func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText s
 
 	_ = autoBoundOwner
 
-	// When a bot has a custom system_prompt or delegates to an external_runner,
-	// only explicit slash commands bypass the conversational agent so custom L3/L4
-	// workflow policies are never hijacked by L1 Chinese shortcuts.
-	useChineseShortcuts := strings.TrimSpace(b.Options["system_prompt"]) == "" &&
+	// Only enable legacy zero-LLM Chinese phrase shortcuts when NO conversational LLM
+	// is configured, no custom system_prompt is set, and external_runner is not active.
+	// When an LLM is available, natural language flows directly into dynamic Tool Calling.
+	hasChatLLM := false
+	if routes, rerr := store.ListLLMRoutes(ctx); rerr == nil {
+		for _, r := range routes {
+			if r.Scenario != "bot" && r.Scenario != "chat" {
+				continue
+			}
+			for _, pid := range []string{r.ProfileID, r.FallbackProfileID} {
+				if strings.TrimSpace(pid) == "" {
+					continue
+				}
+				if p, perr := store.GetLLMProfile(ctx, pid); perr == nil && p.Enabled {
+					hasChatLLM = true
+					break
+				}
+			}
+			if hasChatLLM {
+				break
+			}
+		}
+	}
+	useChineseShortcuts := !hasChatLLM &&
+		strings.TrimSpace(b.Options["system_prompt"]) == "" &&
 		!strings.EqualFold(strings.TrimSpace(b.Options["conversation_mode"]), "external_runner")
 
 	// 1. Task list / status query
@@ -739,11 +760,31 @@ func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText s
 		if text == "/weekly" || strings.Contains(text, "周报") {
 			periodType = "weekly"
 		}
-		start, end := resolveReportPeriod(periodType, "", "")
-		snap, err := s.GenerateReport(ctx, GenerateReportInput{
-			PeriodStart: start,
-			PeriodEnd:   end,
-		})
+		var matchedCfgID string
+		if cfgs, cerr := store.ListReportConfigs(ctx); cerr == nil && len(cfgs) > 0 {
+			for _, c := range cfgs {
+				if strings.EqualFold(strings.TrimSpace(c.PeriodType), periodType) {
+					matchedCfgID = c.ID
+					break
+				}
+			}
+			if matchedCfgID == "" && periodType == "weekly" {
+				for _, c := range cfgs {
+					if strings.EqualFold(strings.TrimSpace(c.PeriodType), "custom") &&
+						c.PeriodRule != nil && c.PeriodRule.Mode == "weekday_range" {
+						matchedCfgID = c.ID
+						break
+					}
+				}
+			}
+		}
+		req := GenerateReportInput{ConfigID: matchedCfgID}
+		if matchedCfgID == "" {
+			start, end := resolveReportPeriod(periodType, "", "")
+			req.PeriodStart = start
+			req.PeriodEnd = end
+		}
+		snap, err := s.GenerateReport(ctx, req)
 		if err != nil {
 			return res, err
 		}

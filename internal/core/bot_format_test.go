@@ -15,7 +15,7 @@ func TestBotMarkdownFormatters(t *testing.T) {
 	// 1. Auto-run succeeded with multi-branch repo deliverables
 	runOK := domain.AutoRun{
 		ID:            "run-af6de3c6",
-		TaskTitle:     "KDM5.7.0日志中心缺陷修复",
+		TaskTitle:     "Alpha 5.7 日志中心缺陷修复",
 		TemplateID:    "bugfix",
 		TemplateName:  "缺陷修复",
 		ExecutionMode: "local_runner",
@@ -25,7 +25,7 @@ func TestBotMarkdownFormatters(t *testing.T) {
 			Goal: "[PROJ-1474] PROJ-1474、1475缺陷修复",
 			Repos: []domain.RunRepoTarget{
 				{
-					RepoName: "q-fnd",
+					RepoName: "web-app",
 					BranchResults: []domain.RunBranchResult{
 						{Branch: "fix/PROJ-1474", CommitSHA: "65a2ffdf3d52", DiffSummary: "2 files changed, 225 insertions(+), 2 deletions(-)"},
 						{Branch: "fix/PROJ-1475", CommitSHA: "90a486ccb102", DiffSummary: "2 files changed, 284 insertions(+), 3 deletions(-)"},

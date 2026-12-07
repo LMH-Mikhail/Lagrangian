@@ -37,6 +37,24 @@ func TestInferTaskProductLine(t *testing.T) {
 			wantSource: "auto",
 		},
 		{
+			name:       "bracketed product prefix",
+			task:       domain.Task{Title: "[OMEGA] API schema migration"},
+			wantPL:     "OMEGA",
+			wantSource: "auto",
+		},
+		{
+			name:       "colon product prefix",
+			task:       domain.Task{Title: "SIGMA: fix cache invalidation"},
+			wantPL:     "SIGMA",
+			wantSource: "auto",
+		},
+		{
+			name:       "plain english sentence not misclassified",
+			task:       domain.Task{Title: "Fix login timeout"},
+			wantPL:     "未分组",
+			wantSource: "auto",
+		},
+		{
 			name:       "pure latin project name",
 			task:       domain.Task{Title: "Lagrangian"},
 			wantPL:     "Lagrangian",

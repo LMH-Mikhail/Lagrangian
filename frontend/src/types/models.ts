@@ -261,6 +261,7 @@ export interface JiraIssueWithFollowup {
   key: string
   title: string
   status: string
+  status_category?: string
   assignee: string
   web_url: string
   local_state: 'active' | 'paused' | 'pending_retest' | 'verified' | string
@@ -317,6 +318,7 @@ export interface RemoteLink {
   remote_key: string
   title: string
   remote_state: string
+  state_category?: string
   web_url: string
   synced_at: string
   created_at: string

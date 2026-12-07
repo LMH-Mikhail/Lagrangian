@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/lagrangian-dev/lagrangian/internal/components/codehost/gitlab"
+	"github.com/lagrangian-dev/lagrangian/internal/components"
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 	"github.com/lagrangian-dev/lagrangian/internal/gitops"
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
@@ -119,7 +119,7 @@ func (s *Service) CreateRepoSource(ctx context.Context, in RepoSourceInput) (dom
 		}
 	case "remote_host":
 		if connID == "" {
-			return domain.RepoSource{}, fmt.Errorf("%w: 远端仓库模式必须选择一个 GitLab / GitHub 连接实例", ErrValidation)
+			return domain.RepoSource{}, fmt.Errorf("%w: 远端仓库模式必须选择一个代码托管连接实例", ErrValidation)
 		}
 		conn, gerr := store.GetConnection(ctx, connID)
 		if gerr != nil {
@@ -366,205 +366,124 @@ func (s *Service) fetchRemoteHostSourceRepos(ctx context.Context, src domain.Rep
 
 	branchLimit, branchSort := resolveCodeHostBranchPolicy(conn)
 
+	client, err := s.openCodeHost(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	spec, _ := components.GetCodeHostDriver(conn.Driver)
+
 	type remoteProj struct {
 		Name          string
 		FullPath      string
 		DefaultBranch string
 		WebURL        string
 	}
-	var targets []remoteProj
+	fallbackWebURL := func(slug string) string {
+		if spec.ProjectWebURL != nil {
+			if u := strings.TrimSpace(spec.ProjectWebURL(conn.BaseURL, slug)); u != "" {
+				return u
+			}
+		}
+		return strings.TrimRight(conn.BaseURL, "/") + "/" + strings.TrimLeft(slug, "/")
+	}
 
-	switch conn.Driver {
-	case "gitlab":
-		client, err := s.buildGitLabClient(ctx, conn)
+	var targets []remoteProj
+	if len(src.SelectedProjects) > 0 {
+		// Also pull metadata via ListProjects if possible; fallback to direct path
+		byPath := map[string]remoteProj{}
+		if projs, perr := client.ListProjects(ctx, src.SearchFilter, 100); perr == nil {
+			for _, p := range projs {
+				byPath[strings.ToLower(p.PathWithNamespace)] = remoteProj{
+					Name:          p.Name,
+					FullPath:      p.PathWithNamespace,
+					DefaultBranch: p.DefaultBranch,
+					WebURL:        p.WebURL,
+				}
+			}
+		}
+		for _, sp := range src.SelectedProjects {
+			if hit, ok := byPath[strings.ToLower(sp)]; ok {
+				targets = append(targets, hit)
+			} else {
+				targets = append(targets, remoteProj{
+					Name:     filepath.Base(sp),
+					FullPath: sp,
+					WebURL:   fallbackWebURL(sp),
+				})
+			}
+		}
+	} else {
+		projs, err := client.ListProjects(ctx, src.SearchFilter, 30)
 		if err != nil {
 			return nil, err
 		}
-		if len(src.SelectedProjects) > 0 {
-			// Also pull metadata via ListProjects if possible; fallback to direct path
-			byPath := map[string]remoteProj{}
-			if projs, perr := client.ListProjects(ctx, src.SearchFilter, 100); perr == nil {
-				for _, p := range projs {
-					byPath[strings.ToLower(p.PathWithNamespace)] = remoteProj{
-						Name:          p.Name,
-						FullPath:      p.PathWithNamespace,
-						DefaultBranch: p.DefaultBranch,
-						WebURL:        p.WebURL,
-					}
-				}
-			}
-			for _, sp := range src.SelectedProjects {
-				if hit, ok := byPath[strings.ToLower(sp)]; ok {
-					targets = append(targets, hit)
-				} else {
-					targets = append(targets, remoteProj{
-						Name:     filepath.Base(sp),
-						FullPath: sp,
-						WebURL:   strings.TrimRight(conn.BaseURL, "/") + "/" + strings.TrimLeft(sp, "/"),
-					})
-				}
-			}
-		} else {
-			projs, err := client.ListProjects(ctx, src.SearchFilter, 30)
-			if err != nil {
-				return nil, err
-			}
-			for _, p := range projs {
-				targets = append(targets, remoteProj{
-					Name:          p.Name,
-					FullPath:      p.PathWithNamespace,
-					DefaultBranch: p.DefaultBranch,
-					WebURL:        p.WebURL,
-				})
-			}
+		for _, p := range projs {
+			targets = append(targets, remoteProj{
+				Name:          p.Name,
+				FullPath:      p.PathWithNamespace,
+				DefaultBranch: p.DefaultBranch,
+				WebURL:        p.WebURL,
+			})
 		}
+	}
 
-		now := time.Now().UTC()
-		results := make([]domain.WorkspaceRepo, len(targets))
-		sem := make(chan struct{}, 6)
-		var wg sync.WaitGroup
-		for i, tp := range targets {
-			wg.Add(1)
-			go func(idx int, proj remoteProj) {
-				defer wg.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
-				wr := domain.WorkspaceRepo{
-					SourceMode:     "remote_host",
-					SourceID:       src.ID,
-					ConnectionID:   conn.ID,
-					WebURL:         proj.WebURL,
-					WorkstationID:  "remote:" + conn.ID,
-					Name:           proj.Name,
-					RelPath:        proj.FullPath,
-					RepoPath:       proj.FullPath,
-					Branch:         proj.DefaultBranch,
-					RemoteURL:      proj.WebURL,
-					LocalBranches:  []string{},
-					RemoteBranches: []string{},
-					SyncedAt:       now,
-					UpdatedAt:      now,
-				}
-				branches, berr := client.QueryBranches(ctx, proj.FullPath, gitlab.BranchQueryOptions{
-					Limit: branchLimit,
-					Sort:  branchSort,
-				})
-				if berr != nil {
-					wr.Error = berr.Error()
-				} else {
-					names := make([]string, 0, len(branches))
-					for _, b := range branches {
-						names = append(names, b.Name)
-						if b.Default || (wr.Branch == "" && len(names) == 1) || b.Name == wr.Branch {
-							wr.Branch = b.Name
-							wr.LastCommitSHA = b.CommitSHA
+	now := time.Now().UTC()
+	results := make([]domain.WorkspaceRepo, len(targets))
+	sem := make(chan struct{}, 6)
+	var wg sync.WaitGroup
+	for i, tp := range targets {
+		wg.Add(1)
+		go func(idx int, proj remoteProj) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			wr := domain.WorkspaceRepo{
+				SourceMode:     "remote_host",
+				SourceID:       src.ID,
+				ConnectionID:   conn.ID,
+				WebURL:         proj.WebURL,
+				WorkstationID:  "remote:" + conn.ID,
+				Name:           proj.Name,
+				RelPath:        proj.FullPath,
+				RepoPath:       proj.FullPath,
+				Branch:         proj.DefaultBranch,
+				RemoteURL:      proj.WebURL,
+				LocalBranches:  []string{},
+				RemoteBranches: []string{},
+				SyncedAt:       now,
+				UpdatedAt:      now,
+			}
+			branches, berr := client.QueryBranches(ctx, proj.FullPath, components.BranchQueryOptions{
+				Limit: branchLimit,
+				Sort:  branchSort,
+			})
+			if berr != nil {
+				wr.Error = berr.Error()
+			} else {
+				names := make([]string, 0, len(branches))
+				for _, b := range branches {
+					names = append(names, b.Name)
+					if b.Default || (wr.Branch == "" && len(names) == 1) || b.Name == wr.Branch {
+						wr.Branch = b.Name
+						wr.LastCommitSHA = b.CommitSHA
+						if b.CommitDate != "" {
 							wr.LastCommitDate = b.CommitDate
+						}
+						if b.CommitSubject != "" {
 							wr.LastCommitSubject = b.CommitSubject
 						}
 					}
-					if branchSort == "name_asc" {
-						sort.Strings(names)
-					}
-					wr.RemoteBranches = names
 				}
-				results[idx] = wr
-			}(i, tp)
-		}
-		wg.Wait()
-		return results, nil
-
-	case "github":
-		client := s.buildGitHubClient(conn)
-		if len(src.SelectedProjects) > 0 {
-			byPath := map[string]remoteProj{}
-			if projs, perr := client.ListProjects(ctx, src.SearchFilter, 100); perr == nil {
-				for _, p := range projs {
-					byPath[strings.ToLower(p.PathWithNamespace)] = remoteProj{
-						Name:          p.Name,
-						FullPath:      p.PathWithNamespace,
-						DefaultBranch: p.DefaultBranch,
-						WebURL:        p.WebURL,
-					}
+				if branchSort == "name_asc" {
+					sort.Strings(names)
 				}
+				wr.RemoteBranches = names
 			}
-			for _, sp := range src.SelectedProjects {
-				if hit, ok := byPath[strings.ToLower(sp)]; ok {
-					targets = append(targets, hit)
-				} else {
-					targets = append(targets, remoteProj{
-						Name:     filepath.Base(sp),
-						FullPath: sp,
-						WebURL:   "https://github.com/" + strings.TrimLeft(sp, "/"),
-					})
-				}
-			}
-		} else {
-			projs, err := client.ListProjects(ctx, src.SearchFilter, 30)
-			if err != nil {
-				return nil, err
-			}
-			for _, p := range projs {
-				targets = append(targets, remoteProj{
-					Name:          p.Name,
-					FullPath:      p.PathWithNamespace,
-					DefaultBranch: p.DefaultBranch,
-					WebURL:        p.WebURL,
-				})
-			}
-		}
-
-		now := time.Now().UTC()
-		results := make([]domain.WorkspaceRepo, len(targets))
-		sem := make(chan struct{}, 6)
-		var wg sync.WaitGroup
-		for i, tp := range targets {
-			wg.Add(1)
-			go func(idx int, proj remoteProj) {
-				defer wg.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
-				wr := domain.WorkspaceRepo{
-					SourceMode:     "remote_host",
-					SourceID:       src.ID,
-					ConnectionID:   conn.ID,
-					WebURL:         proj.WebURL,
-					WorkstationID:  "remote:" + conn.ID,
-					Name:           proj.Name,
-					RelPath:        proj.FullPath,
-					RepoPath:       proj.FullPath,
-					Branch:         proj.DefaultBranch,
-					RemoteURL:      proj.WebURL,
-					LocalBranches:  []string{},
-					RemoteBranches: []string{},
-					SyncedAt:       now,
-					UpdatedAt:      now,
-				}
-				branches, berr := client.QueryBranches(ctx, proj.FullPath, "", branchSort, branchLimit)
-				if berr != nil {
-					wr.Error = berr.Error()
-				} else {
-					names := make([]string, 0, len(branches))
-					for _, b := range branches {
-						names = append(names, b.Name)
-						if b.Name == wr.Branch || (wr.Branch == "" && len(names) == 1) {
-							wr.Branch = b.Name
-							wr.LastCommitSHA = b.CommitSHA
-						}
-					}
-					if branchSort == "name_asc" {
-						sort.Strings(names)
-					}
-					wr.RemoteBranches = names
-				}
-				results[idx] = wr
-			}(i, tp)
-		}
-		wg.Wait()
-		return results, nil
-
-	default:
-		return nil, fmt.Errorf("%w: 暂不支持的代码托管驱动 %q", ErrValidation, conn.Driver)
+			results[idx] = wr
+		}(i, tp)
 	}
+	wg.Wait()
+	return results, nil
 }
 
 func (s *Service) executeRemoteHostBranchAction(ctx context.Context, wr domain.WorkspaceRepo, job domain.BranchActionJob) (string, domain.WorkspaceRepo, error) {
@@ -583,86 +502,52 @@ func (s *Service) executeRemoteHostBranchAction(ctx context.Context, wr domain.W
 
 	branchLimit, branchSort := resolveCodeHostBranchPolicy(conn)
 	now := time.Now().UTC()
-	switch conn.Driver {
-	case "gitlab":
-		client, err := s.buildGitLabClient(ctx, conn)
+	client, err := s.openCodeHost(ctx, conn)
+	if err != nil {
+		return "", wr, err
+	}
+	var outMsg string
+	if job.Operation == "create_branch" {
+		created, err := client.CreateBranch(ctx, wr.RepoPath, job.Params.TargetBranch, job.Params.BaseRef)
 		if err != nil {
 			return "", wr, err
 		}
-		var outMsg string
-		if job.Operation == "create_branch" {
-			created, err := client.CreateBranch(ctx, wr.RepoPath, job.Params.TargetBranch, job.Params.BaseRef)
-			if err != nil {
-				return "", wr, err
-			}
-			outMsg = fmt.Sprintf("GitLab 远端分支已创建：%s (SHA %s)", created.Name, truncateRunes(created.CommitSHA, 8))
-		}
-		branches, berr := client.QueryBranches(ctx, wr.RepoPath, gitlab.BranchQueryOptions{
-			Limit: branchLimit,
-			Sort:  branchSort,
-		})
-		if berr != nil {
-			return outMsg, wr, berr
-		}
-		names := make([]string, 0, len(branches))
-		for _, b := range branches {
-			names = append(names, b.Name)
-			if b.Default || b.Name == wr.Branch {
-				wr.LastCommitSHA = b.CommitSHA
+		outMsg = fmt.Sprintf("远端分支已创建：%s (SHA %s)", created.Name, truncateRunes(created.CommitSHA, 8))
+	}
+	branches, berr := client.QueryBranches(ctx, wr.RepoPath, components.BranchQueryOptions{
+		Limit: branchLimit,
+		Sort:  branchSort,
+	})
+	if berr != nil {
+		return outMsg, wr, berr
+	}
+	names := make([]string, 0, len(branches))
+	for _, b := range branches {
+		names = append(names, b.Name)
+		if b.Default || b.Name == wr.Branch {
+			wr.LastCommitSHA = b.CommitSHA
+			if b.CommitDate != "" {
 				wr.LastCommitDate = b.CommitDate
+			}
+			if b.CommitSubject != "" {
 				wr.LastCommitSubject = b.CommitSubject
 			}
 		}
-		if branchSort == "name_asc" {
-			sort.Strings(names)
-		}
-		wr.RemoteBranches = names
-		wr.SyncedAt = now
-		wr.UpdatedAt = now
-		if outMsg == "" {
-			sortDesc := "按更新时间倒序"
-			if branchSort == "name_asc" {
-				sortDesc = "按字母升序"
-			}
-			outMsg = fmt.Sprintf("已通过 GitLab API 刷新 %s，共 %d 条远端分支（%s，上限 %d）。", wr.RepoPath, len(names), sortDesc, branchLimit)
-		}
-		return outMsg, wr, nil
-
-	case "github":
-		client := s.buildGitHubClient(conn)
-		var outMsg string
-		if job.Operation == "create_branch" {
-			created, err := client.CreateBranch(ctx, wr.RepoPath, job.Params.TargetBranch, job.Params.BaseRef)
-			if err != nil {
-				return "", wr, err
-			}
-			outMsg = fmt.Sprintf("GitHub 远端分支已创建：%s (SHA %s)", created.Name, truncateRunes(created.CommitSHA, 8))
-		}
-		branches, berr := client.QueryBranches(ctx, wr.RepoPath, "", branchSort, branchLimit)
-		if berr != nil {
-			return outMsg, wr, berr
-		}
-		names := make([]string, 0, len(branches))
-		for _, b := range branches {
-			names = append(names, b.Name)
-			if b.Name == wr.Branch {
-				wr.LastCommitSHA = b.CommitSHA
-			}
-		}
-		if branchSort == "name_asc" {
-			sort.Strings(names)
-		}
-		wr.RemoteBranches = names
-		wr.SyncedAt = now
-		wr.UpdatedAt = now
-		if outMsg == "" {
-			outMsg = fmt.Sprintf("已通过 GitHub API 刷新 %s，共 %d 条远端分支（上限 %d）。", wr.RepoPath, len(names), branchLimit)
-		}
-		return outMsg, wr, nil
-
-	default:
-		return "", wr, fmt.Errorf("不支持的远端驱动: %s", conn.Driver)
 	}
+	if branchSort == "name_asc" {
+		sort.Strings(names)
+	}
+	wr.RemoteBranches = names
+	wr.SyncedAt = now
+	wr.UpdatedAt = now
+	if outMsg == "" {
+		sortDesc := "按更新时间倒序"
+		if branchSort == "name_asc" {
+			sortDesc = "按字母升序"
+		}
+		outMsg = fmt.Sprintf("已通过 %s API 刷新 %s，共 %d 条远端分支（%s，上限 %d）。", conn.Driver, wr.RepoPath, len(names), sortDesc, branchLimit)
+	}
+	return outMsg, wr, nil
 }
 
 func resolveCodeHostBranchPolicy(conn domain.IntegrationConnection) (limit int, sortMode string) {

@@ -304,27 +304,16 @@ func (s *Service) ListRepoTree(ctx context.Context, repoID, ref, dirPath string)
 			}
 		}
 	} else if conn != nil {
-		if conn.Driver == "github" {
-			gh := s.buildGitHubClient(*conn)
-			raw, gerr := gh.ListTree(ctx, remoteProj, effectiveRef, cleanDir)
-			if gerr != nil {
-				return RepoTreeResult{}, gerr
-			}
-			for _, it := range raw {
-				entries = append(entries, RepoTreeEntry{Name: it.Name, Path: it.Path, Type: it.Type, Size: it.Size})
-			}
-		} else {
-			gl, berr := s.buildGitLabClient(ctx, *conn)
-			if berr != nil {
-				return RepoTreeResult{}, berr
-			}
-			raw, gerr := gl.ListTree(ctx, remoteProj, effectiveRef, cleanDir)
-			if gerr != nil {
-				return RepoTreeResult{}, gerr
-			}
-			for _, it := range raw {
-				entries = append(entries, RepoTreeEntry{Name: it.Name, Path: it.Path, Type: it.Type})
-			}
+		client, berr := s.openCodeHost(ctx, *conn)
+		if berr != nil {
+			return RepoTreeResult{}, berr
+		}
+		raw, gerr := client.ListTree(ctx, remoteProj, effectiveRef, cleanDir)
+		if gerr != nil {
+			return RepoTreeResult{}, gerr
+		}
+		for _, it := range raw {
+			entries = append(entries, RepoTreeEntry{Name: it.Name, Path: it.Path, Type: it.Type, Size: it.Size})
 		}
 	}
 
@@ -397,21 +386,13 @@ func (s *Service) ReadRepoFile(ctx context.Context, repoID, ref, filePath string
 			}
 		}
 	} else if conn != nil {
-		if conn.Driver == "github" {
-			gh := s.buildGitHubClient(*conn)
-			buf, truncated, err = gh.GetFileRaw(ctx, remoteProj, effectiveRef, cleanFile, maxBytes)
-			if err != nil {
-				return RepoFileResult{}, err
-			}
-		} else {
-			gl, berr := s.buildGitLabClient(ctx, *conn)
-			if berr != nil {
-				return RepoFileResult{}, berr
-			}
-			buf, truncated, err = gl.GetFileRaw(ctx, remoteProj, effectiveRef, cleanFile, maxBytes)
-			if err != nil {
-				return RepoFileResult{}, err
-			}
+		client, berr := s.openCodeHost(ctx, *conn)
+		if berr != nil {
+			return RepoFileResult{}, berr
+		}
+		buf, truncated, err = client.GetFileRaw(ctx, remoteProj, effectiveRef, cleanFile, maxBytes)
+		if err != nil {
+			return RepoFileResult{}, err
 		}
 	}
 
