@@ -480,7 +480,7 @@ async function saveOrbitSettings() {
 
 .cap-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(196px, 1fr));
   gap: 10px;
 }
 
@@ -497,30 +497,33 @@ async function saveOrbitSettings() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
 }
 
 .cap-title {
   font-size: 12.5px;
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .cap-input {
-  width: 72px;
-  padding: 4px 8px;
+  width: 76px;
+  flex: 0 0 76px;
+  padding: 5px 8px;
   font-size: 13px;
 }
 
 .node-search {
-  width: 180px;
-  padding: 5px 10px;
+  width: 190px;
+  flex: 0 0 190px;
+  padding: 6px 10px;
   font-size: 12.5px;
 }
 
 .node-list {
   display: flex;
   flex-direction: column;
-  max-height: 420px;
+  max-height: 440px;
   overflow-y: auto;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -530,8 +533,8 @@ async function saveOrbitSettings() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 10px 12px;
+  gap: 16px;
+  padding: 10px 14px;
   border-bottom: 1px solid var(--border);
 }
 
@@ -540,24 +543,29 @@ async function saveOrbitSettings() {
 }
 
 .node-info {
+  flex: 1 1 auto;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
 }
 
 .node-title {
   font-size: 13px;
   font-weight: 600;
+  line-height: 1.35;
 }
 
 .node-meta {
   font-size: 12px;
+  line-height: 1.4;
 }
 
 .ring-pill {
   display: inline-flex;
   align-items: center;
+  white-space: nowrap;
+  flex-shrink: 0;
   padding: 2px 8px;
   border-radius: 999px;
   font-size: 11px;
@@ -572,10 +580,10 @@ async function saveOrbitSettings() {
 }
 
 .ring-select {
-  min-width: 170px;
-  flex-shrink: 0;
+  width: 196px;
+  flex: 0 0 196px;
   font-size: 12.5px;
-  padding: 5px 8px;
+  padding: 6px 10px;
 }
 
 .notice-ok {
