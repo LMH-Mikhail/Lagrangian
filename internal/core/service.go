@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/lagrangian-dev/lagrangian/internal/components"
 	"github.com/lagrangian-dev/lagrangian/internal/components/bot"
+	"github.com/lagrangian-dev/lagrangian/internal/components/llm"
 	"github.com/lagrangian-dev/lagrangian/internal/config"
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 	"github.com/lagrangian-dev/lagrangian/internal/platform/paths"
@@ -108,6 +109,7 @@ func NewService(layout paths.Layout, configPath string, secretStore secrets.Stor
 }
 
 func (s *Service) Close() error {
+	llm.CloseCLIStreamPools()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, fn := range s.runCancels {

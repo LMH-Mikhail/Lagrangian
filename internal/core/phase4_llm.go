@@ -149,7 +149,7 @@ func (s *Service) CreateLLMProfile(ctx context.Context, in LLMProfileInput) (dom
 		baseURL = "http://127.0.0.1:11434"
 	}
 
-	return store.CreateLLMProfile(ctx, domain.LLMProfile{
+	created, err := store.CreateLLMProfile(ctx, domain.LLMProfile{
 		ID:              id,
 		Name:            name,
 		Driver:          driver,
@@ -164,6 +164,10 @@ func (s *Service) CreateLLMProfile(ctx context.Context, in LLMProfileInput) (dom
 		Enabled:         enabled,
 		Options:         in.Options,
 	})
+	if err == nil {
+		llm.WarmCLIProfile(created)
+	}
+	return created, err
 }
 
 func (s *Service) UpdateLLMProfile(ctx context.Context, id string, in LLMProfileInput) (domain.LLMProfile, error) {
@@ -171,7 +175,7 @@ func (s *Service) UpdateLLMProfile(ctx context.Context, id string, in LLMProfile
 	if err != nil {
 		return domain.LLMProfile{}, err
 	}
-	return store.UpdateLLMProfile(ctx, strings.TrimSpace(id), func(p *domain.LLMProfile) error {
+	updated, err := store.UpdateLLMProfile(ctx, strings.TrimSpace(id), func(p *domain.LLMProfile) error {
 		if n := strings.TrimSpace(in.Name); n != "" {
 			p.Name = n
 		}
@@ -219,6 +223,11 @@ func (s *Service) UpdateLLMProfile(ctx context.Context, id string, in LLMProfile
 		s.clearLLMProfileCooldown(p.ID)
 		return nil
 	})
+	if err == nil {
+		llm.InvalidateCLIStreamProfile(updated.ID)
+		llm.WarmCLIProfile(updated)
+	}
+	return updated, err
 }
 
 func (s *Service) DeleteLLMProfile(ctx context.Context, id string) error {
@@ -234,10 +243,28 @@ func (s *Service) DeleteLLMProfile(ctx context.Context, id string) error {
 		return err
 	}
 	s.clearLLMProfileCooldown(p.ID)
+	llm.InvalidateCLIStreamProfile(p.ID)
 	if p.SecretRef != "" {
 		_ = s.secretStore.Delete(p.SecretRef)
 	}
 	return nil
+}
+
+// WarmCLIProfiles pre-warms standby workers for any enabled stream-json
+// cli_command LLM profiles so the first conversational request avoids cold-start
+// authentication and connection overhead.
+func (s *Service) WarmCLIProfiles(ctx context.Context) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return
+	}
+	profiles, err := store.ListLLMProfiles(ctx)
+	if err != nil {
+		return
+	}
+	for _, p := range profiles {
+		llm.WarmCLIProfile(p)
+	}
 }
 
 func (s *Service) TestLLMProfile(ctx context.Context, id, prompt string) (domain.LLMTestResult, error) {

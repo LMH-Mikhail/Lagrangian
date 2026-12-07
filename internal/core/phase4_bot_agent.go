@@ -466,6 +466,9 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 		MaxTokens:   4096,
 	}
 
+	convCtx, closeCLISession := llm.WithCLISession(ctx)
+	defer closeCLISession()
+
 	const (
 		maxToolRounds         = 8
 		maxBotToolOutputRunes = 6000
@@ -473,7 +476,7 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 	usedTools := false
 	for round := 0; round < maxToolRounds; round++ {
 		tracker.BeginRound(round + 1)
-		resp, _, err := s.ChatWithToolsLLM(ctx, "bot", "", messages, tools, opts)
+		resp, _, err := s.ChatWithToolsLLM(convCtx, "bot", "", messages, tools, opts)
 		if err != nil {
 			// Only fall back to single-shot GenerateWithLLM when the route has no
 			// model configured or the model explicitly does not support tools.

@@ -680,11 +680,6 @@ func (p *cliProvider) Generate(ctx context.Context, prompt string, opts componen
 	if tpl == "" {
 		return "", errors.New("cli_command 缺少 command_template")
 	}
-	fields := splitCommandArgs(tpl)
-	if len(fields) == 0 {
-		return "", errors.New("command_template 无效")
-	}
-
 	fullPrompt := prompt
 	if sys := strings.TrimSpace(opts.System); sys != "" {
 		fullPrompt = sys + "\n\n" + prompt
@@ -692,6 +687,34 @@ func (p *cliProvider) Generate(ctx context.Context, prompt string, opts componen
 	model := strings.TrimSpace(opts.Model)
 	if model == "" {
 		model = strings.TrimSpace(p.profile.Model)
+	}
+
+	if isStreamJSONCLITemplate(tpl) {
+		bin, args, sig, err := resolveStreamJSONCommand(tpl, model)
+		if err != nil {
+			return "", err
+		}
+		w, warm, err := defaultCLIStreamPool.Checkout(p.profile.ID, bin, args, sig)
+		if err != nil {
+			return "", err
+		}
+		defer w.Close()
+		start := time.Now()
+		out, err := w.Turn(ctx, fullPrompt, p.timeout)
+		elapsedMS := time.Since(start).Milliseconds()
+		if err != nil {
+			return "", err
+		}
+		log.Printf(
+			"[llm/cli_command/stream_json] profile=%s model=%s warm=%v prompt_bytes=%d elapsed_ms=%d out_bytes=%d",
+			p.profile.Name, model, warm, len(fullPrompt), elapsedMS, len(out),
+		)
+		return out, nil
+	}
+
+	fields := splitCommandArgs(tpl)
+	if len(fields) == 0 {
+		return "", errors.New("command_template 无效")
 	}
 
 	usedPromptPlaceholder := false
@@ -737,6 +760,15 @@ func (p *cliProvider) ChatWithTools(
 	tools []components.ToolDefinition,
 	opts components.GenerateOptions,
 ) (components.ChatResponse, error) {
+	model := strings.TrimSpace(opts.Model)
+	if model == "" {
+		model = strings.TrimSpace(p.profile.Model)
+	}
+
+	if tpl := strings.TrimSpace(p.profile.CommandTemplate); isStreamJSONCLITemplate(tpl) {
+		return p.chatWithToolsStreamJSON(ctx, tpl, model, messages, tools, opts)
+	}
+
 	prompt := buildCLIToolChatPrompt(messages, tools, opts.System)
 	start := time.Now()
 	raw, err := p.Generate(ctx, prompt, components.GenerateOptions{
@@ -749,14 +781,106 @@ func (p *cliProvider) ChatWithTools(
 		return components.ChatResponse{}, err
 	}
 	resp := parseCLIToolChatResponse(raw, tools)
-	model := strings.TrimSpace(opts.Model)
-	if model == "" {
-		model = strings.TrimSpace(p.profile.Model)
-	}
 	log.Printf(
 		"[llm/cli_command/tools] profile=%s model=%s prompt_bytes=%d elapsed_ms=%d finish_reason=%q tool_calls=%d content_bytes=%d",
 		p.profile.Name,
 		model,
+		len(prompt),
+		elapsedMS,
+		resp.FinishReason,
+		len(resp.ToolCalls),
+		len(resp.Content),
+	)
+	return resp, nil
+}
+
+func (p *cliProvider) chatWithToolsStreamJSON(
+	ctx context.Context,
+	tpl, model string,
+	messages []components.ChatMessage,
+	tools []components.ToolDefinition,
+	opts components.GenerateOptions,
+) (components.ChatResponse, error) {
+	bin, args, sig, err := resolveStreamJSONCommand(tpl, model)
+	if err != nil {
+		return components.ChatResponse{}, err
+	}
+	poolKey := defaultCLIStreamPool.poolKey(p.profile.ID, sig)
+	sess := getCLISession(ctx)
+
+	var w *streamWorker
+	warm := false
+	isDelta := false
+	var prompt string
+
+	if sess != nil {
+		sess.mu.Lock()
+		if sess.worker != nil && sess.poolKey == poolKey && !sess.worker.dead() && sess.sentMsgs > 0 && sess.sentMsgs < len(messages) {
+			w = sess.worker
+			warm = true
+			isDelta = true
+			prompt = buildCLIToolDeltaPrompt(messages[sess.sentMsgs:])
+		} else {
+			if sess.worker != nil {
+				old := sess.worker
+				sess.worker = nil
+				sess.poolKey = ""
+				sess.sentMsgs = 0
+				go old.Close()
+			}
+		}
+		sess.mu.Unlock()
+	}
+
+	if w == nil {
+		var cerr error
+		w, warm, cerr = defaultCLIStreamPool.Checkout(p.profile.ID, bin, args, sig)
+		if cerr != nil {
+			return components.ChatResponse{}, cerr
+		}
+		prompt = buildCLIToolChatPrompt(messages, tools, opts.System)
+		if sess != nil {
+			sess.mu.Lock()
+			sess.worker = w
+			sess.poolKey = poolKey
+			sess.sentMsgs = 0
+			sess.mu.Unlock()
+		} else {
+			defer w.Close()
+		}
+	}
+
+	start := time.Now()
+	raw, err := w.Turn(ctx, prompt, p.timeout)
+	elapsedMS := time.Since(start).Milliseconds()
+	if err != nil {
+		if sess != nil {
+			sess.mu.Lock()
+			if sess.worker == w {
+				sess.worker = nil
+				sess.poolKey = ""
+				sess.sentMsgs = 0
+			}
+			sess.mu.Unlock()
+		}
+		w.Close()
+		return components.ChatResponse{}, err
+	}
+	if sess != nil {
+		sess.mu.Lock()
+		if sess.worker == w {
+			sess.sentMsgs = len(messages)
+		}
+		sess.mu.Unlock()
+	}
+
+	resp := parseCLIToolChatResponse(raw, tools)
+	log.Printf(
+		"[llm/cli_command/stream_json] profile=%s model=%s warm=%v delta=%v prompt_bytes=%d elapsed_ms=%d finish_reason=%q tool_calls=%d content_bytes=%d",
+		p.profile.Name,
+		model,
+		warm,
+		isDelta,
 		len(prompt),
 		elapsedMS,
 		resp.FinishReason,

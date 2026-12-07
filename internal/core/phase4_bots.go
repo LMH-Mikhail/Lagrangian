@@ -1060,6 +1060,7 @@ func (s *Service) StartBackgroundWorkers(ctx context.Context) {
 	s.mu.Unlock()
 
 	s.syncAIBotHubAsync()
+	go s.WarmCLIProfiles(ctx)
 
 	go func() {
 		outboxTicker := time.NewTicker(10 * time.Second)

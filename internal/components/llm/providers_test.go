@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
+	"time"
 
 	"github.com/lagrangian-dev/lagrangian/internal/components"
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
@@ -195,6 +197,112 @@ func TestFormatCompactCLITools_PreservesEnumsAndReducesSize(t *testing.T) {
 	}
 	if want := "manage_agent_threads(action*[list|detail|sync_local], ignored[exclude|only|all], search)"; !bytesContains(compact, want) {
 		t.Fatalf("compact output missing expected signature %q, got:\n%s", want, compact)
+	}
+}
+
+func TestCLIProviderStreamJSON_PersistentSessionDeltaAndCancel(t *testing.T) {
+	t.Cleanup(CloseCLIStreamPools)
+
+	// Verify template detection & flag cleanup
+	if !isStreamJSONCLITemplate(`agy --input-format stream-json --output-format stream-json --model {{model}} --disable-slash-commands`) {
+		t.Fatalf("expected stream-json template to be detected")
+	}
+	bin, args, _, err := resolveStreamJSONCommand(`agy -p "{{prompt}}" --input-format stream-json --output-format stream-json --model {{model}}`, "gemini-4-hydrogen-high")
+	if err != nil || bin != "agy" {
+		t.Fatalf("resolveStreamJSONCommand failed: bin=%q args=%v err=%v", bin, args, err)
+	}
+	for _, a := range args {
+		if a == "-p" || a == "{{prompt}}" {
+			t.Fatalf("expected -p {{prompt}} stripped in stream-json mode, got args=%v", args)
+		}
+	}
+
+	// Build a real persistent NDJSON mock CLI script in t.TempDir()
+	dir := t.TempDir()
+	scriptPath := dir + "/mock_stream_cli.py"
+	script := `#!/usr/bin/env python3
+import json, os, sys, time
+
+pid = os.getpid()
+print(json.dumps({"event": "init", "conversation_id": f"conv-{pid}", "init": {"model": "mock"}}), flush=True)
+turn = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    content = msg.get("message", {}).get("content", "")
+    if "SLEEP_FOREVER" in content:
+        time.sleep(30)
+        continue
+    turn += 1
+    if turn == 1:
+        resp = json.dumps({"tool_calls": [{"name": "query_tasks", "arguments": {"status": "in_progress"}}]})
+    else:
+        has_tool_res = "[TOOL_RESULT name=query_tasks" in content
+        has_full_sys = "# 系统指令" in content
+        resp = json.dumps({"content": f"pid={pid} turn={turn} delta_ok={has_tool_res and not has_full_sys}"})
+    print(json.dumps({"event": "step_update", "step_update": {"state": "ACTIVE", "step_type": "agent_response", "text_delta": "..."}}), flush=True)
+    print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "conversation_id": f"conv-{pid}", "response": resp, "num_turns": turn}}), flush=True)
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("write mock script: %v", err)
+	}
+
+	prof := domain.LLMProfile{
+		ID:              "llm-stream-test",
+		Name:            "Mock-Stream-CLI",
+		Driver:          "cli_command",
+		Model:           "mock-model",
+		CommandTemplate: "python3 " + scriptPath + " --input-format stream-json --output-format stream-json --model {{model}}",
+		TimeoutSec:      15,
+		Enabled:         true,
+	}
+
+	// Pre-warm standby worker
+	WarmCLIProfile(prof)
+	time.Sleep(250 * time.Millisecond)
+
+	prov, err := NewProvider(prof, "")
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	tcProv := prov.(components.ToolCallingLLMProvider)
+	tools := []components.ToolDefinition{{Name: "query_tasks", Description: "查任务"}}
+
+	sessCtx, closeSess := WithCLISession(context.Background())
+	defer closeSess()
+
+	// Round 1: full prompt on pre-warmed worker
+	msgs := []components.ChatMessage{{Role: "user", Content: "查任务"}}
+	r1, err := tcProv.ChatWithTools(sessCtx, msgs, tools, components.GenerateOptions{System: "系统规则"})
+	if err != nil {
+		t.Fatalf("round 1 failed: %v", err)
+	}
+	if len(r1.ToolCalls) != 1 || r1.ToolCalls[0].Name != "query_tasks" {
+		t.Fatalf("unexpected round 1 resp: %+v", r1)
+	}
+
+	// Round 2: incremental delta on the exact same warm PID (turn=2, delta_ok=True)
+	msgs = append(msgs,
+		components.ChatMessage{Role: "assistant", ToolCalls: r1.ToolCalls},
+		components.ChatMessage{Role: "tool", ToolCallID: r1.ToolCalls[0].ID, ToolName: "query_tasks", Content: `{"count":2}`},
+	)
+	r2, err := tcProv.ChatWithTools(sessCtx, msgs, tools, components.GenerateOptions{System: "系统规则"})
+	if err != nil {
+		t.Fatalf("round 2 failed: %v", err)
+	}
+	if !bytesContains(r2.Content, "turn=2") || !bytesContains(r2.Content, "delta_ok=True") {
+		t.Fatalf("expected same worker turn=2 with delta_ok=True, got: %q", r2.Content)
+	}
+	closeSess()
+
+	// Cancellation test (/stop kills blocked stream worker promptly)
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_, cerr := prov.Generate(cancelCtx, "SLEEP_FOREVER", components.GenerateOptions{})
+	if cerr == nil {
+		t.Fatalf("expected cancellation error for SLEEP_FOREVER")
 	}
 }
 
