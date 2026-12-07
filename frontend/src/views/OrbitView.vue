@@ -772,7 +772,7 @@ interface SpotlightSpark {
   phase: number
 }
 
-const PARTICLE_COUNT = 2100
+const PARTICLE_COUNT = 3000
 let particles: GalaxyParticle[] = []
 let spotlightSparks: SpotlightSpark[] = []
 let darkSprites: HTMLCanvasElement[] = []
@@ -856,33 +856,32 @@ function initParticles() {
     let ux = 0
     let uy = 0
     let uz = 0
-    if (frac < 0.22) {
+    if (frac < 0.2) {
       // Dense luminous core
-      const r = Math.pow(rand(), 1.55) * 0.28
+      const r = Math.pow(rand(), 1.45) * 0.25
       const a = rand() * Math.PI * 2
       ux = Math.cos(a) * r
       uz = Math.sin(a) * r
-      uy = (rand() - 0.5) * 0.1 * (1 - r * 2)
-    } else if (frac < 0.72) {
-      // Sweeping 3-arm logarithmic spiral bands
+      uy = (rand() - 0.5) * 0.08 * (1 - r * 2)
+    } else if (frac < 0.78) {
+      // Sweeping 3-arm logarithmic spiral bands + nested concentric nebula ridges (BlueYard signature)
       const arm = i % 3
-      const t = Math.pow(rand(), 0.8)
-      const r = 0.24 + t * 0.78
-      const spiralTwist = r * 4.4
-      const spread = (rand() - 0.5) * (0.48 + r * 0.42)
+      const t = Math.pow(rand(), 0.78)
+      const r = 0.22 + t * 0.78
+      const spiralTwist = r * 4.8
+      const spread = (rand() - 0.5) * (0.38 + r * 0.36)
       const a = (arm * Math.PI * 2) / 3 + spiralTwist + spread
-      // Subtle nested concentric density wave for BlueYard-like ringed texture
-      const ringBias = Math.sin(r * 16) * 0.035
+      const ringBias = Math.sin(r * 19) * 0.045
       ux = Math.cos(a) * (r + ringBias)
       uz = Math.sin(a) * (r + ringBias)
-      uy = (rand() - 0.5) * (0.09 + 0.08 * (1 - t))
+      uy = (rand() - 0.5) * (0.075 + 0.065 * (1 - t))
     } else {
       // Outer gossamer violet-cyan halo dust
-      const r = 0.55 + rand() * 0.65
+      const r = 0.54 + rand() * 0.62
       const a = rand() * Math.PI * 2
       ux = Math.cos(a) * r
       uz = Math.sin(a) * r
-      uy = (rand() - 0.5) * 0.22
+      uy = (rand() - 0.5) * 0.18
     }
 
     // 2. TASKS: Diagonal 3D double-helix ribbon (BlueYard Biology-inspired flow)
@@ -1126,7 +1125,7 @@ function drawFrame(dt: number) {
     const alpha = Math.min(1, p.baseAlpha * twinkle * depthFade * globalAlphaScale)
     if (alpha <= 0.015) continue
 
-    const drawSz = p.size * persp * (dark ? 2.35 : 1.95)
+    const drawSz = p.size * persp * (dark ? 2.55 : 2.25)
     ctx.globalAlpha = alpha
     ctx.drawImage(sprites[p.tint], sx - drawSz * 0.5, sy - drawSz * 0.5, drawSz, drawSz)
   }
@@ -1433,10 +1432,13 @@ onUnmounted(() => {
                   <span class="item-title">{{ node.label }}</span>
                 </div>
                 <div class="item-meta">
-                  <span class="meta-badge">{{ statusLabel(node.status) }}</span>
+                  <span class="meta-badge" :class="statusTone(node)">{{ statusLabel(node.status) }}</span>
                   <span v-if="node.meta?.product_line" class="meta-sep">·</span>
                   <span v-if="node.meta?.product_line" class="meta-pl">{{ node.meta.product_line }}</span>
-                  <span v-if="node.subtitle" class="meta-sub">{{ node.subtitle }}</span>
+                  <span
+                    v-if="node.subtitle && node.subtitle.trim() !== statusLabel(node.status)"
+                    class="meta-sub"
+                  >· {{ node.subtitle }}</span>
                 </div>
               </button>
             </div>
@@ -2010,6 +2012,7 @@ onUnmounted(() => {
 .util-icon-btn {
   width: 32px;
   height: 32px;
+  padding: 0;
   border-radius: 999px;
   border: 1px solid var(--orb-border);
   background: var(--orb-surface);
@@ -2020,6 +2023,11 @@ onUnmounted(() => {
   justify-content: center;
   cursor: pointer;
   transition: border-color 0.2s, color 0.2s, transform 0.2s;
+}
+
+.util-icon-btn :deep(svg),
+.dock-circle :deep(svg) {
+  flex-shrink: 0;
 }
 
 .util-icon-btn:hover {
@@ -2320,16 +2328,19 @@ onUnmounted(() => {
 }
 
 .stellar-item {
+  width: 100%;
   text-align: left;
   background: var(--orb-surface);
   backdrop-filter: blur(12px);
   border: 1px solid var(--orb-border);
   border-radius: 12px;
-  padding: 14px 16px;
+  padding: 13px 16px;
   cursor: pointer;
   color: var(--orb-fg);
   display: flex;
   flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
   gap: 6px;
   transition: transform 0.18s ease, border-color 0.18s ease, background 0.18s ease;
 }
@@ -2603,8 +2614,9 @@ onUnmounted(() => {
 
 .dock-circle {
   position: relative;
-  width: 34px;
-  height: 34px;
+  width: 36px;
+  height: 36px;
+  padding: 0;
   border-radius: 999px;
   border: 1px solid transparent;
   background: transparent;
