@@ -347,6 +347,9 @@ interface MiniGalaxyVisual {
   outerR: number
   isProduct: boolean
   seed: number
+  screenAnchored?: boolean
+  anchorCorner?: 'top_left' | 'bottom_right'
+  hasAlert?: boolean
 }
 
 // Interactive projected nodes stored each frame for hit-testing & reactive label/inspector sync
@@ -600,89 +603,24 @@ const ring3IdleCount = computed<number>(() => {
   return idle >= 3 ? idle : 0
 })
 
-const MAIN_GALAXY_TASK_CAP = 6
-const MAIN_GALAXY_ISSUE_CAP = 6
-const MAIN_GALAXY_REPO_CAP = 8
+const inlineProductLines = computed<ProductLineSummary[]>(() => productLineSummaries.value.slice(0, 6))
+const overflowProductLines = computed<ProductLineSummary[]>(() => productLineSummaries.value.slice(6))
+const activeProductLineName = computed<string>(() => (viewMode.value.kind === 'product' ? viewMode.value.name : ''))
+const isOverflowProductActive = computed<boolean>(() =>
+  Boolean(activeProductLineName.value) &&
+  overflowProductLines.value.some((p) => p.name === activeProductLineName.value),
+)
 
-const mainGalaxyFocusTasks = computed<OrbitNode[]>(() => {
+const activeMainRepos = computed<OrbitNode[]>(() => {
   if (!props.snapshot) return []
-  const allTasks = props.snapshot.nodes.filter((n) => n.ring === 1)
-  if (allTasks.length === 0) return []
-
-  const priorityRank: Record<string, number> = { urgent: 0, high: 1, medium: 2, low: 3 }
-  const statusRank: Record<string, number> = { blocked: 0, in_progress: 1, in_review: 2, review: 2, ready: 3, backlog: 4, todo: 4 }
-  const sortTasks = (list: OrbitNode[]) =>
-    [...list].sort((a, b) => {
-      const sa = statusRank[a.status] ?? 5
-      const sb = statusRank[b.status] ?? 5
-      if (sa !== sb) return sa - sb
-      const pa = priorityRank[a.meta?.priority || ''] ?? 4
-      const pb = priorityRank[b.meta?.priority || ''] ?? 4
-      if (pa !== pb) return pa - pb
-      return a.label.localeCompare(b.label)
-    })
-
-  const hot = allTasks.filter((n) => n.status === 'blocked' || n.status === 'in_progress')
-  const pool = hot.length > 0 ? hot : allTasks
-  return sortTasks(pool).slice(0, MAIN_GALAXY_TASK_CAP)
+  const linked = linkedProjectIds.value
+  return props.snapshot.nodes.filter((n) => n.ring === 3 && (linked.has(n.id) || n.status === 'dirty'))
 })
 
-const mainGalaxyFocusIssues = computed<OrbitNode[]>(() => {
+const idleMainRepos = computed<OrbitNode[]>(() => {
   if (!props.snapshot) return []
-  const allIssues = props.snapshot.nodes.filter((n) => n.ring === 2)
-  if (allIssues.length === 0) return []
-
-  const focusTaskIds = new Set(mainGalaxyFocusTasks.value.map((t) => t.id))
-  const focusIssueIds = new Set<string>()
-  for (const e of props.snapshot.edges || []) {
-    if (e.kind === 'task_issue' && focusTaskIds.has(e.from_id)) {
-      focusIssueIds.add(e.to_id)
-    }
-  }
-  const isHot = (n: OrbitNode) => {
-    const st = (n.meta?.remote_state || n.status || '').toLowerCase()
-    return st.includes('解决中') || st.includes('处理中') || st.includes('重') || st === 'in_progress'
-  }
-  return [...allIssues]
-    .sort((a, b) => {
-      const fa = focusIssueIds.has(a.id) ? 0 : 1
-      const fb = focusIssueIds.has(b.id) ? 0 : 1
-      if (fa !== fb) return fa - fb
-      const ha = isHot(a) ? 0 : 1
-      const hb = isHot(b) ? 0 : 1
-      if (ha !== hb) return ha - hb
-      return a.label.localeCompare(b.label)
-    })
-    .slice(0, MAIN_GALAXY_ISSUE_CAP)
-})
-
-const mainGalaxyFocusRepos = computed<OrbitNode[]>(() => {
-  if (!props.snapshot) return []
-  const allRepos = props.snapshot.nodes.filter((n) => n.ring === 3)
-  if (allRepos.length === 0) return []
-
-  const focusTaskIds = new Set(mainGalaxyFocusTasks.value.map((t) => t.id))
-  const focusRepoCount = new Map<string, number>()
-  const anyLinked = linkedProjectIds.value
-  for (const e of props.snapshot.edges || []) {
-    if (e.kind === 'task_project' && focusTaskIds.has(e.from_id)) {
-      focusRepoCount.set(e.to_id, (focusRepoCount.get(e.to_id) || 0) + 1)
-    }
-  }
-
-  const active = allRepos.filter((n) => anyLinked.has(n.id) || n.status === 'dirty')
-  const pool = active.length > 0 ? active : allRepos
-  return [...pool]
-    .sort((a, b) => {
-      const ca = focusRepoCount.get(a.id) || 0
-      const cb = focusRepoCount.get(b.id) || 0
-      if (cb !== ca) return cb - ca
-      const da = a.status === 'dirty' ? 0 : 1
-      const db = b.status === 'dirty' ? 0 : 1
-      if (da !== db) return da - db
-      return a.label.localeCompare(b.label)
-    })
-    .slice(0, MAIN_GALAXY_REPO_CAP)
+  const linked = linkedProjectIds.value
+  return props.snapshot.nodes.filter((n) => n.ring === 3 && !linked.has(n.id) && n.status !== 'dirty')
 })
 
 function formatPreviewList(nodes: OrbitNode[], maxItems: number): string {
@@ -702,7 +640,7 @@ const viewCenterLabel = computed<string>(() => {
 const viewLegendText = computed<string>(() => {
   const m = viewMode.value
   if (m.kind === 'universe') {
-    return `主星系（内→外）：活跃任务 ${mainGalaxyFocusTasks.value.length}/${layerCounts.value.tasks} · 工单 ${mainGalaxyFocusIssues.value.length}/${layerCounts.value.issues} · 关联仓库 ${mainGalaxyFocusRepos.value.length}/${layerCounts.value.repos} · 外环：${productLineSummaries.value.length} 个产品线伴星系`
+    return `活跃业务主星系（内→外）：任务 ${layerCounts.value.tasks} · 工单 ${layerCounts.value.issues} · 活跃仓库 ${activeMainRepos.value.length} · 周边伴星系：代码仓库库 / 系统组件`
   }
   if (m.kind === 'product') return `${m.name} 产品线星系 · 内 → 外：任务 · Jira 工单 · 关联项目仓库`
   if (m.kind === 'layer') {
@@ -717,9 +655,9 @@ const viewLegendText = computed<string>(() => {
 const activeVisibleRings = computed<number[]>(() => {
   const m = viewMode.value
   if (m.kind === 'universe') {
-    const rings = [4]
-    if (mainGalaxyFocusRepos.value.length > 0) rings.push(3)
-    if (mainGalaxyFocusIssues.value.length > 0) rings.push(2)
+    const rings: number[] = []
+    if (activeMainRepos.value.length > 0) rings.push(3)
+    if (layerCounts.value.issues > 0) rings.push(2)
     rings.push(1)
     return rings
   }
@@ -735,7 +673,7 @@ const activeVisibleRings = computed<number[]>(() => {
 const activeRingRadii = computed<Record<number, number>>(() => {
   const m = viewMode.value
   if (m.kind === 'universe') {
-    return { 1: 0.25, 2: 0.43, 3: 0.62, 4: 0.99 }
+    return { 1: 0.30, 2: 0.56, 3: 0.84, 4: 1.06 }
   }
   if (m.kind === 'product') {
     return { 1: 0.34, 2: 0.65, 3: 0.96, 4: 1.06 }
@@ -753,36 +691,67 @@ const filteredRawNodes = computed<OrbitNode[]>(() => {
   if (!props.snapshot) return []
   const m = viewMode.value
 
-  // 1. Universe Galaxy Overview:
-  //    - Main Galaxy (Rings 1..3): Top focus tasks + active Jira issues + active task-linked repos (idle repos stay in Repos view)
-  //    - Outer Satellite Belt (Ring 4): Business Product-Line 3D Mini-Galaxies with hover rosters & click-to-drill-down
+  // 1. Universe Active Business Main Galaxy + 2 Complementary Corner Satellite Mini-Galaxies:
+  //    - Main Galaxy (Rings 1..3): Active tasks + active Jira issues + active task-linked repos (zero idle-repo clutter)
+  //    - Corner Satellite Mini-Galaxies (no 4th concentric ring, zero duplication):
+  //        * Upper-Left: Repo Vault (remaining idle repos / full repo layer)
+  //        * Lower-Right: System Components (integrations, LLM, bots, workstations)
   if (m.kind === 'universe') {
-    const out: OrbitNode[] = [
-      ...mainGalaxyFocusTasks.value,
-      ...mainGalaxyFocusIssues.value,
-      ...mainGalaxyFocusRepos.value,
-    ]
-    for (const pl of productLineSummaries.value) {
-      const metricParts: string[] = [`${pl.taskNodes.length} 任务`]
-      if (pl.issueNodes.length > 0) metricParts.push(`${pl.issueNodes.length} 工单`)
-      if (pl.repoNodes.length > 0) metricParts.push(`${pl.repoNodes.length} 仓库`)
+    const tasks = props.snapshot.nodes.filter((n) => n.ring === 1)
+    const issues = props.snapshot.nodes.filter((n) => n.ring === 2)
+    const repos = activeMainRepos.value
+    const out: OrbitNode[] = [...tasks, ...issues, ...repos]
+
+    const idleRepos = idleMainRepos.value
+    const totalRepos = layerCounts.value.repos
+    if (totalRepos > 0) {
       out.push({
-        id: PRODUCT_CLUSTER_PREFIX + pl.name,
-        kind: 'product_cluster',
+        id: LAYER_HUB_PREFIX + 'repos',
+        kind: 'layer_hub',
         ring: 4,
-        label: pl.name,
-        subtitle: metricParts.join(' · '),
-        status: pl.status,
-        color: pl.color,
+        label: '代码仓库库',
+        subtitle:
+          idleRepos.length > 0
+            ? `其余 ${idleRepos.length} 个 · 共 ${totalRepos} 个`
+            : `全部 ${totalRepos} 个仓库`,
+        status: 'remote',
+        color: isDark.value ? '#38bdf8' : '#0284c7',
         meta: {
-          product_line: pl.name,
-          task_count: String(pl.taskNodes.length),
-          issue_count: String(pl.issueNodes.length),
-          repo_count: String(pl.repoNodes.length),
-          blocked_count: String(pl.blockedCount),
-          repo_preview: formatPreviewList(pl.repoNodes, 5),
-          issue_preview: formatPreviewList(pl.issueNodes, 4),
-          task_preview: formatPreviewList(pl.taskNodes, 3),
+          layer: 'repos',
+          anchor_corner: 'top_left',
+          preview_label: idleRepos.length > 0 ? '其余仓库' : '仓库列表',
+          preview_items: formatPreviewList(idleRepos.length > 0 ? idleRepos : repos, 6),
+        },
+      })
+    }
+
+    const compNodes = props.snapshot.nodes.filter((n) => n.ring === 4)
+    if (compNodes.length > 0) {
+      const degraded = compNodes.filter((n) => n.status === 'degraded' || n.status === 'offline')
+      out.push({
+        id: LAYER_HUB_PREFIX + 'components',
+        kind: 'layer_hub',
+        ring: 4,
+        label: '系统组件',
+        subtitle:
+          degraded.length > 0
+            ? `${degraded.length} 项异常 · 共 ${compNodes.length} 项`
+            : `${compNodes.length} 项服务就绪`,
+        status: degraded.length > 0 ? 'degraded' : 'online',
+        color:
+          degraded.length > 0
+            ? isDark.value
+              ? '#fb923c'
+              : '#ea580c'
+            : isDark.value
+              ? '#a78bfa'
+              : '#7c3aed',
+        meta: {
+          layer: 'components',
+          anchor_corner: 'bottom_right',
+          alert_count: String(degraded.length),
+          preview_label: degraded.length > 0 ? '异常/离线' : '已接入服务',
+          preview_items: formatPreviewList(degraded.length > 0 ? degraded : compNodes, 5),
         },
       })
     }
@@ -942,10 +911,7 @@ const constellationTargetNode = computed<OrbitNode | null>(() => {
 
   if (hoveredId.value) {
     const hov = findNode(hoveredId.value)
-    if (
-      hov &&
-      (hov.kind === 'task' || hov.kind === 'issue' || hov.kind === 'product_cluster' || hov.kind === 'layer_hub')
-    ) {
+    if (hov && (hov.kind === 'task' || hov.kind === 'issue')) {
       return hov
     }
   }
@@ -1107,6 +1073,48 @@ function computeProjectedNodes(ctx: CanvasRenderingContext2D | null): ProjectedO
   for (const pl of productLineSummaries.value) plByName.set(pl.name, pl)
 
   const buildMiniGalaxy = (node: OrbitNode, idx: number): MiniGalaxyVisual | undefined => {
+    if (node.kind === 'layer_hub' && props.snapshot) {
+      const layer = node.meta?.layer as OrbitLayerKind | undefined
+      const baseTint = node.color || (isDark.value ? '#38bdf8' : '#0284c7')
+      const corner = node.meta?.anchor_corner as 'top_left' | 'bottom_right' | undefined
+      if (layer === 'repos') {
+        const repoNodes = idleMainRepos.value.length > 0 ? idleMainRepos.value : activeMainRepos.value
+        const innerColors = repoNodes.slice(0, 6).map(() => baseTint)
+        const outerColors = repoNodes.slice(6, 14).map(() => (isDark.value ? '#93c5fd' : '#64748b'))
+        return {
+          innerColors: innerColors.length > 0 ? innerColors : [baseTint],
+          outerColors,
+          innerR: 0.068,
+          outerR: 0.118,
+          isProduct: false,
+          seed: 0.7,
+          screenAnchored: Boolean(corner),
+          anchorCorner: corner,
+          hasAlert: false,
+        }
+      }
+      if (layer === 'components') {
+        const compNodes = props.snapshot.nodes.filter((n) => n.ring === 4)
+        const alertCnt = Number(node.meta?.alert_count || '0')
+        const innerColors = compNodes
+          .slice(0, 6)
+          .map((n) => (n.status === 'degraded' || n.status === 'offline' ? '#f59e0b' : baseTint))
+        const outerColors = compNodes
+          .slice(6, 14)
+          .map((n) => (n.status === 'degraded' || n.status === 'offline' ? '#fb923c' : isDark.value ? '#c4b5fd' : '#6366f1'))
+        return {
+          innerColors: innerColors.length > 0 ? innerColors : [baseTint],
+          outerColors,
+          innerR: 0.068,
+          outerR: 0.118,
+          isProduct: false,
+          seed: 2.1,
+          screenAnchored: Boolean(corner),
+          anchorCorner: corner,
+          hasAlert: alertCnt > 0,
+        }
+      }
+    }
     if (node.kind === 'product_cluster') {
       const pl = plByName.get(node.meta?.product_line || node.label)
       const baseTint = node.color || (isDark.value ? '#60a5fa' : '#2563eb')
@@ -1134,29 +1142,53 @@ function computeProjectedNodes(ctx: CanvasRenderingContext2D | null): ProjectedO
     const r = radii[ring]
     const omega = isUniverse
       ? ring === 1
-        ? 0.068
+        ? 0.078
         : ring === 2
-          ? 0.048
+          ? 0.052
           : ring === 3
-            ? 0.032
-            : 0.011
+            ? 0.034
+            : 0
       : RING_SPEED[ring]
     const count = Math.max(items.length, 1)
     items.forEach((node, idx) => {
-      const angle = baseOffsets[ring] + (2 * Math.PI * idx) / count + elapsedSec * omega
-      const gx = r * Math.cos(angle)
-      const gz = r * Math.sin(angle)
-      const p = project3D(gx, 0, gz)
       const miniGalaxy = buildMiniGalaxy(node, idx)
+      let angle = baseOffsets[ring] + (2 * Math.PI * idx) / count + elapsedSec * omega
+      let gx = r * Math.cos(angle)
+      let gz = r * Math.sin(angle)
+      let p = project3D(gx, 0, gz)
+
+      if (miniGalaxy?.screenAnchored) {
+        const marginX = Math.max(106, Math.min(168, canvasW * 0.115))
+        if (miniGalaxy.anchorCorner === 'top_left') {
+          p = {
+            sx: marginX,
+            sy: Math.max(142, Math.min(206, canvasH * 0.255)),
+            depth: 0.25,
+            scale: 1.0,
+          }
+        } else {
+          const rightEdge = inspectorOpen.value ? Math.max(540, canvasW - 360) : canvasW
+          p = {
+            sx: rightEdge - marginX,
+            sy: Math.min(canvasH - 112, Math.max(canvasH * 0.74, 420)),
+            depth: 0.25,
+            scale: 1.0,
+          }
+        }
+        angle = Math.atan2(p.sy - coreProj.sy, p.sx - coreProj.sx)
+        gx = 0
+        gz = 0
+      }
+
       const baseR =
-        node.kind === 'product_cluster'
-          ? 22
-          : node.kind === 'layer_hub'
-            ? 19
+        node.kind === 'layer_hub'
+          ? 26
+          : node.kind === 'product_cluster'
+            ? 22
             : ring === 1
-              ? 10.0
+              ? 10.2
               : ring === 2
-                ? 8.4
+                ? 8.5
                 : ring === 3
                   ? 8.2
                   : 8.8
@@ -1186,17 +1218,14 @@ function computeProjectedNodes(ctx: CanvasRenderingContext2D | null): ProjectedO
           : node.kind === 'product_cluster' || node.kind === 'layer_hub'
             ? 20
             : ring === 1
-              ? isUniverse
-                ? 12
-                : 14
+              ? 13
               : ring === 3
-                ? isUniverse
-                  ? 14
-                  : 15
+                ? 15
                 : 12
       const displayLabel = isHovered || isSelected ? node.label : truncateLabel(node.label, maxChars)
-      const measureSubTag = branchTag || (node.kind === 'product_cluster' ? node.subtitle || '' : '')
-      const measureRing = node.kind === 'product_cluster' ? 1 : ring
+      const isMiniCluster = node.kind === 'product_cluster' || node.kind === 'layer_hub'
+      const measureSubTag = branchTag || (isMiniCluster ? node.subtitle || '' : '')
+      const measureRing = isMiniCluster ? 1 : ring
       const { hw, hh } = measureLabelBox(ctx, displayLabel, measureSubTag, measureRing, isHovered || isSelected || highlighted)
 
       // Priority determines which labels stay visible when orbital density increases (LOD)
@@ -1207,24 +1236,18 @@ function computeProjectedNodes(ctx: CanvasRenderingContext2D | null): ProjectedO
         priority = 1000
       } else if (highlighted) {
         priority = 850
+      } else if (node.kind === 'layer_hub') {
+        priority = 840
       } else if (node.kind === 'product_cluster') {
         priority = 820
-      } else if (isUniverse && ring === 1) {
-        priority = node.status === 'blocked' ? 790 : 770
-      } else if (isUniverse && ring === 2) {
-        priority = 720
-      } else if (isUniverse && ring === 3) {
-        priority = 660
-      } else if (node.kind === 'layer_hub') {
-        priority = 680
       } else if (ring === 1) {
-        priority = node.status === 'blocked' ? 660 : node.status === 'in_progress' ? 640 : 600
+        priority = node.status === 'blocked' ? 680 : node.status === 'in_progress' ? 650 : 610
       } else if (ring === 2) {
-        priority = 520
+        priority = 540
       } else if (ring === 3) {
         if (node.id === IDLE_REPO_CLUSTER_ID) priority = 430
-        else if (linked.has(node.id)) priority = 460
-        else if (node.status === 'dirty') priority = 360
+        else if (linked.has(node.id)) priority = 480
+        else if (node.status === 'dirty') priority = 380
         else priority = 220
       } else {
         priority = node.status === 'degraded' || node.status === 'offline' ? 350 : 200
@@ -1399,6 +1422,25 @@ function computeProjectedNodes(ctx: CanvasRenderingContext2D | null): ProjectedO
   return out
 }
 
+function projectMiniLocal(item: ProjectedOrbitNode, lx: number, lz: number): { sx: number; sy: number; scale: number } {
+  if (!item.miniGalaxy?.screenAnchored) {
+    const p = project3D(item.gx + lx, 0, item.gz + lz)
+    return { sx: p.sx, sy: p.sy, scale: p.scale }
+  }
+  const baseScale = Math.min(canvasW, canvasH) * 0.42 * Math.min(1.15, Math.max(0.88, cameraZoom.value))
+  const sinE = Math.sin(elevAngle.value)
+  const cosR = Math.cos(rollZ.value)
+  const sinR = Math.sin(rollZ.value)
+  const py0 = -lz * sinE
+  const ux = lx * baseScale * 1.12
+  const uy = -py0 * baseScale
+  return {
+    sx: item.sx + (ux * cosR - uy * sinR),
+    sy: item.sy + (ux * sinR + uy * cosR),
+    scale: item.scale,
+  }
+}
+
 function drawSatelliteMiniGalaxy(
   ctx: CanvasRenderingContext2D,
   item: ProjectedOrbitNode,
@@ -1414,9 +1456,9 @@ function drawSatelliteMiniGalaxy(
   ctx.save()
 
   // 1. Subtle tinted atmospheric cushion behind the tilted mini-galaxy disk
-  const bloomR = 48 * item.scale * (isEmphasized ? 1.2 : 1.0)
+  const bloomR = 52 * item.scale * (isEmphasized ? 1.18 : 1.0)
   const nebula = ctx.createRadialGradient(item.sx, item.sy, 0, item.sx, item.sy, bloomR)
-  nebula.addColorStop(0, dark ? `${color}55` : `${color}28`)
+  nebula.addColorStop(0, dark ? `${color}55` : `${color}2a`)
   nebula.addColorStop(0.5, dark ? `${color}20` : `${color}10`)
   nebula.addColorStop(1, dark ? 'rgba(20, 21, 24, 0)' : 'rgba(243, 245, 248, 0)')
   ctx.globalAlpha = finalAlpha
@@ -1425,7 +1467,7 @@ function drawSatelliteMiniGalaxy(
   ctx.arc(item.sx, item.sy, bloomR, 0, Math.PI * 2)
   ctx.fill()
 
-  // 2. Crisp 3D tilted elliptical orbital rings around this satellite galaxy's own center (gx, 0, gz)
+  // 2. Crisp 3D tilted elliptical orbital rings around this satellite galaxy's own center
   const miniRings = mg.outerColors.length > 0 ? [mg.outerR, mg.innerR] : [mg.innerR]
   const segs = 36
   for (let ri = 0; ri < miniRings.length; ri++) {
@@ -1433,7 +1475,7 @@ function drawSatelliteMiniGalaxy(
     ctx.beginPath()
     for (let s = 0; s <= segs; s++) {
       const a = (s / segs) * Math.PI * 2
-      const p = project3D(item.gx + mr * Math.cos(a), 0, item.gz + mr * Math.sin(a))
+      const p = projectMiniLocal(item, mr * Math.cos(a), mr * Math.sin(a))
       if (s === 0) ctx.moveTo(p.sx, p.sy)
       else ctx.lineTo(p.sx, p.sy)
     }
@@ -1444,13 +1486,13 @@ function drawSatelliteMiniGalaxy(
   }
 
   // 3. Delicate 2-arm logarithmic spiral micro-stars inside the satellite disk
-  const dustCount = 18
+  const dustCount = 20
   for (let i = 0; i < dustCount; i++) {
     const t = (i + 0.5) / dustCount
     const arm = i % 2
     const dr = mg.innerR * 0.34 + t * (mg.outerR * 1.04 - mg.innerR * 0.34)
     const da = mg.seed + t * 4.1 + arm * Math.PI + elapsedSec * (0.34 + (1 - t) * 0.28)
-    const dp = project3D(item.gx + dr * Math.cos(da), 0, item.gz + dr * Math.sin(da))
+    const dp = projectMiniLocal(item, dr * Math.cos(da), dr * Math.sin(da))
     const dotR = (0.85 + (1 - t) * 0.75) * dp.scale
     ctx.fillStyle = color
     ctx.globalAlpha = (dark ? 0.52 : 0.38) * (0.68 + 0.32 * Math.sin(elapsedSec * 2 + i)) * finalAlpha
@@ -1465,7 +1507,7 @@ function drawSatelliteMiniGalaxy(
     if (cnt === 0) return
     for (let i = 0; i < cnt; i++) {
       const a = mg.seed + phaseShift + (2 * Math.PI * i) / cnt + elapsedSec * speed
-      const dp = project3D(item.gx + orbitR * Math.cos(a), 0, item.gz + orbitR * Math.sin(a))
+      const dp = projectMiniLocal(item, orbitR * Math.cos(a), orbitR * Math.sin(a))
       const orbR = baseOrbR * dp.scale * (isEmphasized ? 1.15 : 1.0)
       const orbColor = colors[i] || color
       const grad = ctx.createRadialGradient(
@@ -1486,15 +1528,14 @@ function drawSatelliteMiniGalaxy(
       ctx.fill()
     }
   }
-  drawMiniOrbs(mg.innerColors, mg.innerR, 0.48, 3.6, 0.25)
-  drawMiniOrbs(mg.outerColors, mg.outerR, 0.28, 2.8, 1.35)
+  drawMiniOrbs(mg.innerColors, mg.innerR, 0.44, 3.6, 0.25)
+  drawMiniOrbs(mg.outerColors, mg.outerR, 0.26, 2.8, 1.35)
 
-  // 5. Solid jewel-like 3D shaded star core (unified with Main Galaxy planets, zero hollow-white donut effect)
-  const coreR = 10.6 * item.scale * (isEmphasized ? 1.16 : 1.0)
+  // 5. Solid jewel-like 3D shaded star core
+  const coreR = 10.8 * item.scale * (isEmphasized ? 1.15 : 1.0)
 
-  // Soft core aura
   ctx.globalAlpha = finalAlpha
-  const auraR = coreR * (isEmphasized ? 2.8 : 2.1)
+  const auraR = coreR * (isEmphasized ? 2.8 : 2.15)
   const auraGrad = ctx.createRadialGradient(item.sx, item.sy, coreR * 0.4, item.sx, item.sy, auraR)
   auraGrad.addColorStop(0, dark ? `${color}88` : `${color}55`)
   auraGrad.addColorStop(1, dark ? 'rgba(20, 21, 24, 0)' : 'rgba(243, 245, 248, 0)')
@@ -1503,22 +1544,20 @@ function drawSatelliteMiniGalaxy(
   ctx.arc(item.sx, item.sy, auraR, 0, Math.PI * 2)
   ctx.fill()
 
-  // Bezel ring around mini-core (warning amber pulse if this product line has blocked tasks)
-  const hasBlocked = Number(item.node.meta?.blocked_count || '0') > 0
+  const hasAlert = mg.hasAlert || Number(item.node.meta?.blocked_count || '0') > 0
   ctx.beginPath()
   ctx.arc(item.sx, item.sy, coreR + (isEmphasized ? 4.2 : 3.0), 0, Math.PI * 2)
   ctx.strokeStyle = isSelectedOrHovered
     ? dark
       ? '#ffffff'
       : '#0f172a'
-    : hasBlocked
+    : hasAlert
       ? '#f59e0b'
       : color
-  ctx.globalAlpha = (isEmphasized ? 0.95 : hasBlocked ? 0.85 : 0.55) * finalAlpha
-  ctx.lineWidth = isEmphasized ? 1.9 : hasBlocked ? 1.6 : 1.15
+  ctx.globalAlpha = (isEmphasized ? 0.95 : hasAlert ? 0.85 : 0.55) * finalAlpha
+  ctx.lineWidth = isEmphasized ? 1.9 : hasAlert ? 1.6 : 1.15
   ctx.stroke()
 
-  // Solid 3D lit sphere core
   ctx.globalAlpha = finalAlpha
   const sphereGrad = ctx.createRadialGradient(
     item.sx - coreR * 0.34,
@@ -1588,7 +1627,7 @@ function drawGalaxyFrame(ctx: CanvasRenderingContext2D) {
     ctx.fill()
   }
 
-  // Subtle projected 3D concentric guide orbits (and Main Galaxy boundary rim in universe mode)
+  // Delicate concentric guide orbits for the Main Galaxy (no 4th ring-on-ring clutter)
   const steps = 96
   const visibleRings = activeVisibleRings.value
   const radii = activeRingRadii.value
@@ -1602,44 +1641,22 @@ function drawGalaxyFrame(ctx: CanvasRenderingContext2D) {
       if (i === 0) ctx.moveTo(p.sx, p.sy)
       else ctx.lineTo(p.sx, p.sy)
     }
-    const isOuterSatelliteBelt = isUniverse && ring === 4
     if (dark) {
       ctx.strokeStyle =
-        isOuterSatelliteBelt
-          ? 'rgba(148, 163, 235, 0.16)'
-          : ring === 1
-            ? 'rgba(165, 200, 255, 0.24)'
-            : ring === 3
-              ? 'rgba(125, 211, 252, 0.15)'
-              : 'rgba(148, 163, 235, 0.10)'
+        ring === 1
+          ? 'rgba(165, 200, 255, 0.24)'
+          : ring === 3
+            ? 'rgba(125, 211, 252, 0.16)'
+            : 'rgba(148, 163, 235, 0.12)'
     } else {
       ctx.strokeStyle =
-        isOuterSatelliteBelt
-          ? 'rgba(59, 130, 246, 0.16)'
-          : ring === 1
-            ? 'rgba(37, 99, 235, 0.26)'
-            : ring === 3
-              ? 'rgba(2, 132, 199, 0.20)'
-              : 'rgba(79, 70, 229, 0.13)'
+        ring === 1
+          ? 'rgba(37, 99, 235, 0.26)'
+          : ring === 3
+            ? 'rgba(2, 132, 199, 0.20)'
+            : 'rgba(79, 70, 229, 0.14)'
     }
-    ctx.lineWidth = isOuterSatelliteBelt ? 1.0 : ring === 1 ? 1.15 : ring === 3 ? 1.0 : 0.85
-    ctx.stroke()
-    ctx.restore()
-  }
-
-  // Delicate Main Galaxy outer perimeter rim in universe mode framing the 3-ring active business core
-  if (isUniverse) {
-    const mainEdgeR = 0.72
-    ctx.save()
-    ctx.beginPath()
-    for (let i = 0; i <= steps; i++) {
-      const a = (i / steps) * Math.PI * 2
-      const p = project3D(mainEdgeR * Math.cos(a), 0, mainEdgeR * Math.sin(a))
-      if (i === 0) ctx.moveTo(p.sx, p.sy)
-      else ctx.lineTo(p.sx, p.sy)
-    }
-    ctx.strokeStyle = dark ? 'rgba(147, 197, 253, 0.14)' : 'rgba(37, 99, 235, 0.14)'
-    ctx.lineWidth = 0.95
+    ctx.lineWidth = ring === 1 ? 1.15 : ring === 3 ? 1.0 : 0.85
     ctx.stroke()
     ctx.restore()
   }
@@ -1652,14 +1669,14 @@ function drawGalaxyFrame(ctx: CanvasRenderingContext2D) {
     if (!sprite) return
     const depthFade = Math.max(0.32, Math.min(1.2, 0.72 + p.depth * 0.38))
     const twinkle = 0.76 + 0.24 * Math.sin(elapsedSec * 2.4 + sp.twinklePhase)
-    const drawR = sp.size * p.scale * (dark ? 2.1 : 1.85) * (isUniverse ? 0.94 : 1)
+    const drawR = sp.size * p.scale * (dark ? 2.1 : 1.85)
     ctx.globalAlpha = Math.min(1, sp.alpha * depthFade * twinkle * (dark ? 1 : 0.78))
     ctx.drawImage(sprite, p.sx - drawR, p.sy - drawR, drawR * 2, drawR * 2)
   }
 
-  // Pass A: Back-hemisphere stars (depth < 0); in universe mode let the spiral halo embrace the 3-ring Main Galaxy
-  const diskScale = isUniverse ? 0.75 : 1.0
-  const yScale = isUniverse ? 0.82 : 1.0
+  // Pass A: Back-hemisphere stars (depth < 0)
+  const diskScale = isUniverse ? 0.84 : 1.0
+  const yScale = isUniverse ? 0.88 : 1.0
   const frontStars: { sp: StarParticle; p: ProjectedPoint }[] = []
   for (let i = 0; i < starParticles.length; i++) {
     const sp = starParticles[i]
@@ -1723,28 +1740,36 @@ function drawGalaxyFrame(ctx: CanvasRenderingContext2D) {
 
   const fc = focusConstellation.value
 
-  // Graceful gravitational tidal filaments anchoring each Satellite Product-Line Galaxy to the Main Galaxy rim
+  // Subtle curved gravitational filament anchoring corner Satellite Mini-Galaxies toward the Main Galaxy outer rim
   if (isUniverse) {
     for (const item of projected) {
-      if (!item.miniGalaxy) continue
-      const isEmphasized = item.node.id === hoveredId.value || item.node.id === selectedId.value || item.highlighted
-      const dimmed = item.dimmed || (Boolean(hoveredId.value) && !fc.active && !isEmphasized)
+      if (!item.miniGalaxy?.screenAnchored) continue
+      const isEmphasized = item.node.id === hoveredId.value || item.node.id === selectedId.value
+      const dimmed = fc.active && !isEmphasized
       const color = item.node.color || (dark ? '#60a5fa' : '#2563eb')
-      const rimA = item.angle - 0.10
-      const rimP = project3D(0.72 * Math.cos(rimA), 0, 0.72 * Math.sin(rimA))
-      const midA = item.angle - 0.17
-      const midP = project3D(0.86 * Math.cos(midA), 0, 0.86 * Math.sin(midA))
+      const dx = item.sx - coreProj.sx
+      const dy = item.sy - coreProj.sy
+      const dist = Math.hypot(dx, dy) || 1
+      const ux = dx / dist
+      const uy = dy / dist
+      const startX = coreProj.sx + ux * Math.min(dist * 0.56, Math.min(canvasW, canvasH) * 0.34)
+      const startY = coreProj.sy + uy * Math.min(dist * 0.56, Math.min(canvasW, canvasH) * 0.28)
+      const endX = item.sx - ux * 36
+      const endY = item.sy - uy * 30
+      const mx = (startX + endX) * 0.5 - uy * 26
+      const my = (startY + endY) * 0.5 + ux * 26
 
       ctx.save()
-      const grad = ctx.createLinearGradient(rimP.sx, rimP.sy, item.sx, item.sy)
-      grad.addColorStop(0, dark ? 'rgba(147, 197, 253, 0.22)' : 'rgba(37, 99, 235, 0.18)')
+      const grad = ctx.createLinearGradient(startX, startY, endX, endY)
+      grad.addColorStop(0, dark ? 'rgba(147, 197, 253, 0.04)' : 'rgba(37, 99, 235, 0.05)')
       grad.addColorStop(1, color)
       ctx.strokeStyle = grad
-      ctx.lineWidth = isEmphasized ? 1.7 : 1.05
-      ctx.globalAlpha = dimmed ? 0.08 : isEmphasized ? 0.68 : dark ? 0.26 : 0.24
+      ctx.setLineDash([3, 5])
+      ctx.lineWidth = isEmphasized ? 1.5 : 1.0
+      ctx.globalAlpha = dimmed ? 0.06 : isEmphasized ? 0.62 : dark ? 0.24 : 0.22
       ctx.beginPath()
-      ctx.moveTo(rimP.sx, rimP.sy)
-      ctx.quadraticCurveTo(midP.sx, midP.sy, item.sx, item.sy)
+      ctx.moveTo(startX, startY)
+      ctx.quadraticCurveTo(mx, my, endX, endY)
       ctx.stroke()
       ctx.restore()
     }
@@ -2558,21 +2583,34 @@ function handleRefresh() {
               :class="{ active: viewMode.kind === 'universe' }"
               @click="switchViewMode({ kind: 'universe' })"
             >
-              星系总览
+              全部活跃
             </button>
-            <span class="sep">|</span>
-            <select
-              class="view-select"
-              :class="{ active: viewMode.kind === 'product' }"
-              aria-label="选择业务产品线子星轨"
-              :value="viewMode.kind === 'product' ? viewMode.name : ''"
-              @change="onProductSelectChange"
-            >
-              <option value="">产品线 ({{ productLineSummaries.length }})</option>
-              <option v-for="pl in productLineSummaries" :key="pl.name" :value="pl.name">
-                {{ pl.name }} · {{ pl.taskNodes.length }} 任务
-              </option>
-            </select>
+            <div v-if="inlineProductLines.length > 0" class="pl-pills" role="group" aria-label="按业务产品线筛选">
+              <button
+                v-for="pl in inlineProductLines"
+                :key="pl.name"
+                class="pl-pill"
+                :class="{ active: viewMode.kind === 'product' && viewMode.name === pl.name }"
+                :title="`${pl.name}（${pl.taskNodes.length} 任务 · ${pl.repoNodes.length} 仓库）`"
+                @click="switchViewMode({ kind: 'product', name: pl.name })"
+              >
+                <span class="pl-pill-dot" :style="{ background: pl.color }"></span>
+                <span>{{ pl.name }}</span>
+              </button>
+              <select
+                v-if="overflowProductLines.length > 0"
+                class="view-select"
+                :class="{ active: isOverflowProductActive }"
+                aria-label="更多业务产品线"
+                :value="isOverflowProductActive ? activeProductLineName : ''"
+                @change="onProductSelectChange"
+              >
+                <option value="">更多 ({{ overflowProductLines.length }})</option>
+                <option v-for="pl in overflowProductLines" :key="pl.name" :value="pl.name">
+                  {{ pl.name }} · {{ pl.taskNodes.length }} 任务
+                </option>
+              </select>
+            </div>
             <span class="sep">|</span>
             <button
               class="plain-tab"
@@ -2683,7 +2721,7 @@ function handleRefresh() {
               highlighted: item.highlighted,
               dimmed: item.dimmed,
               hovered: hoveredId === item.node.id,
-              primary: item.node.ring === 1 || item.node.kind === 'product_cluster',
+              primary: item.node.ring === 1 || item.node.kind === 'product_cluster' || item.node.kind === 'layer_hub',
             },
           ]"
           :data-node-id="item.node.id"
@@ -2703,7 +2741,7 @@ function handleRefresh() {
         >
           <span class="label-main">
             <span
-              v-if="item.node.kind === 'product_cluster'"
+              v-if="item.node.kind === 'product_cluster' || item.node.kind === 'layer_hub'"
               class="cluster-dot"
               :style="{ background: item.node.color || 'var(--accent-primary)' }"
             ></span>
@@ -2717,13 +2755,21 @@ function handleRefresh() {
             {{ item.branchTag }}
           </span>
           <span
-            v-else-if="item.node.kind === 'product_cluster' && item.node.subtitle"
+            v-else-if="(item.node.kind === 'product_cluster' || item.node.kind === 'layer_hub') && item.node.subtitle"
             class="label-cluster-sub"
           >
             {{ item.node.subtitle }}
           </span>
           <span
-            v-if="item.node.kind === 'product_cluster' && hoveredId === item.node.id"
+            v-if="item.node.kind === 'layer_hub' && hoveredId === item.node.id && item.node.meta?.preview_items"
+            class="label-cluster-preview"
+          >
+            <span class="preview-line">
+              {{ item.node.meta.preview_label || '包含' }}：{{ item.node.meta.preview_items }}
+            </span>
+          </span>
+          <span
+            v-else-if="item.node.kind === 'product_cluster' && hoveredId === item.node.id"
             class="label-cluster-preview"
           >
             <span v-if="item.node.meta?.repo_preview" class="preview-line">
@@ -2833,7 +2879,7 @@ function handleRefresh() {
                 class="cross-view-pill muted-pill"
                 @click="switchViewMode({ kind: 'universe' })"
               >
-                返回星系总览
+                返回全部活跃
               </button>
             </div>
           </div>
@@ -2990,7 +3036,7 @@ function handleRefresh() {
         </template>
 
         <p v-else class="muted" style="margin: 8px 0 0; font-size: 13px">
-          中心主星系展示当前核心活跃焦点；外围环绕各业务产品线与四层轨道小星系，点击小星系可下钻查看全量无重叠星轨。
+          中心主星系展示当前全部活跃任务、工单与关联仓库；点击顶部产品线可按业务线聚焦，点击周边伴星系可展开全量仓库或系统组件。
         </p>
       </div>
 
@@ -3127,6 +3173,47 @@ function handleRefresh() {
 
 .plain-tab.active .tab-count {
   color: var(--accent-primary);
+}
+
+.pl-pills {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pl-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  background: transparent;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.pl-pill:hover {
+  background: var(--bg-subtle-hover);
+  color: var(--text-primary);
+}
+
+.pl-pill.active {
+  background: var(--bg-active);
+  border-color: var(--accent-primary);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.pl-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
 }
 
 .stage-footer-legend {
