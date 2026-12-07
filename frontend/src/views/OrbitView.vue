@@ -601,6 +601,8 @@ const ring3IdleCount = computed<number>(() => {
 })
 
 const MAIN_GALAXY_TASK_CAP = 6
+const MAIN_GALAXY_ISSUE_CAP = 6
+const MAIN_GALAXY_REPO_CAP = 8
 
 const mainGalaxyFocusTasks = computed<OrbitNode[]>(() => {
   if (!props.snapshot) return []
@@ -625,6 +627,71 @@ const mainGalaxyFocusTasks = computed<OrbitNode[]>(() => {
   return sortTasks(pool).slice(0, MAIN_GALAXY_TASK_CAP)
 })
 
+const mainGalaxyFocusIssues = computed<OrbitNode[]>(() => {
+  if (!props.snapshot) return []
+  const allIssues = props.snapshot.nodes.filter((n) => n.ring === 2)
+  if (allIssues.length === 0) return []
+
+  const focusTaskIds = new Set(mainGalaxyFocusTasks.value.map((t) => t.id))
+  const focusIssueIds = new Set<string>()
+  for (const e of props.snapshot.edges || []) {
+    if (e.kind === 'task_issue' && focusTaskIds.has(e.from_id)) {
+      focusIssueIds.add(e.to_id)
+    }
+  }
+  const isHot = (n: OrbitNode) => {
+    const st = (n.meta?.remote_state || n.status || '').toLowerCase()
+    return st.includes('解决中') || st.includes('处理中') || st.includes('重') || st === 'in_progress'
+  }
+  return [...allIssues]
+    .sort((a, b) => {
+      const fa = focusIssueIds.has(a.id) ? 0 : 1
+      const fb = focusIssueIds.has(b.id) ? 0 : 1
+      if (fa !== fb) return fa - fb
+      const ha = isHot(a) ? 0 : 1
+      const hb = isHot(b) ? 0 : 1
+      if (ha !== hb) return ha - hb
+      return a.label.localeCompare(b.label)
+    })
+    .slice(0, MAIN_GALAXY_ISSUE_CAP)
+})
+
+const mainGalaxyFocusRepos = computed<OrbitNode[]>(() => {
+  if (!props.snapshot) return []
+  const allRepos = props.snapshot.nodes.filter((n) => n.ring === 3)
+  if (allRepos.length === 0) return []
+
+  const focusTaskIds = new Set(mainGalaxyFocusTasks.value.map((t) => t.id))
+  const focusRepoCount = new Map<string, number>()
+  const anyLinked = linkedProjectIds.value
+  for (const e of props.snapshot.edges || []) {
+    if (e.kind === 'task_project' && focusTaskIds.has(e.from_id)) {
+      focusRepoCount.set(e.to_id, (focusRepoCount.get(e.to_id) || 0) + 1)
+    }
+  }
+
+  const active = allRepos.filter((n) => anyLinked.has(n.id) || n.status === 'dirty')
+  const pool = active.length > 0 ? active : allRepos
+  return [...pool]
+    .sort((a, b) => {
+      const ca = focusRepoCount.get(a.id) || 0
+      const cb = focusRepoCount.get(b.id) || 0
+      if (cb !== ca) return cb - ca
+      const da = a.status === 'dirty' ? 0 : 1
+      const db = b.status === 'dirty' ? 0 : 1
+      if (da !== db) return da - db
+      return a.label.localeCompare(b.label)
+    })
+    .slice(0, MAIN_GALAXY_REPO_CAP)
+})
+
+function formatPreviewList(nodes: OrbitNode[], maxItems: number): string {
+  if (nodes.length === 0) return ''
+  const shown = nodes.slice(0, maxItems).map((n) => truncateLabel(n.label, 18))
+  const rest = nodes.length - shown.length
+  return rest > 0 ? `${shown.join(' · ')} +${rest}` : shown.join(' · ')
+}
+
 const viewCenterLabel = computed<string>(() => {
   const m = viewMode.value
   if (m.kind === 'product') return m.name
@@ -635,10 +702,7 @@ const viewCenterLabel = computed<string>(() => {
 const viewLegendText = computed<string>(() => {
   const m = viewMode.value
   if (m.kind === 'universe') {
-    const totalTasks = layerCounts.value.tasks
-    const shown = mainGalaxyFocusTasks.value.length
-    const focusNote = totalTasks > shown ? `核心焦点 ${shown}/${totalTasks}` : `核心焦点 ${shown} 项`
-    return `中心主星系（${focusNote}） · 环绕：${productLineSummaries.value.length} 个业务产品线伴星系 · 点击伴星系下钻`
+    return `主星系（内→外）：活跃任务 ${mainGalaxyFocusTasks.value.length}/${layerCounts.value.tasks} · 工单 ${mainGalaxyFocusIssues.value.length}/${layerCounts.value.issues} · 关联仓库 ${mainGalaxyFocusRepos.value.length}/${layerCounts.value.repos} · 外环：${productLineSummaries.value.length} 个产品线伴星系`
   }
   if (m.kind === 'product') return `${m.name} 产品线星系 · 内 → 外：任务 · Jira 工单 · 关联项目仓库`
   if (m.kind === 'layer') {
@@ -652,7 +716,13 @@ const viewLegendText = computed<string>(() => {
 
 const activeVisibleRings = computed<number[]>(() => {
   const m = viewMode.value
-  if (m.kind === 'universe') return [3, 1]
+  if (m.kind === 'universe') {
+    const rings = [4]
+    if (mainGalaxyFocusRepos.value.length > 0) rings.push(3)
+    if (mainGalaxyFocusIssues.value.length > 0) rings.push(2)
+    rings.push(1)
+    return rings
+  }
   if (m.kind === 'product') return [3, 2, 1]
   if (m.kind === 'layer') {
     const present = new Set<number>()
@@ -665,7 +735,7 @@ const activeVisibleRings = computed<number[]>(() => {
 const activeRingRadii = computed<Record<number, number>>(() => {
   const m = viewMode.value
   if (m.kind === 'universe') {
-    return { 1: 0.36, 2: 0.60, 3: 0.86, 4: 1.08 }
+    return { 1: 0.25, 2: 0.43, 3: 0.62, 4: 0.99 }
   }
   if (m.kind === 'product') {
     return { 1: 0.34, 2: 0.65, 3: 0.96, 4: 1.06 }
@@ -684,10 +754,14 @@ const filteredRawNodes = computed<OrbitNode[]>(() => {
   const m = viewMode.value
 
   // 1. Universe Galaxy Overview:
-  //    - Ring 1 (Main Galaxy): Top blocked/in-progress active focus tasks (capped at 6 for 100% label legibility)
-  //    - Ring 3 (Satellite Galaxy Belt): Business Product-Line Mini-Galaxies (4 orbital layers live cleanly in the top segmented bar)
+  //    - Main Galaxy (Rings 1..3): Top focus tasks + active Jira issues + active task-linked repos (idle repos stay in Repos view)
+  //    - Outer Satellite Belt (Ring 4): Business Product-Line 3D Mini-Galaxies with hover rosters & click-to-drill-down
   if (m.kind === 'universe') {
-    const out: OrbitNode[] = [...mainGalaxyFocusTasks.value]
+    const out: OrbitNode[] = [
+      ...mainGalaxyFocusTasks.value,
+      ...mainGalaxyFocusIssues.value,
+      ...mainGalaxyFocusRepos.value,
+    ]
     for (const pl of productLineSummaries.value) {
       const metricParts: string[] = [`${pl.taskNodes.length} 任务`]
       if (pl.issueNodes.length > 0) metricParts.push(`${pl.issueNodes.length} 工单`)
@@ -695,7 +769,7 @@ const filteredRawNodes = computed<OrbitNode[]>(() => {
       out.push({
         id: PRODUCT_CLUSTER_PREFIX + pl.name,
         kind: 'product_cluster',
-        ring: 3,
+        ring: 4,
         label: pl.name,
         subtitle: metricParts.join(' · '),
         status: pl.status,
@@ -706,6 +780,9 @@ const filteredRawNodes = computed<OrbitNode[]>(() => {
           issue_count: String(pl.issueNodes.length),
           repo_count: String(pl.repoNodes.length),
           blocked_count: String(pl.blockedCount),
+          repo_preview: formatPreviewList(pl.repoNodes, 5),
+          issue_preview: formatPreviewList(pl.issueNodes, 4),
+          task_preview: formatPreviewList(pl.taskNodes, 3),
         },
       })
     }
@@ -917,107 +994,57 @@ const focusConstellation = computed<FocusConstellation>(() => {
     const plName = sel.meta?.product_line || sel.label
     const curPL = productLineSummaries.value.find((p) => p.name === plName)
     if (curPL) {
-      // Bridge to active focus tasks belonging to this product line inside the Main Galaxy
+      // Bridge to all visible tasks, issues, and repos belonging to this product line inside the Main Galaxy
       for (const t of curPL.taskNodes) {
         if (visibleIds.has(t.id)) {
           highlightedIds.add(t.id)
           addBeam(sel.id, t.id, 'task_project')
         }
       }
-      if (curPL.taskNodes.length > 0) {
-        const hubId = LAYER_HUB_PREFIX + 'tasks'
-        highlightedIds.add(hubId)
-        addBeam(sel.id, hubId, 'task_project')
+      for (const iss of curPL.issueNodes) {
+        if (visibleIds.has(iss.id)) {
+          highlightedIds.add(iss.id)
+          addBeam(sel.id, iss.id, 'task_issue')
+        }
       }
-      if (curPL.issueNodes.length > 0) {
-        const hubId = LAYER_HUB_PREFIX + 'issues'
-        highlightedIds.add(hubId)
-        addBeam(sel.id, hubId, 'task_issue')
+      for (const repo of curPL.repoNodes) {
+        if (visibleIds.has(repo.id)) {
+          highlightedIds.add(repo.id)
+          addBeam(sel.id, repo.id, 'task_project')
+        }
       }
       if (curPL.repoNodes.length > 0) {
-        const hubId = LAYER_HUB_PREFIX + 'repos'
-        highlightedIds.add(hubId)
-        addBeam(sel.id, hubId, 'task_project')
         const myRepos = new Set(curPL.repoNodes.map((r) => r.id))
         for (const other of productLineSummaries.value) {
           if (other.name === curPL.name) continue
           if (other.repoNodes.some((r) => myRepos.has(r.id))) {
             const otherId = PRODUCT_CLUSTER_PREFIX + other.name
-            highlightedIds.add(otherId)
-            addBeam(sel.id, otherId, 'issue_project')
+            if (visibleIds.has(otherId)) {
+              highlightedIds.add(otherId)
+              addBeam(sel.id, otherId, 'issue_project')
+            }
           }
-        }
-      }
-    }
-  } else if (sel.kind === 'layer_hub') {
-    const layer = sel.meta?.layer as OrbitLayerKind | undefined
-    if (layer === 'tasks') {
-      for (const t of mainGalaxyFocusTasks.value) {
-        highlightedIds.add(t.id)
-        addBeam(sel.id, t.id, 'task_project')
-      }
-      for (const pl of productLineSummaries.value) {
-        if (pl.taskNodes.length > 0) {
-          const cid = PRODUCT_CLUSTER_PREFIX + pl.name
-          highlightedIds.add(cid)
-          addBeam(sel.id, cid, 'task_project')
-        }
-      }
-    } else if (layer === 'issues') {
-      for (const pl of productLineSummaries.value) {
-        if (pl.issueNodes.length > 0) {
-          const cid = PRODUCT_CLUSTER_PREFIX + pl.name
-          highlightedIds.add(cid)
-          addBeam(sel.id, cid, 'task_issue')
-        }
-      }
-    } else if (layer === 'repos') {
-      for (const pl of productLineSummaries.value) {
-        if (pl.repoNodes.length > 0) {
-          const cid = PRODUCT_CLUSTER_PREFIX + pl.name
-          highlightedIds.add(cid)
-          addBeam(sel.id, cid, 'task_project')
         }
       }
     }
   } else if (sel.kind === 'task') {
     const taskId = sel.id
+    for (const e of edges) {
+      if (e.kind === 'task_issue' && e.from_id === taskId) {
+        highlightedIds.add(e.to_id)
+        addBeam(taskId, e.to_id, 'task_issue')
+      } else if (e.kind === 'task_project' && e.from_id === taskId) {
+        highlightedIds.add(e.to_id)
+        addBranch(e.to_id, e.branch)
+        addBeam(taskId, e.to_id, 'task_project', e.branch)
+      }
+    }
     if (isUniverse) {
       const plName = (sel.meta?.product_line || '未分组').trim() || '未分组'
       const clusterId = PRODUCT_CLUSTER_PREFIX + plName
       if (visibleIds.has(clusterId)) {
         highlightedIds.add(clusterId)
         addBeam(taskId, clusterId, 'task_project')
-      }
-      const taskHub = LAYER_HUB_PREFIX + 'tasks'
-      if (visibleIds.has(taskHub)) {
-        highlightedIds.add(taskHub)
-        addBeam(taskId, taskHub, 'task_project')
-      }
-      let hasIssue = false
-      let hasProj = false
-      for (const e of edges) {
-        if (e.kind === 'task_issue' && e.from_id === taskId) hasIssue = true
-        if (e.kind === 'task_project' && e.from_id === taskId) hasProj = true
-      }
-      if (hasIssue && visibleIds.has(LAYER_HUB_PREFIX + 'issues')) {
-        highlightedIds.add(LAYER_HUB_PREFIX + 'issues')
-        addBeam(taskId, LAYER_HUB_PREFIX + 'issues', 'task_issue')
-      }
-      if (hasProj && visibleIds.has(LAYER_HUB_PREFIX + 'repos')) {
-        highlightedIds.add(LAYER_HUB_PREFIX + 'repos')
-        addBeam(taskId, LAYER_HUB_PREFIX + 'repos', 'task_project')
-      }
-    } else {
-      for (const e of edges) {
-        if (e.kind === 'task_issue' && e.from_id === taskId) {
-          highlightedIds.add(e.to_id)
-          addBeam(taskId, e.to_id, 'task_issue')
-        } else if (e.kind === 'task_project' && e.from_id === taskId) {
-          highlightedIds.add(e.to_id)
-          addBranch(e.to_id, e.branch)
-          addBeam(taskId, e.to_id, 'task_project', e.branch)
-        }
       }
     }
   } else if (sel.kind === 'issue') {
@@ -1035,6 +1062,15 @@ const focusConstellation = computed<FocusConstellation>(() => {
         highlightedIds.add(e.to_id)
         addBranch(e.to_id, e.branch)
         addBeam(issueId, e.to_id, 'issue_project', e.branch)
+      }
+    }
+    if (isUniverse) {
+      for (const plName of splitCSV(sel.meta?.product_lines)) {
+        const clusterId = PRODUCT_CLUSTER_PREFIX + plName
+        if (visibleIds.has(clusterId)) {
+          highlightedIds.add(clusterId)
+          addBeam(issueId, clusterId, 'task_issue')
+        }
       }
     }
   }
@@ -1084,8 +1120,8 @@ function computeProjectedNodes(ctx: CanvasRenderingContext2D | null): ProjectedO
       return {
         innerColors: innerColors.length > 0 ? innerColors : [baseTint],
         outerColors,
-        innerR: 0.068,
-        outerR: 0.114,
+        innerR: 0.060,
+        outerR: 0.102,
         isProduct: true,
         seed: idx * 1.47 + 0.5,
       }
@@ -1098,10 +1134,12 @@ function computeProjectedNodes(ctx: CanvasRenderingContext2D | null): ProjectedO
     const r = radii[ring]
     const omega = isUniverse
       ? ring === 1
-        ? 0.072
-        : ring === 3
-          ? 0.015
-          : 0.009
+        ? 0.068
+        : ring === 2
+          ? 0.048
+          : ring === 3
+            ? 0.032
+            : 0.011
       : RING_SPEED[ring]
     const count = Math.max(items.length, 1)
     items.forEach((node, idx) => {
@@ -1112,13 +1150,13 @@ function computeProjectedNodes(ctx: CanvasRenderingContext2D | null): ProjectedO
       const miniGalaxy = buildMiniGalaxy(node, idx)
       const baseR =
         node.kind === 'product_cluster'
-          ? 24
+          ? 22
           : node.kind === 'layer_hub'
             ? 19
             : ring === 1
-              ? 10.2
+              ? 10.0
               : ring === 2
-                ? 8.6
+                ? 8.4
                 : ring === 3
                   ? 8.2
                   : 8.8
@@ -1146,13 +1184,15 @@ function computeProjectedNodes(ctx: CanvasRenderingContext2D | null): ProjectedO
         isHovered || isSelected
           ? 40
           : node.kind === 'product_cluster' || node.kind === 'layer_hub'
-            ? 24
+            ? 20
             : ring === 1
               ? isUniverse
-                ? 13
+                ? 12
                 : 14
               : ring === 3
-                ? 15
+                ? isUniverse
+                  ? 14
+                  : 15
                 : 12
       const displayLabel = isHovered || isSelected ? node.label : truncateLabel(node.label, maxChars)
       const measureSubTag = branchTag || (node.kind === 'product_cluster' ? node.subtitle || '' : '')
@@ -1170,7 +1210,11 @@ function computeProjectedNodes(ctx: CanvasRenderingContext2D | null): ProjectedO
       } else if (node.kind === 'product_cluster') {
         priority = 820
       } else if (isUniverse && ring === 1) {
-        priority = node.status === 'blocked' ? 810 : 790
+        priority = node.status === 'blocked' ? 790 : 770
+      } else if (isUniverse && ring === 2) {
+        priority = 720
+      } else if (isUniverse && ring === 3) {
+        priority = 660
       } else if (node.kind === 'layer_hub') {
         priority = 680
       } else if (ring === 1) {
@@ -1558,7 +1602,7 @@ function drawGalaxyFrame(ctx: CanvasRenderingContext2D) {
       if (i === 0) ctx.moveTo(p.sx, p.sy)
       else ctx.lineTo(p.sx, p.sy)
     }
-    const isOuterSatelliteBelt = isUniverse && ring === 3
+    const isOuterSatelliteBelt = isUniverse && ring === 4
     if (dark) {
       ctx.strokeStyle =
         isOuterSatelliteBelt
@@ -1583,9 +1627,9 @@ function drawGalaxyFrame(ctx: CanvasRenderingContext2D) {
     ctx.restore()
   }
 
-  // Delicate Main Galaxy outer perimeter rim in universe mode to visually frame the central galaxy
+  // Delicate Main Galaxy outer perimeter rim in universe mode framing the 3-ring active business core
   if (isUniverse) {
-    const mainEdgeR = 0.53
+    const mainEdgeR = 0.72
     ctx.save()
     ctx.beginPath()
     for (let i = 0; i <= steps; i++) {
@@ -1594,8 +1638,8 @@ function drawGalaxyFrame(ctx: CanvasRenderingContext2D) {
       if (i === 0) ctx.moveTo(p.sx, p.sy)
       else ctx.lineTo(p.sx, p.sy)
     }
-    ctx.strokeStyle = dark ? 'rgba(147, 197, 253, 0.12)' : 'rgba(37, 99, 235, 0.12)'
-    ctx.lineWidth = 0.9
+    ctx.strokeStyle = dark ? 'rgba(147, 197, 253, 0.14)' : 'rgba(37, 99, 235, 0.14)'
+    ctx.lineWidth = 0.95
     ctx.stroke()
     ctx.restore()
   }
@@ -1613,9 +1657,9 @@ function drawGalaxyFrame(ctx: CanvasRenderingContext2D) {
     ctx.drawImage(sprite, p.sx - drawR, p.sy - drawR, drawR * 2, drawR * 2)
   }
 
-  // Pass A: Back-hemisphere stars (depth < 0); in universe mode let the spiral halo gently reach out toward the satellite belt
-  const diskScale = isUniverse ? 0.72 : 1.0
-  const yScale = isUniverse ? 0.78 : 1.0
+  // Pass A: Back-hemisphere stars (depth < 0); in universe mode let the spiral halo embrace the 3-ring Main Galaxy
+  const diskScale = isUniverse ? 0.75 : 1.0
+  const yScale = isUniverse ? 0.82 : 1.0
   const frontStars: { sp: StarParticle; p: ProjectedPoint }[] = []
   for (let i = 0; i < starParticles.length; i++) {
     const sp = starParticles[i]
@@ -1686,10 +1730,10 @@ function drawGalaxyFrame(ctx: CanvasRenderingContext2D) {
       const isEmphasized = item.node.id === hoveredId.value || item.node.id === selectedId.value || item.highlighted
       const dimmed = item.dimmed || (Boolean(hoveredId.value) && !fc.active && !isEmphasized)
       const color = item.node.color || (dark ? '#60a5fa' : '#2563eb')
-      const rimA = item.angle - 0.14
-      const rimP = project3D(0.46 * Math.cos(rimA), 0, 0.46 * Math.sin(rimA))
-      const midA = item.angle - 0.24
-      const midP = project3D(0.67 * Math.cos(midA), 0, 0.67 * Math.sin(midA))
+      const rimA = item.angle - 0.10
+      const rimP = project3D(0.72 * Math.cos(rimA), 0, 0.72 * Math.sin(rimA))
+      const midA = item.angle - 0.17
+      const midP = project3D(0.86 * Math.cos(midA), 0, 0.86 * Math.sin(midA))
 
       ctx.save()
       const grad = ctx.createLinearGradient(rimP.sx, rimP.sy, item.sx, item.sy)
@@ -2679,6 +2723,20 @@ function handleRefresh() {
             {{ item.node.subtitle }}
           </span>
           <span
+            v-if="item.node.kind === 'product_cluster' && hoveredId === item.node.id"
+            class="label-cluster-preview"
+          >
+            <span v-if="item.node.meta?.repo_preview" class="preview-line">
+              仓库：{{ item.node.meta.repo_preview }}
+            </span>
+            <span v-if="item.node.meta?.issue_preview" class="preview-line">
+              工单：{{ item.node.meta.issue_preview }}
+            </span>
+            <span v-if="item.node.meta?.task_preview" class="preview-line">
+              任务：{{ item.node.meta.task_preview }}
+            </span>
+          </span>
+          <span
             v-else-if="hoveredId === item.node.id && item.node.subtitle && item.node.subtitle.trim() !== statusLabel(item.node.status)"
             class="label-sub"
           >
@@ -3319,6 +3377,31 @@ function handleRefresh() {
 
 .spatial-orbit.is-light .label-cluster-sub {
   color: #475569;
+}
+
+.label-cluster-preview {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(148, 163, 184, 0.22);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.4;
+  text-align: left;
+  color: rgba(226, 232, 240, 0.9);
+  text-shadow: none;
+}
+
+.spatial-orbit.is-light .label-cluster-preview {
+  border-top-color: rgba(15, 23, 42, 0.1);
+  color: #334155;
+}
+
+.preview-line {
+  word-break: break-word;
 }
 
 .cross-view-box {
