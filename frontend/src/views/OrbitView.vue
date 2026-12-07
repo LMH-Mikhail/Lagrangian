@@ -56,7 +56,6 @@ const emit = defineEmits<{
 }>()
 
 type SectorId = 'tasks' | 'products' | 'components' | 'repos' | 'issues'
-type ParticleFormation = 'universe' | SectorId
 
 interface ProductLineSummary {
   name: string
@@ -76,6 +75,7 @@ interface PortalSpec {
   angleDeg: number
   accentDark: string
   accentLight: string
+  hasRing: boolean
 }
 
 const PORTALS: PortalSpec[] = [
@@ -86,14 +86,16 @@ const PORTALS: PortalSpec[] = [
     angleDeg: -90,
     accentDark: '#34d399',
     accentLight: '#059669',
+    hasRing: true,
   },
   {
     id: 'products',
     eyebrow: 'PRODUCT LINES',
     title: '业务产品线',
     angleDeg: -18,
-    accentDark: '#818cf8',
-    accentLight: '#4f46e5',
+    accentDark: '#a78bfa',
+    accentLight: '#7c3aed',
+    hasRing: true,
   },
   {
     id: 'components',
@@ -102,6 +104,7 @@ const PORTALS: PortalSpec[] = [
     angleDeg: 54,
     accentDark: '#38bdf8',
     accentLight: '#0284c7',
+    hasRing: false,
   },
   {
     id: 'repos',
@@ -110,6 +113,7 @@ const PORTALS: PortalSpec[] = [
     angleDeg: 126,
     accentDark: '#60a5fa',
     accentLight: '#2563eb',
+    hasRing: true,
   },
   {
     id: 'issues',
@@ -118,21 +122,23 @@ const PORTALS: PortalSpec[] = [
     angleDeg: 198,
     accentDark: '#fbbf24',
     accentLight: '#d97706',
+    hasRing: false,
   },
 ]
 
 const PRODUCT_PALETTE_LIGHT = ['#2563eb', '#7c3aed', '#0d9488', '#d97706', '#e11d48', '#0284c7', '#4f46e5', '#059669']
 const PRODUCT_PALETTE_DARK = ['#60a5fa', '#a78bfa', '#2dd4bf', '#fbbf24', '#f472b6', '#38bdf8', '#818cf8', '#34d399']
 
-// --- Navigation & Interaction State ---
-const activeSector = ref<SectorId | null>(null) // null = universe overview
+// --- State ---
+const activeSector = ref<SectorId | null>(null)
 const hoveredPortal = ref<SectorId | null>(null)
-const selectedProductLine = ref<string>('') // filter inside tasks/issues/repos OR focused product line inside 'products'
+const hoveredEntryId = ref<string>('') // synced between top planet satellites and bottom frameless grid
+const selectedProductLine = ref<string>('')
 const showCatalogOverlay = ref(false)
 const catalogSearch = ref('')
 const isOrbitRunning = ref(true)
 
-// Inspector state
+// Slide-over Inspector Drawer state
 const selectedNodeId = ref<string>('')
 const inspectorOpen = ref(false)
 const projectMainBranchDraft = ref('')
@@ -143,11 +149,13 @@ const taskProductLineDraft = ref('')
 const savingTaskProductLine = ref(false)
 const taskProductLineHint = ref('')
 
-// Canvas refs
+// Canvas refs & dimensions
 const stageRef = ref<HTMLElement | null>(null)
 const canvasRef = ref<HTMLCanvasElement | null>(null)
+const stageW = ref(1280)
+const stageH = ref(760)
 
-// --- Data Extraction & Aggregations ---
+// --- Data Extraction ---
 function splitCSV(raw?: string): string[] {
   if (!raw) return []
   return raw
@@ -267,7 +275,6 @@ const focusedProductSummary = computed<ProductLineSummary | null>(() => {
   return productLineSummaries.value.find((p) => p.name === selectedProductLine.value) || null
 })
 
-// Filtered sector item lists
 const filteredTasks = computed<OrbitNode[]>(() => {
   const pl = selectedProductLine.value
   const list = pl
@@ -315,13 +322,110 @@ const catalogRepos = computed<OrbitNode[]>(() => {
   return list
 })
 
-// Portal dynamic metrics & hover preview captions
+// Unified satellite items orbiting the top 3D planet in Option A (synced 1:1 with bottom frameless items!)
+interface SatelliteEntry {
+  id: string
+  label: string
+  meta: string
+  colorDark: string
+  colorLight: string
+  node?: OrbitNode
+  productName?: string
+}
+
+const activeSatellites = computed<SatelliteEntry[]>(() => {
+  const s = activeSector.value
+  if (!s) return []
+  if (s === 'tasks') {
+    return filteredTasks.value.map((n) => {
+      const tone = statusTone(n)
+      const [cd, cl] = toneHex(tone)
+      return {
+        id: n.id,
+        label: n.label,
+        meta: `${statusLabel(n.status)}${n.meta?.product_line ? ` · ${n.meta.product_line}` : ''}`,
+        colorDark: cd,
+        colorLight: cl,
+        node: n,
+      }
+    })
+  }
+  if (s === 'issues') {
+    return filteredIssues.value.map((n) => ({
+      id: n.id,
+      label: n.label,
+      meta: `${n.meta?.state || statusLabel(n.status)}${n.subtitle ? ` · ${n.subtitle}` : ''}`,
+      colorDark: '#fbbf24',
+      colorLight: '#d97706',
+      node: n,
+    }))
+  }
+  if (s === 'repos') {
+    return filteredActiveRepos.value.map((n) => ({
+      id: n.id,
+      label: n.label,
+      meta: n.meta?.default_branch || n.subtitle || 'main',
+      colorDark: n.status === 'dirty' ? '#fbbf24' : '#60a5fa',
+      colorLight: n.status === 'dirty' ? '#d97706' : '#2563eb',
+      node: n,
+    }))
+  }
+  if (s === 'components') {
+    return sortedComponents.value.map((n) => {
+      const tone = statusTone(n)
+      const [cd, cl] = toneHex(tone)
+      return {
+        id: n.id,
+        label: n.label,
+        meta: statusLabel(n.status),
+        colorDark: cd,
+        colorLight: cl,
+        node: n,
+      }
+    })
+  }
+  if (s === 'products') {
+    if (focusedProductSummary.value) {
+      const fp = focusedProductSummary.value
+      const out: SatelliteEntry[] = []
+      for (const n of fp.taskNodes) {
+        const [cd, cl] = toneHex(statusTone(n))
+        out.push({ id: n.id, label: n.label, meta: `任务 · ${statusLabel(n.status)}`, colorDark: cd, colorLight: cl, node: n })
+      }
+      for (const n of fp.issueNodes) {
+        out.push({ id: n.id, label: n.label, meta: `工单 · ${n.meta?.state || statusLabel(n.status)}`, colorDark: '#fbbf24', colorLight: '#d97706', node: n })
+      }
+      for (const n of fp.repoNodes) {
+        out.push({ id: n.id, label: n.label, meta: `仓库 · ${n.meta?.default_branch || n.subtitle || 'main'}`, colorDark: '#818cf8', colorLight: '#4f46e5', node: n })
+      }
+      return out
+    }
+    return productLineSummaries.value.map((pl) => ({
+      id: `pl:${pl.name}`,
+      label: pl.name,
+      meta: `${pl.taskNodes.length} 任务 · ${pl.issueNodes.length} 工单 · ${pl.repoNodes.length} 仓库`,
+      colorDark: pl.accentDark,
+      colorLight: pl.accentLight,
+      productName: pl.name,
+    }))
+  }
+  return []
+})
+
+function toneHex(tone: string): [string, string] {
+  if (tone === 'danger') return ['#fb7185', '#e11d48']
+  if (tone === 'warning') return ['#fbbf24', '#d97706']
+  if (tone === 'success') return ['#34d399', '#059669']
+  if (tone === 'primary') return ['#60a5fa', '#2563eb']
+  return ['#94a3b8', '#64748b']
+}
+
 function portalCountText(id: SectorId): string {
   switch (id) {
     case 'tasks':
       return `${taskNodes.value.length} 项`
     case 'products':
-      return `${productLineSummaries.value.length} 条`
+      return `${productLineSummaries.value.length} 条星域`
     case 'components':
       return degradedComponents.value.length > 0
         ? `${degradedComponents.value.length} 项异常 · 共 ${componentNodes.value.length}`
@@ -338,32 +442,22 @@ function portalPreviewText(id: SectorId): string {
     case 'tasks': {
       const inProg = taskNodes.value.filter((n) => n.status === 'in_progress').length
       const blocked = taskNodes.value.filter((n) => n.status === 'blocked').length
-      return blocked > 0 ? `${inProg} 项推进中 · ${blocked} 项阻塞` : `${inProg} 项推进中 · 点击展开任务矩阵`
+      return blocked > 0 ? `${inProg} 项推进中 · ${blocked} 项阻塞` : `${inProg} 项推进中 · 点击飞入任务星系`
     }
-    case 'products': {
-      const names = productLineSummaries.value
-        .slice(0, 5)
-        .map((p) => p.name)
-        .join(' · ')
-      return names || '暂无产品线归组'
-    }
-    case 'components': {
-      if (degradedComponents.value.length > 0) {
-        return `需关注：${degradedComponents.value.map((c) => c.label).slice(0, 2).join('、')}`
-      }
-      const online = componentNodes.value.filter((n) => n.status === 'online').length
-      return `${online} 项在线运行 · 全部健康`
-    }
+    case 'products':
+      return productLineSummaries.value.slice(0, 5).map((p) => p.name).join(' · ') || '暂无产品线'
+    case 'components':
+      return degradedComponents.value.length > 0
+        ? `需关注：${degradedComponents.value.map((c) => c.label).slice(0, 2).join('、')}`
+        : `全部组件运行健康`
     case 'repos':
-      return `${activeRepoNodes.value.length} 个已关联活跃任务 · 支持全量检索`
-    case 'issues': {
-      const keys = issueNodes.value.slice(0, 4).map((n) => n.label).join(' · ')
-      return keys || '当前无待跟进外部工单'
-    }
+      return `${activeRepoNodes.value.length} 个活跃绑定 · 支持全量检索`
+    case 'issues':
+      return issueNodes.value.slice(0, 4).map((n) => n.label).join(' · ') || '暂无待跟进外部工单'
   }
 }
 
-const sectorHeadline = computed<{ eyebrow: string; title: string; subtitle: string }>(() => {
+const sectorHeadline = computed<{ eyebrow: string; title: string }>(() => {
   const s = activeSector.value
   if (s === 'tasks') {
     const inProg = filteredTasks.value.filter((n) => n.status === 'in_progress').length
@@ -373,37 +467,20 @@ const sectorHeadline = computed<{ eyebrow: string; title: string; subtitle: stri
     if (inProg > 0) parts.push(`${inProg} 项进行中`)
     if (review > 0) parts.push(`${review} 项待验收`)
     if (blocked > 0) parts.push(`${blocked} 项阻塞`)
-    return {
-      eyebrow: 'ACTIVE TASKS',
-      title: parts.join(' · '),
-      subtitle: '点击任一任务查看关联工单、仓库分支或直接进入任务台账',
-    }
+    return { eyebrow: 'ACTIVE TASKS', title: parts.join(' · ') }
   }
   if (s === 'issues') {
-    const inProg = filteredIssues.value.filter((n) => n.meta?.state_category === 'in_progress' || linkedIssueIds.value.has(n.id)).length
-    return {
-      eyebrow: 'EXTERNAL ISSUES',
-      title: `${filteredIssues.value.length} 项外部工单 · ${inProg} 项活跃跟进`,
-      subtitle: '实时聚合已同步且未暂停的外部工单，点击查看关联任务或跳转原工单',
-    }
+    const active = filteredIssues.value.filter((n) => n.meta?.state_category === 'in_progress' || linkedIssueIds.value.has(n.id)).length
+    return { eyebrow: 'EXTERNAL ISSUES', title: `${filteredIssues.value.length} 项外部工单 · ${active} 项活跃跟进` }
   }
   if (s === 'repos') {
-    return {
-      eyebrow: 'CODE REPOSITORIES',
-      title: `${activeRepoNodes.value.length} 个活跃关联仓库 · 共索引 ${repoNodes.value.length} 个`,
-      subtitle: '优先聚焦与当前任务绑定的代码仓，点击下方按钮可检索全部仓库',
-    }
+    return { eyebrow: 'CODE REPOSITORIES', title: `${activeRepoNodes.value.length} 个活跃关联仓库 · 共索引 ${repoNodes.value.length} 个` }
   }
   if (s === 'components') {
     const deg = degradedComponents.value.length
-    const online = componentNodes.value.filter((n) => n.status === 'online').length
     return {
       eyebrow: 'SYSTEM COMPONENTS',
-      title:
-        deg > 0
-          ? `${componentNodes.value.length} 项系统组件 · ${deg} 项异常待关注`
-          : `${componentNodes.value.length} 项系统组件 · ${online} 项在线健康`,
-      subtitle: '覆盖代码托管、工单系统、工作站、AI 模型、机器人与知识库实时状态',
+      title: deg > 0 ? `${componentNodes.value.length} 项系统组件 · ${deg} 项异常待关注` : `${componentNodes.value.length} 项系统组件 · 全部健康`,
     }
   }
   if (s === 'products') {
@@ -411,23 +488,19 @@ const sectorHeadline = computed<{ eyebrow: string; title: string; subtitle: stri
       const fp = focusedProductSummary.value
       return {
         eyebrow: `PRODUCT LINE · ${fp.name}`,
-        title: `${fp.name} 业务星域`,
-        subtitle: `${fp.taskNodes.length} 项任务 · ${fp.issueNodes.length} 项外部工单 · ${fp.repoNodes.length} 个关联仓库`,
+        title: `${fp.name} 业务星域 · ${fp.taskNodes.length} 任务 · ${fp.issueNodes.length} 工单 · ${fp.repoNodes.length} 仓库`,
       }
     }
-    return {
-      eyebrow: 'PRODUCT LINES',
-      title: `${productLineSummaries.value.length} 条业务产品线星域`,
-      subtitle: '按业务域聚合任务、外部工单与关联代码仓，点击任一产品线深入全貌',
-    }
+    return { eyebrow: 'PRODUCT LINES', title: `${productLineSummaries.value.length} 条业务产品线星域` }
   }
-  return { eyebrow: 'LAGRANGIAN', title: '星轨总览', subtitle: '' }
+  return { eyebrow: 'LAGRANGIAN', title: '星轨总览' }
 })
 
-// --- Actions ---
+// --- Navigation & Inspector Actions ---
 function enterSector(id: SectorId) {
   activeSector.value = id
   hoveredPortal.value = null
+  hoveredEntryId.value = ''
   selectedProductLine.value = ''
   showCatalogOverlay.value = false
   catalogSearch.value = ''
@@ -436,6 +509,7 @@ function enterSector(id: SectorId) {
 function backToUniverse() {
   activeSector.value = null
   hoveredPortal.value = null
+  hoveredEntryId.value = ''
   selectedProductLine.value = ''
   showCatalogOverlay.value = false
   inspectorOpen.value = false
@@ -445,6 +519,7 @@ function backToUniverse() {
 function focusProductLine(name: string) {
   activeSector.value = 'products'
   selectedProductLine.value = name
+  hoveredEntryId.value = ''
   showCatalogOverlay.value = false
 }
 
@@ -494,63 +569,32 @@ function stripPrefix(id: string, prefix: string): string {
 
 function resolveNodeDestination(node: OrbitNode | null): NodeDestination | null {
   if (!node) return null
-  if (node.kind === 'task' && node.meta?.task_id) {
-    return { primaryLabel: '打开任务详情', tab: 'tasks' }
-  }
+  if (node.kind === 'task' && node.meta?.task_id) return { primaryLabel: '打开任务详情', tab: 'tasks' }
   if (node.kind === 'issue') {
     if (node.meta?.task_id) return { primaryLabel: '查看所属任务', tab: 'tasks' }
-    return {
-      primaryLabel: '进入外部工单',
-      tab: 'integrations',
-      target: { issue: node.meta?.issue_key || node.label },
-    }
+    return { primaryLabel: '进入外部工单', tab: 'integrations', target: { issue: node.meta?.issue_key || node.label } }
   }
   if (node.kind === 'project') {
-    return {
-      primaryLabel: '进入项目与分支',
-      tab: 'repos',
-      target: { repo: node.meta?.repo_name || node.label },
-    }
+    return { primaryLabel: '进入项目与分支', tab: 'repos', target: { repo: node.meta?.repo_name || node.label } }
   }
   if (node.kind !== 'component') return null
-  const compKind = node.meta?.kind || ''
-  switch (compKind) {
+  switch (node.meta?.kind || '') {
     case 'code_host': {
       const connId = stripPrefix(node.id, 'code_host:')
-      return {
-        primaryLabel: '进入项目与分支',
-        tab: 'repos',
-        target: connId ? { conn: connId } : undefined,
-        secondarySettingsSection: 'code_host',
-      }
+      return { primaryLabel: '进入项目与分支', tab: 'repos', target: connId ? { conn: connId } : undefined, secondarySettingsSection: 'code_host' }
     }
     case 'workspace_repo':
       return { primaryLabel: '进入项目与分支', tab: 'repos', secondarySettingsSection: 'code_host' }
     case 'issue_tracker': {
       const connId = stripPrefix(node.id, 'issue_tracker:')
-      return {
-        primaryLabel: '进入外部工单',
-        tab: 'integrations',
-        target: connId ? { conn: connId } : undefined,
-        secondarySettingsSection: 'issue_tracker',
-      }
+      return { primaryLabel: '进入外部工单', tab: 'integrations', target: connId ? { conn: connId } : undefined, secondarySettingsSection: 'issue_tracker' }
     }
     case 'knowledge_base': {
       const kbId = stripPrefix(node.id, 'knowledge_base:')
-      return {
-        primaryLabel: '进入知识库',
-        tab: 'knowledge',
-        target: kbId ? { kb: kbId } : undefined,
-        secondarySettingsSection: 'knowledge_base',
-      }
+      return { primaryLabel: '进入知识库', tab: 'knowledge', target: kbId ? { kb: kbId } : undefined, secondarySettingsSection: 'knowledge_base' }
     }
     case 'workstation':
-      return {
-        primaryLabel: '查看该节点对话',
-        tab: 'agents',
-        target: node.meta?.workstation_id ? { ws: node.meta.workstation_id } : undefined,
-        secondarySettingsSection: 'agent_source',
-      }
+      return { primaryLabel: '查看该节点对话', tab: 'agents', target: node.meta?.workstation_id ? { ws: node.meta.workstation_id } : undefined, secondarySettingsSection: 'agent_source' }
     case 'agent_source':
       return { primaryLabel: '进入 AI 对话', tab: 'agents', secondarySettingsSection: 'agent_source' }
     case 'auto_runner':
@@ -575,8 +619,7 @@ function openNodeDestination(node: OrbitNode | null) {
     return
   }
   const dest = resolveNodeDestination(node)
-  if (!dest) return
-  emit('navigate', dest.tab, dest.target)
+  if (dest) emit('navigate', dest.tab, dest.target)
 }
 
 function statusLabel(st?: string): string {
@@ -709,38 +752,11 @@ async function saveOrbitProjectMainBranch(clearOverride = false) {
   }
 }
 
-// --- Portal Screen Coordinates (synchronized between DOM buttons and Canvas Spotlight) ---
-const stageW = ref(1280)
-const stageH = ref(760)
-
-function getPortalScreenPos(portal: PortalSpec): { x: number; y: number } {
-  const w = stageW.value
-  const h = stageH.value
-  const cx = w * 0.5
-  const cy = h * 0.51
-  const rx = Math.min(w * 0.36, 440)
-  const ry = Math.min(h * 0.35, 255)
-  const rad = (portal.angleDeg * Math.PI) / 180
-  return {
-    x: cx + Math.cos(rad) * rx,
-    y: cy + Math.sin(rad) * ry,
-  }
-}
-
-function portalStyle(portal: PortalSpec) {
-  const pos = getPortalScreenPos(portal)
-  const isHovered = hoveredPortal.value === portal.id
-  const isDimmed = hoveredPortal.value !== null && !isHovered
-  return {
-    left: `${pos.x}px`,
-    top: `${pos.y}px`,
-    opacity: isDimmed ? 0.38 : 1,
-    '--portal-accent': isDark.value ? portal.accentDark : portal.accentLight,
-  }
-}
-
 // =========================================================================
-// 3D Multi-Morphing Particle Galaxy Engine (BlueYard-inspired, Dual-Theme)
+// 3D Celestial Engine:
+// - Universe: 3,000-particle spiral galaxy + 5 genuine 3D particle main planets
+// - Option A Sector Dive: Top 42% ringed 3D particle planet + orbiting satellites
+//   (strictly separated from the bottom frameless text grid — 0% overlap!)
 // =========================================================================
 interface Vec3 {
   x: number
@@ -748,60 +764,43 @@ interface Vec3 {
   z: number
 }
 
-interface GalaxyParticle {
-  // Current animated 3D position
+interface NebulaParticle {
   x: number
   y: number
   z: number
-  // Pre-computed target formations
-  targets: Record<ParticleFormation, Vec3>
+  u: Vec3 // universe spiral target
+  p: Vec3 // ringed 3D particle planet target
   size: number
-  baseAlpha: number
-  tint: number // 0..4
+  alpha: number
+  tint: number
   phase: number
-  spinSpeed: number
   morphSpeed: number
 }
 
-interface SpotlightSpark {
-  angle: number
-  radius: number
-  speed: number
-  size: number
-  alpha: number
-  phase: number
+interface HitZone {
+  x: number
+  y: number
+  r: number
+  kind: 'portal' | 'satellite'
+  portalId?: SectorId
+  sat?: SatelliteEntry
 }
 
-const PARTICLE_COUNT = 3000
-let particles: GalaxyParticle[] = []
-let spotlightSparks: SpotlightSpark[] = []
+const PARTICLE_COUNT = 2800
+let particles: NebulaParticle[] = []
+let planetDots: Vec3[] = []
 let darkSprites: HTMLCanvasElement[] = []
 let lightSprites: HTMLCanvasElement[] = []
+let hitZones: HitZone[] = []
 
 let rafId: number | null = null
 let lastTs = 0
 let elapsed = 0
 let dpr = 1
-
-// Camera & interaction smoothing
-let pointerNormX = 0
-let pointerNormY = 0
-let camPitch = 0.62
-let camYaw = 0
-let targetCamPitch = 0.62
-let targetCamYaw = 0
-let camZoom = 1.0
-let targetCamZoom = 1.0
 let spotlightMix = 0
-let lastSpotX = 640
-let lastSpotY = 380
-let lastSpotColor = '#60a5fa'
-
-let dragging = false
-let dragStartX = 0
-let dragStartY = 0
-let dragInitYaw = 0
-let dragInitPitch = 0.62
+let pointerX = 0
+let pointerY = 0
+let hoverFromCanvas = false
 
 function seededRand(seed: number): () => number {
   let s = seed % 2147483647
@@ -815,29 +814,29 @@ function seededRand(seed: number): () => number {
 function buildSprites(dark: boolean): HTMLCanvasElement[] {
   const palettes = dark
     ? [
-        ['rgba(248,250,252,1)', 'rgba(219,234,254,0.65)', 'rgba(147,197,253,0)'], // Starlight white
-        ['rgba(147,197,253,1)', 'rgba(59,130,246,0.68)', 'rgba(37,99,235,0)'], // Electric sapphire
-        ['rgba(125,211,252,1)', 'rgba(14,165,233,0.62)', 'rgba(2,132,199,0)'], // Luminous cyan
-        ['rgba(196,181,253,1)', 'rgba(139,92,246,0.58)', 'rgba(109,40,217,0)'], // Nebula violet
-        ['rgba(249,168,212,0.95)', 'rgba(192,132,252,0.52)', 'rgba(147,51,234,0)'], // Rose-violet edge
+        ['rgba(248,250,252,1)', 'rgba(219,234,254,0.68)', 'rgba(147,197,253,0)'],
+        ['rgba(147,197,253,1)', 'rgba(59,130,246,0.68)', 'rgba(37,99,235,0)'],
+        ['rgba(125,211,252,1)', 'rgba(14,165,233,0.62)', 'rgba(2,132,199,0)'],
+        ['rgba(196,181,253,1)', 'rgba(139,92,246,0.58)', 'rgba(109,40,217,0)'],
+        ['rgba(249,168,212,0.92)', 'rgba(192,132,252,0.48)', 'rgba(147,51,234,0)'],
       ]
     : [
-        ['rgba(30,58,138,0.92)', 'rgba(37,99,235,0.42)', 'rgba(37,99,235,0)'], // Deep cobalt ink
-        ['rgba(29,78,216,0.88)', 'rgba(59,130,246,0.36)', 'rgba(59,130,246,0)'], // Royal sapphire
-        ['rgba(3,105,161,0.86)', 'rgba(14,165,233,0.34)', 'rgba(14,165,233,0)'], // Cerulean ink
-        ['rgba(79,70,229,0.84)', 'rgba(124,58,237,0.32)', 'rgba(124,58,237,0)'], // Indigo-amethyst
-        ['rgba(147,51,234,0.78)', 'rgba(192,132,252,0.28)', 'rgba(192,132,252,0)'], // Plum dust
+        ['rgba(30,58,138,0.90)', 'rgba(37,99,235,0.40)', 'rgba(37,99,235,0)'],
+        ['rgba(29,78,216,0.86)', 'rgba(59,130,246,0.34)', 'rgba(59,130,246,0)'],
+        ['rgba(3,105,161,0.84)', 'rgba(14,165,233,0.32)', 'rgba(14,165,233,0)'],
+        ['rgba(79,70,229,0.82)', 'rgba(124,58,237,0.30)', 'rgba(124,58,237,0)'],
+        ['rgba(147,51,234,0.74)', 'rgba(192,132,252,0.24)', 'rgba(147,51,234,0)'],
       ]
 
   return palettes.map(([c0, c1, c2]) => {
-    const sz = 28
+    const sz = 26
     const off = document.createElement('canvas')
     off.width = sz
     off.height = sz
     const g = off.getContext('2d')!
     const grad = g.createRadialGradient(sz / 2, sz / 2, 0, sz / 2, sz / 2, sz / 2)
     grad.addColorStop(0, c0)
-    grad.addColorStop(0.32, c1)
+    grad.addColorStop(0.34, c1)
     grad.addColorStop(1, c2)
     g.fillStyle = grad
     g.fillRect(0, 0, sz, sz)
@@ -850,154 +849,194 @@ function initParticles() {
   particles = []
 
   for (let i = 0; i < PARTICLE_COUNT; i++) {
-    const frac = i / PARTICLE_COUNT
+    const f = i / PARTICLE_COUNT
 
-    // 1. UNIVERSE: Multi-ring / spiral nebula galaxy (BlueYard core + concentric spiral arms)
+    // Target 1: 3-Arm Spiral Galaxy (Universe)
     let ux = 0
     let uy = 0
     let uz = 0
-    if (frac < 0.2) {
-      // Dense luminous core
-      const r = Math.pow(rand(), 1.45) * 0.25
+    if (f < 0.21) {
+      const r = Math.pow(rand(), 1.48) * 0.23
       const a = rand() * Math.PI * 2
       ux = Math.cos(a) * r
       uz = Math.sin(a) * r
-      uy = (rand() - 0.5) * 0.08 * (1 - r * 2)
-    } else if (frac < 0.78) {
-      // Sweeping 3-arm logarithmic spiral bands + nested concentric nebula ridges (BlueYard signature)
+      uy = (rand() - 0.5) * 0.065 * (1 - r * 2)
+    } else if (f < 0.8) {
       const arm = i % 3
       const t = Math.pow(rand(), 0.78)
-      const r = 0.22 + t * 0.78
-      const spiralTwist = r * 4.8
-      const spread = (rand() - 0.5) * (0.38 + r * 0.36)
-      const a = (arm * Math.PI * 2) / 3 + spiralTwist + spread
-      const ringBias = Math.sin(r * 19) * 0.045
-      ux = Math.cos(a) * (r + ringBias)
-      uz = Math.sin(a) * (r + ringBias)
-      uy = (rand() - 0.5) * (0.075 + 0.065 * (1 - t))
+      const r = 0.21 + t * 0.72
+      const a = (arm * Math.PI * 2) / 3 + r * 4.8 + (rand() - 0.5) * (0.36 + r * 0.34)
+      const ridge = Math.sin(r * 18) * 0.04
+      ux = Math.cos(a) * (r + ridge)
+      uz = Math.sin(a) * (r + ridge)
+      uy = (rand() - 0.5) * (0.07 + 0.055 * (1 - t))
     } else {
-      // Outer gossamer violet-cyan halo dust
-      const r = 0.54 + rand() * 0.62
+      const r = 0.48 + rand() * 0.56
       const a = rand() * Math.PI * 2
       ux = Math.cos(a) * r
       uz = Math.sin(a) * r
-      uy = (rand() - 0.5) * 0.18
+      uy = (rand() - 0.5) * 0.16
     }
 
-    // 2. TASKS: Diagonal 3D double-helix ribbon (BlueYard Biology-inspired flow)
-    const ht = (frac - 0.5) * 2.55
-    const strand = i % 2 === 0 ? 0 : Math.PI
-    const helixR = 0.24 + (rand() - 0.5) * 0.14
-    const helixA = ht * 3.6 + strand
-    const hx0 = ht * 0.85
-    const hy0 = Math.sin(helixA) * helixR + (rand() - 0.5) * 0.12
-    const hz0 = Math.cos(helixA) * helixR + (rand() - 0.5) * 0.12
-    // Gentle diagonal tilt
-    const tx = hx0 * 0.94 - hy0 * 0.34
-    const ty = hx0 * 0.34 + hy0 * 0.94
-    const tz = hz0
-
-    // 3. ISSUES: Intersecting 3D atomic orbital rings (BlueYard Computation-inspired)
-    const ringIdx = i % 3
-    const oa = rand() * Math.PI * 2
-    const orad = 0.54 + (rand() - 0.5) * 0.14
-    let ix = Math.cos(oa) * orad
-    let iy = (rand() - 0.5) * 0.07
-    let iz = Math.sin(oa) * orad
-    if (ringIdx === 1) {
-      const tmp = iy
-      iy = iz * 0.82 + tmp * 0.57
-      iz = -iz * 0.57 + tmp * 0.82
-    } else if (ringIdx === 2) {
-      const tmp = ix
-      ix = tmp * 0.65 - iy * 0.76
-      iy = tmp * 0.76 + iy * 0.65
-    }
-    if (frac > 0.82) {
-      // Outer ambient nebula scatter
-      const r2 = 0.7 + rand() * 0.55
-      const a2 = rand() * Math.PI * 2
-      ix = Math.cos(a2) * r2
-      iz = Math.sin(a2) * r2
-      iy = (rand() - 0.5) * 0.4
-    }
-
-    // 4. REPOS: Structured 3D spherical geodesic lattice + orbital belt (BlueYard Networks-inspired)
-    let rx = 0
-    let ry = 0
-    let rz = 0
-    if (frac < 0.76) {
-      const phi = Math.acos(1 - 2 * ((i + 0.5) / (PARTICLE_COUNT * 0.76)))
+    // Target 2: Ringed 3D Particle Planet Sculpture (Option A Top Stage)
+    let px = 0
+    let py = 0
+    let pz = 0
+    if (f < 0.6) {
+      const phi = Math.acos(1 - 2 * (f / 0.6))
       const theta = Math.PI * (1 + Math.sqrt(5)) * i
-      const sr = 0.62 + (rand() - 0.5) * 0.04
-      rx = Math.sin(phi) * Math.cos(theta) * sr
-      ry = Math.cos(phi) * sr
-      rz = Math.sin(phi) * Math.sin(theta) * sr
+      const sr = 0.36 + (rand() - 0.5) * 0.015
+      px = Math.sin(phi) * Math.cos(theta) * sr
+      py = Math.cos(phi) * sr
+      pz = Math.sin(phi) * Math.sin(theta) * sr
     } else {
-      const br = 0.78 + rand() * 0.42
-      const ba = rand() * Math.PI * 2
-      rx = Math.cos(ba) * br
-      rz = Math.sin(ba) * br
-      ry = (rand() - 0.5) * 0.25
+      const a = rand() * Math.PI * 2
+      const rr = 0.50 + Math.pow(rand(), 0.74) * 0.34
+      const rx0 = Math.cos(a) * rr
+      const rz0 = Math.sin(a) * rr
+      const ry0 = (rand() - 0.5) * 0.018
+      px = rx0 * 0.93 - ry0 * 0.36
+      py = rx0 * 0.24 + ry0 * 0.93
+      pz = rz0
     }
 
-    // 5. COMPONENTS: Neural dual-hemisphere cloud & flowing wave (BlueYard Data-inspired)
-    const lobe = i % 2 === 0 ? -1 : 1
-    const na = rand() * Math.PI * 2
-    const nr = Math.pow(rand(), 0.7) * 0.48
-    const cx0 = lobe * 0.34 + Math.cos(na) * nr * 0.9
-    const cy0 = Math.sin(na) * nr * 0.72 + Math.sin(cx0 * 5.2) * 0.08
-    const cz0 = (rand() - 0.5) * 0.45
-
-    // 6. PRODUCTS: Expansive calm deep-field star band (BlueYard brand view-inspired)
-    const px = (rand() - 0.5) * 2.4
-    const pz = (rand() - 0.5) * 1.4
-    const py = Math.sin(px * 1.8) * 0.18 + (rand() - 0.5) * 0.42
-
-    // Color tint biased by radius in universe mode (white/sapphire core -> cyan mid -> violet edge)
     const distU = Math.hypot(ux, uz)
     let tint = 1
-    if (distU < 0.26) tint = rand() < 0.55 ? 0 : 1
-    else if (distU < 0.62) tint = rand() < 0.5 ? 1 : 2
-    else if (distU < 0.92) tint = rand() < 0.55 ? 3 : 2
+    if (distU < 0.24) tint = rand() < 0.55 ? 0 : 1
+    else if (distU < 0.58) tint = rand() < 0.5 ? 1 : 2
+    else if (distU < 0.85) tint = rand() < 0.55 ? 3 : 2
     else tint = rand() < 0.6 ? 4 : 3
 
     particles.push({
       x: ux,
       y: uy,
       z: uz,
-      targets: {
-        universe: { x: ux, y: uy, z: uz },
-        tasks: { x: tx, y: ty, z: tz },
-        issues: { x: ix, y: iy, z: iz },
-        repos: { x: rx, y: ry, z: rz },
-        components: { x: cx0, y: cy0, z: cz0 },
-        products: { x: px, y: py, z: pz },
-      },
-      size: distU < 0.26 ? 1.7 + rand() * 2.2 : 1.3 + rand() * 2.3,
-      baseAlpha: distU < 0.26 ? 0.55 + rand() * 0.45 : 0.28 + rand() * 0.58,
+      u: { x: ux, y: uy, z: uz },
+      p: { x: px, y: py, z: pz },
+      size: distU < 0.24 ? 1.5 + rand() * 2.0 : 1.15 + rand() * 2.1,
+      alpha: 0.3 + rand() * 0.64,
       tint,
       phase: rand() * Math.PI * 2,
-      spinSpeed: 0.045 + (1 - Math.min(distU, 1)) * 0.075,
-      morphSpeed: 2.2 + rand() * 1.9,
+      morphSpeed: 2.8 + rand() * 2.0,
     })
   }
 
-  spotlightSparks = []
-  for (let i = 0; i < 130; i++) {
-    spotlightSparks.push({
-      angle: rand() * Math.PI * 2,
-      radius: 10 + Math.pow(rand(), 0.72) * 86,
-      speed: (rand() < 0.5 ? 1 : -1) * (0.2 + rand() * 0.45),
-      size: 1.1 + rand() * 2.1,
-      alpha: 0.35 + rand() * 0.6,
-      phase: rand() * Math.PI * 2,
+  planetDots = []
+  for (let i = 0; i < 64; i++) {
+    const phi = Math.acos(1 - 2 * ((i + 0.5) / 64))
+    const theta = Math.PI * (1 + Math.sqrt(5)) * i
+    planetDots.push({
+      x: Math.sin(phi) * Math.cos(theta),
+      y: Math.cos(phi),
+      z: Math.sin(phi) * Math.sin(theta),
     })
   }
 }
 
-function getFormation(): ParticleFormation {
-  return activeSector.value || 'universe'
+function project3D(
+  x: number,
+  y: number,
+  z: number,
+  cx: number,
+  cy: number,
+  scale: number,
+  pitch: number,
+  yaw: number,
+) {
+  const ca = Math.cos(yaw)
+  const sa = Math.sin(yaw)
+  const rx = x * ca - z * sa
+  const rz = x * sa + z * ca
+  const cp = Math.cos(pitch)
+  const sp = Math.sin(pitch)
+  const py = y * cp - rz * sp
+  const pz = y * sp + rz * cp
+  const fov = 3.2
+  const persp = fov / Math.max(0.45, fov - pz)
+  return { x: cx + rx * scale * persp, y: cy + py * scale * persp, persp, depth: pz }
+}
+
+function drawParticlePlanet(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  radius: number,
+  color: string,
+  hasRing: boolean,
+  emph: boolean,
+  dim: boolean,
+  spin: number,
+  dark: boolean,
+) {
+  ctx.save()
+  const baseA = dim ? 0.24 : 1
+  ctx.globalAlpha = baseA
+
+  // Volumetric atmospheric glow
+  const haloR = radius * (emph ? 3.2 : 2.2)
+  const halo = ctx.createRadialGradient(x, y, 0, x, y, haloR)
+  halo.addColorStop(0, color + (dark ? '66' : '30'))
+  halo.addColorStop(0.5, color + (dark ? '1c' : '0e'))
+  halo.addColorStop(1, color + '00')
+  ctx.fillStyle = halo
+  ctx.beginPath()
+  ctx.arc(x, y, haloR, 0, Math.PI * 2)
+  ctx.fill()
+
+  // Back half of planetary ring
+  if (hasRing) {
+    ctx.save()
+    ctx.translate(x, y)
+    ctx.rotate(-0.32)
+    ctx.beginPath()
+    ctx.ellipse(0, 0, radius * 1.95, radius * 0.55, 0, Math.PI, Math.PI * 2)
+    ctx.strokeStyle = color
+    ctx.globalAlpha = baseA * (emph ? 0.82 : 0.45)
+    ctx.lineWidth = emph ? 1.55 : 1.05
+    ctx.stroke()
+    ctx.restore()
+  }
+
+  // Translucent luminous core (zero black plastic border!)
+  const cg = ctx.createRadialGradient(x - radius * 0.22, y - radius * 0.22, 0, x, y, radius)
+  cg.addColorStop(0, dark ? '#ffffffcc' : '#ffffffdd')
+  cg.addColorStop(0.42, color + (dark ? 'aa' : 'cc'))
+  cg.addColorStop(1, color + (dark ? '24' : '4e'))
+  ctx.fillStyle = cg
+  ctx.beginPath()
+  ctx.arc(x, y, radius * 0.86, 0, Math.PI * 2)
+  ctx.fill()
+
+  // 3D Rotating particle surface dots
+  const cosS = Math.cos(spin)
+  const sinS = Math.sin(spin)
+  for (let i = 0; i < planetDots.length; i++) {
+    const d = planetDots[i]
+    const rx = d.x * cosS - d.z * sinS
+    const rz = d.x * sinS + d.z * cosS
+    if (rz < -0.1) continue
+    ctx.globalAlpha = (0.35 + 0.65 * Math.max(0, rz)) * baseA
+    ctx.fillStyle = rz > 0.65 && dark ? '#ffffff' : color
+    ctx.beginPath()
+    ctx.arc(x + rx * radius, y + d.y * radius, radius > 11 ? 1.25 : 0.95, 0, Math.PI * 2)
+    ctx.fill()
+  }
+
+  // Front half of planetary ring
+  if (hasRing) {
+    ctx.save()
+    ctx.translate(x, y)
+    ctx.rotate(-0.32)
+    ctx.beginPath()
+    ctx.ellipse(0, 0, radius * 1.95, radius * 0.55, 0, 0, Math.PI)
+    ctx.strokeStyle = color
+    ctx.globalAlpha = baseA * (emph ? 0.94 : 0.6)
+    ctx.lineWidth = emph ? 1.65 : 1.15
+    ctx.stroke()
+    ctx.restore()
+  }
+
+  ctx.restore()
 }
 
 function drawFrame(dt: number) {
@@ -1009,161 +1048,213 @@ function drawFrame(dt: number) {
   const w = stageW.value
   const h = stageH.value
   const dark = isDark.value
-  const formation = getFormation()
-  const isUniverse = formation === 'universe'
+  const isUniverse = activeSector.value === null
 
-  // Smooth camera transitions per mode
-  const desiredPitch = isUniverse ? 0.62 + pointerNormY * 0.12 : 0.24 + pointerNormY * 0.08
-  const desiredZoom = isUniverse ? 1.0 : 1.18
-  if (!dragging) {
-    targetCamPitch = desiredPitch
-    targetCamYaw = pointerNormX * (isUniverse ? 0.16 : 0.12)
-  }
-  targetCamZoom = desiredZoom
+  // Dedicated non-overlapping celestial center:
+  // - Universe: centered (50%, 51%)
+  // - Option A Sector Dive: upper stage (50%, 22.5%), leaving 44%..90% completely clear for frameless text!
+  const cx = w * 0.5
+  const cy = isUniverse ? h * 0.51 : Math.max(138, h * 0.225)
+  const scale = isUniverse
+    ? Math.min(w * 0.35, h * 0.44)
+    : Math.min(w * 0.2, h * 0.28, 220)
 
-  const camLerp = Math.min(1, dt * 3.8)
-  camPitch += (targetCamPitch - camPitch) * camLerp
-  camYaw += (targetCamYaw - camYaw) * camLerp
-  camZoom += (targetCamZoom - camZoom) * camLerp
-
-  // Smooth spotlight dimming on universe hover
-  const hp = isUniverse ? hoveredPortal.value : null
-  const targetSpot = hp ? 1 : 0
+  const targetSpot = isUniverse && hoveredPortal.value ? 1 : 0
   spotlightMix += (targetSpot - spotlightMix) * Math.min(1, dt * 6.5)
-  if (hp) {
-    const spec = PORTALS.find((p) => p.id === hp)
-    if (spec) {
-      const pos = getPortalScreenPos(spec)
-      lastSpotX = pos.x
-      lastSpotY = pos.y
-      lastSpotColor = dark ? spec.accentDark : spec.accentLight
-    }
-  }
 
   ctx.save()
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
 
-  // 1. Clean Seamless Backdrop (Dark Deep Cosmos vs Light Gallery Alabaster)
-  const cx = w * 0.5
-  const cy = isUniverse ? h * 0.51 : h * 0.48
-  const bgGrad = ctx.createRadialGradient(cx, cy, 10, cx, cy, Math.max(w, h) * 0.72)
+  // 1. Clean Seamless Backdrop
+  const bg = ctx.createRadialGradient(cx, cy, 10, cx, cy, Math.max(w, h) * 0.74)
   if (dark) {
-    bgGrad.addColorStop(0, isUniverse ? '#0b152c' : '#0a1224')
-    bgGrad.addColorStop(0.48, '#060b16')
-    bgGrad.addColorStop(1, '#03050a')
+    bg.addColorStop(0, '#0b152c')
+    bg.addColorStop(0.48, '#050a15')
+    bg.addColorStop(1, '#02040a')
   } else {
-    bgGrad.addColorStop(0, isUniverse ? '#ecf2fc' : '#eef3fb')
-    bgGrad.addColorStop(0.55, '#f6f8fc')
-    bgGrad.addColorStop(1, '#f3f6fb')
+    bg.addColorStop(0, '#ecf2fc')
+    bg.addColorStop(0.55, '#f6f8fc')
+    bg.addColorStop(1, '#f2f5fa')
   }
-  ctx.fillStyle = bgGrad
+  ctx.fillStyle = bg
   ctx.fillRect(0, 0, w, h)
 
-  // Subtle volumetric core glow under the spiral nebula (much softer in sector view so text shines)
-  const coreGlowAlpha = (isUniverse ? 1 - spotlightMix * 0.65 : 0.45) * (dark ? 1 : 0.52)
-  const coreRadius = Math.min(w, h) * (isUniverse ? 0.36 : 0.42)
-  const coreGlow = ctx.createRadialGradient(cx, cy, 0, cx, cy, coreRadius)
+  // Subtle volumetric core glow under the spiral galaxy or top planet
+  const glowR = scale * (isUniverse ? 0.92 : 1.15)
+  const coreGlow = ctx.createRadialGradient(cx, cy, 0, cx, cy, glowR)
+  const glowScale = isUniverse ? 1 - spotlightMix * 0.65 : 0.72
   if (dark) {
-    coreGlow.addColorStop(0, `rgba(59, 130, 246, ${0.24 * coreGlowAlpha})`)
-    coreGlow.addColorStop(0.45, `rgba(99, 102, 241, ${0.1 * coreGlowAlpha})`)
-    coreGlow.addColorStop(1, 'rgba(6, 11, 22, 0)')
+    coreGlow.addColorStop(0, `rgba(59,130,246,${0.22 * glowScale})`)
+    coreGlow.addColorStop(0.5, `rgba(99,102,241,${0.08 * glowScale})`)
+    coreGlow.addColorStop(1, 'rgba(5,10,21,0)')
   } else {
-    coreGlow.addColorStop(0, `rgba(37, 99, 235, ${0.11 * coreGlowAlpha})`)
-    coreGlow.addColorStop(0.5, `rgba(99, 102, 241, ${0.045 * coreGlowAlpha})`)
-    coreGlow.addColorStop(1, 'rgba(246, 248, 252, 0)')
+    coreGlow.addColorStop(0, `rgba(37,99,235,${0.10 * glowScale})`)
+    coreGlow.addColorStop(0.5, `rgba(99,102,241,${0.04 * glowScale})`)
+    coreGlow.addColorStop(1, 'rgba(246,248,252,0)')
   }
   ctx.fillStyle = coreGlow
   ctx.fillRect(0, 0, w, h)
 
-  // 2. Render 2,100 3D Morphing Nebula Particles
+  // 2. Render 2,800 3D Morphing Nebula / Ringed-Planet Particles
   const sprites = dark ? darkSprites : lightSprites
   ctx.globalCompositeOperation = dark ? 'lighter' : 'source-over'
-
-  const baseScale = Math.min(w * 0.44, h * 0.52) * camZoom
-  const cosPitch = Math.cos(camPitch)
-  const sinPitch = Math.sin(camPitch)
-  const globalSpin = isUniverse ? elapsed * 0.08 : elapsed * 0.055
-  const globalAlphaScale = isUniverse
+  const pitch = isUniverse ? 0.62 + pointerY * 0.08 : 0.24 + pointerY * 0.05
+  const yaw = pointerX * 0.12 + elapsed * (isUniverse ? 0.055 : 0.13)
+  const alphaScale = isUniverse
     ? 1 - spotlightMix * (dark ? 0.72 : 0.66)
     : dark
-      ? 0.62
-      : 0.42
+      ? 0.92
+      : 0.76
 
   for (let i = 0; i < particles.length; i++) {
     const p = particles[i]
-    const tgt = p.targets[formation]
-
-    // Morph smoothly toward active formation
+    const tgt = isUniverse ? p.u : p.p
     const m = Math.min(1, dt * p.morphSpeed)
     p.x += (tgt.x - p.x) * m
     p.y += (tgt.y - p.y) * m
     p.z += (tgt.z - p.z) * m
 
-    // Apply gentle orbital rotation around Y axis
-    const rotA = camYaw + globalSpin * (isUniverse ? 0.65 + p.spinSpeed * 4 : 0.85)
-    const cosA = Math.cos(rotA)
-    const sinA = Math.sin(rotA)
-    const rx = p.x * cosA - p.z * sinA
-    const rz = p.x * sinA + p.z * cosA
-    const ry = p.y
+    const proj = project3D(p.x, p.y, p.z, cx, cy, scale, pitch, yaw)
+    const tw = 0.76 + 0.24 * Math.sin(elapsed * 2.1 + p.phase)
+    const a = Math.min(1, p.alpha * tw * Math.max(0.26, 0.74 + proj.depth * 0.34) * alphaScale)
+    if (a <= 0.015) continue
 
-    // Apply camera pitch around X axis
-    const py = ry * cosPitch - rz * sinPitch
-    const pz = ry * sinPitch + rz * cosPitch
-
-    const fov = 3.1
-    const depthDenom = fov - pz
-    if (depthDenom <= 0.35) continue
-    const persp = fov / depthDenom
-
-    const sx = cx + rx * baseScale * persp
-    const sy = cy + py * baseScale * persp
-    if (sx < -24 || sx > w + 24 || sy < -24 || sy > h + 24) continue
-
-    const twinkle = 0.76 + 0.24 * Math.sin(elapsed * 2.1 + p.phase)
-    const depthFade = Math.max(0.24, Math.min(1.08, 0.72 + pz * 0.35))
-    const alpha = Math.min(1, p.baseAlpha * twinkle * depthFade * globalAlphaScale)
-    if (alpha <= 0.015) continue
-
-    const drawSz = p.size * persp * (dark ? 2.55 : 2.25)
-    ctx.globalAlpha = alpha
-    ctx.drawImage(sprites[p.tint], sx - drawSz * 0.5, sy - drawSz * 0.5, drawSz, drawSz)
+    const sz = p.size * proj.persp * (dark ? 2.35 : 2.0)
+    ctx.globalAlpha = a
+    ctx.drawImage(sprites[p.tint], proj.x - sz * 0.5, proj.y - sz * 0.5, sz, sz)
   }
 
-  // 3. BlueYard-Style Local Spotlight Particle Cloud on Portal Hover
-  if (spotlightMix > 0.02) {
-    ctx.globalCompositeOperation = dark ? 'lighter' : 'source-over'
-    const spotR = 112
-    const spotGrad = ctx.createRadialGradient(lastSpotX, lastSpotY, 4, lastSpotX, lastSpotY, spotR)
-    if (dark) {
-      spotGrad.addColorStop(0, `${lastSpotColor}44`)
-      spotGrad.addColorStop(0.45, `${lastSpotColor}1c`)
-      spotGrad.addColorStop(1, 'rgba(4,7,15,0)')
-    } else {
-      spotGrad.addColorStop(0, `${lastSpotColor}22`)
-      spotGrad.addColorStop(0.5, `${lastSpotColor}0d`)
-      spotGrad.addColorStop(1, 'rgba(246,248,252,0)')
-    }
-    ctx.globalAlpha = spotlightMix
-    ctx.fillStyle = spotGrad
-    ctx.beginPath()
-    ctx.arc(lastSpotX, lastSpotY, spotR, 0, Math.PI * 2)
-    ctx.fill()
+  ctx.globalCompositeOperation = 'source-over'
+  hitZones = []
 
-    // Orbiting fine spotlight particles flaring around hovered portal
-    for (let i = 0; i < spotlightSparks.length; i++) {
-      const sp = spotlightSparks[i]
-      const a = sp.angle + elapsed * sp.speed
-      const r = sp.radius * (0.78 + 0.22 * spotlightMix)
-      const sx = lastSpotX + Math.cos(a) * r
-      const sy = lastSpotY + Math.sin(a) * r * 0.74
-      const tw = 0.65 + 0.35 * Math.sin(elapsed * 3.4 + sp.phase)
-      const aFinal = sp.alpha * tw * spotlightMix * (dark ? 0.92 : 0.72)
-      ctx.globalAlpha = aFinal
-      ctx.fillStyle = i % 3 === 0 ? (dark ? '#ffffff' : lastSpotColor) : lastSpotColor
+  // 3. UNIVERSE OVERVIEW — 5 Fixed Symmetric 3D Particle Planets around the Spiral Galaxy
+  if (isUniverse) {
+    const rx = Math.min(w * 0.36, 440)
+    const ry = Math.min(h * 0.34, 240)
+
+    // Whisper central brand caption
+    ctx.save()
+    ctx.globalAlpha = (1 - spotlightMix * 0.8) * 0.78
+    ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillStyle = dark ? '#e2e8f0' : '#1e293b'
+    ctx.fillText((props.snapshot?.center_label || 'Lagrangian').toUpperCase().split('').join(' '), cx, cy)
+    ctx.restore()
+
+    const hasAlertComp = degradedComponents.value.length > 0
+    PORTALS.forEach((portal, idx) => {
+      const rad = (portal.angleDeg * Math.PI) / 180
+      const px = cx + Math.cos(rad) * rx
+      const py = cy + Math.sin(rad) * ry + Math.sin(elapsed * 1.15 + idx) * 3
+      const isAlert = portal.id === 'components' && hasAlertComp
+      const col = isAlert
+        ? dark
+          ? '#fb7185'
+          : '#e11d48'
+        : dark
+          ? portal.accentDark
+          : portal.accentLight
+      const emph = hoveredPortal.value === portal.id
+      const dim = hoveredPortal.value !== null && !emph
+      const planetR = emph ? 19 : 15
+
+      hitZones.push({ x: px, y: py, r: 42, kind: 'portal', portalId: portal.id })
+      drawParticlePlanet(ctx, px, py, planetR, col, portal.hasRing, emph, dim, elapsed * 0.55 + idx, dark)
+
+      // Guaranteed zero-overlap label placement (top planet puts label cleanly below? No: above if room, else cleanly below)
+      const labelAbove = portal.angleDeg === -90 && py > 92
+      const baseY = labelAbove ? py - planetR - 26 : py + planetR + 18
+
+      ctx.save()
+      ctx.globalAlpha = dim ? 0.28 : 1
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'top'
+      ctx.font = '600 14px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
+      ctx.fillStyle = dark ? '#f8fafc' : '#0f172a'
+      ctx.fillText(portal.title, px, baseY)
+
+      ctx.font = '500 11.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
+      ctx.fillStyle = isAlert ? (dark ? '#fb7185' : '#e11d48') : dark ? '#94a3b8' : '#64748b'
+      ctx.fillText(portalCountText(portal.id), px, baseY + 19)
+
+      if (emph) {
+        const preview = portalPreviewText(portal.id)
+        ctx.font = '500 11px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
+        ctx.fillStyle = col
+        ctx.fillText(preview, px, labelAbove ? py + planetR + 14 : baseY + 37)
+      }
+      ctx.restore()
+    })
+  } else {
+    // 4. OPTION A SECTOR DIVE — Top 3D Particle Planet + Pure Orbiting Satellites (Zero text clutter!)
+    const sats = activeSatellites.value
+    const orbitR = 0.92
+
+    // Whisper elliptical orbital track strictly inside top stage
+    ctx.beginPath()
+    for (let s = 0; s <= 88; s++) {
+      const a = (s / 88) * Math.PI * 2
+      const pt = project3D(Math.cos(a) * orbitR, 0, Math.sin(a) * orbitR, cx, cy, scale, 0.36, 0)
+      if (s === 0) ctx.moveTo(pt.x, pt.y)
+      else ctx.lineTo(pt.x, pt.y)
+    }
+    ctx.strokeStyle = dark ? 'rgba(148,163,184,0.16)' : 'rgba(37,99,235,0.16)'
+    ctx.lineWidth = 1
+    ctx.stroke()
+
+    let focusPt: { x: number; y: number } | null = null
+    let focusSat: SatelliteEntry | null = null
+
+    sats.forEach((sat, idx) => {
+      const a = (idx / Math.max(sats.length, 1)) * Math.PI * 2 + elapsed * 0.14
+      const pt = project3D(Math.cos(a) * orbitR, 0, Math.sin(a) * orbitR, cx, cy, scale, 0.36, 0)
+      const col = dark ? sat.colorDark : sat.colorLight
+      const emph = hoveredEntryId.value === sat.id
+      const dim = hoveredEntryId.value !== '' && !emph
+      const rad = (emph ? 10 : 5.2) * pt.persp
+
+      hitZones.push({ x: pt.x, y: pt.y, r: 17, kind: 'satellite', sat })
+
+      if (emph) {
+        focusPt = pt
+        focusSat = sat
+        ctx.save()
+        ctx.beginPath()
+        ctx.moveTo(cx, cy)
+        ctx.quadraticCurveTo((cx + pt.x) * 0.5, (cy + pt.y) * 0.5 - 16, pt.x, pt.y)
+        ctx.strokeStyle = col
+        ctx.globalAlpha = 0.78
+        ctx.lineWidth = 1.4
+        ctx.stroke()
+        ctx.restore()
+      }
+
+      drawParticlePlanet(ctx, pt.x, pt.y, rad, col, false, emph, dim, elapsed * 0.9 + idx, dark)
+    })
+
+    // Single clean focus callout pill ONLY when hovering a satellite directly on the top stage
+    if (focusPt && focusSat && hoverFromCanvas) {
+      const fp = focusPt as { x: number; y: number }
+      const fs = focusSat as SatelliteEntry
+      ctx.save()
+      const text = `${fs.label}  ·  ${fs.meta}`
+      ctx.font = '500 12px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
+      const boxW = Math.min(w - 40, ctx.measureText(text).width + 24)
+      const bx = Math.max(20, Math.min(w - 20 - boxW, fp.x - boxW * 0.5))
+      const by = Math.max(18, fp.y - 38)
       ctx.beginPath()
-      ctx.arc(sx, sy, sp.size, 0, Math.PI * 2)
+      ctx.roundRect(bx, by, boxW, 28, 999)
+      ctx.fillStyle = dark ? 'rgba(8,14,28,0.92)' : 'rgba(255,255,255,0.96)'
+      ctx.strokeStyle = dark ? 'rgba(96,165,250,0.45)' : 'rgba(37,99,235,0.34)'
+      ctx.lineWidth = 1
       ctx.fill()
+      ctx.stroke()
+      ctx.fillStyle = dark ? '#f8fafc' : '#0f172a'
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(text, bx + boxW * 0.5, by + 14)
+      ctx.restore()
     }
   }
 
@@ -1174,9 +1265,7 @@ function stepLoop(ts: number) {
   if (!lastTs) lastTs = ts
   const dt = Math.min((ts - lastTs) / 1000, 0.05)
   lastTs = ts
-  if (isOrbitRunning.value) {
-    elapsed += dt
-  }
+  if (isOrbitRunning.value) elapsed += dt
   drawFrame(dt)
   rafId = window.requestAnimationFrame(stepLoop)
 }
@@ -1187,52 +1276,91 @@ function resizeCanvas() {
   if (!el || !canvas) return
   const rect = el.getBoundingClientRect()
   stageW.value = Math.max(360, Math.floor(rect.width))
-  stageH.value = Math.max(520, Math.floor(rect.height))
+  stageH.value = Math.max(540, Math.floor(rect.height))
   dpr = Math.min(window.devicePixelRatio || 1, 2)
   canvas.width = Math.floor(stageW.value * dpr)
   canvas.height = Math.floor(stageH.value * dpr)
 }
 
-function onPointerMove(ev: PointerEvent) {
+function onStagePointerMove(ev: PointerEvent) {
   const el = stageRef.value
   if (!el) return
   const rect = el.getBoundingClientRect()
-  pointerNormX = ((ev.clientX - rect.left) / Math.max(rect.width, 1) - 0.5) * 2
-  pointerNormY = ((ev.clientY - rect.top) / Math.max(rect.height, 1) - 0.5) * 2
-  if (dragging) {
-    const dx = ev.clientX - dragStartX
-    const dy = ev.clientY - dragStartY
-    targetCamYaw = dragInitYaw + dx * 0.0042
-    targetCamPitch = Math.max(0.14, Math.min(1.22, dragInitPitch + dy * 0.0036))
-  }
-}
+  const mx = ev.clientX - rect.left
+  const my = ev.clientY - rect.top
+  pointerX = (mx / Math.max(rect.width, 1) - 0.5) * 2
+  pointerY = (my / Math.max(rect.height, 1) - 0.5) * 2
 
-function onPointerDown(ev: PointerEvent) {
-  if ((ev.target as HTMLElement)?.closest('button, a, input, select, .sector-panel, .inspector-drawer, .catalog-modal')) {
+  if ((ev.target as HTMLElement)?.closest('.option-a-panel, .inspector-drawer, .catalog-backdrop, button')) {
     return
   }
-  dragging = true
-  dragStartX = ev.clientX
-  dragStartY = ev.clientY
-  dragInitYaw = targetCamYaw
-  dragInitPitch = targetCamPitch
+
+  let best: HitZone | null = null
+  let minD = 999
+  for (const z of hitZones) {
+    const d = Math.hypot(z.x - mx, z.y - my)
+    if (d < z.r && d < minD) {
+      minD = d
+      best = z
+    }
+  }
+
+  if (activeSector.value === null) {
+    hoveredPortal.value = best?.portalId || null
+  } else {
+    hoverFromCanvas = Boolean(best?.sat)
+    hoveredEntryId.value = best?.sat?.id || ''
+  }
+  el.style.cursor = best ? 'pointer' : 'default'
 }
 
-function onPointerUp() {
-  dragging = false
+function onStageClick(ev: MouseEvent) {
+  if ((ev.target as HTMLElement)?.closest('.option-a-panel, .inspector-drawer, .catalog-backdrop, button, nav')) {
+    return
+  }
+  const el = stageRef.value
+  if (!el) return
+  const rect = el.getBoundingClientRect()
+  const mx = ev.clientX - rect.left
+  const my = ev.clientY - rect.top
+
+  let best: HitZone | null = null
+  let minD = 999
+  for (const z of hitZones) {
+    const d = Math.hypot(z.x - mx, z.y - my)
+    if (d < z.r && d < minD) {
+      minD = d
+      best = z
+    }
+  }
+  if (!best) return
+  if (best.kind === 'portal' && best.portalId) {
+    enterSector(best.portalId)
+  } else if (best.kind === 'satellite' && best.sat) {
+    if (best.sat.productName) focusProductLine(best.sat.productName)
+    else if (best.sat.node) openNodeInspector(best.sat.node)
+  }
+}
+
+function onStageLeave() {
+  hoveredPortal.value = null
+  if (hoverFromCanvas) {
+    hoveredEntryId.value = ''
+    hoverFromCanvas = false
+  }
+}
+
+function setGridHover(id: string) {
+  hoverFromCanvas = false
+  hoveredEntryId.value = id
 }
 
 function onKeyDown(ev: KeyboardEvent) {
   if (ev.key === 'Escape') {
-    if (showCatalogOverlay.value) {
-      showCatalogOverlay.value = false
-    } else if (inspectorOpen.value) {
-      inspectorOpen.value = false
-    } else if (activeSector.value === 'products' && selectedProductLine.value) {
-      selectedProductLine.value = ''
-    } else if (activeSector.value) {
-      backToUniverse()
-    }
+    if (showCatalogOverlay.value) showCatalogOverlay.value = false
+    else if (inspectorOpen.value) inspectorOpen.value = false
+    else if (activeSector.value === 'products' && selectedProductLine.value) selectedProductLine.value = ''
+    else if (activeSector.value) backToUniverse()
   }
 }
 
@@ -1248,7 +1376,6 @@ onMounted(() => {
     resizeObserver.observe(stageRef.value)
   }
   window.addEventListener('resize', resizeCanvas)
-  window.addEventListener('pointerup', onPointerUp)
   window.addEventListener('keydown', onKeyDown)
   rafId = window.requestAnimationFrame(stepLoop)
 })
@@ -1257,7 +1384,6 @@ onUnmounted(() => {
   if (rafId !== null) window.cancelAnimationFrame(rafId)
   resizeObserver?.disconnect()
   window.removeEventListener('resize', resizeCanvas)
-  window.removeEventListener('pointerup', onPointerUp)
   window.removeEventListener('keydown', onKeyDown)
 })
 </script>
@@ -1266,17 +1392,18 @@ onUnmounted(() => {
   <div
     ref="stageRef"
     class="nebula-orbit"
-    :class="{ 'is-dark': isDark, 'is-light': !isDark, 'is-sector': Boolean(activeSector) }"
-    @pointermove="onPointerMove"
-    @pointerdown="onPointerDown"
+    :class="{ 'is-dark': isDark, 'is-light': !isDark }"
+    @pointermove="onStagePointerMove"
+    @click="onStageClick"
+    @mouseleave="onStageLeave"
   >
-    <!-- Live 3D Morphing Particle Galaxy Canvas -->
+    <!-- Live 3D Particle Galaxy & Ringed Planet Stage -->
     <canvas ref="canvasRef" class="nebula-canvas" />
 
-    <!-- Top-Left Return Button (only when inside a sector) -->
-    <transition name="fade-slide">
+    <!-- Top-Left Return Navigation (in Sector Dive) -->
+    <transition name="fade-fast">
       <div v-if="activeSector" class="top-left-nav">
-        <button class="circle-back-btn" type="button" @click="backToUniverse" title="返回宇宙全景 (Esc)">
+        <button class="circle-back-btn" type="button" title="返回宇宙全景 (Esc)" @click="backToUniverse">
           <span class="circle-ring">
             <PhSquaresFour :size="15" />
           </span>
@@ -1300,361 +1427,306 @@ onUnmounted(() => {
       <button
         class="util-icon-btn"
         type="button"
-        :title="isOrbitRunning ? '暂停粒子星云运动' : '恢复粒子星云运动'"
+        :title="isOrbitRunning ? '暂停运动' : '恢复运动'"
         @click="isOrbitRunning = !isOrbitRunning"
       >
         <PhPause v-if="isOrbitRunning" :size="14" weight="bold" />
         <PhPlay v-else :size="14" weight="fill" />
       </button>
-      <button
-        class="util-icon-btn"
-        type="button"
-        title="刷新实时星轨快照"
-        @click="emit('refresh')"
-      >
+      <button class="util-icon-btn" type="button" title="刷新实时快照" @click="emit('refresh')">
         <PhArrowsClockwise :size="14" :class="{ spinning: loading }" />
       </button>
     </div>
 
-    <!-- ===========================================================
-         VIEW 1: UNIVERSE OVERVIEW (BlueYard 5-Portal Symmetric Galaxy)
-         =========================================================== -->
-    <transition name="universe-fade">
-      <div v-if="!activeSector" class="universe-layer">
-        <!-- Whisper Core Brand Caption -->
-        <div class="galaxy-core-caption" :class="{ dimmed: Boolean(hoveredPortal) }">
-          <span class="core-brand">{{ snapshot?.center_label || 'Lagrangian' }}</span>
-        </div>
-
-        <!-- 5 Symmetric Domain Portals around the Spiral Nebula -->
-        <button
-          v-for="portal in PORTALS"
-          :key="portal.id"
-          type="button"
-          class="portal-node"
-          :class="{
-            hovered: hoveredPortal === portal.id,
-            hasAlert: portal.id === 'components' && degradedComponents.length > 0,
-          }"
-          :style="portalStyle(portal)"
-          @mouseenter="hoveredPortal = portal.id"
-          @mouseleave="hoveredPortal = hoveredPortal === portal.id ? null : hoveredPortal"
-          @focus="hoveredPortal = portal.id"
-          @blur="hoveredPortal = hoveredPortal === portal.id ? null : hoveredPortal"
-          @click="enterSector(portal.id)"
-        >
-          <span class="portal-eyebrow">{{ portal.eyebrow }}</span>
-          <span class="portal-title">{{ portal.title }}</span>
-          <span class="portal-emblem">
-            <PhKanban v-if="portal.id === 'tasks'" :size="16" weight="light" />
-            <PhPlanet v-else-if="portal.id === 'products'" :size="16" weight="light" />
-            <PhCpu v-else-if="portal.id === 'components'" :size="16" weight="light" />
-            <PhGitBranch v-else-if="portal.id === 'repos'" :size="16" weight="light" />
-            <PhTicket v-else :size="16" weight="light" />
-            <span
-              v-if="portal.id === 'components' && degradedComponents.length > 0"
-              class="portal-alert-dot"
-            />
-          </span>
-          <span class="portal-count">{{ portalCountText(portal.id) }}</span>
-          <span class="portal-preview">{{ portalPreviewText(portal.id) }}</span>
-        </button>
-
-        <!-- Bottom-Left Whisper Hint -->
-        <div class="universe-whisper">
-          <span>悬停星区聚光预览 · 点击进入星区 · 拖拽微调星系视角</span>
-        </div>
-      </div>
-    </transition>
+    <!-- Bottom-Left Whisper Hint (Universe Overview only) -->
+    <div v-if="!activeSector" class="universe-whisper">
+      悬停 5 颗主星聚光预览 · 点击飞入对应星区
+    </div>
 
     <!-- ===========================================================
-         VIEW 2: SECTOR DIVE VIEW (Frameless Floating Content Wall)
+         OPTION A: BOTTOM FRAMELESS STAR-LABEL ZONE (Strictly 44%..calc(100%-74px))
+         Zero overlap with top 42% 3D Particle Planet Stage! Zero white card boxes!
          =========================================================== -->
-    <transition name="sector-dive" mode="out-in">
-      <div
+    <transition name="sector-fade" mode="out-in">
+      <section
         v-if="activeSector"
         :key="activeSector + ':' + selectedProductLine"
-        class="sector-layer"
+        class="option-a-panel"
       >
-        <div class="sector-panel">
-          <!-- Centered Editorial Header -->
-          <header class="sector-header">
-            <span class="sector-eyebrow">{{ sectorHeadline.eyebrow }}</span>
-            <h2 class="sector-title">{{ sectorHeadline.title }}</h2>
-            <p class="sector-subtitle">{{ sectorHeadline.subtitle }}</p>
+        <header class="panel-header">
+          <span class="panel-eyebrow">{{ sectorHeadline.eyebrow }}</span>
+          <h2 class="panel-title">{{ sectorHeadline.title }}</h2>
 
-            <!-- Product-Line Filter Strip (inside tasks / issues / repos) -->
-            <div
-              v-if="(activeSector === 'tasks' || activeSector === 'issues' || activeSector === 'repos') && productLineSummaries.length > 1"
-              class="pl-filter-row"
+          <!-- Product-Line Filter Chips (Tasks / Issues / Repos) -->
+          <div
+            v-if="(activeSector === 'tasks' || activeSector === 'issues' || activeSector === 'repos') && productLineSummaries.length > 1"
+            class="pl-filter-row"
+          >
+            <button
+              type="button"
+              class="pl-chip"
+              :class="{ active: selectedProductLine === '' }"
+              @click="selectedProductLine = ''"
             >
-              <button
-                type="button"
-                class="pl-chip"
-                :class="{ active: selectedProductLine === '' }"
-                @click="selectedProductLine = ''"
-              >
-                全部产品线
-              </button>
-              <button
-                v-for="pl in productLineSummaries"
-                :key="pl.name"
-                type="button"
-                class="pl-chip"
-                :class="{ active: selectedProductLine === pl.name }"
-                @click="selectedProductLine = selectedProductLine === pl.name ? '' : pl.name"
-              >
-                <span
-                  class="pl-dot"
-                  :style="{ background: isDark ? pl.accentDark : pl.accentLight }"
-                />
-                <span>{{ pl.name }}</span>
-              </button>
-            </div>
-          </header>
+              全部产品线
+            </button>
+            <button
+              v-for="pl in productLineSummaries"
+              :key="pl.name"
+              type="button"
+              class="pl-chip"
+              :class="{ active: selectedProductLine === pl.name }"
+              @click="selectedProductLine = selectedProductLine === pl.name ? '' : pl.name"
+            >
+              <span class="pl-dot" :style="{ background: isDark ? pl.accentDark : pl.accentLight }" />
+              <span>{{ pl.name }}</span>
+            </button>
+          </div>
+        </header>
 
+        <div class="panel-scroll">
           <!-- SECTOR: TASKS -->
-          <div v-if="activeSector === 'tasks'" class="sector-body">
-            <div v-if="filteredTasks.length === 0" class="sector-empty">
-              当前筛选下暂无活跃任务
-            </div>
-            <div v-else class="frameless-grid cols-3">
+          <div v-if="activeSector === 'tasks'">
+            <div v-if="filteredTasks.length === 0" class="panel-empty">当前筛选下暂无活跃任务</div>
+            <div v-else class="star-grid cols-4">
               <button
                 v-for="node in filteredTasks"
                 :key="node.id"
                 type="button"
-                class="stellar-item"
-                :class="{ selected: selectedNodeId === node.id && inspectorOpen }"
+                class="star-entry"
+                :class="{ hl: hoveredEntryId === node.id || (selectedNodeId === node.id && inspectorOpen) }"
+                @mouseenter="setGridHover(node.id)"
+                @mouseleave="setGridHover('')"
                 @click="openNodeInspector(node)"
               >
-                <div class="item-top">
+                <div class="entry-top">
                   <span class="status-dot" :class="statusTone(node)" />
-                  <span class="item-title">{{ node.label }}</span>
+                  <span class="entry-title">{{ node.label }}</span>
                 </div>
-                <div class="item-meta">
-                  <span class="meta-badge" :class="statusTone(node)">{{ statusLabel(node.status) }}</span>
+                <div class="entry-sub">
+                  <span class="meta-tone" :class="statusTone(node)">{{ statusLabel(node.status) }}</span>
                   <span v-if="node.meta?.product_line" class="meta-sep">·</span>
-                  <span v-if="node.meta?.product_line" class="meta-pl">{{ node.meta.product_line }}</span>
-                  <span
-                    v-if="node.subtitle && node.subtitle.trim() !== statusLabel(node.status)"
-                    class="meta-sub"
-                  >· {{ node.subtitle }}</span>
+                  <span v-if="node.meta?.product_line">{{ node.meta.product_line }}</span>
                 </div>
               </button>
             </div>
           </div>
 
           <!-- SECTOR: ISSUES -->
-          <div v-else-if="activeSector === 'issues'" class="sector-body">
-            <div v-if="filteredIssues.length === 0" class="sector-empty">
-              当前无待跟进外部工单
-            </div>
-            <div v-else class="frameless-grid cols-2">
+          <div v-else-if="activeSector === 'issues'">
+            <div v-if="filteredIssues.length === 0" class="panel-empty">当前无待跟进外部工单</div>
+            <div v-else class="star-grid cols-2 narrow">
               <button
                 v-for="node in filteredIssues"
                 :key="node.id"
                 type="button"
-                class="stellar-item issue-item"
-                :class="{ selected: selectedNodeId === node.id && inspectorOpen }"
+                class="star-entry"
+                :class="{ hl: hoveredEntryId === node.id || (selectedNodeId === node.id && inspectorOpen) }"
+                @mouseenter="setGridHover(node.id)"
+                @mouseleave="setGridHover('')"
                 @click="openNodeInspector(node)"
               >
-                <div class="item-top">
+                <div class="entry-top">
                   <span class="issue-key">{{ node.label }}</span>
-                  <span class="meta-badge warning">{{ node.meta?.state || statusLabel(node.status) }}</span>
+                  <span class="meta-tone warning">{{ node.meta?.state || statusLabel(node.status) }}</span>
                 </div>
-                <div class="item-desc">{{ node.subtitle || '外部工单' }}</div>
-                <div class="item-meta">
-                  <span v-if="node.meta?.product_lines" class="meta-pl">{{ node.meta.product_lines }}</span>
-                  <span v-if="node.meta?.task_title" class="meta-sub">已关联 · {{ node.meta.task_title }}</span>
-                  <span v-else class="meta-sub">独立跟进中</span>
+                <div class="entry-desc">{{ node.subtitle || '外部工单' }}</div>
+                <div class="entry-sub">
+                  <span v-if="node.meta?.product_lines">{{ node.meta.product_lines }}</span>
+                  <span v-if="node.meta?.product_lines && node.meta?.task_title" class="meta-sep">·</span>
+                  <span v-if="node.meta?.task_title">{{ node.meta.task_title }}</span>
                 </div>
               </button>
             </div>
           </div>
 
           <!-- SECTOR: REPOS -->
-          <div v-else-if="activeSector === 'repos'" class="sector-body">
-            <div v-if="filteredActiveRepos.length === 0" class="sector-empty">
-              当前产品线暂无关联仓库
-            </div>
-            <div v-else class="frameless-grid cols-3">
+          <div v-else-if="activeSector === 'repos'">
+            <div v-if="filteredActiveRepos.length === 0" class="panel-empty">当前产品线暂无关联仓库</div>
+            <div v-else class="star-grid cols-4">
               <button
                 v-for="node in filteredActiveRepos"
                 :key="node.id"
                 type="button"
-                class="stellar-item"
-                :class="{ selected: selectedNodeId === node.id && inspectorOpen }"
+                class="star-entry"
+                :class="{ hl: hoveredEntryId === node.id || (selectedNodeId === node.id && inspectorOpen) }"
+                @mouseenter="setGridHover(node.id)"
+                @mouseleave="setGridHover('')"
                 @click="openNodeInspector(node)"
               >
-                <div class="item-top">
+                <div class="entry-top">
                   <span class="status-dot" :class="statusTone(node)" />
-                  <span class="item-title mono">{{ node.label }}</span>
+                  <span class="entry-title mono">{{ node.label }}</span>
                 </div>
-                <div class="item-meta">
-                  <span class="meta-branch">{{ node.meta?.default_branch || node.subtitle || 'main' }}</span>
+                <div class="entry-sub">
+                  <span class="mono">{{ node.meta?.default_branch || node.subtitle || 'main' }}</span>
                   <span v-if="node.meta?.product_lines" class="meta-sep">·</span>
-                  <span v-if="node.meta?.product_lines" class="meta-pl">{{ node.meta.product_lines }}</span>
+                  <span v-if="node.meta?.product_lines">{{ node.meta.product_lines }}</span>
                 </div>
               </button>
             </div>
 
-            <!-- BlueYard-style "VIEW ALL" trigger for full 29-repo frosted modal -->
             <div v-if="repoNodes.length > filteredActiveRepos.length" class="catalog-trigger-wrap">
               <button type="button" class="catalog-trigger-btn" @click="showCatalogOverlay = true">
-                <span>查看全部 {{ repoNodes.length }} 个代码仓库</span>
+                <span>检索全部 {{ repoNodes.length }} 个代码仓库</span>
                 <PhArrowUpRight :size="14" />
               </button>
             </div>
           </div>
 
           <!-- SECTOR: COMPONENTS -->
-          <div v-else-if="activeSector === 'components'" class="sector-body">
-            <div v-if="sortedComponents.length === 0" class="sector-empty">
-              暂无已注册系统组件
-            </div>
-            <div v-else class="frameless-grid cols-3">
+          <div v-else-if="activeSector === 'components'">
+            <div v-if="sortedComponents.length === 0" class="panel-empty">暂无已注册系统组件</div>
+            <div v-else class="star-grid cols-4">
               <button
                 v-for="node in sortedComponents"
                 :key="node.id"
                 type="button"
-                class="stellar-item"
+                class="star-entry"
                 :class="{
-                  selected: selectedNodeId === node.id && inspectorOpen,
-                  alertItem: node.status === 'degraded' || node.status === 'offline',
+                  hl: hoveredEntryId === node.id || (selectedNodeId === node.id && inspectorOpen),
+                  alertEntry: node.status === 'degraded' || node.status === 'offline',
                 }"
+                @mouseenter="setGridHover(node.id)"
+                @mouseleave="setGridHover('')"
                 @click="openNodeInspector(node)"
               >
-                <div class="item-top">
+                <div class="entry-top">
                   <PhWarningCircle
                     v-if="node.status === 'degraded' || node.status === 'offline'"
-                    :size="15"
+                    :size="14"
                     weight="fill"
                     class="alert-icon"
                   />
                   <PhCheckCircle
                     v-else-if="node.status === 'online'"
-                    :size="15"
+                    :size="14"
                     weight="fill"
                     class="ok-icon"
                   />
                   <span v-else class="status-dot muted" />
-                  <span class="item-title">{{ node.label }}</span>
+                  <span class="entry-title">{{ node.label }}</span>
                 </div>
-                <div class="item-meta">
-                  <span
-                    class="meta-badge"
-                    :class="statusTone(node)"
-                  >{{ statusLabel(node.status) }}</span>
-                  <span v-if="node.subtitle" class="meta-sub">{{ node.subtitle }}</span>
+                <div class="entry-sub">
+                  <span class="meta-tone" :class="statusTone(node)">{{ statusLabel(node.status) }}</span>
+                  <span v-if="node.subtitle" class="meta-sep">·</span>
+                  <span v-if="node.subtitle" class="entry-sub-clip">{{ node.subtitle }}</span>
                 </div>
               </button>
             </div>
           </div>
 
-          <!-- SECTOR: PRODUCT LINES (Level 1: All Product Lines / Level 2: Focused Product Panorama) -->
-          <div v-else-if="activeSector === 'products'" class="sector-body">
-            <!-- Level 1: All Product-Line Galaxy Cards -->
-            <div v-if="!focusedProductSummary" class="frameless-grid cols-3">
+          <!-- SECTOR: PRODUCT LINES -->
+          <div v-else-if="activeSector === 'products'">
+            <!-- Level 1: All Product Lines -->
+            <div v-if="!focusedProductSummary" class="star-grid cols-3">
               <button
                 v-for="pl in productLineSummaries"
                 :key="pl.name"
                 type="button"
-                class="stellar-item product-card"
+                class="star-entry"
+                :class="{ hl: hoveredEntryId === `pl:${pl.name}` }"
+                @mouseenter="setGridHover(`pl:${pl.name}`)"
+                @mouseleave="setGridHover('')"
                 @click="focusProductLine(pl.name)"
               >
-                <div class="item-top">
+                <div class="entry-top">
                   <span
                     class="pl-orb"
                     :style="{
                       background: isDark ? pl.accentDark : pl.accentLight,
-                      boxShadow: isDark ? `0 0 12px ${pl.accentDark}88` : 'none',
+                      boxShadow: isDark ? `0 0 10px ${pl.accentDark}88` : 'none',
                     }"
                   />
-                  <span class="item-title">{{ pl.name }}</span>
-                  <PhArrowRight :size="14" class="pl-arrow" />
+                  <span class="entry-title">{{ pl.name }}</span>
+                  <PhArrowRight :size="13" class="pl-arrow" />
                 </div>
-                <div class="product-counts">
-                  <span><b>{{ pl.taskNodes.length }}</b> 任务</span>
+                <div class="entry-sub">
+                  <span>{{ pl.taskNodes.length }} 任务</span>
                   <span class="meta-sep">·</span>
-                  <span><b>{{ pl.issueNodes.length }}</b> 工单</span>
+                  <span>{{ pl.issueNodes.length }} 工单</span>
                   <span class="meta-sep">·</span>
-                  <span><b>{{ pl.repoNodes.length }}</b> 仓库</span>
-                </div>
-                <div v-if="pl.taskNodes.length > 0" class="product-sample">
-                  {{ pl.taskNodes.slice(0, 2).map((t) => t.label).join(' / ') }}
+                  <span>{{ pl.repoNodes.length }} 仓库</span>
                 </div>
               </button>
             </div>
 
-            <!-- Level 2: Focused Product Line Unified Panorama (Tasks + Issues + Repos in one breath!) -->
+            <!-- Level 2: Focused Product Line 3-Column Frameless Panorama -->
             <div v-else class="product-panorama">
-              <section class="pano-col">
+              <div class="pano-col">
                 <h3 class="pano-col-title">活跃任务 ({{ focusedProductSummary.taskNodes.length }})</h3>
                 <div v-if="focusedProductSummary.taskNodes.length === 0" class="pano-empty">暂无任务</div>
                 <button
                   v-for="n in focusedProductSummary.taskNodes"
                   :key="n.id"
                   type="button"
-                  class="stellar-item compact"
+                  class="star-entry"
+                  :class="{ hl: hoveredEntryId === n.id }"
+                  @mouseenter="setGridHover(n.id)"
+                  @mouseleave="setGridHover('')"
                   @click="openNodeInspector(n)"
                 >
-                  <div class="item-top">
+                  <div class="entry-top">
                     <span class="status-dot" :class="statusTone(n)" />
-                    <span class="item-title">{{ n.label }}</span>
+                    <span class="entry-title">{{ n.label }}</span>
                   </div>
-                  <div class="item-meta">
-                    <span class="meta-badge">{{ statusLabel(n.status) }}</span>
+                  <div class="entry-sub">
+                    <span class="meta-tone" :class="statusTone(n)">{{ statusLabel(n.status) }}</span>
                   </div>
                 </button>
-              </section>
+              </div>
 
-              <section class="pano-col">
+              <div class="pano-col">
                 <h3 class="pano-col-title">外部工单 ({{ focusedProductSummary.issueNodes.length }})</h3>
                 <div v-if="focusedProductSummary.issueNodes.length === 0" class="pano-empty">暂无关联工单</div>
                 <button
                   v-for="n in focusedProductSummary.issueNodes"
                   :key="n.id"
                   type="button"
-                  class="stellar-item compact"
+                  class="star-entry"
+                  :class="{ hl: hoveredEntryId === n.id }"
+                  @mouseenter="setGridHover(n.id)"
+                  @mouseleave="setGridHover('')"
                   @click="openNodeInspector(n)"
                 >
-                  <div class="item-top">
+                  <div class="entry-top">
                     <span class="issue-key">{{ n.label }}</span>
-                    <span class="meta-badge warning">{{ n.meta?.state || statusLabel(n.status) }}</span>
+                    <span class="meta-tone warning">{{ n.meta?.state || statusLabel(n.status) }}</span>
                   </div>
-                  <div class="item-desc">{{ n.subtitle }}</div>
+                  <div class="entry-desc">{{ n.subtitle }}</div>
                 </button>
-              </section>
+              </div>
 
-              <section class="pano-col">
+              <div class="pano-col">
                 <h3 class="pano-col-title">关联仓库 ({{ focusedProductSummary.repoNodes.length }})</h3>
                 <div v-if="focusedProductSummary.repoNodes.length === 0" class="pano-empty">暂无关联仓库</div>
                 <button
                   v-for="n in focusedProductSummary.repoNodes"
                   :key="n.id"
                   type="button"
-                  class="stellar-item compact"
+                  class="star-entry"
+                  :class="{ hl: hoveredEntryId === n.id }"
+                  @mouseenter="setGridHover(n.id)"
+                  @mouseleave="setGridHover('')"
                   @click="openNodeInspector(n)"
                 >
-                  <div class="item-top">
+                  <div class="entry-top">
                     <span class="status-dot primary" />
-                    <span class="item-title mono">{{ n.label }}</span>
+                    <span class="entry-title mono">{{ n.label }}</span>
                   </div>
-                  <div class="item-meta">
-                    <span class="meta-branch">{{ n.meta?.default_branch || n.subtitle || 'main' }}</span>
+                  <div class="entry-sub">
+                    <span class="mono">{{ n.meta?.default_branch || n.subtitle || 'main' }}</span>
                   </div>
                 </button>
-              </section>
+              </div>
             </div>
           </div>
         </div>
-      </div>
+      </section>
     </transition>
 
-    <!-- ===========================================================
-         BOTTOM-CENTER MINIMAL CIRCULAR SECTOR DOCK (BlueYard Signature)
-         =========================================================== -->
-    <transition name="fade-slide">
+    <!-- Bottom-Center Minimal Circular Sector Switcher Dock -->
+    <transition name="fade-fast">
       <nav v-if="activeSector" class="bottom-sector-dock" aria-label="星区切换">
         <button
           v-for="portal in PORTALS"
@@ -1678,51 +1750,41 @@ onUnmounted(() => {
       </nav>
     </transition>
 
-    <!-- ===========================================================
-         FROSTED FULL REPOSITORY CATALOG OVERLAY (BlueYard VIEW ALL)
-         =========================================================== -->
-    <transition name="fade-slide">
-      <div
-        v-if="showCatalogOverlay"
-        class="catalog-backdrop"
-        @click.self="showCatalogOverlay = false"
-      >
+    <!-- Full Repository Catalog Overlay Modal -->
+    <transition name="fade-fast">
+      <div v-if="showCatalogOverlay" class="catalog-backdrop" @click.self="showCatalogOverlay = false">
         <div class="catalog-modal">
           <div class="catalog-head">
             <div>
-              <span class="sector-eyebrow">ALL CODE REPOSITORIES</span>
+              <span class="panel-eyebrow">ALL CODE REPOSITORIES</span>
               <h3>全部代码仓库（{{ catalogRepos.length }} / {{ repoNodes.length }}）</h3>
             </div>
             <div class="catalog-head-right">
               <div class="catalog-search">
                 <PhMagnifyingGlass :size="14" />
-                <input
-                  v-model="catalogSearch"
-                  type="text"
-                  placeholder="搜索仓库名、分支或产品线…"
-                />
+                <input v-model="catalogSearch" type="text" placeholder="搜索仓库名、分支或产品线…" />
               </div>
               <button class="util-icon-btn" type="button" @click="showCatalogOverlay = false">
                 <PhX :size="15" />
               </button>
             </div>
           </div>
-
           <div class="catalog-grid">
             <button
               v-for="node in catalogRepos"
               :key="node.id"
               type="button"
-              class="stellar-item compact"
+              class="star-entry"
               @click="showCatalogOverlay = false; openNodeInspector(node)"
             >
-              <div class="item-top">
+              <div class="entry-top">
                 <span class="status-dot" :class="statusTone(node)" />
-                <span class="item-title mono">{{ node.label }}</span>
+                <span class="entry-title mono">{{ node.label }}</span>
               </div>
-              <div class="item-meta">
-                <span class="meta-branch">{{ node.meta?.default_branch || node.subtitle || 'main' }}</span>
-                <span v-if="linkedRepoIds.has(node.id)" class="meta-badge primary">活跃绑定</span>
+              <div class="entry-sub">
+                <span class="mono">{{ node.meta?.default_branch || node.subtitle || 'main' }}</span>
+                <span v-if="linkedRepoIds.has(node.id)" class="meta-sep">·</span>
+                <span v-if="linkedRepoIds.has(node.id)" class="meta-tone primary">活跃绑定</span>
               </div>
             </button>
           </div>
@@ -1730,9 +1792,7 @@ onUnmounted(() => {
       </div>
     </transition>
 
-    <!-- ===========================================================
-         ON-DEMAND SLIDE-OVER INSPECTOR DRAWER
-         =========================================================== -->
+    <!-- On-Demand Slide-Over Inspector Drawer -->
     <transition name="drawer-slide">
       <aside v-if="inspectorOpen && selectedNode" class="inspector-drawer">
         <div class="drawer-head">
@@ -1749,10 +1809,12 @@ onUnmounted(() => {
           <div class="drawer-status-row">
             <span class="status-dot" :class="statusTone(selectedNode)" />
             <span class="drawer-status-text">{{ statusLabel(selectedNode.status) }}</span>
-            <span v-if="selectedNode.subtitle" class="drawer-subtitle">{{ selectedNode.subtitle }}</span>
+            <span
+              v-if="selectedNode.subtitle && selectedNode.subtitle.trim() !== statusLabel(selectedNode.status)"
+              class="drawer-subtitle"
+            >{{ selectedNode.subtitle }}</span>
           </div>
 
-          <!-- Primary Action Buttons -->
           <div class="drawer-actions">
             <button
               v-if="selectedDestination"
@@ -1783,7 +1845,6 @@ onUnmounted(() => {
             </button>
           </div>
 
-          <!-- Task Product-Line Override Editor -->
           <div v-if="selectedNode.kind === 'task' && selectedNode.meta?.task_id" class="drawer-section">
             <div class="drawer-sec-title">所属产品线</div>
             <div class="drawer-form-row">
@@ -1819,7 +1880,6 @@ onUnmounted(() => {
             <p v-if="taskProductLineHint" class="drawer-hint">{{ taskProductLineHint }}</p>
           </div>
 
-          <!-- Repo Default Branch Editor -->
           <div v-if="selectedNode.kind === 'project'" class="drawer-section">
             <div class="drawer-sec-title">默认主分支</div>
             <div class="drawer-form-row">
@@ -1851,7 +1911,6 @@ onUnmounted(() => {
             <p v-if="projectBranchHint" class="drawer-hint">{{ projectBranchHint }}</p>
           </div>
 
-          <!-- Related Nodes Cross-Jump -->
           <div v-if="selectedNodeRelated.length > 0" class="drawer-section">
             <div class="drawer-sec-title">关联节点（{{ selectedNodeRelated.length }}）</div>
             <div class="related-list">
@@ -1869,7 +1928,6 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <!-- Component Detail -->
           <div v-if="selectedNode.meta?.detail" class="drawer-section">
             <div class="drawer-sec-title">运行详情</div>
             <p class="drawer-detail-text">{{ selectedNode.meta.detail }}</p>
@@ -1885,20 +1943,19 @@ onUnmounted(() => {
   position: relative;
   width: 100%;
   height: calc(100vh - 56px);
-  min-height: 580px;
+  min-height: 600px;
   overflow: hidden;
   user-select: none;
   font-family: inherit;
 }
 
-/* Theme Tokens (Strictly synchronized with global Light / Dark theme) */
 .nebula-orbit.is-dark {
-  --orb-fg: #f1f5f9;
+  --orb-fg: #f8fafc;
   --orb-fg-soft: #94a3b8;
   --orb-fg-muted: #64748b;
-  --orb-surface: rgba(10, 16, 30, 0.56);
-  --orb-surface-strong: rgba(8, 13, 25, 0.86);
-  --orb-surface-hover: rgba(30, 41, 59, 0.52);
+  --orb-surface: rgba(8, 14, 28, 0.64);
+  --orb-surface-strong: rgba(7, 12, 24, 0.92);
+  --orb-entry-hover: rgba(96, 165, 250, 0.1);
   --orb-border: rgba(148, 163, 184, 0.16);
   --orb-border-strong: rgba(148, 163, 184, 0.34);
   --orb-accent: #60a5fa;
@@ -1911,11 +1968,11 @@ onUnmounted(() => {
   --orb-fg: #0f172a;
   --orb-fg-soft: #475569;
   --orb-fg-muted: #64748b;
-  --orb-surface: rgba(255, 255, 255, 0.68);
-  --orb-surface-strong: rgba(255, 255, 255, 0.94);
-  --orb-surface-hover: rgba(255, 255, 255, 0.92);
+  --orb-surface: rgba(255, 255, 255, 0.78);
+  --orb-surface-strong: rgba(255, 255, 255, 0.96);
+  --orb-entry-hover: rgba(37, 99, 235, 0.06);
   --orb-border: rgba(15, 23, 42, 0.1);
-  --orb-border-strong: rgba(37, 99, 235, 0.36);
+  --orb-border-strong: rgba(37, 99, 235, 0.34);
   --orb-accent: #2563eb;
   --orb-danger: #e11d48;
   --orb-warning: #d97706;
@@ -1930,29 +1987,27 @@ onUnmounted(() => {
   display: block;
 }
 
-/* Top-Left Back Navigation */
+/* Top-Left Back Controls */
 .top-left-nav {
   position: absolute;
-  top: 22px;
-  left: 28px;
+  top: 20px;
+  left: 26px;
   z-index: 25;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
 }
 
 .circle-back-btn {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
   background: transparent;
   border: none;
+  padding: 0;
   color: var(--orb-fg);
   cursor: pointer;
-  padding: 0;
   font-size: 12px;
-  letter-spacing: 0.08em;
-  transition: opacity 0.2s ease;
 }
 
 .circle-back-btn .circle-ring {
@@ -1965,7 +2020,7 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: transform 0.2s ease, border-color 0.2s ease;
+  transition: transform 0.18s ease, border-color 0.18s ease;
 }
 
 .circle-back-btn:hover .circle-ring {
@@ -1990,7 +2045,6 @@ onUnmounted(() => {
   color: var(--orb-fg-soft);
   font-size: 12px;
   cursor: pointer;
-  transition: border-color 0.2s, color 0.2s;
 }
 
 .sub-back-pill:hover {
@@ -1998,11 +2052,11 @@ onUnmounted(() => {
   color: var(--orb-fg);
 }
 
-/* Top-Right Minimal Controls */
+/* Top-Right Controls */
 .top-right-controls {
   position: absolute;
-  top: 22px;
-  right: 28px;
+  top: 20px;
+  right: 26px;
   z-index: 25;
   display: flex;
   align-items: center;
@@ -2022,17 +2076,17 @@ onUnmounted(() => {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: border-color 0.2s, color 0.2s, transform 0.2s;
-}
-
-.util-icon-btn :deep(svg),
-.dock-circle :deep(svg) {
-  flex-shrink: 0;
+  transition: border-color 0.18s, color 0.18s;
 }
 
 .util-icon-btn:hover {
   border-color: var(--orb-border-strong);
   color: var(--orb-fg);
+}
+
+.util-icon-btn :deep(svg),
+.dock-circle :deep(svg) {
+  flex-shrink: 0;
 }
 
 .spinning {
@@ -2045,225 +2099,77 @@ onUnmounted(() => {
   }
 }
 
-/* =========================================================
-   VIEW 1: UNIVERSE OVERVIEW (BlueYard 5-Portal Layout)
-   ========================================================= */
-.universe-layer {
-  position: absolute;
-  inset: 0;
-  z-index: 12;
-  pointer-events: none;
-}
-
-.galaxy-core-caption {
-  position: absolute;
-  left: 50%;
-  top: 51%;
-  transform: translate(-50%, -50%);
-  text-align: center;
-  transition: opacity 0.35s ease;
-}
-
-.galaxy-core-caption.dimmed {
-  opacity: 0.2;
-}
-
-.core-brand {
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.28em;
-  text-transform: uppercase;
-  color: var(--orb-fg);
-  opacity: 0.78;
-}
-
-.portal-node {
-  position: absolute;
-  transform: translate(-50%, -50%);
-  pointer-events: auto;
-  background: transparent;
-  border: none;
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 5px;
-  padding: 12px 16px;
-  color: var(--orb-fg);
-  transition: opacity 0.32s ease, transform 0.32s ease;
-  text-align: center;
-  min-width: 150px;
-}
-
-.portal-node:hover,
-.portal-node.hovered {
-  transform: translate(-50%, -50%) scale(1.04);
-}
-
-.portal-eyebrow {
-  font-size: 10px;
-  letter-spacing: 0.2em;
-  font-weight: 500;
-  color: var(--orb-fg-muted);
-  text-transform: uppercase;
-}
-
-.portal-title {
-  font-size: 15px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  color: var(--orb-fg);
-}
-
-.portal-emblem {
-  position: relative;
-  margin-top: 3px;
-  width: 38px;
-  height: 38px;
-  border-radius: 999px;
-  border: 1px solid var(--orb-border-strong);
-  background: var(--orb-surface);
-  backdrop-filter: blur(10px);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--orb-fg);
-  transition: border-color 0.25s ease, box-shadow 0.25s ease, color 0.25s ease;
-}
-
-.portal-node.hovered .portal-emblem,
-.portal-node:hover .portal-emblem {
-  border-color: var(--portal-accent);
-  color: var(--portal-accent);
-  box-shadow: 0 0 22px color-mix(in srgb, var(--portal-accent) 32%, transparent);
-}
-
-.portal-alert-dot {
-  position: absolute;
-  top: 2px;
-  right: 2px;
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--orb-danger);
-  box-shadow: 0 0 8px var(--orb-danger);
-}
-
-.portal-count {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--orb-fg-soft);
-}
-
-.portal-node.hasAlert .portal-count {
-  color: var(--orb-danger);
-}
-
-.portal-preview {
-  max-width: 220px;
-  font-size: 11.5px;
-  color: var(--orb-fg-soft);
-  opacity: 0;
-  transform: translateY(4px);
-  transition: opacity 0.25s ease, transform 0.25s ease;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.portal-node.hovered .portal-preview,
-.portal-node:hover .portal-preview {
-  opacity: 0.92;
-  transform: translateY(0);
-}
-
 .universe-whisper {
   position: absolute;
-  left: 28px;
-  bottom: 22px;
+  left: 26px;
+  bottom: 20px;
+  z-index: 15;
   font-size: 11.5px;
   letter-spacing: 0.04em;
   color: var(--orb-fg-muted);
-  opacity: 0.8;
-}
-
-/* =========================================================
-   VIEW 2: SECTOR DIVE VIEW (Frameless Floating Content)
-   ========================================================= */
-.sector-layer {
-  position: absolute;
-  inset: 0;
-  z-index: 15;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  padding: 68px 32px 92px;
   pointer-events: none;
 }
 
-.sector-panel {
-  pointer-events: auto;
-  width: 100%;
-  max-width: 1020px;
-  max-height: 100%;
+/* =========================================================
+   OPTION A: BOTTOM FRAMELESS STAR-LABEL ZONE (44% .. bottom-74px)
+   Strictly separated from top 42% 3D Particle Planet Stage!
+   ========================================================= */
+.option-a-panel {
+  position: absolute;
+  top: 44%;
+  left: 0;
+  right: 0;
+  bottom: 72px;
+  z-index: 16;
   display: flex;
   flex-direction: column;
   align-items: center;
+  padding: 6px 36px 8px;
 }
 
-.sector-header {
+.panel-header {
   text-align: center;
-  margin-bottom: 28px;
-  max-width: 760px;
+  margin-bottom: 14px;
+  flex-shrink: 0;
 }
 
-.sector-eyebrow {
+.panel-eyebrow {
   display: inline-block;
-  font-size: 11px;
+  font-size: 10.5px;
   letter-spacing: 0.22em;
   text-transform: uppercase;
   color: var(--orb-accent);
   font-weight: 600;
-  margin-bottom: 8px;
 }
 
-.sector-title {
-  margin: 0;
-  font-size: clamp(20px, 2.4vw, 28px);
+.panel-title {
+  margin: 4px 0 0;
+  font-size: clamp(17px, 1.9vw, 22px);
   font-weight: 500;
-  letter-spacing: 0.02em;
   color: var(--orb-fg);
-  line-height: 1.3;
-}
-
-.sector-subtitle {
-  margin: 8px 0 0;
-  font-size: 13px;
-  color: var(--orb-fg-soft);
+  letter-spacing: 0.02em;
 }
 
 .pl-filter-row {
-  margin-top: 16px;
+  margin-top: 10px;
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 8px;
+  gap: 7px;
 }
 
 .pl-chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 12px;
+  padding: 4px 11px;
   border-radius: 999px;
   border: 1px solid var(--orb-border);
-  background: var(--orb-surface);
-  backdrop-filter: blur(10px);
+  background: transparent;
   color: var(--orb-fg-soft);
-  font-size: 12px;
+  font-size: 11.5px;
   cursor: pointer;
-  transition: border-color 0.18s, color 0.18s, background 0.18s;
+  transition: border-color 0.16s, color 0.16s, background 0.16s;
 }
 
 .pl-chip:hover {
@@ -2274,105 +2180,113 @@ onUnmounted(() => {
 .pl-chip.active {
   border-color: var(--orb-accent);
   color: var(--orb-fg);
-  background: color-mix(in srgb, var(--orb-accent) 14%, var(--orb-surface));
+  background: var(--orb-entry-hover);
 }
 
 .pl-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 999px;
 }
 
-.sector-body {
+.panel-scroll {
   width: 100%;
+  max-width: 1080px;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 4px 6px 12px;
-  max-height: calc(100vh - 300px);
   scrollbar-width: thin;
 }
 
-.sector-empty {
+.panel-empty {
   text-align: center;
-  padding: 40px 0;
+  padding: 28px 0;
   font-size: 13px;
   color: var(--orb-fg-muted);
 }
 
-/* Frameless High-Breathability Item Grid (BlueYard Portfolio Wall Aesthetic) */
-.frameless-grid {
+/* Completely Frameless High-Breathability Grid (ZERO White Box Cards!) */
+.star-grid {
   display: grid;
-  gap: 14px 20px;
+  gap: 10px 24px;
 }
 
-.frameless-grid.cols-3 {
+.star-grid.cols-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.star-grid.cols-3 {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
-.frameless-grid.cols-2 {
+.star-grid.cols-2 {
   grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.star-grid.narrow {
   max-width: 820px;
   margin: 0 auto;
 }
 
-@media (max-width: 960px) {
-  .frameless-grid.cols-3 {
+@media (max-width: 1080px) {
+  .star-grid.cols-4 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 780px) {
+  .star-grid.cols-4,
+  .star-grid.cols-3,
+  .star-grid.cols-2 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
-@media (max-width: 640px) {
-  .frameless-grid.cols-3,
-  .frameless-grid.cols-2 {
+@media (max-width: 540px) {
+  .star-grid.cols-4,
+  .star-grid.cols-3,
+  .star-grid.cols-2 {
     grid-template-columns: 1fr;
   }
 }
 
-.stellar-item {
+.star-entry {
   width: 100%;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  padding: 8px 11px;
   text-align: left;
-  background: var(--orb-surface);
-  backdrop-filter: blur(12px);
-  border: 1px solid var(--orb-border);
-  border-radius: 12px;
-  padding: 13px 16px;
   cursor: pointer;
   color: var(--orb-fg);
   display: flex;
   flex-direction: column;
   align-items: stretch;
   justify-content: flex-start;
-  gap: 6px;
-  transition: transform 0.18s ease, border-color 0.18s ease, background 0.18s ease;
+  gap: 3px;
+  transition: background 0.16s ease, border-color 0.16s ease, transform 0.16s ease;
 }
 
-.stellar-item.compact {
-  padding: 10px 13px;
-  gap: 4px;
+.star-entry:hover,
+.star-entry.hl {
+  background: var(--orb-entry-hover);
+  border-color: var(--orb-border);
+  transform: translateY(-1px);
 }
 
-.stellar-item:hover {
-  transform: translateY(-2px);
-  border-color: var(--orb-border-strong);
-  background: var(--orb-surface-hover);
+.star-entry.alertEntry .entry-title {
+  color: var(--orb-danger);
 }
 
-.stellar-item.selected {
-  border-color: var(--orb-accent);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--orb-accent) 40%, transparent);
-}
-
-.stellar-item.alertItem {
-  border-color: color-mix(in srgb, var(--orb-danger) 48%, transparent);
-}
-
-.item-top {
+.entry-top {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
 }
 
-.item-title {
+.entry-title {
   font-size: 13.5px;
   font-weight: 500;
   color: var(--orb-fg);
@@ -2382,72 +2296,62 @@ onUnmounted(() => {
   flex: 1;
 }
 
-.item-title.mono {
+.entry-title.mono,
+.mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 13px;
+  font-size: 12.5px;
 }
 
-.item-desc {
-  font-size: 12.5px;
+.entry-desc {
+  font-size: 12px;
   color: var(--orb-fg-soft);
+  padding-left: 2px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.item-meta {
+.entry-sub {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  padding-left: 15px;
   font-size: 11.5px;
   color: var(--orb-fg-muted);
   min-width: 0;
   overflow: hidden;
 }
 
-.meta-badge {
-  color: var(--orb-fg-soft);
-  font-weight: 500;
-  flex-shrink: 0;
-}
-
-.meta-badge.danger {
-  color: var(--orb-danger);
-}
-
-.meta-badge.warning {
-  color: var(--orb-warning);
-}
-
-.meta-badge.success {
-  color: var(--orb-success);
-}
-
-.meta-badge.primary {
-  color: var(--orb-accent);
+.entry-sub-clip {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .meta-sep {
   opacity: 0.45;
 }
 
-.meta-pl {
+.meta-tone {
+  font-weight: 500;
   color: var(--orb-fg-soft);
   flex-shrink: 0;
 }
 
-.meta-branch {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  color: var(--orb-fg-soft);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.meta-tone.success {
+  color: var(--orb-success);
 }
 
-.meta-sub {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.meta-tone.warning {
+  color: var(--orb-warning);
+}
+
+.meta-tone.danger {
+  color: var(--orb-danger);
+}
+
+.meta-tone.primary {
+  color: var(--orb-accent);
 }
 
 .issue-key {
@@ -2458,8 +2362,8 @@ onUnmounted(() => {
 }
 
 .status-dot {
-  width: 7px;
-  height: 7px;
+  width: 6.5px;
+  height: 6.5px;
   border-radius: 999px;
   flex-shrink: 0;
   background: var(--orb-fg-muted);
@@ -2491,52 +2395,31 @@ onUnmounted(() => {
   flex-shrink: 0;
 }
 
-/* Product Line Cards & Focused Panorama */
 .pl-orb {
-  width: 10px;
-  height: 10px;
+  width: 9px;
+  height: 9px;
   border-radius: 999px;
   flex-shrink: 0;
 }
 
 .pl-arrow {
   color: var(--orb-fg-muted);
-  transition: transform 0.18s ease, color 0.18s ease;
+  transition: transform 0.16s ease, color 0.16s ease;
 }
 
-.product-card:hover .pl-arrow {
+.star-entry:hover .pl-arrow {
   transform: translateX(3px);
   color: var(--orb-fg);
 }
 
-.product-counts {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--orb-fg-soft);
-}
-
-.product-counts b {
-  color: var(--orb-fg);
-  font-weight: 600;
-}
-
-.product-sample {
-  font-size: 11.5px;
-  color: var(--orb-fg-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
+/* Focused Product Line 3-Column Frameless Panorama */
 .product-panorama {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 18px;
+  gap: 20px;
 }
 
-@media (max-width: 860px) {
+@media (max-width: 820px) {
   .product-panorama {
     grid-template-columns: 1fr;
   }
@@ -2545,67 +2428,59 @@ onUnmounted(() => {
 .pano-col {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 6px;
 }
 
 .pano-col-title {
-  margin: 0 0 2px;
-  font-size: 12px;
+  margin: 0 0 4px;
+  padding-left: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   letter-spacing: 0.08em;
   color: var(--orb-fg-soft);
 }
 
 .pano-empty {
-  padding: 18px 12px;
-  border-radius: 10px;
-  border: 1px dashed var(--orb-border);
-  text-align: center;
+  padding: 12px 11px;
   font-size: 12px;
   color: var(--orb-fg-muted);
 }
 
-/* View All Repos Trigger */
 .catalog-trigger-wrap {
   display: flex;
   justify-content: center;
-  margin-top: 22px;
+  margin-top: 16px;
 }
 
 .catalog-trigger-btn {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 18px;
+  gap: 7px;
+  padding: 7px 16px;
   border-radius: 999px;
   border: 1px solid var(--orb-border-strong);
   background: var(--orb-surface);
-  backdrop-filter: blur(10px);
   color: var(--orb-fg);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  transition: border-color 0.2s, transform 0.2s;
 }
 
 .catalog-trigger-btn:hover {
   border-color: var(--orb-accent);
-  transform: translateY(-1px);
 }
 
-/* =========================================================
-   BOTTOM-CENTER MINIMAL CIRCULAR SECTOR DOCK
-   ========================================================= */
+/* Bottom Circular Sector Dock */
 .bottom-sector-dock {
   position: absolute;
   left: 50%;
-  bottom: 24px;
+  bottom: 18px;
   transform: translateX(-50%);
   z-index: 25;
   display: inline-flex;
   align-items: center;
-  gap: 12px;
-  padding: 6px 14px;
+  gap: 10px;
+  padding: 5px 12px;
   border-radius: 999px;
   border: 1px solid var(--orb-border);
   background: var(--orb-surface);
@@ -2625,18 +2500,17 @@ onUnmounted(() => {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: color 0.2s, border-color 0.2s, background 0.2s, transform 0.2s;
+  transition: color 0.18s, border-color 0.18s, background 0.18s;
 }
 
 .dock-circle:hover {
   color: var(--orb-fg);
-  transform: translateY(-1px);
 }
 
 .dock-circle.active {
   color: var(--orb-accent);
   border-color: var(--orb-accent);
-  background: color-mix(in srgb, var(--orb-accent) 14%, transparent);
+  background: var(--orb-entry-hover);
 }
 
 .dock-circle.hasAlert::after {
@@ -2664,7 +2538,7 @@ onUnmounted(() => {
   color: var(--orb-fg);
   opacity: 0;
   pointer-events: none;
-  transition: opacity 0.18s, transform 0.18s;
+  transition: opacity 0.16s, transform 0.16s;
 }
 
 .dock-circle:hover .dock-tip {
@@ -2672,9 +2546,7 @@ onUnmounted(() => {
   transform: translateX(-50%) translateY(0);
 }
 
-/* =========================================================
-   FULL REPOSITORY CATALOG OVERLAY MODAL
-   ========================================================= */
+/* Catalog Modal */
 .catalog-backdrop {
   position: absolute;
   inset: 0;
@@ -2697,7 +2569,7 @@ onUnmounted(() => {
   padding: 22px 24px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 16px;
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.35);
 }
 
@@ -2711,7 +2583,7 @@ onUnmounted(() => {
 
 .catalog-head h3 {
   margin: 2px 0 0;
-  font-size: 17px;
+  font-size: 16px;
   font-weight: 600;
   color: var(--orb-fg);
 }
@@ -2745,9 +2617,8 @@ onUnmounted(() => {
 .catalog-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px 14px;
+  gap: 8px 16px;
   overflow-y: auto;
-  padding-right: 4px;
 }
 
 @media (max-width: 780px) {
@@ -2756,9 +2627,7 @@ onUnmounted(() => {
   }
 }
 
-/* =========================================================
-   SLIDE-OVER INSPECTOR DRAWER
-   ========================================================= */
+/* Slide-Over Inspector Drawer */
 .inspector-drawer {
   position: absolute;
   top: 16px;
@@ -2932,6 +2801,7 @@ onUnmounted(() => {
 .related-chip {
   display: flex;
   align-items: center;
+  justify-content: flex-start;
   gap: 8px;
   padding: 8px 10px;
   border-radius: 8px;
@@ -2968,45 +2838,34 @@ onUnmounted(() => {
 }
 
 /* Transitions */
-.universe-fade-enter-active,
-.universe-fade-leave-active {
-  transition: opacity 0.35s ease, transform 0.35s ease;
+.sector-fade-enter-active,
+.sector-fade-leave-active {
+  transition: opacity 0.24s ease, transform 0.24s ease;
 }
 
-.universe-fade-enter-from,
-.universe-fade-leave-to {
+.sector-fade-enter-from {
   opacity: 0;
-  transform: scale(0.96);
+  transform: translateY(10px);
 }
 
-.sector-dive-enter-active,
-.sector-dive-leave-active {
-  transition: opacity 0.28s ease, transform 0.28s ease;
-}
-
-.sector-dive-enter-from {
+.sector-fade-leave-to {
   opacity: 0;
-  transform: translateY(10px) scale(0.985);
+  transform: translateY(-6px);
 }
 
-.sector-dive-leave-to {
-  opacity: 0;
-  transform: translateY(-8px) scale(0.985);
+.fade-fast-enter-active,
+.fade-fast-leave-active {
+  transition: opacity 0.2s ease;
 }
 
-.fade-slide-enter-active,
-.fade-slide-leave-active {
-  transition: opacity 0.22s ease;
-}
-
-.fade-slide-enter-from,
-.fade-slide-leave-to {
+.fade-fast-enter-from,
+.fade-fast-leave-to {
   opacity: 0;
 }
 
 .drawer-slide-enter-active,
 .drawer-slide-leave-active {
-  transition: transform 0.24s ease, opacity 0.24s ease;
+  transition: transform 0.22s ease, opacity 0.22s ease;
 }
 
 .drawer-slide-enter-from,
