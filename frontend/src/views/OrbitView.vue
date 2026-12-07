@@ -1926,24 +1926,24 @@ function drawFrame(dt: number) {
   const r2X = availW * 0.45 * zoom
   const r2Y = availH * 0.44 * zoom
 
-  const drawGuideEllipse = (rx: number, ry: number, alpha: number, label?: string) => {
+  const drawGuideEllipse = (rx: number, ry: number, alpha: number, label?: string, atInner = false) => {
     ctx.save()
     ctx.beginPath()
     ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2)
     ctx.strokeStyle = dark ? `rgba(148,163,184,${alpha})` : `rgba(37,99,235,${alpha})`
     ctx.lineWidth = 1
     ctx.stroke()
-    if (label) {
+    if (label && !atInner) {
       ctx.font = '500 10.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
       ctx.textAlign = 'center'
       ctx.fillStyle = dark ? 'rgba(148,163,184,0.48)' : 'rgba(71,85,105,0.55)'
-      ctx.fillText(label, cx, cy - ry - 6)
+      ctx.fillText(label, cx, cy - ry - 10)
     }
     ctx.restore()
   }
 
-  if (r1Stars.length > 0) drawGuideEllipse(r1X, r1Y, dark ? 0.16 : 0.18, mapData.ring1Label)
-  if (r2Stars.length > 0) drawGuideEllipse(r2X, r2Y, dark ? 0.13 : 0.14, mapData.ring2Label)
+  if (r1Stars.length > 0) drawGuideEllipse(r1X, r1Y, dark ? 0.16 : 0.18, mapData.ring1Label, true)
+  if (r2Stars.length > 0) drawGuideEllipse(r2X, r2Y, dark ? 0.13 : 0.14, mapData.ring2Label, false)
 
   // Outer Asteroid Belt for idle/unlinked repos in Repos sector
   if (mapData.showAsteroidBelt) {
