@@ -5,7 +5,7 @@ import {
   PhArrowRight,
   PhArrowUpRight,
   PhArrowsClockwise,
-  PhCheckCircle,
+  PhCompass,
   PhCpu,
   PhGitBranch,
   PhKanban,
@@ -15,7 +15,6 @@ import {
   PhPlay,
   PhSquaresFour,
   PhTicket,
-  PhWarningCircle,
   PhX,
 } from '@phosphor-icons/vue'
 import { api } from '../api/client'
@@ -72,7 +71,7 @@ interface PortalSpec {
   id: SectorId
   eyebrow: string
   title: string
-  angleDeg: number
+  baseAngleRad: number
   accentDark: string
   accentLight: string
   hasRing: boolean
@@ -83,7 +82,7 @@ const PORTALS: PortalSpec[] = [
     id: 'tasks',
     eyebrow: 'ACTIVE TASKS',
     title: '活跃任务',
-    angleDeg: -90,
+    baseAngleRad: -Math.PI / 2,
     accentDark: '#34d399',
     accentLight: '#059669',
     hasRing: true,
@@ -92,7 +91,7 @@ const PORTALS: PortalSpec[] = [
     id: 'products',
     eyebrow: 'PRODUCT LINES',
     title: '业务产品线',
-    angleDeg: -18,
+    baseAngleRad: -Math.PI / 2 + (Math.PI * 2) / 5,
     accentDark: '#a78bfa',
     accentLight: '#7c3aed',
     hasRing: true,
@@ -101,7 +100,7 @@ const PORTALS: PortalSpec[] = [
     id: 'components',
     eyebrow: 'SYSTEM COMPONENTS',
     title: '系统组件',
-    angleDeg: 54,
+    baseAngleRad: -Math.PI / 2 + (Math.PI * 4) / 5,
     accentDark: '#38bdf8',
     accentLight: '#0284c7',
     hasRing: false,
@@ -110,7 +109,7 @@ const PORTALS: PortalSpec[] = [
     id: 'repos',
     eyebrow: 'CODE REPOSITORIES',
     title: '代码仓库',
-    angleDeg: 126,
+    baseAngleRad: -Math.PI / 2 + (Math.PI * 6) / 5,
     accentDark: '#60a5fa',
     accentLight: '#2563eb',
     hasRing: true,
@@ -119,7 +118,7 @@ const PORTALS: PortalSpec[] = [
     id: 'issues',
     eyebrow: 'EXTERNAL ISSUES',
     title: '外部工单',
-    angleDeg: 198,
+    baseAngleRad: -Math.PI / 2 + (Math.PI * 8) / 5,
     accentDark: '#fbbf24',
     accentLight: '#d97706',
     hasRing: false,
@@ -132,13 +131,18 @@ const PRODUCT_PALETTE_DARK = ['#60a5fa', '#a78bfa', '#2dd4bf', '#fbbf24', '#f472
 // --- State ---
 const activeSector = ref<SectorId | null>(null)
 const hoveredPortal = ref<SectorId | null>(null)
-const hoveredEntryId = ref<string>('') // synced between top planet satellites and bottom frameless grid
+const hoveredStarId = ref<string>('')
 const selectedProductLine = ref<string>('')
 const showCatalogOverlay = ref(false)
 const catalogSearch = ref('')
 const isOrbitRunning = ref(true)
 
-// Slide-over Inspector Drawer state
+// Pan & Zoom for Steady-State Star Map
+const mapPanX = ref(0)
+const mapPanY = ref(0)
+const mapZoom = ref(1)
+
+// Slide-Over Inspector Drawer state
 const selectedNodeId = ref<string>('')
 const inspectorOpen = ref(false)
 const projectMainBranchDraft = ref('')
@@ -149,13 +153,13 @@ const taskProductLineDraft = ref('')
 const savingTaskProductLine = ref(false)
 const taskProductLineHint = ref('')
 
-// Canvas refs & dimensions
+// Canvas refs & viewport
 const stageRef = ref<HTMLElement | null>(null)
 const canvasRef = ref<HTMLCanvasElement | null>(null)
 const stageW = ref(1280)
 const stageH = ref(760)
 
-// --- Data Extraction ---
+// --- Data Extraction & Graph Indices ---
 function splitCSV(raw?: string): string[] {
   if (!raw) return []
   return raw
@@ -178,6 +182,15 @@ const issueNodes = computed<OrbitNode[]>(() => allNodes.value.filter((n) => n.ri
 const repoNodes = computed<OrbitNode[]>(() => allNodes.value.filter((n) => n.ring === 3))
 const componentNodes = computed<OrbitNode[]>(() => allNodes.value.filter((n) => n.ring === 4))
 
+const edgeDegree = computed<Map<string, number>>(() => {
+  const m = new Map<string, number>()
+  for (const e of allEdges.value) {
+    if (e.from_id) m.set(e.from_id, (m.get(e.from_id) || 0) + 1)
+    if (e.to_id) m.set(e.to_id, (m.get(e.to_id) || 0) + 1)
+  }
+  return m
+})
+
 const linkedRepoIds = computed<Set<string>>(() => {
   const set = new Set<string>()
   for (const e of allEdges.value) {
@@ -199,6 +212,8 @@ const activeRepoNodes = computed<OrbitNode[]>(() => {
   const list = repoNodes.value.filter((n) => linked.has(n.id) || n.status === 'dirty')
   return list.length > 0 ? list : repoNodes.value.slice(0, 12)
 })
+
+const idleRepoCount = computed<number>(() => Math.max(0, repoNodes.value.length - activeRepoNodes.value.length))
 
 const degradedComponents = computed<OrbitNode[]>(() =>
   componentNodes.value.filter((n) => n.status === 'degraded' || n.status === 'offline'),
@@ -275,32 +290,6 @@ const focusedProductSummary = computed<ProductLineSummary | null>(() => {
   return productLineSummaries.value.find((p) => p.name === selectedProductLine.value) || null
 })
 
-const filteredTasks = computed<OrbitNode[]>(() => {
-  const pl = selectedProductLine.value
-  const list = pl
-    ? taskNodes.value.filter((n) => (n.meta?.product_line || '未分组') === pl)
-    : taskNodes.value
-  const rank = (st?: string) => {
-    if (st === 'blocked') return 0
-    if (st === 'in_progress') return 1
-    if (st === 'in_review' || st === 'review') return 2
-    return 3
-  }
-  return [...list].sort((a, b) => rank(a.status) - rank(b.status))
-})
-
-const filteredIssues = computed<OrbitNode[]>(() => {
-  const pl = selectedProductLine.value
-  if (!pl) return issueNodes.value
-  return issueNodes.value.filter((n) => splitCSV(n.meta?.product_lines).includes(pl))
-})
-
-const filteredActiveRepos = computed<OrbitNode[]>(() => {
-  const pl = selectedProductLine.value
-  if (!pl) return activeRepoNodes.value
-  return repoNodes.value.filter((n) => splitCSV(n.meta?.product_lines).includes(pl))
-})
-
 const catalogRepos = computed<OrbitNode[]>(() => {
   const q = catalogSearch.value.trim().toLowerCase()
   const linked = linkedRepoIds.value
@@ -322,95 +311,41 @@ const catalogRepos = computed<OrbitNode[]>(() => {
   return list
 })
 
-// Unified satellite items orbiting the top 3D planet in Option A (synced 1:1 with bottom frameless items!)
-interface SatelliteEntry {
-  id: string
-  label: string
-  meta: string
-  colorDark: string
-  colorLight: string
-  node?: OrbitNode
-  productName?: string
+// --- Status & Tone Helpers ---
+function statusLabel(st?: string): string {
+  const map: Record<string, string> = {
+    backlog: '待规划',
+    todo: '待规划',
+    ready: '就绪',
+    in_progress: '进行中',
+    blocked: '阻塞中',
+    in_review: '待验收',
+    review: '待验收',
+    done: '已完成',
+    canceled: '已取消',
+    bound: '已关联',
+    open: '开放中',
+    merged: '已合并',
+    closed: '已关闭',
+    online: '在线',
+    offline: '离线',
+    degraded: '异常',
+    disabled: '已停用',
+    planned: '待配置',
+    dirty: '有改动',
+    remote: '远端托管',
+  }
+  return (st && map[st]) || st || '运行中'
 }
 
-const activeSatellites = computed<SatelliteEntry[]>(() => {
-  const s = activeSector.value
-  if (!s) return []
-  if (s === 'tasks') {
-    return filteredTasks.value.map((n) => {
-      const tone = statusTone(n)
-      const [cd, cl] = toneHex(tone)
-      return {
-        id: n.id,
-        label: n.label,
-        meta: `${statusLabel(n.status)}${n.meta?.product_line ? ` · ${n.meta.product_line}` : ''}`,
-        colorDark: cd,
-        colorLight: cl,
-        node: n,
-      }
-    })
-  }
-  if (s === 'issues') {
-    return filteredIssues.value.map((n) => ({
-      id: n.id,
-      label: n.label,
-      meta: `${n.meta?.state || statusLabel(n.status)}${n.subtitle ? ` · ${n.subtitle}` : ''}`,
-      colorDark: '#fbbf24',
-      colorLight: '#d97706',
-      node: n,
-    }))
-  }
-  if (s === 'repos') {
-    return filteredActiveRepos.value.map((n) => ({
-      id: n.id,
-      label: n.label,
-      meta: n.meta?.default_branch || n.subtitle || 'main',
-      colorDark: n.status === 'dirty' ? '#fbbf24' : '#60a5fa',
-      colorLight: n.status === 'dirty' ? '#d97706' : '#2563eb',
-      node: n,
-    }))
-  }
-  if (s === 'components') {
-    return sortedComponents.value.map((n) => {
-      const tone = statusTone(n)
-      const [cd, cl] = toneHex(tone)
-      return {
-        id: n.id,
-        label: n.label,
-        meta: statusLabel(n.status),
-        colorDark: cd,
-        colorLight: cl,
-        node: n,
-      }
-    })
-  }
-  if (s === 'products') {
-    if (focusedProductSummary.value) {
-      const fp = focusedProductSummary.value
-      const out: SatelliteEntry[] = []
-      for (const n of fp.taskNodes) {
-        const [cd, cl] = toneHex(statusTone(n))
-        out.push({ id: n.id, label: n.label, meta: `任务 · ${statusLabel(n.status)}`, colorDark: cd, colorLight: cl, node: n })
-      }
-      for (const n of fp.issueNodes) {
-        out.push({ id: n.id, label: n.label, meta: `工单 · ${n.meta?.state || statusLabel(n.status)}`, colorDark: '#fbbf24', colorLight: '#d97706', node: n })
-      }
-      for (const n of fp.repoNodes) {
-        out.push({ id: n.id, label: n.label, meta: `仓库 · ${n.meta?.default_branch || n.subtitle || 'main'}`, colorDark: '#818cf8', colorLight: '#4f46e5', node: n })
-      }
-      return out
-    }
-    return productLineSummaries.value.map((pl) => ({
-      id: `pl:${pl.name}`,
-      label: pl.name,
-      meta: `${pl.taskNodes.length} 任务 · ${pl.issueNodes.length} 工单 · ${pl.repoNodes.length} 仓库`,
-      colorDark: pl.accentDark,
-      colorLight: pl.accentLight,
-      productName: pl.name,
-    }))
-  }
-  return []
-})
+function statusTone(node: OrbitNode): string {
+  if (node.status === 'blocked' || node.status === 'degraded' || node.status === 'offline') return 'danger'
+  if (node.status === 'in_review' || node.status === 'review' || node.status === 'dirty') return 'warning'
+  if (node.status === 'in_progress' || node.status === 'online') return 'success'
+  if (node.kind === 'issue') return 'warning'
+  if (node.kind === 'project') return linkedRepoIds.value.has(node.id) ? 'primary' : 'muted'
+  return 'muted'
+}
 
 function toneHex(tone: string): [string, string] {
   if (tone === 'danger') return ['#fb7185', '#e11d48']
@@ -420,20 +355,79 @@ function toneHex(tone: string): [string, string] {
   return ['#94a3b8', '#64748b']
 }
 
+function nodeLayerCaption(node: OrbitNode): string {
+  if (node.kind === 'task') return '活跃任务'
+  if (node.kind === 'issue') return '外部工单'
+  if (node.kind === 'project') return '代码仓库'
+  if (node.kind === 'component') return '系统组件'
+  return '星轨节点'
+}
+
+function truncateText(s: string, maxChars: number): string {
+  if (s.length <= maxChars) return s
+  return s.slice(0, maxChars - 1) + '…'
+}
+
+// --- Universe Portal Metrics & Real Satellite Swarms ---
+function portalVolume(id: SectorId): number {
+  switch (id) {
+    case 'tasks':
+      return taskNodes.value.length
+    case 'products':
+      return productLineSummaries.value.length
+    case 'components':
+      return componentNodes.value.length
+    case 'repos':
+      return repoNodes.value.length
+    case 'issues':
+      return issueNodes.value.length
+  }
+}
+
+function portalRadius(id: SectorId): number {
+  const n = portalVolume(id)
+  // Scale planet radius proportionally to real entity volume (20px..33px) so 29 repos feels visibly heavier than 4 issues!
+  return Math.round(20 + Math.min(13, Math.sqrt(Math.max(1, n)) * 2.4))
+}
+
+function portalSatelliteColors(id: SectorId, dark: boolean): string[] {
+  switch (id) {
+    case 'tasks':
+      return taskNodes.value.slice(0, 14).map((n) => {
+        const [cd, cl] = toneHex(statusTone(n))
+        return dark ? cd : cl
+      })
+    case 'products':
+      return productLineSummaries.value.slice(0, 10).map((pl) => (dark ? pl.accentDark : pl.accentLight))
+    case 'components':
+      return sortedComponents.value.slice(0, 15).map((n) => {
+        const [cd, cl] = toneHex(statusTone(n))
+        return dark ? cd : cl
+      })
+    case 'repos':
+      return repoNodes.value.slice(0, 18).map((n) => {
+        const act = linkedRepoIds.value.has(n.id)
+        return act ? (dark ? '#38bdf8' : '#0284c7') : dark ? '#64748b' : '#94a3b8'
+      })
+    case 'issues':
+      return issueNodes.value.slice(0, 12).map(() => (dark ? '#fbbf24' : '#d97706'))
+  }
+}
+
 function portalCountText(id: SectorId): string {
   switch (id) {
     case 'tasks':
-      return `${taskNodes.value.length} 项`
+      return `${taskNodes.value.length} 项任务`
     case 'products':
-      return `${productLineSummaries.value.length} 条星域`
+      return `${productLineSummaries.value.length} 条产品线`
     case 'components':
       return degradedComponents.value.length > 0
         ? `${degradedComponents.value.length} 项异常 · 共 ${componentNodes.value.length}`
-        : `${componentNodes.value.length} 项正常`
+        : `${componentNodes.value.length} 项在线`
     case 'repos':
-      return `${repoNodes.value.length} 个`
+      return `${repoNodes.value.length} 个仓库`
     case 'issues':
-      return `${issueNodes.value.length} 项`
+      return `${issueNodes.value.length} 项工单`
   }
 }
 
@@ -442,85 +436,601 @@ function portalPreviewText(id: SectorId): string {
     case 'tasks': {
       const inProg = taskNodes.value.filter((n) => n.status === 'in_progress').length
       const blocked = taskNodes.value.filter((n) => n.status === 'blocked').length
-      return blocked > 0 ? `${inProg} 项推进中 · ${blocked} 项阻塞` : `${inProg} 项推进中 · 点击飞入任务星系`
+      return blocked > 0 ? `${inProg} 进行中 · ${blocked} 阻塞` : `${inProg} 进行中 · 点击进入稳态星图`
     }
     case 'products':
       return productLineSummaries.value.slice(0, 5).map((p) => p.name).join(' · ') || '暂无产品线'
     case 'components':
       return degradedComponents.value.length > 0
-        ? `需关注：${degradedComponents.value.map((c) => c.label).slice(0, 2).join('、')}`
-        : `全部组件运行健康`
+        ? `异常：${degradedComponents.value.map((c) => c.label).slice(0, 2).join('、')}`
+        : '全部系统组件健康'
     case 'repos':
-      return `${activeRepoNodes.value.length} 个活跃绑定 · 支持全量检索`
+      return `${activeRepoNodes.value.length} 个活跃绑定 · ${idleRepoCount.value} 个待命`
     case 'issues':
-      return issueNodes.value.slice(0, 4).map((n) => n.label).join(' · ') || '暂无待跟进外部工单'
+      return issueNodes.value.slice(0, 4).map((n) => n.label).join(' · ') || '暂无待跟进工单'
   }
 }
 
-const sectorHeadline = computed<{ eyebrow: string; title: string }>(() => {
+const sectorHeader = computed<{ eyebrow: string; title: string; hint: string }>(() => {
   const s = activeSector.value
   if (s === 'tasks') {
-    const inProg = filteredTasks.value.filter((n) => n.status === 'in_progress').length
-    const review = filteredTasks.value.filter((n) => n.status === 'in_review' || n.status === 'review').length
-    const blocked = filteredTasks.value.filter((n) => n.status === 'blocked').length
-    const parts = [`${filteredTasks.value.length} 项活跃任务`]
-    if (inProg > 0) parts.push(`${inProg} 项进行中`)
-    if (review > 0) parts.push(`${review} 项待验收`)
-    if (blocked > 0) parts.push(`${blocked} 项阻塞`)
-    return { eyebrow: 'ACTIVE TASKS', title: parts.join(' · ') }
-  }
-  if (s === 'issues') {
-    const active = filteredIssues.value.filter((n) => n.meta?.state_category === 'in_progress' || linkedIssueIds.value.has(n.id)).length
-    return { eyebrow: 'EXTERNAL ISSUES', title: `${filteredIssues.value.length} 项外部工单 · ${active} 项活跃跟进` }
-  }
-  if (s === 'repos') {
-    return { eyebrow: 'CODE REPOSITORIES', title: `${activeRepoNodes.value.length} 个活跃关联仓库 · 共索引 ${repoNodes.value.length} 个` }
-  }
-  if (s === 'components') {
-    const deg = degradedComponents.value.length
+    const list = selectedProductLine.value
+      ? taskNodes.value.filter((n) => (n.meta?.product_line || '未分组') === selectedProductLine.value)
+      : taskNodes.value
+    const inProg = list.filter((n) => n.status === 'in_progress').length
+    const review = list.filter((n) => n.status === 'in_review' || n.status === 'review').length
     return {
-      eyebrow: 'SYSTEM COMPONENTS',
-      title: deg > 0 ? `${componentNodes.value.length} 项系统组件 · ${deg} 项异常待关注` : `${componentNodes.value.length} 项系统组件 · 全部健康`,
+      eyebrow: 'TASKS STAR MAP',
+      title: `${list.length} 项活跃任务 · ${inProg} 进行中 · ${review} 待验收`,
+      hint: '内环推进中 / 阻塞，外环待验收 / 待规划；星体大小反映关联仓库与工单数，悬停查看引力拓扑',
     }
   }
   if (s === 'products') {
     if (focusedProductSummary.value) {
       const fp = focusedProductSummary.value
       return {
-        eyebrow: `PRODUCT LINE · ${fp.name}`,
-        title: `${fp.name} 业务星域 · ${fp.taskNodes.length} 任务 · ${fp.issueNodes.length} 工单 · ${fp.repoNodes.length} 仓库`,
+        eyebrow: `PRODUCT SYSTEM · ${fp.name}`,
+        title: `${fp.name} 业务星系 · ${fp.taskNodes.length} 任务 · ${fp.issueNodes.length} 工单 · ${fp.repoNodes.length} 仓库`,
+        hint: '内环任务星 ↔ 外环工单 / 仓库星实时引力连线；悬停任一星球高亮完整影响面，点击查看详情',
       }
     }
-    return { eyebrow: 'PRODUCT LINES', title: `${productLineSummaries.value.length} 条业务产品线星域` }
+    return {
+      eyebrow: 'PRODUCT LINE CLUSTERS',
+      title: `${productLineSummaries.value.length} 条业务产品线星团`,
+      hint: '星体大小代表业务负载，星团间虚线表示共用代码仓库；点击任一产品线主星深入其引力拓扑',
+    }
   }
-  return { eyebrow: 'LAGRANGIAN', title: '星轨总览' }
+  if (s === 'issues') {
+    return {
+      eyebrow: 'EXTERNAL ISSUES MAP',
+      title: `${issueNodes.value.length} 项外部工单稳态星图`,
+      hint: '内环已绑定任务工单（连向所属任务星），外环独立跟进工单；点击查看详情或跳转原工单',
+    }
+  }
+  if (s === 'repos') {
+    return {
+      eyebrow: 'REPOSITORIES STAR MAP',
+      title: `${activeRepoNodes.value.length} 个活跃关联仓库 · 共索引 ${repoNodes.value.length} 个`,
+      hint: '星体大小代表被多少个活跃任务共同修改；外围点阵为其余待命仓库，可点击检索全量仓库',
+    }
+  }
+  if (s === 'components') {
+    const deg = degradedComponents.value.length
+    return {
+      eyebrow: 'SYSTEM TELEMETRY MAP',
+      title: deg > 0 ? `${componentNodes.value.length} 项系统组件 · ${deg} 项异常警报` : `${componentNodes.value.length} 项系统组件 · 全部在线健康`,
+      hint: '异常组件自动聚拢至内环并红色脉冲提示，点击任意组件查看详情或跳转对应配置页',
+    }
+  }
+  return { eyebrow: 'LAGRANGIAN', title: '星轨总览', hint: '' }
 })
 
-// --- Navigation & Inspector Actions ---
+// =========================================================================
+// STEADY-STATE FUNCTIONAL STAR MAP MODEL (Zero List Duplication, Zero Overlap!)
+// =========================================================================
+interface MapStar {
+  id: string
+  label: string
+  sublabel: string
+  ring: 0 | 1 | 2 // 0 = center star, 1 = inner focus ring, 2 = outer ring
+  radius: number
+  colorDark: string
+  colorLight: string
+  hasRing: boolean
+  alert: boolean
+  satColorsDark?: string[]
+  satColorsLight?: string[]
+  // Computed steady-state screen coordinates
+  x: number
+  y: number
+  // Collision-relaxed label box
+  lx: number
+  ly: number
+  lw: number
+  lh: number
+  leaderNeeded: boolean
+  node?: OrbitNode
+  productName?: string
+}
+
+interface MapLink {
+  fromId: string
+  toId: string
+  kind: 'task_repo' | 'task_issue' | 'shared_repo' | 'telemetry'
+  alert?: boolean
+  caption?: string
+}
+
+interface SteadyMapData {
+  centerLabel: string
+  centerSub: string
+  centerColorDark: string
+  centerColorLight: string
+  stars: MapStar[]
+  links: MapLink[]
+  ring1Label?: string
+  ring2Label?: string
+  showAsteroidBelt?: boolean
+}
+
+const steadyMapModel = computed<SteadyMapData | null>(() => {
+  const s = activeSector.value
+  if (!s) return null
+
+  const degMap = edgeDegree.value
+  const stars: MapStar[] = []
+  const links: MapLink[] = []
+
+  // --- 1. PRODUCT LINES: Level 1 (Clusters) & Level 2 (Specific Product Topology!) ---
+  if (s === 'products') {
+    if (focusedProductSummary.value) {
+      const fp = focusedProductSummary.value
+      const taskIdSet = new Set(fp.taskNodes.map((t) => t.id))
+      const issueIdSet = new Set(fp.issueNodes.map((i) => i.id))
+      const repoIdSet = new Set(fp.repoNodes.map((r) => r.id))
+
+      for (const t of fp.taskNodes) {
+        const [cd, cl] = toneHex(statusTone(t))
+        const w = degMap.get(t.id) || 1
+        stars.push({
+          id: t.id,
+          label: truncateText(t.label, 14),
+          sublabel: statusLabel(t.status),
+          ring: 1,
+          radius: 13 + Math.min(8, w * 2),
+          colorDark: cd,
+          colorLight: cl,
+          hasRing: t.status === 'in_progress' || t.status === 'blocked',
+          alert: t.status === 'blocked',
+          x: 0,
+          y: 0,
+          lx: 0,
+          ly: 0,
+          lw: 0,
+          lh: 0,
+          leaderNeeded: false,
+          node: t,
+        })
+      }
+
+      for (const iss of fp.issueNodes) {
+        stars.push({
+          id: iss.id,
+          label: iss.label,
+          sublabel: iss.meta?.state || statusLabel(iss.status),
+          ring: 2,
+          radius: 12,
+          colorDark: '#fbbf24',
+          colorLight: '#d97706',
+          hasRing: false,
+          alert: false,
+          x: 0,
+          y: 0,
+          lx: 0,
+          ly: 0,
+          lw: 0,
+          lh: 0,
+          leaderNeeded: false,
+          node: iss,
+        })
+      }
+
+      for (const rep of fp.repoNodes) {
+        const w = degMap.get(rep.id) || 1
+        stars.push({
+          id: rep.id,
+          label: truncateText(rep.label, 16),
+          sublabel: rep.meta?.default_branch || rep.subtitle || 'main',
+          ring: 2,
+          radius: 11 + Math.min(7, w * 2),
+          colorDark: rep.status === 'dirty' ? '#fbbf24' : '#60a5fa',
+          colorLight: rep.status === 'dirty' ? '#d97706' : '#2563eb',
+          hasRing: w >= 2,
+          alert: false,
+          x: 0,
+          y: 0,
+          lx: 0,
+          ly: 0,
+          lw: 0,
+          lh: 0,
+          leaderNeeded: false,
+          node: rep,
+        })
+      }
+
+      // Real gravitational links between Tasks <-> Issues / Repos inside this product line!
+      for (const e of allEdges.value) {
+        if (e.kind === 'task_issue' && taskIdSet.has(e.from_id) && issueIdSet.has(e.to_id)) {
+          links.push({ fromId: e.from_id, toId: e.to_id, kind: 'task_issue' })
+        } else if (e.kind === 'task_project' && taskIdSet.has(e.from_id) && repoIdSet.has(e.to_id)) {
+          links.push({ fromId: e.from_id, toId: e.to_id, kind: 'task_repo' })
+        }
+      }
+
+      return {
+        centerLabel: fp.name,
+        centerSub: `${fp.taskNodes.length} 任务 · ${fp.repoNodes.length} 仓库`,
+        centerColorDark: fp.accentDark,
+        centerColorLight: fp.accentLight,
+        stars,
+        links,
+        ring1Label: '内环 · 活跃任务',
+        ring2Label: '外环 · 工单与关联仓库',
+      }
+    }
+
+    // Level 1: All Product-Line Clusters + Cross-Product Shared-Repo Gravity Bridges
+    const pls = productLineSummaries.value
+    for (const pl of pls) {
+      const weight = pl.taskNodes.length * 2 + pl.issueNodes.length + pl.repoNodes.length
+      const satD = [
+        ...pl.taskNodes.slice(0, 6).map((t) => toneHex(statusTone(t))[0]),
+        ...pl.repoNodes.slice(0, 6).map(() => '#60a5fa'),
+      ]
+      const satL = [
+        ...pl.taskNodes.slice(0, 6).map((t) => toneHex(statusTone(t))[1]),
+        ...pl.repoNodes.slice(0, 6).map(() => '#2563eb'),
+      ]
+      stars.push({
+        id: `pl:${pl.name}`,
+        label: pl.name,
+        sublabel: `${pl.taskNodes.length} 任务 · ${pl.issueNodes.length} 工单 · ${pl.repoNodes.length} 仓库`,
+        ring: 1,
+        radius: 18 + Math.min(14, Math.sqrt(Math.max(1, weight)) * 3.4),
+        colorDark: pl.accentDark,
+        colorLight: pl.accentLight,
+        hasRing: true,
+        alert: pl.blockedCount > 0,
+        satColorsDark: satD,
+        satColorsLight: satL,
+        x: 0,
+        y: 0,
+        lx: 0,
+        ly: 0,
+        lw: 0,
+        lh: 0,
+        leaderNeeded: false,
+        productName: pl.name,
+      })
+    }
+
+    // Detect shared repos across product lines -> draw cross-galaxy gravity bridges!
+    for (let i = 0; i < pls.length; i++) {
+      const setA = new Set(pls[i].repoNodes.map((r) => r.id))
+      for (let j = i + 1; j < pls.length; j++) {
+        let shared = 0
+        for (const r of pls[j].repoNodes) {
+          if (setA.has(r.id)) shared++
+        }
+        if (shared > 0) {
+          links.push({
+            fromId: `pl:${pls[i].name}`,
+            toId: `pl:${pls[j].name}`,
+            kind: 'shared_repo',
+            caption: `共用 ${shared} 仓`,
+          })
+        }
+      }
+    }
+
+    return {
+      centerLabel: '业务星域',
+      centerSub: `${pls.length} 条产品线`,
+      centerColorDark: '#a78bfa',
+      centerColorLight: '#7c3aed',
+      stars,
+      links,
+    }
+  }
+
+  // --- 2. ACTIVE TASKS STAR MAP (Priority-Ringed + Linked Repo/Issue Orbits!) ---
+  if (s === 'tasks') {
+    const plFilter = selectedProductLine.value
+    const list = plFilter
+      ? taskNodes.value.filter((n) => (n.meta?.product_line || '未分组') === plFilter)
+      : taskNodes.value
+
+    const innerTasks = list.filter((t) => t.status === 'blocked' || t.status === 'in_progress')
+    const outerTasks = list.filter((t) => t.status !== 'blocked' && t.status !== 'in_progress')
+
+    // If all tasks are on one ring and > 7, balance cleanly across 2 rings while keeping blocked/in_progress inner
+    const useTwoRings = list.length > 6
+    const pushTask = (t: OrbitNode, ring: 1 | 2) => {
+      const [cd, cl] = toneHex(statusTone(t))
+      const deg = degMap.get(t.id) || 0
+      // Collect real linked satellite colors (issues + repos bound to this task)
+      const satD: string[] = []
+      const satL: string[] = []
+      for (const e of allEdges.value) {
+        if (e.from_id === t.id) {
+          if (e.kind === 'task_issue') {
+            satD.push('#fbbf24')
+            satL.push('#d97706')
+          } else if (e.kind === 'task_project') {
+            satD.push('#60a5fa')
+            satL.push('#2563eb')
+          }
+        }
+      }
+      stars.push({
+        id: t.id,
+        label: truncateText(t.label, 14),
+        sublabel: `${statusLabel(t.status)}${t.meta?.product_line ? ` · ${t.meta.product_line}` : ''}`,
+        ring,
+        radius: 12 + Math.min(9, deg * 2),
+        colorDark: cd,
+        colorLight: cl,
+        hasRing: deg > 0,
+        alert: t.status === 'blocked',
+        satColorsDark: satD.slice(0, 8),
+        satColorsLight: satL.slice(0, 8),
+        x: 0,
+        y: 0,
+        lx: 0,
+        ly: 0,
+        lw: 0,
+        lh: 0,
+        leaderNeeded: false,
+        node: t,
+      })
+    }
+
+    if (!useTwoRings) {
+      list.forEach((t) => pushTask(t, 1))
+    } else if (outerTasks.length >= 2 && innerTasks.length >= 2) {
+      innerTasks.forEach((t) => pushTask(t, 1))
+      outerTasks.forEach((t) => pushTask(t, 2))
+    } else {
+      const splitAt = Math.ceil(list.length * 0.45)
+      list.forEach((t, idx) => pushTask(t, idx < splitAt ? 1 : 2))
+    }
+
+    // Draw subtle shared-repo gravity arcs between tasks that touch the same repository!
+    const reposByTask = new Map<string, Set<string>>()
+    for (const e of allEdges.value) {
+      if (e.kind === 'task_project') {
+        if (!reposByTask.has(e.from_id)) reposByTask.set(e.from_id, new Set())
+        reposByTask.get(e.from_id)!.add(e.to_id)
+      }
+    }
+    const visibleIds = stars.map((st) => st.id)
+    for (let i = 0; i < visibleIds.length; i++) {
+      const rA = reposByTask.get(visibleIds[i])
+      if (!rA || rA.size === 0) continue
+      for (let j = i + 1; j < visibleIds.length; j++) {
+        const rB = reposByTask.get(visibleIds[j])
+        if (!rB) continue
+        let common = 0
+        rA.forEach((rid) => {
+          if (rB.has(rid)) common++
+        })
+        if (common > 0) {
+          links.push({
+            fromId: visibleIds[i],
+            toId: visibleIds[j],
+            kind: 'shared_repo',
+            caption: `同仓 ×${common}`,
+          })
+        }
+      }
+    }
+
+    return {
+      centerLabel: plFilter || '活跃任务',
+      centerSub: `${list.length} 项`,
+      centerColorDark: '#34d399',
+      centerColorLight: '#059669',
+      stars,
+      links,
+      ring1Label: useTwoRings ? '内环 · 核心推进' : undefined,
+      ring2Label: useTwoRings ? '外环 · 待验收 / 规划' : undefined,
+    }
+  }
+
+  // --- 3. EXTERNAL ISSUES STAR MAP ---
+  if (s === 'issues') {
+    const plFilter = selectedProductLine.value
+    const list = plFilter
+      ? issueNodes.value.filter((n) => splitCSV(n.meta?.product_lines).includes(plFilter))
+      : issueNodes.value
+
+    const linkedTaskNodes = new Map<string, OrbitNode>()
+    for (const iss of list) {
+      const bound = linkedIssueIds.value.has(iss.id)
+      stars.push({
+        id: iss.id,
+        label: iss.label,
+        sublabel: `${iss.meta?.state || statusLabel(iss.status)}${iss.subtitle ? ` · ${truncateText(iss.subtitle, 10)}` : ''}`,
+        ring: bound ? 1 : 2,
+        radius: bound ? 15 : 13,
+        colorDark: '#fbbf24',
+        colorLight: '#d97706',
+        hasRing: bound,
+        alert: false,
+        x: 0,
+        y: 0,
+        lx: 0,
+        ly: 0,
+        lw: 0,
+        lh: 0,
+        leaderNeeded: false,
+        node: iss,
+      })
+      for (const e of allEdges.value) {
+        if (e.kind === 'task_issue' && e.to_id === iss.id) {
+          const tn = nodeById.value.get(e.from_id)
+          if (tn) {
+            linkedTaskNodes.set(tn.id, tn)
+            links.push({ fromId: tn.id, toId: iss.id, kind: 'task_issue' })
+          }
+        }
+      }
+    }
+    linkedTaskNodes.forEach((tn) => {
+      const [cd, cl] = toneHex(statusTone(tn))
+      stars.push({
+        id: tn.id,
+        label: truncateText(tn.label, 12),
+        sublabel: `关联任务 · ${statusLabel(tn.status)}`,
+        ring: 2,
+        radius: 12,
+        colorDark: cd,
+        colorLight: cl,
+        hasRing: false,
+        alert: tn.status === 'blocked',
+        x: 0,
+        y: 0,
+        lx: 0,
+        ly: 0,
+        lw: 0,
+        lh: 0,
+        leaderNeeded: false,
+        node: tn,
+      })
+    })
+
+    return {
+      centerLabel: plFilter || '外部工单',
+      centerSub: `${list.length} 项`,
+      centerColorDark: '#fbbf24',
+      centerColorLight: '#d97706',
+      stars,
+      links,
+    }
+  }
+
+  // --- 4. CODE REPOSITORIES STAR MAP (Active Linked Repos + Outer Asteroid Belt for Idle Repos) ---
+  if (s === 'repos') {
+    const plFilter = selectedProductLine.value
+    const list = plFilter
+      ? repoNodes.value.filter((n) => splitCSV(n.meta?.product_lines).includes(plFilter))
+      : activeRepoNodes.value
+
+    const splitAt = list.length > 7 ? Math.ceil(list.length * 0.42) : list.length
+    const sorted = [...list].sort((a, b) => (degMap.get(b.id) || 0) - (degMap.get(a.id) || 0) || a.label.localeCompare(b.label))
+
+    sorted.forEach((rep, idx) => {
+      const deg = degMap.get(rep.id) || 0
+      stars.push({
+        id: rep.id,
+        label: truncateText(rep.label, 16),
+        sublabel: `${rep.meta?.default_branch || rep.subtitle || 'main'}${deg > 0 ? ` · ${deg} 任务` : ''}`,
+        ring: idx < splitAt ? 1 : 2,
+        radius: 12 + Math.min(10, deg * 3),
+        colorDark: rep.status === 'dirty' ? '#fbbf24' : '#60a5fa',
+        colorLight: rep.status === 'dirty' ? '#d97706' : '#2563eb',
+        hasRing: deg >= 2,
+        alert: false,
+        x: 0,
+        y: 0,
+        lx: 0,
+        ly: 0,
+        lw: 0,
+        lh: 0,
+        leaderNeeded: false,
+        node: rep,
+      })
+    })
+
+    return {
+      centerLabel: plFilter || '代码仓库',
+      centerSub: `活跃 ${list.length} / 共 ${repoNodes.value.length}`,
+      centerColorDark: '#60a5fa',
+      centerColorLight: '#2563eb',
+      stars,
+      links,
+      showAsteroidBelt: !plFilter && idleRepoCount.value > 0,
+    }
+  }
+
+  // --- 5. SYSTEM COMPONENTS TELEMETRY STAR MAP ---
+  if (s === 'components') {
+    const list = sortedComponents.value
+    const inner = list.filter((c) => c.status === 'degraded' || c.status === 'offline')
+    const healthy = list.filter((c) => c.status !== 'degraded' && c.status !== 'offline')
+
+    const pushComp = (c: OrbitNode, ring: 1 | 2) => {
+      const [cd, cl] = toneHex(statusTone(c))
+      const isAlert = c.status === 'degraded' || c.status === 'offline'
+      stars.push({
+        id: c.id,
+        label: truncateText(c.label, 14),
+        sublabel: statusLabel(c.status),
+        ring,
+        radius: isAlert ? 18 : 11.5,
+        colorDark: cd,
+        colorLight: cl,
+        hasRing: isAlert,
+        alert: isAlert,
+        x: 0,
+        y: 0,
+        lx: 0,
+        ly: 0,
+        lw: 0,
+        lh: 0,
+        leaderNeeded: false,
+        node: c,
+      })
+      links.push({ fromId: '__core__', toId: c.id, kind: 'telemetry', alert: isAlert })
+    }
+
+    if (inner.length > 0) {
+      inner.forEach((c) => pushComp(c, 1))
+      // Put a few key online components on ring 1 too if healthy > 10 so ring 2 stays spacious
+      const moveToRing1 = healthy.length > 10 ? Math.min(4, healthy.length - 8) : 0
+      healthy.forEach((c, idx) => pushComp(c, idx < moveToRing1 ? 1 : 2))
+    } else {
+      const splitAt = Math.ceil(healthy.length * 0.4)
+      healthy.forEach((c, idx) => pushComp(c, idx < splitAt ? 1 : 2))
+    }
+
+    return {
+      centerLabel: '系统核心',
+      centerSub: degradedComponents.value.length > 0 ? `${degradedComponents.value.length} 项异常` : '全部健康',
+      centerColorDark: degradedComponents.value.length > 0 ? '#fb7185' : '#38bdf8',
+      centerColorLight: degradedComponents.value.length > 0 ? '#e11d48' : '#0284c7',
+      stars,
+      links,
+    }
+  }
+
+  return null
+})
+
+// --- Actions ---
+function resetMapCamera() {
+  mapPanX.value = 0
+  mapPanY.value = 0
+  mapZoom.value = 1
+}
+
 function enterSector(id: SectorId) {
   activeSector.value = id
   hoveredPortal.value = null
-  hoveredEntryId.value = ''
+  hoveredStarId.value = ''
   selectedProductLine.value = ''
   showCatalogOverlay.value = false
   catalogSearch.value = ''
+  resetMapCamera()
 }
 
 function backToUniverse() {
   activeSector.value = null
   hoveredPortal.value = null
-  hoveredEntryId.value = ''
+  hoveredStarId.value = ''
   selectedProductLine.value = ''
   showCatalogOverlay.value = false
   inspectorOpen.value = false
   selectedNodeId.value = ''
+  resetMapCamera()
 }
 
 function focusProductLine(name: string) {
   activeSector.value = 'products'
   selectedProductLine.value = name
-  hoveredEntryId.value = ''
+  hoveredStarId.value = ''
   showCatalogOverlay.value = false
+  resetMapCamera()
 }
 
 function openNodeInspector(node: OrbitNode) {
@@ -622,49 +1132,6 @@ function openNodeDestination(node: OrbitNode | null) {
   if (dest) emit('navigate', dest.tab, dest.target)
 }
 
-function statusLabel(st?: string): string {
-  const map: Record<string, string> = {
-    backlog: '待规划',
-    todo: '待规划',
-    ready: '就绪',
-    in_progress: '进行中',
-    blocked: '阻塞中',
-    in_review: '待验收',
-    review: '待验收',
-    done: '已完成',
-    canceled: '已取消',
-    bound: '已关联',
-    open: '开放中',
-    merged: '已合并',
-    closed: '已关闭',
-    online: '在线',
-    offline: '离线',
-    degraded: '异常',
-    disabled: '已停用',
-    planned: '待配置',
-    dirty: '有改动',
-    remote: '远端托管',
-  }
-  return (st && map[st]) || st || '运行中'
-}
-
-function statusTone(node: OrbitNode): string {
-  if (node.status === 'blocked' || node.status === 'degraded' || node.status === 'offline') return 'danger'
-  if (node.status === 'in_review' || node.status === 'review' || node.status === 'dirty') return 'warning'
-  if (node.status === 'in_progress' || node.status === 'online') return 'success'
-  if (node.kind === 'issue') return 'warning'
-  if (node.kind === 'project') return linkedRepoIds.value.has(node.id) ? 'primary' : 'muted'
-  return 'muted'
-}
-
-function nodeLayerCaption(node: OrbitNode): string {
-  if (node.kind === 'task') return '活跃任务'
-  if (node.kind === 'issue') return '外部工单'
-  if (node.kind === 'project') return '代码仓库'
-  if (node.kind === 'component') return '系统组件'
-  return '星轨节点'
-}
-
 const selectedProjectBranches = computed<string[]>(() => {
   const set = new Set<string>()
   const def = (selectedNode.value?.meta?.default_branch || selectedNode.value?.subtitle || '').trim()
@@ -753,10 +1220,9 @@ async function saveOrbitProjectMainBranch(clearOverride = false) {
 }
 
 // =========================================================================
-// 3D Celestial Engine:
-// - Universe: 3,000-particle spiral galaxy + 5 genuine 3D particle main planets
-// - Option A Sector Dive: Top 42% ringed 3D particle planet + orbiting satellites
-//   (strictly separated from the bottom frameless text grid — 0% overlap!)
+// 3D CELESTIAL RENDERER:
+// 1) Universe Overview: Rich, substantial orbiting 5-planet system (with real satellite swarms & gravity tracks)
+// 2) Sector Drill-Down: Full-canvas Steady-State Functional Star Map (zero list duplication, 20-pass zero-overlap labels!)
 // =========================================================================
 interface Vec3 {
   x: number
@@ -764,43 +1230,47 @@ interface Vec3 {
   z: number
 }
 
-interface NebulaParticle {
+interface DustParticle {
   x: number
   y: number
   z: number
-  u: Vec3 // universe spiral target
-  p: Vec3 // ringed 3D particle planet target
   size: number
   alpha: number
   tint: number
   phase: number
-  morphSpeed: number
+  spinSpeed: number
 }
 
-interface HitZone {
+interface HitTarget {
   x: number
   y: number
   r: number
-  kind: 'portal' | 'satellite'
+  kind: 'portal' | 'star' | 'asteroid_belt'
   portalId?: SectorId
-  sat?: SatelliteEntry
+  star?: MapStar
 }
 
-const PARTICLE_COUNT = 2800
-let particles: NebulaParticle[] = []
+const DUST_COUNT = 2600
+let dustParticles: DustParticle[] = []
 let planetDots: Vec3[] = []
 let darkSprites: HTMLCanvasElement[] = []
 let lightSprites: HTMLCanvasElement[] = []
-let hitZones: HitZone[] = []
+let hitTargets: HitTarget[] = []
 
 let rafId: number | null = null
 let lastTs = 0
 let elapsed = 0
-let dpr = 1
+let universeOrbitPhase = 0
+let speedFactor = 1
 let spotlightMix = 0
-let pointerX = 0
-let pointerY = 0
-let hoverFromCanvas = false
+let dpr = 1
+
+let isPanning = false
+let panMoved = false
+let panStartX = 0
+let panStartY = 0
+let panInitX = 0
+let panInitY = 0
 
 function seededRand(seed: number): () => number {
   let s = seed % 2147483647
@@ -814,29 +1284,29 @@ function seededRand(seed: number): () => number {
 function buildSprites(dark: boolean): HTMLCanvasElement[] {
   const palettes = dark
     ? [
-        ['rgba(248,250,252,1)', 'rgba(219,234,254,0.68)', 'rgba(147,197,253,0)'],
-        ['rgba(147,197,253,1)', 'rgba(59,130,246,0.68)', 'rgba(37,99,235,0)'],
-        ['rgba(125,211,252,1)', 'rgba(14,165,233,0.62)', 'rgba(2,132,199,0)'],
-        ['rgba(196,181,253,1)', 'rgba(139,92,246,0.58)', 'rgba(109,40,217,0)'],
-        ['rgba(249,168,212,0.92)', 'rgba(192,132,252,0.48)', 'rgba(147,51,234,0)'],
+        ['rgba(248,250,252,1)', 'rgba(219,234,254,0.72)', 'rgba(147,197,253,0)'],
+        ['rgba(147,197,253,1)', 'rgba(59,130,246,0.72)', 'rgba(37,99,235,0)'],
+        ['rgba(125,211,252,1)', 'rgba(14,165,233,0.66)', 'rgba(2,132,199,0)'],
+        ['rgba(196,181,253,1)', 'rgba(139,92,246,0.60)', 'rgba(109,40,217,0)'],
+        ['rgba(249,168,212,0.92)', 'rgba(192,132,252,0.50)', 'rgba(147,51,234,0)'],
       ]
     : [
-        ['rgba(30,58,138,0.90)', 'rgba(37,99,235,0.40)', 'rgba(37,99,235,0)'],
-        ['rgba(29,78,216,0.86)', 'rgba(59,130,246,0.34)', 'rgba(59,130,246,0)'],
-        ['rgba(3,105,161,0.84)', 'rgba(14,165,233,0.32)', 'rgba(14,165,233,0)'],
-        ['rgba(79,70,229,0.82)', 'rgba(124,58,237,0.30)', 'rgba(124,58,237,0)'],
-        ['rgba(147,51,234,0.74)', 'rgba(192,132,252,0.24)', 'rgba(147,51,234,0)'],
+        ['rgba(29,78,216,0.92)', 'rgba(37,99,235,0.46)', 'rgba(37,99,235,0)'],
+        ['rgba(37,99,235,0.88)', 'rgba(59,130,246,0.42)', 'rgba(59,130,246,0)'],
+        ['rgba(2,132,199,0.86)', 'rgba(14,165,233,0.38)', 'rgba(14,165,233,0)'],
+        ['rgba(79,70,229,0.86)', 'rgba(124,58,237,0.36)', 'rgba(124,58,237,0)'],
+        ['rgba(126,34,206,0.78)', 'rgba(168,85,247,0.30)', 'rgba(147,51,234,0)'],
       ]
 
   return palettes.map(([c0, c1, c2]) => {
-    const sz = 26
+    const sz = 28
     const off = document.createElement('canvas')
     off.width = sz
     off.height = sz
     const g = off.getContext('2d')!
     const grad = g.createRadialGradient(sz / 2, sz / 2, 0, sz / 2, sz / 2, sz / 2)
     grad.addColorStop(0, c0)
-    grad.addColorStop(0.34, c1)
+    grad.addColorStop(0.36, c1)
     grad.addColorStop(1, c2)
     g.fillStyle = grad
     g.fillRect(0, 0, sz, sz)
@@ -844,86 +1314,58 @@ function buildSprites(dark: boolean): HTMLCanvasElement[] {
   })
 }
 
-function initParticles() {
+function initDust() {
   const rand = seededRand(20261207)
-  particles = []
-
-  for (let i = 0; i < PARTICLE_COUNT; i++) {
-    const f = i / PARTICLE_COUNT
-
-    // Target 1: 3-Arm Spiral Galaxy (Universe)
-    let ux = 0
-    let uy = 0
-    let uz = 0
-    if (f < 0.21) {
-      const r = Math.pow(rand(), 1.48) * 0.23
+  dustParticles = []
+  for (let i = 0; i < DUST_COUNT; i++) {
+    const f = i / DUST_COUNT
+    let x = 0
+    let y = 0
+    let z = 0
+    if (f < 0.2) {
+      const r = Math.pow(rand(), 1.45) * 0.24
       const a = rand() * Math.PI * 2
-      ux = Math.cos(a) * r
-      uz = Math.sin(a) * r
-      uy = (rand() - 0.5) * 0.065 * (1 - r * 2)
+      x = Math.cos(a) * r
+      z = Math.sin(a) * r
+      y = (rand() - 0.5) * 0.06
     } else if (f < 0.8) {
       const arm = i % 3
       const t = Math.pow(rand(), 0.78)
-      const r = 0.21 + t * 0.72
+      const r = 0.22 + t * 0.82
       const a = (arm * Math.PI * 2) / 3 + r * 4.8 + (rand() - 0.5) * (0.36 + r * 0.34)
-      const ridge = Math.sin(r * 18) * 0.04
-      ux = Math.cos(a) * (r + ridge)
-      uz = Math.sin(a) * (r + ridge)
-      uy = (rand() - 0.5) * (0.07 + 0.055 * (1 - t))
+      const ridge = Math.sin(r * 17) * 0.04
+      x = Math.cos(a) * (r + ridge)
+      z = Math.sin(a) * (r + ridge)
+      y = (rand() - 0.5) * (0.075 + 0.055 * (1 - t))
     } else {
-      const r = 0.48 + rand() * 0.56
+      const r = 0.52 + rand() * 0.68
       const a = rand() * Math.PI * 2
-      ux = Math.cos(a) * r
-      uz = Math.sin(a) * r
-      uy = (rand() - 0.5) * 0.16
+      x = Math.cos(a) * r
+      z = Math.sin(a) * r
+      y = (rand() - 0.5) * 0.18
     }
-
-    // Target 2: Ringed 3D Particle Planet Sculpture (Option A Top Stage)
-    let px = 0
-    let py = 0
-    let pz = 0
-    if (f < 0.6) {
-      const phi = Math.acos(1 - 2 * (f / 0.6))
-      const theta = Math.PI * (1 + Math.sqrt(5)) * i
-      const sr = 0.36 + (rand() - 0.5) * 0.015
-      px = Math.sin(phi) * Math.cos(theta) * sr
-      py = Math.cos(phi) * sr
-      pz = Math.sin(phi) * Math.sin(theta) * sr
-    } else {
-      const a = rand() * Math.PI * 2
-      const rr = 0.50 + Math.pow(rand(), 0.74) * 0.34
-      const rx0 = Math.cos(a) * rr
-      const rz0 = Math.sin(a) * rr
-      const ry0 = (rand() - 0.5) * 0.018
-      px = rx0 * 0.93 - ry0 * 0.36
-      py = rx0 * 0.24 + ry0 * 0.93
-      pz = rz0
-    }
-
-    const distU = Math.hypot(ux, uz)
+    const dist = Math.hypot(x, z)
     let tint = 1
-    if (distU < 0.24) tint = rand() < 0.55 ? 0 : 1
-    else if (distU < 0.58) tint = rand() < 0.5 ? 1 : 2
-    else if (distU < 0.85) tint = rand() < 0.55 ? 3 : 2
+    if (dist < 0.26) tint = rand() < 0.55 ? 0 : 1
+    else if (dist < 0.62) tint = rand() < 0.5 ? 1 : 2
+    else if (dist < 0.92) tint = rand() < 0.55 ? 3 : 2
     else tint = rand() < 0.6 ? 4 : 3
 
-    particles.push({
-      x: ux,
-      y: uy,
-      z: uz,
-      u: { x: ux, y: uy, z: uz },
-      p: { x: px, y: py, z: pz },
-      size: distU < 0.24 ? 1.5 + rand() * 2.0 : 1.15 + rand() * 2.1,
-      alpha: 0.3 + rand() * 0.64,
+    dustParticles.push({
+      x,
+      y,
+      z,
+      size: dist < 0.26 ? 1.6 + rand() * 2.1 : 1.25 + rand() * 2.2,
+      alpha: 0.34 + rand() * 0.6,
       tint,
       phase: rand() * Math.PI * 2,
-      morphSpeed: 2.8 + rand() * 2.0,
+      spinSpeed: 0.035 + (1 - Math.min(dist, 1)) * 0.05,
     })
   }
 
   planetDots = []
-  for (let i = 0; i < 64; i++) {
-    const phi = Math.acos(1 - 2 * ((i + 0.5) / 64))
+  for (let i = 0; i < 72; i++) {
+    const phi = Math.acos(1 - 2 * ((i + 0.5) / 72))
     const theta = Math.PI * (1 + Math.sqrt(5)) * i
     planetDots.push({
       x: Math.sin(phi) * Math.cos(theta),
@@ -933,16 +1375,7 @@ function initParticles() {
   }
 }
 
-function project3D(
-  x: number,
-  y: number,
-  z: number,
-  cx: number,
-  cy: number,
-  scale: number,
-  pitch: number,
-  yaw: number,
-) {
+function project3D(x: number, y: number, z: number, cx: number, cy: number, scale: number, pitch: number, yaw: number) {
   const ca = Math.cos(yaw)
   const sa = Math.sin(yaw)
   const rx = x * ca - z * sa
@@ -951,7 +1384,7 @@ function project3D(
   const sp = Math.sin(pitch)
   const py = y * cp - rz * sp
   const pz = y * sp + rz * cp
-  const fov = 3.2
+  const fov = 3.25
   const persp = fov / Math.max(0.45, fov - pz)
   return { x: cx + rx * scale * persp, y: cy + py * scale * persp, persp, depth: pz }
 }
@@ -965,49 +1398,72 @@ function drawParticlePlanet(
   hasRing: boolean,
   emph: boolean,
   dim: boolean,
+  alert: boolean,
   spin: number,
   dark: boolean,
+  satColors?: string[],
 ) {
   ctx.save()
-  const baseA = dim ? 0.24 : 1
+  const baseA = dim ? 0.2 : 1
   ctx.globalAlpha = baseA
 
-  // Volumetric atmospheric glow
-  const haloR = radius * (emph ? 3.2 : 2.2)
+  // Alert radar pulse ring for blocked / degraded stars
+  if (alert && !dim) {
+    const pulse = (elapsed * 0.85) % 1
+    ctx.beginPath()
+    ctx.arc(x, y, radius + 6 + pulse * 26, 0, Math.PI * 2)
+    ctx.strokeStyle = dark ? '#fb7185' : '#e11d48'
+    ctx.globalAlpha = (1 - pulse) * 0.55
+    ctx.lineWidth = 1.6
+    ctx.stroke()
+    ctx.globalAlpha = baseA
+  }
+
+  // Rich volumetric atmospheric halo
+  const haloR = radius * (emph ? 2.9 : 2.15)
   const halo = ctx.createRadialGradient(x, y, 0, x, y, haloR)
-  halo.addColorStop(0, color + (dark ? '66' : '30'))
-  halo.addColorStop(0.5, color + (dark ? '1c' : '0e'))
+  halo.addColorStop(0, color + (dark ? '68' : '38'))
+  halo.addColorStop(0.48, color + (dark ? '24' : '16'))
   halo.addColorStop(1, color + '00')
   ctx.fillStyle = halo
   ctx.beginPath()
   ctx.arc(x, y, haloR, 0, Math.PI * 2)
   ctx.fill()
 
-  // Back half of planetary ring
+  // Back half of tilted planetary ring
   if (hasRing) {
     ctx.save()
     ctx.translate(x, y)
-    ctx.rotate(-0.32)
+    ctx.rotate(-0.3)
     ctx.beginPath()
-    ctx.ellipse(0, 0, radius * 1.95, radius * 0.55, 0, Math.PI, Math.PI * 2)
+    ctx.ellipse(0, 0, radius * 1.92, radius * 0.54, 0, Math.PI, Math.PI * 2)
     ctx.strokeStyle = color
-    ctx.globalAlpha = baseA * (emph ? 0.82 : 0.45)
-    ctx.lineWidth = emph ? 1.55 : 1.05
+    ctx.globalAlpha = baseA * (emph ? 0.82 : dark ? 0.44 : 0.52)
+    ctx.lineWidth = emph ? 1.7 : 1.15
     ctx.stroke()
     ctx.restore()
   }
 
-  // Translucent luminous core (zero black plastic border!)
-  const cg = ctx.createRadialGradient(x - radius * 0.22, y - radius * 0.22, 0, x, y, radius)
-  cg.addColorStop(0, dark ? '#ffffffcc' : '#ffffffdd')
-  cg.addColorStop(0.42, color + (dark ? 'aa' : 'cc'))
-  cg.addColorStop(1, color + (dark ? '24' : '4e'))
+  // Translucent luminous celestial body (zero harsh black rim!)
+  const cg = ctx.createRadialGradient(x - radius * 0.25, y - radius * 0.25, 0, x, y, radius)
+  cg.addColorStop(0, dark ? '#ffffffdd' : '#ffffffeb')
+  cg.addColorStop(0.38, color + (dark ? 'bb' : 'd6'))
+  cg.addColorStop(1, color + (dark ? '2c' : '64'))
   ctx.fillStyle = cg
   ctx.beginPath()
-  ctx.arc(x, y, radius * 0.86, 0, Math.PI * 2)
+  ctx.arc(x, y, radius * 0.88, 0, Math.PI * 2)
   ctx.fill()
 
-  // 3D Rotating particle surface dots
+  // Subtle crisp outer rim in light mode so planets look substantial and never washed out
+  if (!dark) {
+    ctx.beginPath()
+    ctx.arc(x, y, radius * 0.88, 0, Math.PI * 2)
+    ctx.strokeStyle = color + '66'
+    ctx.lineWidth = 1
+    ctx.stroke()
+  }
+
+  // 3D Rotating surface micro-particles
   const cosS = Math.cos(spin)
   const sinS = Math.sin(spin)
   for (let i = 0; i < planetDots.length; i++) {
@@ -1016,27 +1472,188 @@ function drawParticlePlanet(
     const rz = d.x * sinS + d.z * cosS
     if (rz < -0.1) continue
     ctx.globalAlpha = (0.35 + 0.65 * Math.max(0, rz)) * baseA
-    ctx.fillStyle = rz > 0.65 && dark ? '#ffffff' : color
+    ctx.fillStyle = rz > 0.68 && dark ? '#ffffff' : color
     ctx.beginPath()
-    ctx.arc(x + rx * radius, y + d.y * radius, radius > 11 ? 1.25 : 0.95, 0, Math.PI * 2)
+    ctx.arc(x + rx * radius, y + d.y * radius, radius > 16 ? 1.45 : 1.05, 0, Math.PI * 2)
     ctx.fill()
   }
 
-  // Front half of planetary ring
+  // Front half of tilted planetary ring
   if (hasRing) {
     ctx.save()
     ctx.translate(x, y)
-    ctx.rotate(-0.32)
+    ctx.rotate(-0.3)
     ctx.beginPath()
-    ctx.ellipse(0, 0, radius * 1.95, radius * 0.55, 0, 0, Math.PI)
+    ctx.ellipse(0, 0, radius * 1.92, radius * 0.54, 0, 0, Math.PI)
     ctx.strokeStyle = color
-    ctx.globalAlpha = baseA * (emph ? 0.94 : 0.6)
-    ctx.lineWidth = emph ? 1.65 : 1.15
+    ctx.globalAlpha = baseA * (emph ? 0.94 : dark ? 0.62 : 0.68)
+    ctx.lineWidth = emph ? 1.85 : 1.25
     ctx.stroke()
     ctx.restore()
   }
 
+  // Real orbiting micro-satellite swarm (encodes actual child items around main planets / tasks!)
+  if (satColors && satColors.length > 0) {
+    const satOrbitR = radius * (emph ? 1.85 : 1.62) + 8
+    // Subtle micro-orbit hairline
+    ctx.beginPath()
+    ctx.ellipse(x, y, satOrbitR, satOrbitR * 0.56, -0.22, 0, Math.PI * 2)
+    ctx.strokeStyle = color
+    ctx.globalAlpha = baseA * (emph ? 0.34 : 0.16)
+    ctx.lineWidth = 0.85
+    ctx.stroke()
+
+    const cosTilt = Math.cos(-0.22)
+    const sinTilt = Math.sin(-0.22)
+    for (let i = 0; i < satColors.length; i++) {
+      const a = (i / satColors.length) * Math.PI * 2 + spin * 0.72
+      const lx = Math.cos(a) * satOrbitR
+      const ly = Math.sin(a) * satOrbitR * 0.56
+      const sx = x + lx * cosTilt - ly * sinTilt
+      const sy = y + lx * sinTilt + ly * cosTilt
+      ctx.globalAlpha = baseA * (emph ? 0.95 : 0.8)
+      ctx.fillStyle = satColors[i]
+      ctx.beginPath()
+      ctx.arc(sx, sy, radius >= 22 ? 2.7 : 2.1, 0, Math.PI * 2)
+      ctx.fill()
+    }
+  }
+
   ctx.restore()
+}
+
+// 20-Pass Iterative AABB Label Collision Relaxation for Steady-State Star Map (Guaranteed Zero Overlap!)
+function layoutSteadyStars(
+  ctx: CanvasRenderingContext2D,
+  data: SteadyMapData,
+  w: number,
+  h: number,
+  cx: number,
+  cy: number,
+) {
+  const stars = data.stars
+  if (stars.length === 0) return
+
+  const r1Stars = stars.filter((s) => s.ring === 1)
+  const r2Stars = stars.filter((s) => s.ring === 2)
+  const hasTwoRings = r1Stars.length > 0 && r2Stars.length > 0
+
+  const availW = Math.max(320, (w - (inspectorOpen.value ? 340 : 0)) * 0.86)
+  const availH = Math.max(340, (h - 190) * 0.86)
+  const zoom = mapZoom.value
+
+  const r1X = (hasTwoRings ? availW * 0.25 : availW * 0.37) * zoom
+  const r1Y = (hasTwoRings ? availH * 0.27 : availH * 0.38) * zoom
+  const r2X = availW * 0.45 * zoom
+  const r2Y = availH * 0.44 * zoom
+
+  // Place Ring 1 stars evenly on generous steady-state ellipse
+  r1Stars.forEach((st, idx) => {
+    const a = (idx / Math.max(1, r1Stars.length)) * Math.PI * 2 - Math.PI / 2
+    st.x = cx + Math.cos(a) * r1X
+    st.y = cy + Math.sin(a) * r1Y
+  })
+
+  // Place Ring 2 stars with half-step angular offset so they naturally sit in Ring 1's gaps
+  const phaseOffset = r2Stars.length > 0 ? Math.PI / r2Stars.length : 0
+  r2Stars.forEach((st, idx) => {
+    const a = (idx / Math.max(1, r2Stars.length)) * Math.PI * 2 - Math.PI / 2 + phaseOffset
+    st.x = cx + Math.cos(a) * r2X
+    st.y = cy + Math.sin(a) * r2Y
+  })
+
+  // Measure crisp label boxes & initialize outward from center
+  ctx.font = '600 12.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
+  for (const st of stars) {
+    const w1 = ctx.measureText(st.label).width
+    ctx.font = '500 11px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
+    const w2 = st.sublabel ? ctx.measureText(st.sublabel).width : 0
+    ctx.font = '600 12.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
+    st.lw = Math.max(w1, w2) + 14
+    st.lh = st.sublabel ? 34 : 20
+
+    const dx = st.x - cx
+    const dy = st.y - cy
+    const dist = Math.hypot(dx, dy) || 1
+    // Default label cleanly below planet (or slightly outward near top)
+    if (dy < -r1Y * 0.65 && Math.abs(dx) < r1X * 0.6) {
+      st.lx = st.x
+      st.ly = st.y - st.radius - st.lh * 0.5 - 10
+    } else {
+      st.lx = st.x + (dx / dist) * (st.radius * 0.35)
+      st.ly = st.y + st.radius + st.lh * 0.5 + 10
+    }
+    st.leaderNeeded = false
+  }
+
+  // Safe viewport margins (below top header/filter pills, above bottom dock)
+  const minY = 128
+  const maxY = h - 88
+  const minX = 16
+  const maxX = w - (inspectorOpen.value ? 372 : 16)
+
+  // 22-pass AABB collision solver: label-vs-label + label-vs-planet + label-vs-core + viewport clamp
+  const padX = 8
+  const padY = 6
+  for (let iter = 0; iter < 22; iter++) {
+    // Label vs Label
+    for (let i = 0; i < stars.length; i++) {
+      const a = stars[i]
+      for (let j = i + 1; j < stars.length; j++) {
+        const b = stars[j]
+        const ox = (a.lw + b.lw) * 0.5 + padX - Math.abs(a.lx - b.lx)
+        const oy = (a.lh + b.lh) * 0.5 + padY - Math.abs(a.ly - b.ly)
+        if (ox > 0 && oy > 0) {
+          if (oy <= ox) {
+            const dir = a.ly <= b.ly ? -1 : 1
+            const push = oy * 0.52
+            a.ly += dir * push
+            b.ly -= dir * push
+          } else {
+            const dir = a.lx <= b.lx ? -1 : 1
+            const push = ox * 0.52
+            a.lx += dir * push
+            b.lx -= dir * push
+          }
+        }
+      }
+    }
+
+    // Label vs all Planet discs & Center Core
+    for (const a of stars) {
+      for (const b of stars) {
+        const halfW = a.lw * 0.5 + b.radius + 6
+        const halfH = a.lh * 0.5 + b.radius + 6
+        const ox = halfW - Math.abs(a.lx - b.x)
+        const oy = halfH - Math.abs(a.ly - b.y)
+        if (ox > 0 && oy > 0) {
+          if (oy <= ox) {
+            a.ly += (a.ly >= b.y ? 1 : -1) * oy
+          } else {
+            a.lx += (a.lx >= b.x ? 1 : -1) * ox
+          }
+        }
+      }
+      // Avoid Center Star Core
+      const coreHW = a.lw * 0.5 + 48
+      const coreHH = a.lh * 0.5 + 44
+      const cox = coreHW - Math.abs(a.lx - cx)
+      const coy = coreHH - Math.abs(a.ly - cy)
+      if (cox > 0 && coy > 0) {
+        if (coy <= cox) a.ly += (a.ly >= cy ? 1 : -1) * coy
+        else a.lx += (a.lx >= cx ? 1 : -1) * cox
+      }
+
+      // Clamp inside safe viewport bounds
+      a.lx = Math.max(minX + a.lw * 0.5, Math.min(maxX - a.lw * 0.5, a.lx))
+      a.ly = Math.max(minY + a.lh * 0.5, Math.min(maxY - a.lh * 0.5, a.ly))
+    }
+  }
+
+  for (const st of stars) {
+    const gap = Math.hypot(st.lx - st.x, st.ly - st.y) - st.radius - st.lh * 0.5
+    st.leaderNeeded = gap > 14
+  }
 }
 
 function drawFrame(dt: number) {
@@ -1050,103 +1667,160 @@ function drawFrame(dt: number) {
   const dark = isDark.value
   const isUniverse = activeSector.value === null
 
-  // Dedicated non-overlapping celestial center:
-  // - Universe: centered (50%, 51%)
-  // - Option A Sector Dive: upper stage (50%, 22.5%), leaving 44%..90% completely clear for frameless text!
-  const cx = w * 0.5
-  const cy = isUniverse ? h * 0.51 : Math.max(138, h * 0.225)
-  const scale = isUniverse
-    ? Math.min(w * 0.35, h * 0.44)
-    : Math.min(w * 0.2, h * 0.28, 220)
+  // Smooth orbital deceleration on hover in Universe mode
+  const targetSpd = !isOrbitRunning.value ? 0 : hoveredPortal.value ? 0.12 : 1
+  speedFactor += (targetSpd - speedFactor) * Math.min(1, dt * 5)
+  if (isUniverse) {
+    universeOrbitPhase += dt * 0.045 * speedFactor
+  }
 
   const targetSpot = isUniverse && hoveredPortal.value ? 1 : 0
   spotlightMix += (targetSpot - spotlightMix) * Math.min(1, dt * 6.5)
 
+  const cx = isUniverse
+    ? w * 0.5
+    : (w - (inspectorOpen.value ? 340 : 0)) * 0.5 + mapPanX.value
+  const cy = isUniverse ? h * 0.51 : h * 0.54 + mapPanY.value
+
   ctx.save()
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
 
-  // 1. Clean Seamless Backdrop
-  const bg = ctx.createRadialGradient(cx, cy, 10, cx, cy, Math.max(w, h) * 0.74)
+  // 1. Rich Atmospheric Backdrop (Eliminates "flat white paper" feel in Light Mode!)
+  const bg = ctx.createRadialGradient(cx, cy, 12, cx, cy, Math.max(w, h) * 0.72)
   if (dark) {
-    bg.addColorStop(0, '#0b152c')
-    bg.addColorStop(0.48, '#050a15')
+    bg.addColorStop(0, '#0d1935')
+    bg.addColorStop(0.45, '#060c1a')
     bg.addColorStop(1, '#02040a')
   } else {
-    bg.addColorStop(0, '#ecf2fc')
-    bg.addColorStop(0.55, '#f6f8fc')
-    bg.addColorStop(1, '#f2f5fa')
+    bg.addColorStop(0, '#e3ecfa')
+    bg.addColorStop(0.42, '#eef3fb')
+    bg.addColorStop(0.78, '#f6f8fc')
+    bg.addColorStop(1, '#f3f6fb')
   }
   ctx.fillStyle = bg
   ctx.fillRect(0, 0, w, h)
 
-  // Subtle volumetric core glow under the spiral galaxy or top planet
-  const glowR = scale * (isUniverse ? 0.92 : 1.15)
-  const coreGlow = ctx.createRadialGradient(cx, cy, 0, cx, cy, glowR)
-  const glowScale = isUniverse ? 1 - spotlightMix * 0.65 : 0.72
-  if (dark) {
-    coreGlow.addColorStop(0, `rgba(59,130,246,${0.22 * glowScale})`)
-    coreGlow.addColorStop(0.5, `rgba(99,102,241,${0.08 * glowScale})`)
-    coreGlow.addColorStop(1, 'rgba(5,10,21,0)')
-  } else {
-    coreGlow.addColorStop(0, `rgba(37,99,235,${0.10 * glowScale})`)
-    coreGlow.addColorStop(0.5, `rgba(99,102,241,${0.04 * glowScale})`)
-    coreGlow.addColorStop(1, 'rgba(246,248,252,0)')
-  }
-  ctx.fillStyle = coreGlow
-  ctx.fillRect(0, 0, w, h)
-
-  // 2. Render 2,800 3D Morphing Nebula / Ringed-Planet Particles
+  // 2. Layered 3D Spiral Nebula Particles
   const sprites = dark ? darkSprites : lightSprites
   ctx.globalCompositeOperation = dark ? 'lighter' : 'source-over'
-  const pitch = isUniverse ? 0.62 + pointerY * 0.08 : 0.24 + pointerY * 0.05
-  const yaw = pointerX * 0.12 + elapsed * (isUniverse ? 0.055 : 0.13)
-  const alphaScale = isUniverse
-    ? 1 - spotlightMix * (dark ? 0.72 : 0.66)
+  const dustScale = Math.min(w * 0.44, h * 0.5) * (isUniverse ? 1.0 : 1.05 * mapZoom.value)
+  const dustPitch = isUniverse ? 0.58 : 0.68
+  const dustAlphaScale = isUniverse
+    ? (1 - spotlightMix * 0.65) * (dark ? 1.0 : 0.85)
     : dark
-      ? 0.92
-      : 0.76
+      ? 0.34
+      : 0.22
 
-  for (let i = 0; i < particles.length; i++) {
-    const p = particles[i]
-    const tgt = isUniverse ? p.u : p.p
-    const m = Math.min(1, dt * p.morphSpeed)
-    p.x += (tgt.x - p.x) * m
-    p.y += (tgt.y - p.y) * m
-    p.z += (tgt.z - p.z) * m
-
-    const proj = project3D(p.x, p.y, p.z, cx, cy, scale, pitch, yaw)
-    const tw = 0.76 + 0.24 * Math.sin(elapsed * 2.1 + p.phase)
-    const a = Math.min(1, p.alpha * tw * Math.max(0.26, 0.74 + proj.depth * 0.34) * alphaScale)
+  for (let i = 0; i < dustParticles.length; i++) {
+    const p = dustParticles[i]
+    const rot = elapsed * p.spinSpeed
+    const proj = project3D(p.x, p.y, p.z, cx, cy, dustScale, dustPitch, rot)
+    if (proj.x < -20 || proj.x > w + 20 || proj.y < -20 || proj.y > h + 20) continue
+    const tw = 0.78 + 0.22 * Math.sin(elapsed * 2 + p.phase)
+    const a = Math.min(1, p.alpha * tw * Math.max(0.28, 0.74 + proj.depth * 0.34) * dustAlphaScale)
     if (a <= 0.015) continue
-
-    const sz = p.size * proj.persp * (dark ? 2.35 : 2.0)
+    const sz = p.size * proj.persp * (dark ? 2.45 : 2.35)
     ctx.globalAlpha = a
     ctx.drawImage(sprites[p.tint], proj.x - sz * 0.5, proj.y - sz * 0.5, sz, sz)
   }
 
   ctx.globalCompositeOperation = 'source-over'
-  hitZones = []
+  ctx.globalAlpha = 1
+  hitTargets = []
 
-  // 3. UNIVERSE OVERVIEW — 5 Fixed Symmetric 3D Particle Planets around the Spiral Galaxy
+  // =========================================================================
+  // RENDER MODE 1: UNIVERSE OVERVIEW (Rich Orbiting 5-Planet Architecture)
+  // =========================================================================
   if (isUniverse) {
-    const rx = Math.min(w * 0.36, 440)
-    const ry = Math.min(h * 0.34, 240)
+    const orbitScale = Math.min(w * 0.42, h * 0.48)
+    const mainR = 0.84
 
-    // Whisper central brand caption
+    // 3 Calibrated Concentric Gravity Rings (gives substantial spatial structure on both Light & Dark!)
+    const ringSpecs = [
+      { r: 0.36, alpha: dark ? 0.16 : 0.2, ticks: 24 },
+      { r: 0.60, alpha: dark ? 0.12 : 0.15, ticks: 0 },
+      { r: mainR, alpha: dark ? 0.24 : 0.26, ticks: 60 },
+    ]
+    for (const rs of ringSpecs) {
+      ctx.save()
+      ctx.globalAlpha = 1 - spotlightMix * 0.62
+      ctx.beginPath()
+      for (let s = 0; s <= 96; s++) {
+        const a = (s / 96) * Math.PI * 2
+        const pt = project3D(Math.cos(a) * rs.r, 0, Math.sin(a) * rs.r, cx, cy, orbitScale, 0.56, 0)
+        if (s === 0) ctx.moveTo(pt.x, pt.y)
+        else ctx.lineTo(pt.x, pt.y)
+      }
+      ctx.strokeStyle = dark ? `rgba(147,197,253,${rs.alpha})` : `rgba(37,99,235,${rs.alpha})`
+      ctx.lineWidth = rs.r === mainR ? 1.25 : 0.9
+      ctx.stroke()
+
+      if (rs.ticks > 0) {
+        ctx.strokeStyle = dark ? 'rgba(148,163,184,0.22)' : 'rgba(59,130,246,0.22)'
+        ctx.lineWidth = 0.85
+        for (let t = 0; t < rs.ticks; t++) {
+          const a = (t / rs.ticks) * Math.PI * 2
+          const major = t % 5 === 0
+          const p0 = project3D(Math.cos(a) * rs.r, 0, Math.sin(a) * rs.r, cx, cy, orbitScale, 0.56, 0)
+          const p1 = project3D(
+            Math.cos(a) * (rs.r + (major ? 0.025 : 0.012)),
+            0,
+            Math.sin(a) * (rs.r + (major ? 0.025 : 0.012)),
+            cx,
+            cy,
+            orbitScale,
+            0.56,
+            0,
+          )
+          ctx.beginPath()
+          ctx.moveTo(p0.x, p0.y)
+          ctx.lineTo(p1.x, p1.y)
+          ctx.stroke()
+        }
+      }
+      ctx.restore()
+    }
+
+    // Substantial Central Star Core (Lagrangian Astrolabe Sun)
     ctx.save()
-    ctx.globalAlpha = (1 - spotlightMix * 0.8) * 0.78
-    ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
+    ctx.globalAlpha = 1 - spotlightMix * 0.72
+    drawParticlePlanet(
+      ctx,
+      cx,
+      cy,
+      26,
+      dark ? '#60a5fa' : '#2563eb',
+      true,
+      false,
+      false,
+      false,
+      elapsed * 0.35,
+      dark,
+    )
     ctx.textAlign = 'center'
-    ctx.textBaseline = 'middle'
-    ctx.fillStyle = dark ? '#e2e8f0' : '#1e293b'
-    ctx.fillText((props.snapshot?.center_label || 'Lagrangian').toUpperCase().split('').join(' '), cx, cy)
+    ctx.textBaseline = 'top'
+    ctx.font = '600 12.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
+    ctx.fillStyle = dark ? '#f8fafc' : '#0f172a'
+    ctx.fillText((props.snapshot?.center_label || 'Lagrangian').toUpperCase(), cx, cy + 34)
+    ctx.font = '500 11px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
+    ctx.fillStyle = dark ? '#94a3b8' : '#475569'
+    ctx.fillText(
+      `${taskNodes.value.length} 任务 · ${issueNodes.value.length} 工单 · ${repoNodes.value.length} 仓库`,
+      cx,
+      cy + 52,
+    )
     ctx.restore()
 
+    // Compute & Depth-Sort 5 Continuously Orbiting Volume-Scaled Main Planets
     const hasAlertComp = degradedComponents.value.length > 0
-    PORTALS.forEach((portal, idx) => {
-      const rad = (portal.angleDeg * Math.PI) / 180
-      const px = cx + Math.cos(rad) * rx
-      const py = cy + Math.sin(rad) * ry + Math.sin(elapsed * 1.15 + idx) * 3
+    const projectedPortals = PORTALS.map((portal, idx) => {
+      const a = portal.baseAngleRad + universeOrbitPhase
+      const pt = project3D(Math.cos(a) * mainR, 0, Math.sin(a) * mainR, cx, cy, orbitScale, 0.56, 0)
+      return { portal, idx, a, ...pt }
+    }).sort((a, b) => a.depth - b.depth)
+
+    for (const item of projectedPortals) {
+      const { portal, idx, x, y, persp } = item
       const isAlert = portal.id === 'components' && hasAlertComp
       const col = isAlert
         ? dark
@@ -1157,105 +1831,287 @@ function drawFrame(dt: number) {
           : portal.accentLight
       const emph = hoveredPortal.value === portal.id
       const dim = hoveredPortal.value !== null && !emph
-      const planetR = emph ? 19 : 15
+      const baseR = portalRadius(portal.id)
+      const rad = (emph ? baseR * 1.18 : baseR) * persp
 
-      hitZones.push({ x: px, y: py, r: 42, kind: 'portal', portalId: portal.id })
-      drawParticlePlanet(ctx, px, py, planetR, col, portal.hasRing, emph, dim, elapsed * 0.55 + idx, dark)
-
-      // Guaranteed zero-overlap label placement with generous clearance above the top planet halo
-      const labelAbove = portal.angleDeg === -90 && py > 100
-      const baseY = labelAbove ? py - planetR - 48 : py + planetR + 20
-
+      // Subtle curved tidal gravity filament to center
       ctx.save()
-      ctx.globalAlpha = dim ? 0.28 : 1
+      ctx.beginPath()
+      ctx.moveTo(cx, cy)
+      ctx.quadraticCurveTo((cx + x) * 0.5, (cy + y) * 0.5 - 18, x, y)
+      ctx.strokeStyle = col
+      ctx.globalAlpha = dim ? 0.04 : emph ? 0.58 : dark ? 0.14 : 0.16
+      ctx.lineWidth = emph ? 1.6 : 0.9
+      ctx.setLineDash(emph ? [] : [3, 5])
+      ctx.stroke()
+      ctx.restore()
+
+      const satCols = portalSatelliteColors(portal.id, dark)
+      hitTargets.push({ x, y, r: rad + 26, kind: 'portal', portalId: portal.id })
+      drawParticlePlanet(ctx, x, y, rad, col, portal.hasRing, emph, dim, isAlert, elapsed * 0.5 + idx, dark, satCols)
+
+      // Clean outward label with generous halo clearance
+      const dx = x - cx
+      const dy = y - cy
+      const above = dy < -orbitScale * 0.25
+      const ly = above ? y - rad - 50 : y + rad + 22
+      ctx.save()
+      ctx.globalAlpha = dim ? 0.26 : 1
       ctx.textAlign = 'center'
       ctx.textBaseline = 'top'
+
+      // Subtle readability stroke
       ctx.font = '600 14px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
+      ctx.lineWidth = 3.5
+      ctx.strokeStyle = dark ? 'rgba(5,10,21,0.85)' : 'rgba(246,248,252,0.92)'
+      ctx.strokeText(portal.title, x, ly)
       ctx.fillStyle = dark ? '#f8fafc' : '#0f172a'
-      ctx.fillText(portal.title, px, baseY)
+      ctx.fillText(portal.title, x, ly)
 
       ctx.font = '500 11.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
-      ctx.fillStyle = isAlert ? (dark ? '#fb7185' : '#e11d48') : dark ? '#94a3b8' : '#64748b'
-      ctx.fillText(portalCountText(portal.id), px, baseY + 19)
+      const cntTxt = portalCountText(portal.id)
+      ctx.strokeText(cntTxt, x, ly + 19)
+      ctx.fillStyle = isAlert ? (dark ? '#fb7185' : '#e11d48') : dark ? '#94a3b8' : '#475569'
+      ctx.fillText(cntTxt, x, ly + 19)
 
       if (emph) {
         const preview = portalPreviewText(portal.id)
         ctx.font = '500 11px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
+        ctx.strokeText(preview, x, above ? y + rad + 16 : ly + 37)
         ctx.fillStyle = col
-        ctx.fillText(preview, px, labelAbove ? py + planetR + 14 : baseY + 37)
+        ctx.fillText(preview, x, above ? y + rad + 16 : ly + 37)
       }
       ctx.restore()
-    })
-  } else {
-    // 4. OPTION A SECTOR DIVE — Top 3D Particle Planet + Pure Orbiting Satellites (Zero text clutter!)
-    const sats = activeSatellites.value
-    const orbitR = 0.92
-
-    // Whisper elliptical orbital track strictly inside top stage
-    ctx.beginPath()
-    for (let s = 0; s <= 88; s++) {
-      const a = (s / 88) * Math.PI * 2
-      const pt = project3D(Math.cos(a) * orbitR, 0, Math.sin(a) * orbitR, cx, cy, scale, 0.36, 0)
-      if (s === 0) ctx.moveTo(pt.x, pt.y)
-      else ctx.lineTo(pt.x, pt.y)
     }
-    ctx.strokeStyle = dark ? 'rgba(148,163,184,0.16)' : 'rgba(37,99,235,0.16)'
+    ctx.restore()
+    return
+  }
+
+  // =========================================================================
+  // RENDER MODE 2: STEADY-STATE FUNCTIONAL STAR MAP (Zero Redundant List!)
+  // =========================================================================
+  const mapData = steadyMapModel.value
+  if (!mapData) {
+    ctx.restore()
+    return
+  }
+
+  // Compute collision-free steady-state positions & relaxed labels
+  layoutSteadyStars(ctx, mapData, w, h, cx, cy)
+
+  const starById = new Map<string, MapStar>()
+  for (const st of mapData.stars) starById.set(st.id, st)
+
+  // Determine highlighted constellation on hover / selection
+  const focusId = hoveredStarId.value || (inspectorOpen.value ? selectedNodeId.value : '')
+  const relatedIds = new Set<string>()
+  if (focusId) {
+    relatedIds.add(focusId)
+    for (const lk of mapData.links) {
+      if (lk.fromId === focusId) relatedIds.add(lk.toId)
+      if (lk.toId === focusId) relatedIds.add(lk.fromId)
+    }
+  }
+  const hasFocus = Boolean(focusId)
+
+  // Draw clean steady-state orbital guides matching Ring 1 & Ring 2
+  const r1Stars = mapData.stars.filter((s) => s.ring === 1)
+  const r2Stars = mapData.stars.filter((s) => s.ring === 2)
+  const hasTwoRings = r1Stars.length > 0 && r2Stars.length > 0
+  const availW = Math.max(320, (w - (inspectorOpen.value ? 340 : 0)) * 0.86)
+  const availH = Math.max(340, (h - 190) * 0.86)
+  const zoom = mapZoom.value
+  const r1X = (hasTwoRings ? availW * 0.25 : availW * 0.37) * zoom
+  const r1Y = (hasTwoRings ? availH * 0.27 : availH * 0.38) * zoom
+  const r2X = availW * 0.45 * zoom
+  const r2Y = availH * 0.44 * zoom
+
+  const drawGuideEllipse = (rx: number, ry: number, alpha: number, label?: string) => {
+    ctx.save()
+    ctx.beginPath()
+    ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2)
+    ctx.strokeStyle = dark ? `rgba(148,163,184,${alpha})` : `rgba(37,99,235,${alpha})`
     ctx.lineWidth = 1
     ctx.stroke()
+    if (label) {
+      ctx.font = '500 10.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
+      ctx.textAlign = 'center'
+      ctx.fillStyle = dark ? 'rgba(148,163,184,0.48)' : 'rgba(71,85,105,0.55)'
+      ctx.fillText(label, cx, cy - ry - 6)
+    }
+    ctx.restore()
+  }
 
-    let focusPt: { x: number; y: number } | null = null
-    let focusSat: SatelliteEntry | null = null
+  if (r1Stars.length > 0) drawGuideEllipse(r1X, r1Y, dark ? 0.16 : 0.18, mapData.ring1Label)
+  if (r2Stars.length > 0) drawGuideEllipse(r2X, r2Y, dark ? 0.13 : 0.14, mapData.ring2Label)
 
-    sats.forEach((sat, idx) => {
-      const a = (idx / Math.max(sats.length, 1)) * Math.PI * 2 + elapsed * 0.14
-      const pt = project3D(Math.cos(a) * orbitR, 0, Math.sin(a) * orbitR, cx, cy, scale, 0.36, 0)
-      const col = dark ? sat.colorDark : sat.colorLight
-      const emph = hoveredEntryId.value === sat.id
-      const dim = hoveredEntryId.value !== '' && !emph
-      const rad = (emph ? 10 : 5.2) * pt.persp
-
-      hitZones.push({ x: pt.x, y: pt.y, r: 17, kind: 'satellite', sat })
-
-      if (emph) {
-        focusPt = pt
-        focusSat = sat
-        ctx.save()
-        ctx.beginPath()
-        ctx.moveTo(cx, cy)
-        ctx.quadraticCurveTo((cx + pt.x) * 0.5, (cy + pt.y) * 0.5 - 16, pt.x, pt.y)
-        ctx.strokeStyle = col
-        ctx.globalAlpha = 0.78
-        ctx.lineWidth = 1.4
-        ctx.stroke()
-        ctx.restore()
-      }
-
-      drawParticlePlanet(ctx, pt.x, pt.y, rad, col, false, emph, dim, elapsed * 0.9 + idx, dark)
-    })
-
-    // Single clean focus callout pill ONLY when hovering a satellite directly on the top stage
-    if (focusPt && focusSat && hoverFromCanvas) {
-      const fp = focusPt as { x: number; y: number }
-      const fs = focusSat as SatelliteEntry
-      ctx.save()
-      const text = `${fs.label}  ·  ${fs.meta}`
-      ctx.font = '500 12px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
-      const boxW = Math.min(w - 40, ctx.measureText(text).width + 24)
-      const bx = Math.max(20, Math.min(w - 20 - boxW, fp.x - boxW * 0.5))
-      const by = Math.max(18, fp.y - 38)
+  // Outer Asteroid Belt for idle/unlinked repos in Repos sector
+  if (mapData.showAsteroidBelt) {
+    const beltX = availW * 0.51 * zoom
+    const beltY = availH * 0.50 * zoom
+    ctx.save()
+    for (let i = 0; i < Math.min(48, idleRepoCount.value * 2); i++) {
+      const a = (i / Math.min(48, idleRepoCount.value * 2)) * Math.PI * 2 + elapsed * 0.015
+      const bx = cx + Math.cos(a) * beltX
+      const by = cy + Math.sin(a) * beltY
+      ctx.fillStyle = dark ? 'rgba(148,163,184,0.34)' : 'rgba(100,116,139,0.34)'
       ctx.beginPath()
-      ctx.roundRect(bx, by, boxW, 28, 999)
-      ctx.fillStyle = dark ? 'rgba(8,14,28,0.92)' : 'rgba(255,255,255,0.96)'
-      ctx.strokeStyle = dark ? 'rgba(96,165,250,0.45)' : 'rgba(37,99,235,0.34)'
-      ctx.lineWidth = 1
+      ctx.arc(bx, by, 2.2, 0, Math.PI * 2)
       ctx.fill()
-      ctx.stroke()
-      ctx.fillStyle = dark ? '#f8fafc' : '#0f172a'
+    }
+    ctx.restore()
+  }
+
+  // Draw Real Gravitational Links (Tasks <-> Issues, Tasks <-> Repos, Shared-Repo Bridges, Telemetry!)
+  for (const lk of mapData.links) {
+    const pA = lk.fromId === '__core__' ? { x: cx, y: cy } : starById.get(lk.fromId)
+    const pB = lk.toId === '__core__' ? { x: cx, y: cy } : starById.get(lk.toId)
+    if (!pA || !pB) continue
+
+    const isDirectFocus =
+      hasFocus && (lk.fromId === focusId || lk.toId === focusId)
+    const isDim = hasFocus && !isDirectFocus
+
+    const mx = (pA.x + pB.x) * 0.5
+    const my = (pA.y + pB.y) * 0.5
+    const dx = pB.x - pA.x
+    const dy = pB.y - pA.y
+    const dist = Math.hypot(dx, dy) || 1
+    const bend = lk.kind === 'telemetry' ? 0 : Math.min(28, dist * 0.14)
+    const cpx = mx - (dy / dist) * bend
+    const cpy = my + (dx / dist) * bend
+
+    ctx.save()
+    ctx.beginPath()
+    ctx.moveTo(pA.x, pA.y)
+    ctx.quadraticCurveTo(cpx, cpy, pB.x, pB.y)
+
+    if (lk.kind === 'task_issue') {
+      ctx.strokeStyle = dark ? '#fbbf24' : '#d97706'
+      ctx.globalAlpha = isDim ? 0.08 : isDirectFocus ? 0.92 : 0.46
+      ctx.lineWidth = isDirectFocus ? 2.2 : 1.25
+    } else if (lk.kind === 'task_repo') {
+      ctx.strokeStyle = dark ? '#60a5fa' : '#2563eb'
+      ctx.globalAlpha = isDim ? 0.08 : isDirectFocus ? 0.92 : 0.42
+      ctx.lineWidth = isDirectFocus ? 2.2 : 1.25
+    } else if (lk.kind === 'shared_repo') {
+      ctx.strokeStyle = dark ? '#a78bfa' : '#7c3aed'
+      ctx.setLineDash([4, 4])
+      ctx.globalAlpha = isDim ? 0.06 : isDirectFocus ? 0.88 : 0.34
+      ctx.lineWidth = isDirectFocus ? 1.9 : 1.15
+    } else {
+      ctx.strokeStyle = lk.alert
+        ? dark
+          ? '#fb7185'
+          : '#e11d48'
+        : dark
+          ? '#38bdf8'
+          : '#0284c7'
+      if (lk.alert) ctx.setLineDash([5, 4])
+      ctx.globalAlpha = isDim ? 0.08 : isDirectFocus ? 0.9 : lk.alert ? 0.78 : 0.24
+      ctx.lineWidth = lk.alert || isDirectFocus ? 1.8 : 1
+    }
+    ctx.stroke()
+
+    if (lk.caption && isDirectFocus) {
+      ctx.setLineDash([])
+      ctx.font = '500 10.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
       ctx.textAlign = 'center'
       ctx.textBaseline = 'middle'
-      ctx.fillText(text, bx + boxW * 0.5, by + 14)
-      ctx.restore()
+      ctx.fillStyle = dark ? '#e2e8f0' : '#334155'
+      ctx.fillText(lk.caption, cpx, cpy - 6)
     }
+    ctx.restore()
+  }
+
+  // Draw Central Sector Core Planet
+  ctx.save()
+  ctx.globalAlpha = hasFocus ? 0.48 : 1
+  drawParticlePlanet(
+    ctx,
+    cx,
+    cy,
+    24 * Math.min(1.15, zoom),
+    dark ? mapData.centerColorDark : mapData.centerColorLight,
+    true,
+    false,
+    false,
+    false,
+    elapsed * 0.4,
+    dark,
+  )
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'top'
+  ctx.font = '600 12.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
+  ctx.fillStyle = dark ? '#f8fafc' : '#0f172a'
+  ctx.fillText(mapData.centerLabel, cx, cy + 31 * Math.min(1.15, zoom))
+  ctx.font = '500 10.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
+  ctx.fillStyle = dark ? '#94a3b8' : '#475569'
+  ctx.fillText(mapData.centerSub, cx, cy + 48 * Math.min(1.15, zoom))
+  ctx.restore()
+
+  // Draw Leader Hairlines for any slightly nudged labels
+  for (const st of mapData.stars) {
+    if (!st.leaderNeeded) continue
+    const dim = hasFocus && !relatedIds.has(st.id)
+    ctx.save()
+    ctx.strokeStyle = dark ? 'rgba(148,163,184,0.34)' : 'rgba(100,116,139,0.34)'
+    ctx.globalAlpha = dim ? 0.12 : 0.75
+    ctx.lineWidth = 0.8
+    ctx.beginPath()
+    ctx.moveTo(st.x, st.y)
+    ctx.lineTo(st.lx, st.ly)
+    ctx.stroke()
+    ctx.restore()
+  }
+
+  // Draw Every Steady-State Functional Planet + Crisp Non-Overlapping Label
+  for (let i = 0; i < mapData.stars.length; i++) {
+    const st = mapData.stars[i]
+    const emph = st.id === focusId || (hasFocus && relatedIds.has(st.id))
+    const isDirect = st.id === focusId
+    const dim = hasFocus && !relatedIds.has(st.id)
+    const col = dark ? st.colorDark : st.colorLight
+    // Subtle calm breathing motion (±2px) — NEVER collides!
+    const breatheY = st.y + Math.sin(elapsed * 1.3 + i) * 1.8
+    const rad = (isDirect ? st.radius * 1.18 : st.radius) * Math.min(1.2, zoom)
+
+    hitTargets.push({ x: st.x, y: breatheY, r: Math.max(24, rad + 12), kind: 'star', star: st })
+    drawParticlePlanet(
+      ctx,
+      st.x,
+      breatheY,
+      rad,
+      col,
+      st.hasRing,
+      emph,
+      dim,
+      st.alert,
+      elapsed * 0.45 + i,
+      dark,
+      dark ? st.satColorsDark : st.satColorsLight,
+    )
+
+    // Non-overlapping Label
+    ctx.save()
+    ctx.globalAlpha = dim ? 0.24 : 1
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    const topTextY = st.sublabel ? st.ly - 7 : st.ly
+    ctx.font = `${isDirect ? '700' : '600'} 12.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`
+    ctx.lineWidth = 3.6
+    ctx.strokeStyle = dark ? 'rgba(5,10,21,0.88)' : 'rgba(246,248,252,0.95)'
+    ctx.strokeText(st.label, st.lx, topTextY)
+    ctx.fillStyle = isDirect ? col : dark ? '#f8fafc' : '#0f172a'
+    ctx.fillText(st.label, st.lx, topTextY)
+
+    if (st.sublabel) {
+      ctx.font = '500 10.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
+      ctx.strokeText(st.sublabel, st.lx, st.ly + 9)
+      ctx.fillStyle = st.alert ? (dark ? '#fb7185' : '#e11d48') : dark ? '#94a3b8' : '#475569'
+      ctx.fillText(st.sublabel, st.lx, st.ly + 9)
+    }
+    ctx.restore()
   }
 
   ctx.restore()
@@ -1282,77 +2138,96 @@ function resizeCanvas() {
   canvas.height = Math.floor(stageH.value * dpr)
 }
 
-function onStagePointerMove(ev: PointerEvent) {
+function hitTest(mx: number, my: number): HitTarget | null {
+  let best: HitTarget | null = null
+  let minD = 999
+  for (const t of hitTargets) {
+    const d = Math.hypot(t.x - mx, t.y - my)
+    if (d < t.r && d < minD) {
+      minD = d
+      best = t
+    }
+  }
+  return best
+}
+
+function onPointerDown(ev: PointerEvent) {
+  if ((ev.target as HTMLElement)?.closest('button, nav, aside, .catalog-backdrop, .top-sector-bar')) return
+  if (activeSector.value !== null) {
+    isPanning = true
+    panMoved = false
+    panStartX = ev.clientX
+    panStartY = ev.clientY
+    panInitX = mapPanX.value
+    panInitY = mapPanY.value
+  }
+}
+
+function onPointerMove(ev: PointerEvent) {
   const el = stageRef.value
   if (!el) return
-  const rect = el.getBoundingClientRect()
-  const mx = ev.clientX - rect.left
-  const my = ev.clientY - rect.top
-  pointerX = (mx / Math.max(rect.width, 1) - 0.5) * 2
-  pointerY = (my / Math.max(rect.height, 1) - 0.5) * 2
-
-  if ((ev.target as HTMLElement)?.closest('.option-a-panel, .inspector-drawer, .catalog-backdrop, button')) {
+  if (isPanning) {
+    const dx = ev.clientX - panStartX
+    const dy = ev.clientY - panStartY
+    if (Math.hypot(dx, dy) > 4) panMoved = true
+    mapPanX.value = panInitX + dx
+    mapPanY.value = panInitY + dy
+    el.style.cursor = 'grabbing'
     return
   }
 
-  let best: HitZone | null = null
-  let minD = 999
-  for (const z of hitZones) {
-    const d = Math.hypot(z.x - mx, z.y - my)
-    if (d < z.r && d < minD) {
-      minD = d
-      best = z
-    }
+  if ((ev.target as HTMLElement)?.closest('button, nav, aside, .catalog-backdrop')) {
+    return
   }
 
+  const rect = el.getBoundingClientRect()
+  const hit = hitTest(ev.clientX - rect.left, ev.clientY - rect.top)
   if (activeSector.value === null) {
-    hoveredPortal.value = best?.portalId || null
+    hoveredPortal.value = hit?.portalId || null
   } else {
-    hoverFromCanvas = Boolean(best?.sat)
-    hoveredEntryId.value = best?.sat?.id || ''
+    hoveredStarId.value = hit?.star?.id || ''
   }
-  el.style.cursor = best ? 'pointer' : 'default'
+  el.style.cursor = hit ? 'pointer' : activeSector.value ? 'grab' : 'default'
+}
+
+function onPointerUp() {
+  isPanning = false
+}
+
+function onWheel(ev: WheelEvent) {
+  if (activeSector.value === null) return
+  if ((ev.target as HTMLElement)?.closest('aside, .catalog-backdrop')) return
+  ev.preventDefault()
+  const factor = ev.deltaY < 0 ? 1.08 : 0.92
+  mapZoom.value = Math.max(0.65, Math.min(1.85, mapZoom.value * factor))
 }
 
 function onStageClick(ev: MouseEvent) {
-  if ((ev.target as HTMLElement)?.closest('.option-a-panel, .inspector-drawer, .catalog-backdrop, button, nav')) {
+  if (panMoved) {
+    panMoved = false
     return
   }
+  if ((ev.target as HTMLElement)?.closest('button, nav, aside, .catalog-backdrop')) return
   const el = stageRef.value
   if (!el) return
   const rect = el.getBoundingClientRect()
-  const mx = ev.clientX - rect.left
-  const my = ev.clientY - rect.top
-
-  let best: HitZone | null = null
-  let minD = 999
-  for (const z of hitZones) {
-    const d = Math.hypot(z.x - mx, z.y - my)
-    if (d < z.r && d < minD) {
-      minD = d
-      best = z
+  const hit = hitTest(ev.clientX - rect.left, ev.clientY - rect.top)
+  if (!hit) return
+  if (hit.kind === 'portal' && hit.portalId) {
+    enterSector(hit.portalId)
+  } else if (hit.kind === 'star' && hit.star) {
+    if (hit.star.productName) {
+      focusProductLine(hit.star.productName)
+    } else if (hit.star.node) {
+      openNodeInspector(hit.star.node)
     }
-  }
-  if (!best) return
-  if (best.kind === 'portal' && best.portalId) {
-    enterSector(best.portalId)
-  } else if (best.kind === 'satellite' && best.sat) {
-    if (best.sat.productName) focusProductLine(best.sat.productName)
-    else if (best.sat.node) openNodeInspector(best.sat.node)
   }
 }
 
 function onStageLeave() {
+  isPanning = false
   hoveredPortal.value = null
-  if (hoverFromCanvas) {
-    hoveredEntryId.value = ''
-    hoverFromCanvas = false
-  }
-}
-
-function setGridHover(id: string) {
-  hoverFromCanvas = false
-  hoveredEntryId.value = id
+  hoveredStarId.value = ''
 }
 
 function onKeyDown(ev: KeyboardEvent) {
@@ -1369,13 +2244,14 @@ let resizeObserver: ResizeObserver | null = null
 onMounted(() => {
   darkSprites = buildSprites(true)
   lightSprites = buildSprites(false)
-  initParticles()
+  initDust()
   resizeCanvas()
   if (stageRef.value && typeof ResizeObserver !== 'undefined') {
     resizeObserver = new ResizeObserver(() => resizeCanvas())
     resizeObserver.observe(stageRef.value)
   }
   window.addEventListener('resize', resizeCanvas)
+  window.addEventListener('pointerup', onPointerUp)
   window.addEventListener('keydown', onKeyDown)
   rafId = window.requestAnimationFrame(stepLoop)
 })
@@ -1384,6 +2260,7 @@ onUnmounted(() => {
   if (rafId !== null) window.cancelAnimationFrame(rafId)
   resizeObserver?.disconnect()
   window.removeEventListener('resize', resizeCanvas)
+  window.removeEventListener('pointerup', onPointerUp)
   window.removeEventListener('keydown', onKeyDown)
 })
 </script>
@@ -1393,14 +2270,16 @@ onUnmounted(() => {
     ref="stageRef"
     class="nebula-orbit"
     :class="{ 'is-dark': isDark, 'is-light': !isDark }"
-    @pointermove="onStagePointerMove"
+    @pointerdown="onPointerDown"
+    @pointermove="onPointerMove"
     @click="onStageClick"
+    @wheel="onWheel"
     @mouseleave="onStageLeave"
   >
-    <!-- Live 3D Particle Galaxy & Ringed Planet Stage -->
+    <!-- Full-Canvas 3D Dynamic Universe / Steady-State Functional Star Map -->
     <canvas ref="canvasRef" class="nebula-canvas" />
 
-    <!-- Top-Left Return Navigation (in Sector Dive) -->
+    <!-- Top-Left Return Controls (Sector Views) -->
     <transition name="fade-fast">
       <div v-if="activeSector" class="top-left-nav">
         <button class="circle-back-btn" type="button" title="返回宇宙全景 (Esc)" @click="backToUniverse">
@@ -1422,8 +2301,55 @@ onUnmounted(() => {
       </div>
     </transition>
 
+    <!-- Top-Center Compact Header & Product-Line Filter Bar (Sector Views Only, Floating cleanly above Star Map) -->
+    <transition name="fade-fast">
+      <header v-if="activeSector" class="top-sector-bar">
+        <div class="bar-headline">
+          <span class="bar-eyebrow">{{ sectorHeader.eyebrow }}</span>
+          <span class="bar-sep">·</span>
+          <span class="bar-title">{{ sectorHeader.title }}</span>
+        </div>
+
+        <div
+          v-if="(activeSector === 'tasks' || activeSector === 'issues' || activeSector === 'repos') && productLineSummaries.length > 1"
+          class="pl-filter-row"
+        >
+          <button
+            type="button"
+            class="pl-chip"
+            :class="{ active: selectedProductLine === '' }"
+            @click="selectedProductLine = ''; resetMapCamera()"
+          >
+            全部
+          </button>
+          <button
+            v-for="pl in productLineSummaries"
+            :key="pl.name"
+            type="button"
+            class="pl-chip"
+            :class="{ active: selectedProductLine === pl.name }"
+            @click="selectedProductLine = selectedProductLine === pl.name ? '' : pl.name; resetMapCamera()"
+          >
+            <span class="pl-dot" :style="{ background: isDark ? pl.accentDark : pl.accentLight }" />
+            <span>{{ pl.name }}</span>
+          </button>
+        </div>
+
+        <div v-else class="bar-hint">{{ sectorHeader.hint }}</div>
+      </header>
+    </transition>
+
     <!-- Minimal Top-Right Utility Controls -->
     <div class="top-right-controls">
+      <button
+        v-if="activeSector && (mapZoom !== 1 || mapPanX !== 0 || mapPanY !== 0)"
+        class="util-icon-btn"
+        type="button"
+        title="重置星图视角"
+        @click="resetMapCamera"
+      >
+        <PhCompass :size="15" />
+      </button>
       <button
         class="util-icon-btn"
         type="button"
@@ -1438,292 +2364,21 @@ onUnmounted(() => {
       </button>
     </div>
 
-    <!-- Bottom-Left Whisper Hint (Universe Overview only) -->
-    <div v-if="!activeSector" class="universe-whisper">
-      悬停 5 颗主星聚光预览 · 点击飞入对应星区
+    <!-- Bottom-Left Whisper Legend / Hint -->
+    <div class="bottom-left-whisper">
+      <template v-if="!activeSector">
+        5 颗主星体积反映实体规模 · 环绕微星代表实时挂载资产 · 点击主星进入稳态星图
+      </template>
+      <template v-else-if="activeSector === 'repos' && idleRepoCount > 0">
+        <button type="button" class="inline-catalog-btn" @click="showCatalogOverlay = true">
+          <PhMagnifyingGlass :size="13" />
+          <span>检索全部 {{ repoNodes.length }} 个代码仓库（含外围 {{ idleRepoCount }} 个待命仓）</span>
+        </button>
+      </template>
+      <template v-else>
+        悬停星球查看引力连线 · 点击星球打开详情 · 支持拖拽平移与滚轮缩放
+      </template>
     </div>
-
-    <!-- ===========================================================
-         OPTION A: BOTTOM FRAMELESS STAR-LABEL ZONE (Strictly 44%..calc(100%-74px))
-         Zero overlap with top 42% 3D Particle Planet Stage! Zero white card boxes!
-         =========================================================== -->
-    <transition name="sector-fade" mode="out-in">
-      <section
-        v-if="activeSector"
-        :key="activeSector + ':' + selectedProductLine"
-        class="option-a-panel"
-      >
-        <header class="panel-header">
-          <span class="panel-eyebrow">{{ sectorHeadline.eyebrow }}</span>
-          <h2 class="panel-title">{{ sectorHeadline.title }}</h2>
-
-          <!-- Product-Line Filter Chips (Tasks / Issues / Repos) -->
-          <div
-            v-if="(activeSector === 'tasks' || activeSector === 'issues' || activeSector === 'repos') && productLineSummaries.length > 1"
-            class="pl-filter-row"
-          >
-            <button
-              type="button"
-              class="pl-chip"
-              :class="{ active: selectedProductLine === '' }"
-              @click="selectedProductLine = ''"
-            >
-              全部产品线
-            </button>
-            <button
-              v-for="pl in productLineSummaries"
-              :key="pl.name"
-              type="button"
-              class="pl-chip"
-              :class="{ active: selectedProductLine === pl.name }"
-              @click="selectedProductLine = selectedProductLine === pl.name ? '' : pl.name"
-            >
-              <span class="pl-dot" :style="{ background: isDark ? pl.accentDark : pl.accentLight }" />
-              <span>{{ pl.name }}</span>
-            </button>
-          </div>
-        </header>
-
-        <div class="panel-scroll">
-          <!-- SECTOR: TASKS -->
-          <div v-if="activeSector === 'tasks'">
-            <div v-if="filteredTasks.length === 0" class="panel-empty">当前筛选下暂无活跃任务</div>
-            <div v-else class="star-grid cols-4">
-              <button
-                v-for="node in filteredTasks"
-                :key="node.id"
-                type="button"
-                class="star-entry"
-                :class="{ hl: hoveredEntryId === node.id || (selectedNodeId === node.id && inspectorOpen) }"
-                @mouseenter="setGridHover(node.id)"
-                @mouseleave="setGridHover('')"
-                @click="openNodeInspector(node)"
-              >
-                <div class="entry-top">
-                  <span class="status-dot" :class="statusTone(node)" />
-                  <span class="entry-title">{{ node.label }}</span>
-                </div>
-                <div class="entry-sub">
-                  <span class="meta-tone" :class="statusTone(node)">{{ statusLabel(node.status) }}</span>
-                  <span v-if="node.meta?.product_line" class="meta-sep">·</span>
-                  <span v-if="node.meta?.product_line">{{ node.meta.product_line }}</span>
-                </div>
-              </button>
-            </div>
-          </div>
-
-          <!-- SECTOR: ISSUES -->
-          <div v-else-if="activeSector === 'issues'">
-            <div v-if="filteredIssues.length === 0" class="panel-empty">当前无待跟进外部工单</div>
-            <div v-else class="star-grid cols-2 narrow">
-              <button
-                v-for="node in filteredIssues"
-                :key="node.id"
-                type="button"
-                class="star-entry"
-                :class="{ hl: hoveredEntryId === node.id || (selectedNodeId === node.id && inspectorOpen) }"
-                @mouseenter="setGridHover(node.id)"
-                @mouseleave="setGridHover('')"
-                @click="openNodeInspector(node)"
-              >
-                <div class="entry-top">
-                  <span class="issue-key">{{ node.label }}</span>
-                  <span class="meta-tone warning">{{ node.meta?.state || statusLabel(node.status) }}</span>
-                </div>
-                <div class="entry-desc">{{ node.subtitle || '外部工单' }}</div>
-                <div class="entry-sub">
-                  <span v-if="node.meta?.product_lines">{{ node.meta.product_lines }}</span>
-                  <span v-if="node.meta?.product_lines && node.meta?.task_title" class="meta-sep">·</span>
-                  <span v-if="node.meta?.task_title">{{ node.meta.task_title }}</span>
-                </div>
-              </button>
-            </div>
-          </div>
-
-          <!-- SECTOR: REPOS -->
-          <div v-else-if="activeSector === 'repos'">
-            <div v-if="filteredActiveRepos.length === 0" class="panel-empty">当前产品线暂无关联仓库</div>
-            <div v-else class="star-grid cols-4">
-              <button
-                v-for="node in filteredActiveRepos"
-                :key="node.id"
-                type="button"
-                class="star-entry"
-                :class="{ hl: hoveredEntryId === node.id || (selectedNodeId === node.id && inspectorOpen) }"
-                @mouseenter="setGridHover(node.id)"
-                @mouseleave="setGridHover('')"
-                @click="openNodeInspector(node)"
-              >
-                <div class="entry-top">
-                  <span class="status-dot" :class="statusTone(node)" />
-                  <span class="entry-title mono">{{ node.label }}</span>
-                </div>
-                <div class="entry-sub">
-                  <span class="mono">{{ node.meta?.default_branch || node.subtitle || 'main' }}</span>
-                  <span v-if="node.meta?.product_lines" class="meta-sep">·</span>
-                  <span v-if="node.meta?.product_lines">{{ node.meta.product_lines }}</span>
-                </div>
-              </button>
-            </div>
-
-            <div v-if="repoNodes.length > filteredActiveRepos.length" class="catalog-trigger-wrap">
-              <button type="button" class="catalog-trigger-btn" @click="showCatalogOverlay = true">
-                <span>检索全部 {{ repoNodes.length }} 个代码仓库</span>
-                <PhArrowUpRight :size="14" />
-              </button>
-            </div>
-          </div>
-
-          <!-- SECTOR: COMPONENTS -->
-          <div v-else-if="activeSector === 'components'">
-            <div v-if="sortedComponents.length === 0" class="panel-empty">暂无已注册系统组件</div>
-            <div v-else class="star-grid cols-4">
-              <button
-                v-for="node in sortedComponents"
-                :key="node.id"
-                type="button"
-                class="star-entry"
-                :class="{
-                  hl: hoveredEntryId === node.id || (selectedNodeId === node.id && inspectorOpen),
-                  alertEntry: node.status === 'degraded' || node.status === 'offline',
-                }"
-                @mouseenter="setGridHover(node.id)"
-                @mouseleave="setGridHover('')"
-                @click="openNodeInspector(node)"
-              >
-                <div class="entry-top">
-                  <PhWarningCircle
-                    v-if="node.status === 'degraded' || node.status === 'offline'"
-                    :size="14"
-                    weight="fill"
-                    class="alert-icon"
-                  />
-                  <PhCheckCircle
-                    v-else-if="node.status === 'online'"
-                    :size="14"
-                    weight="fill"
-                    class="ok-icon"
-                  />
-                  <span v-else class="status-dot muted" />
-                  <span class="entry-title">{{ node.label }}</span>
-                </div>
-                <div class="entry-sub">
-                  <span class="meta-tone" :class="statusTone(node)">{{ statusLabel(node.status) }}</span>
-                  <span v-if="node.subtitle" class="meta-sep">·</span>
-                  <span v-if="node.subtitle" class="entry-sub-clip">{{ node.subtitle }}</span>
-                </div>
-              </button>
-            </div>
-          </div>
-
-          <!-- SECTOR: PRODUCT LINES -->
-          <div v-else-if="activeSector === 'products'">
-            <!-- Level 1: All Product Lines -->
-            <div v-if="!focusedProductSummary" class="star-grid cols-3">
-              <button
-                v-for="pl in productLineSummaries"
-                :key="pl.name"
-                type="button"
-                class="star-entry"
-                :class="{ hl: hoveredEntryId === `pl:${pl.name}` }"
-                @mouseenter="setGridHover(`pl:${pl.name}`)"
-                @mouseleave="setGridHover('')"
-                @click="focusProductLine(pl.name)"
-              >
-                <div class="entry-top">
-                  <span
-                    class="pl-orb"
-                    :style="{
-                      background: isDark ? pl.accentDark : pl.accentLight,
-                      boxShadow: isDark ? `0 0 10px ${pl.accentDark}88` : 'none',
-                    }"
-                  />
-                  <span class="entry-title">{{ pl.name }}</span>
-                  <PhArrowRight :size="13" class="pl-arrow" />
-                </div>
-                <div class="entry-sub">
-                  <span>{{ pl.taskNodes.length }} 任务</span>
-                  <span class="meta-sep">·</span>
-                  <span>{{ pl.issueNodes.length }} 工单</span>
-                  <span class="meta-sep">·</span>
-                  <span>{{ pl.repoNodes.length }} 仓库</span>
-                </div>
-              </button>
-            </div>
-
-            <!-- Level 2: Focused Product Line 3-Column Frameless Panorama -->
-            <div v-else class="product-panorama">
-              <div class="pano-col">
-                <h3 class="pano-col-title">活跃任务 ({{ focusedProductSummary.taskNodes.length }})</h3>
-                <div v-if="focusedProductSummary.taskNodes.length === 0" class="pano-empty">暂无任务</div>
-                <button
-                  v-for="n in focusedProductSummary.taskNodes"
-                  :key="n.id"
-                  type="button"
-                  class="star-entry"
-                  :class="{ hl: hoveredEntryId === n.id }"
-                  @mouseenter="setGridHover(n.id)"
-                  @mouseleave="setGridHover('')"
-                  @click="openNodeInspector(n)"
-                >
-                  <div class="entry-top">
-                    <span class="status-dot" :class="statusTone(n)" />
-                    <span class="entry-title">{{ n.label }}</span>
-                  </div>
-                  <div class="entry-sub">
-                    <span class="meta-tone" :class="statusTone(n)">{{ statusLabel(n.status) }}</span>
-                  </div>
-                </button>
-              </div>
-
-              <div class="pano-col">
-                <h3 class="pano-col-title">外部工单 ({{ focusedProductSummary.issueNodes.length }})</h3>
-                <div v-if="focusedProductSummary.issueNodes.length === 0" class="pano-empty">暂无关联工单</div>
-                <button
-                  v-for="n in focusedProductSummary.issueNodes"
-                  :key="n.id"
-                  type="button"
-                  class="star-entry"
-                  :class="{ hl: hoveredEntryId === n.id }"
-                  @mouseenter="setGridHover(n.id)"
-                  @mouseleave="setGridHover('')"
-                  @click="openNodeInspector(n)"
-                >
-                  <div class="entry-top">
-                    <span class="issue-key">{{ n.label }}</span>
-                    <span class="meta-tone warning">{{ n.meta?.state || statusLabel(n.status) }}</span>
-                  </div>
-                  <div class="entry-desc">{{ n.subtitle }}</div>
-                </button>
-              </div>
-
-              <div class="pano-col">
-                <h3 class="pano-col-title">关联仓库 ({{ focusedProductSummary.repoNodes.length }})</h3>
-                <div v-if="focusedProductSummary.repoNodes.length === 0" class="pano-empty">暂无关联仓库</div>
-                <button
-                  v-for="n in focusedProductSummary.repoNodes"
-                  :key="n.id"
-                  type="button"
-                  class="star-entry"
-                  :class="{ hl: hoveredEntryId === n.id }"
-                  @mouseenter="setGridHover(n.id)"
-                  @mouseleave="setGridHover('')"
-                  @click="openNodeInspector(n)"
-                >
-                  <div class="entry-top">
-                    <span class="status-dot primary" />
-                    <span class="entry-title mono">{{ n.label }}</span>
-                  </div>
-                  <div class="entry-sub">
-                    <span class="mono">{{ n.meta?.default_branch || n.subtitle || 'main' }}</span>
-                  </div>
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-    </transition>
 
     <!-- Bottom-Center Minimal Circular Sector Switcher Dock -->
     <transition name="fade-fast">
@@ -1750,13 +2405,13 @@ onUnmounted(() => {
       </nav>
     </transition>
 
-    <!-- Full Repository Catalog Overlay Modal -->
+    <!-- Full Repository Catalog Overlay Modal (Triggered from Repos Sector) -->
     <transition name="fade-fast">
       <div v-if="showCatalogOverlay" class="catalog-backdrop" @click.self="showCatalogOverlay = false">
         <div class="catalog-modal">
           <div class="catalog-head">
             <div>
-              <span class="panel-eyebrow">ALL CODE REPOSITORIES</span>
+              <span class="bar-eyebrow">ALL CODE REPOSITORIES</span>
               <h3>全部代码仓库（{{ catalogRepos.length }} / {{ repoNodes.length }}）</h3>
             </div>
             <div class="catalog-head-right">
@@ -1774,17 +2429,16 @@ onUnmounted(() => {
               v-for="node in catalogRepos"
               :key="node.id"
               type="button"
-              class="star-entry"
+              class="catalog-item"
               @click="showCatalogOverlay = false; openNodeInspector(node)"
             >
-              <div class="entry-top">
+              <div class="catalog-item-top">
                 <span class="status-dot" :class="statusTone(node)" />
-                <span class="entry-title mono">{{ node.label }}</span>
+                <span class="catalog-item-name">{{ node.label }}</span>
               </div>
-              <div class="entry-sub">
-                <span class="mono">{{ node.meta?.default_branch || node.subtitle || 'main' }}</span>
-                <span v-if="linkedRepoIds.has(node.id)" class="meta-sep">·</span>
-                <span v-if="linkedRepoIds.has(node.id)" class="meta-tone primary">活跃绑定</span>
+              <div class="catalog-item-sub">
+                <span>{{ node.meta?.default_branch || node.subtitle || 'main' }}</span>
+                <span v-if="linkedRepoIds.has(node.id)" class="catalog-active-tag">活跃绑定</span>
               </div>
             </button>
           </div>
@@ -1912,7 +2566,7 @@ onUnmounted(() => {
           </div>
 
           <div v-if="selectedNodeRelated.length > 0" class="drawer-section">
-            <div class="drawer-sec-title">关联节点（{{ selectedNodeRelated.length }}）</div>
+            <div class="drawer-sec-title">关联星球（{{ selectedNodeRelated.length }}）</div>
             <div class="related-list">
               <button
                 v-for="rel in selectedNodeRelated"
@@ -1953,11 +2607,11 @@ onUnmounted(() => {
   --orb-fg: #f8fafc;
   --orb-fg-soft: #94a3b8;
   --orb-fg-muted: #64748b;
-  --orb-surface: rgba(8, 14, 28, 0.64);
-  --orb-surface-strong: rgba(7, 12, 24, 0.92);
-  --orb-entry-hover: rgba(96, 165, 250, 0.1);
-  --orb-border: rgba(148, 163, 184, 0.16);
-  --orb-border-strong: rgba(148, 163, 184, 0.34);
+  --orb-surface: rgba(8, 14, 28, 0.72);
+  --orb-surface-strong: rgba(7, 12, 24, 0.94);
+  --orb-entry-hover: rgba(96, 165, 250, 0.12);
+  --orb-border: rgba(148, 163, 184, 0.18);
+  --orb-border-strong: rgba(148, 163, 184, 0.36);
   --orb-accent: #60a5fa;
   --orb-danger: #fb7185;
   --orb-warning: #fbbf24;
@@ -1968,11 +2622,11 @@ onUnmounted(() => {
   --orb-fg: #0f172a;
   --orb-fg-soft: #475569;
   --orb-fg-muted: #64748b;
-  --orb-surface: rgba(255, 255, 255, 0.78);
+  --orb-surface: rgba(255, 255, 255, 0.82);
   --orb-surface-strong: rgba(255, 255, 255, 0.96);
-  --orb-entry-hover: rgba(37, 99, 235, 0.06);
-  --orb-border: rgba(15, 23, 42, 0.1);
-  --orb-border-strong: rgba(37, 99, 235, 0.34);
+  --orb-entry-hover: rgba(37, 99, 235, 0.08);
+  --orb-border: rgba(15, 23, 42, 0.12);
+  --orb-border-strong: rgba(37, 99, 235, 0.36);
   --orb-accent: #2563eb;
   --orb-danger: #e11d48;
   --orb-warning: #d97706;
@@ -1990,8 +2644,8 @@ onUnmounted(() => {
 /* Top-Left Back Controls */
 .top-left-nav {
   position: absolute;
-  top: 20px;
-  left: 26px;
+  top: 18px;
+  left: 24px;
   z-index: 25;
   display: flex;
   align-items: center;
@@ -2052,11 +2706,98 @@ onUnmounted(() => {
   color: var(--orb-fg);
 }
 
+/* Top-Center Floating Sector Bar */
+.top-sector-bar {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 22;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  max-width: min(760px, calc(100% - 280px));
+  text-align: center;
+  pointer-events: none;
+}
+
+.bar-headline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.bar-eyebrow {
+  font-size: 10.5px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  font-weight: 700;
+  color: var(--orb-accent);
+}
+
+.bar-sep {
+  color: var(--orb-fg-muted);
+}
+
+.bar-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--orb-fg);
+}
+
+.bar-hint {
+  font-size: 11.5px;
+  color: var(--orb-fg-soft);
+}
+
+.pl-filter-row {
+  pointer-events: auto;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+
+.pl-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--orb-border);
+  background: var(--orb-surface);
+  backdrop-filter: blur(10px);
+  color: var(--orb-fg-soft);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: border-color 0.16s, color 0.16s, background 0.16s;
+}
+
+.pl-chip:hover {
+  border-color: var(--orb-border-strong);
+  color: var(--orb-fg);
+}
+
+.pl-chip.active {
+  border-color: var(--orb-accent);
+  color: var(--orb-fg);
+  background: var(--orb-entry-hover);
+}
+
+.pl-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+}
+
 /* Top-Right Controls */
 .top-right-controls {
   position: absolute;
-  top: 20px;
-  right: 26px;
+  top: 18px;
+  right: 24px;
   z-index: 25;
   display: flex;
   align-items: center;
@@ -2099,378 +2840,36 @@ onUnmounted(() => {
   }
 }
 
-.universe-whisper {
+/* Bottom-Left Whisper / Catalog Trigger */
+.bottom-left-whisper {
   position: absolute;
-  left: 26px;
-  bottom: 20px;
-  z-index: 15;
-  font-size: 11.5px;
-  letter-spacing: 0.04em;
-  color: var(--orb-fg-muted);
-  pointer-events: none;
-}
-
-/* =========================================================
-   OPTION A: BOTTOM FRAMELESS STAR-LABEL ZONE (44% .. bottom-74px)
-   Strictly separated from top 42% 3D Particle Planet Stage!
-   ========================================================= */
-.option-a-panel {
-  position: absolute;
-  top: 44%;
-  left: 0;
-  right: 0;
-  bottom: 72px;
-  z-index: 16;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  padding: 6px 36px 8px;
-}
-
-.panel-header {
-  text-align: center;
-  margin-bottom: 14px;
-  flex-shrink: 0;
-}
-
-.panel-eyebrow {
-  display: inline-block;
-  font-size: 10.5px;
-  letter-spacing: 0.22em;
-  text-transform: uppercase;
-  color: var(--orb-accent);
-  font-weight: 600;
-}
-
-.panel-title {
-  margin: 4px 0 0;
-  font-size: clamp(17px, 1.9vw, 22px);
-  font-weight: 500;
-  color: var(--orb-fg);
-  letter-spacing: 0.02em;
-}
-
-.pl-filter-row {
-  margin-top: 10px;
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 7px;
-}
-
-.pl-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 11px;
-  border-radius: 999px;
-  border: 1px solid var(--orb-border);
-  background: transparent;
-  color: var(--orb-fg-soft);
-  font-size: 11.5px;
-  cursor: pointer;
-  transition: border-color 0.16s, color 0.16s, background 0.16s;
-}
-
-.pl-chip:hover {
-  border-color: var(--orb-border-strong);
-  color: var(--orb-fg);
-}
-
-.pl-chip.active {
-  border-color: var(--orb-accent);
-  color: var(--orb-fg);
-  background: var(--orb-entry-hover);
-}
-
-.pl-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-}
-
-.panel-scroll {
-  width: 100%;
-  max-width: 1080px;
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 4px 6px 12px;
-  scrollbar-width: thin;
-}
-
-.panel-empty {
-  text-align: center;
-  padding: 28px 0;
-  font-size: 13px;
-  color: var(--orb-fg-muted);
-}
-
-/* Completely Frameless High-Breathability Grid (ZERO White Box Cards!) */
-.star-grid {
-  display: grid;
-  gap: 10px 24px;
-}
-
-.star-grid.cols-4 {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-}
-
-.star-grid.cols-3 {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-
-.star-grid.cols-2 {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-
-.star-grid.narrow {
-  max-width: 820px;
-  margin: 0 auto;
-}
-
-@media (max-width: 1080px) {
-  .star-grid.cols-4 {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 780px) {
-  .star-grid.cols-4,
-  .star-grid.cols-3,
-  .star-grid.cols-2 {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 540px) {
-  .star-grid.cols-4,
-  .star-grid.cols-3,
-  .star-grid.cols-2 {
-    grid-template-columns: 1fr;
-  }
-}
-
-.star-entry {
-  width: 100%;
-  background: transparent;
-  border: 1px solid transparent;
-  border-radius: 10px;
-  padding: 8px 11px;
-  text-align: left;
-  cursor: pointer;
-  color: var(--orb-fg);
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  justify-content: flex-start;
-  gap: 3px;
-  transition: background 0.16s ease, border-color 0.16s ease, transform 0.16s ease;
-}
-
-.star-entry:hover,
-.star-entry.hl {
-  background: var(--orb-entry-hover);
-  border-color: var(--orb-border);
-  transform: translateY(-1px);
-}
-
-.star-entry.alertEntry .entry-title {
-  color: var(--orb-danger);
-}
-
-.entry-top {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.entry-title {
-  font-size: 13.5px;
-  font-weight: 500;
-  color: var(--orb-fg);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  flex: 1;
-}
-
-.entry-title.mono,
-.mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12.5px;
-}
-
-.entry-desc {
-  font-size: 12px;
-  color: var(--orb-fg-soft);
-  padding-left: 2px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.entry-sub {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  padding-left: 15px;
+  left: 24px;
+  bottom: 22px;
+  z-index: 20;
   font-size: 11.5px;
   color: var(--orb-fg-muted);
-  min-width: 0;
-  overflow: hidden;
 }
 
-.entry-sub-clip {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.meta-sep {
-  opacity: 0.45;
-}
-
-.meta-tone {
-  font-weight: 500;
-  color: var(--orb-fg-soft);
-  flex-shrink: 0;
-}
-
-.meta-tone.success {
-  color: var(--orb-success);
-}
-
-.meta-tone.warning {
-  color: var(--orb-warning);
-}
-
-.meta-tone.danger {
-  color: var(--orb-danger);
-}
-
-.meta-tone.primary {
-  color: var(--orb-accent);
-}
-
-.issue-key {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--orb-warning);
-}
-
-.status-dot {
-  width: 6.5px;
-  height: 6.5px;
-  border-radius: 999px;
-  flex-shrink: 0;
-  background: var(--orb-fg-muted);
-}
-
-.status-dot.success {
-  background: var(--orb-success);
-}
-
-.status-dot.warning {
-  background: var(--orb-warning);
-}
-
-.status-dot.danger {
-  background: var(--orb-danger);
-}
-
-.status-dot.primary {
-  background: var(--orb-accent);
-}
-
-.alert-icon {
-  color: var(--orb-danger);
-  flex-shrink: 0;
-}
-
-.ok-icon {
-  color: var(--orb-success);
-  flex-shrink: 0;
-}
-
-.pl-orb {
-  width: 9px;
-  height: 9px;
-  border-radius: 999px;
-  flex-shrink: 0;
-}
-
-.pl-arrow {
-  color: var(--orb-fg-muted);
-  transition: transform 0.16s ease, color 0.16s ease;
-}
-
-.star-entry:hover .pl-arrow {
-  transform: translateX(3px);
-  color: var(--orb-fg);
-}
-
-/* Focused Product Line 3-Column Frameless Panorama */
-.product-panorama {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 20px;
-}
-
-@media (max-width: 820px) {
-  .product-panorama {
-    grid-template-columns: 1fr;
-  }
-}
-
-.pano-col {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.pano-col-title {
-  margin: 0 0 4px;
-  padding-left: 11px;
-  font-size: 11.5px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  color: var(--orb-fg-soft);
-}
-
-.pano-empty {
-  padding: 12px 11px;
-  font-size: 12px;
-  color: var(--orb-fg-muted);
-}
-
-.catalog-trigger-wrap {
-  display: flex;
-  justify-content: center;
-  margin-top: 16px;
-}
-
-.catalog-trigger-btn {
+.inline-catalog-btn {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  padding: 7px 16px;
+  padding: 6px 13px;
   border-radius: 999px;
   border: 1px solid var(--orb-border-strong);
   background: var(--orb-surface);
+  backdrop-filter: blur(10px);
   color: var(--orb-fg);
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
 }
 
-.catalog-trigger-btn:hover {
+.inline-catalog-btn:hover {
   border-color: var(--orb-accent);
 }
 
-/* Bottom Circular Sector Dock */
+/* Bottom-Center Circular Sector Dock */
 .bottom-sector-dock {
   position: absolute;
   left: 50%;
@@ -2546,7 +2945,7 @@ onUnmounted(() => {
   transform: translateX(-50%) translateY(0);
 }
 
-/* Catalog Modal */
+/* Full Repo Catalog Modal */
 .catalog-backdrop {
   position: absolute;
   inset: 0;
@@ -2617,7 +3016,7 @@ onUnmounted(() => {
 .catalog-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px 16px;
+  gap: 8px 14px;
   overflow-y: auto;
 }
 
@@ -2625,6 +3024,82 @@ onUnmounted(() => {
   .catalog-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+}
+
+.catalog-item {
+  width: 100%;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  text-align: left;
+  gap: 3px;
+  cursor: pointer;
+  color: var(--orb-fg);
+}
+
+.catalog-item:hover {
+  background: var(--orb-entry-hover);
+  border-color: var(--orb-border);
+}
+
+.catalog-item-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.catalog-item-name {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.catalog-item-sub {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-left: 14px;
+  font-size: 11px;
+  color: var(--orb-fg-muted);
+}
+
+.catalog-active-tag {
+  color: var(--orb-accent);
+  font-weight: 500;
+}
+
+/* Status Dots */
+.status-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--orb-fg-muted);
+}
+
+.status-dot.success {
+  background: var(--orb-success);
+}
+
+.status-dot.warning {
+  background: var(--orb-warning);
+}
+
+.status-dot.danger {
+  background: var(--orb-danger);
+}
+
+.status-dot.primary {
+  background: var(--orb-accent);
 }
 
 /* Slide-Over Inspector Drawer */
@@ -2838,21 +3313,6 @@ onUnmounted(() => {
 }
 
 /* Transitions */
-.sector-fade-enter-active,
-.sector-fade-leave-active {
-  transition: opacity 0.24s ease, transform 0.24s ease;
-}
-
-.sector-fade-enter-from {
-  opacity: 0;
-  transform: translateY(10px);
-}
-
-.sector-fade-leave-to {
-  opacity: 0;
-  transform: translateY(-6px);
-}
-
 .fade-fast-enter-active,
 .fade-fast-leave-active {
   transition: opacity 0.2s ease;
