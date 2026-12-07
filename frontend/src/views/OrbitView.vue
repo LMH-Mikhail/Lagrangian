@@ -1162,9 +1162,9 @@ function drawFrame(dt: number) {
       hitZones.push({ x: px, y: py, r: 42, kind: 'portal', portalId: portal.id })
       drawParticlePlanet(ctx, px, py, planetR, col, portal.hasRing, emph, dim, elapsed * 0.55 + idx, dark)
 
-      // Guaranteed zero-overlap label placement (top planet puts label cleanly below? No: above if room, else cleanly below)
-      const labelAbove = portal.angleDeg === -90 && py > 92
-      const baseY = labelAbove ? py - planetR - 26 : py + planetR + 18
+      // Guaranteed zero-overlap label placement with generous clearance above the top planet halo
+      const labelAbove = portal.angleDeg === -90 && py > 100
+      const baseY = labelAbove ? py - planetR - 48 : py + planetR + 20
 
       ctx.save()
       ctx.globalAlpha = dim ? 0.28 : 1
