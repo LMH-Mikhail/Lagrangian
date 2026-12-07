@@ -127,36 +127,63 @@ func (c *Client) TestConnection(ctx context.Context) (string, error) {
 }
 
 // ListProjects returns repositories accessible to the authenticated user.
-func (c *Client) ListProjects(ctx context.Context, search string, perPage int) ([]Project, error) {
-	if perPage <= 0 || perPage > 100 {
-		perPage = 30
+func (c *Client) ListProjects(ctx context.Context, search string, limit int) ([]Project, error) {
+	if limit <= 0 {
+		limit = 200
 	}
-	q := url.Values{}
-	q.Set("sort", "updated")
-	q.Set("per_page", strconv.Itoa(perPage))
-	var raw []struct {
-		ID            int    `json:"id"`
-		Name          string `json:"name"`
-		FullName      string `json:"full_name"`
-		DefaultBranch string `json:"default_branch"`
-		HTMLURL       string `json:"html_url"`
-	}
-	if err := c.getJSON(ctx, "/user/repos", q, &raw); err != nil {
-		return nil, err
+	if limit > 500 {
+		limit = 500
 	}
 	needle := strings.ToLower(strings.TrimSpace(search))
-	out := make([]Project, 0, len(raw))
-	for _, r := range raw {
-		if needle != "" && !strings.Contains(strings.ToLower(r.FullName), needle) && !strings.Contains(strings.ToLower(r.Name), needle) {
-			continue
+	out := make([]Project, 0, min(limit, 100))
+	seen := make(map[string]bool, min(limit, 100))
+	for page := 1; len(out) < limit && page <= 10; page++ {
+		perPage := 100
+		if needle == "" {
+			if rem := limit - len(out); rem < perPage {
+				perPage = rem
+			}
 		}
-		out = append(out, Project{
-			ID:                r.ID,
-			Name:              r.Name,
-			PathWithNamespace: r.FullName,
-			DefaultBranch:     r.DefaultBranch,
-			WebURL:            r.HTMLURL,
-		})
+		q := url.Values{}
+		q.Set("sort", "updated")
+		q.Set("per_page", strconv.Itoa(perPage))
+		q.Set("page", strconv.Itoa(page))
+		var raw []struct {
+			ID            int    `json:"id"`
+			Name          string `json:"name"`
+			FullName      string `json:"full_name"`
+			DefaultBranch string `json:"default_branch"`
+			HTMLURL       string `json:"html_url"`
+		}
+		if err := c.getJSON(ctx, "/user/repos", q, &raw); err != nil {
+			if page == 1 {
+				return nil, err
+			}
+			break
+		}
+		for _, r := range raw {
+			if needle != "" && !strings.Contains(strings.ToLower(r.FullName), needle) && !strings.Contains(strings.ToLower(r.Name), needle) {
+				continue
+			}
+			key := strings.ToLower(strings.TrimSpace(r.FullName))
+			if key == "" || seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, Project{
+				ID:                r.ID,
+				Name:              r.Name,
+				PathWithNamespace: r.FullName,
+				DefaultBranch:     r.DefaultBranch,
+				WebURL:            r.HTMLURL,
+			})
+			if len(out) >= limit {
+				break
+			}
+		}
+		if len(raw) < perPage {
+			break
+		}
 	}
 	return out, nil
 }

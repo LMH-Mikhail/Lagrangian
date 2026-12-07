@@ -130,3 +130,68 @@ func TestQueryBranchesSortSearchAndPagination(t *testing.T) {
 		t.Fatalf("expected name_asc order [a-fix, z-fix], got %+v", gotAlpha)
 	}
 }
+
+func TestListProjectsPaginationAndNonMembershipFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/api/v4/projects" {
+			http.Error(w, `{"message":"404"}`, http.StatusNotFound)
+			return
+		}
+		q := r.URL.Query()
+		search := q.Get("search")
+		membership := q.Get("membership")
+		if search == "internal-only" {
+			if membership == "true" {
+				_ = json.NewEncoder(w).Encode([]Project{})
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]Project{
+				{ID: 999, Name: "internal-only", PathWithNamespace: "org/internal-only", DefaultBranch: "main"},
+			})
+			return
+		}
+		if q.Get("page") == "1" {
+			items := make([]Project, 0, 100)
+			for i := 0; i < 100; i++ {
+				items = append(items, Project{
+					ID:                i + 1,
+					Name:              fmt.Sprintf("repo-%03d", i+1),
+					PathWithNamespace: fmt.Sprintf("grp/repo-%03d", i+1),
+				})
+			}
+			_ = json.NewEncoder(w).Encode(items)
+			return
+		}
+		if q.Get("page") == "2" {
+			_ = json.NewEncoder(w).Encode([]Project{
+				{ID: 101, Name: "repo-101", PathWithNamespace: "grp/repo-101"},
+				{ID: 102, Name: "repo-102", PathWithNamespace: "grp/repo-102"},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode([]Project{})
+	}))
+	defer srv.Close()
+
+	c := New(Config{ID: "gl-1", Name: "TestGL", BaseURL: srv.URL, AuthType: "pat", Secret: "pat-token"})
+	ctx := context.Background()
+
+	// 1. Pagination collects >100 projects across pages
+	all, err := c.ListProjects(ctx, "", 500)
+	if err != nil {
+		t.Fatalf("ListProjects paged failed: %v", err)
+	}
+	if len(all) != 102 {
+		t.Fatalf("expected 102 projects across 2 pages, got %d", len(all))
+	}
+
+	// 2. Search falls back without membership=true when membership query returns empty
+	hit, err := c.ListProjects(ctx, "internal-only", 500)
+	if err != nil {
+		t.Fatalf("ListProjects fallback failed: %v", err)
+	}
+	if len(hit) != 1 || hit[0].PathWithNamespace != "org/internal-only" {
+		t.Fatalf("expected org/internal-only from non-membership fallback, got %+v", hit)
+	}
+}

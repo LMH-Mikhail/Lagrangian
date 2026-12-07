@@ -391,7 +391,7 @@ func (s *Service) fetchRemoteHostSourceRepos(ctx context.Context, src domain.Rep
 	if len(src.SelectedProjects) > 0 {
 		// Also pull metadata via ListProjects if possible; fallback to direct path
 		byPath := map[string]remoteProj{}
-		if projs, perr := client.ListProjects(ctx, src.SearchFilter, 100); perr == nil {
+		if projs, perr := client.ListProjects(ctx, src.SearchFilter, 500); perr == nil {
 			for _, p := range projs {
 				byPath[strings.ToLower(p.PathWithNamespace)] = remoteProj{
 					Name:          p.Name,
@@ -413,7 +413,7 @@ func (s *Service) fetchRemoteHostSourceRepos(ctx context.Context, src domain.Rep
 			}
 		}
 	} else {
-		projs, err := client.ListProjects(ctx, src.SearchFilter, 30)
+		projs, err := client.ListProjects(ctx, src.SearchFilter, 500)
 		if err != nil {
 			return nil, err
 		}

@@ -148,21 +148,71 @@ func (c *Client) TestConnection(ctx context.Context) (string, error) {
 	return "authenticated", nil
 }
 
+func (c *Client) listProjectsPaged(ctx context.Context, search string, limit int, membershipOnly bool) ([]Project, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	trimmedSearch := strings.TrimSpace(search)
+	out := make([]Project, 0, min(limit, 100))
+	seen := make(map[string]bool, min(limit, 100))
+	for page := 1; len(out) < limit && page <= 10; page++ {
+		remaining := limit - len(out)
+		perPage := 100
+		if remaining < perPage {
+			perPage = remaining
+		}
+		q := url.Values{}
+		if membershipOnly {
+			q.Set("membership", "true")
+		}
+		q.Set("simple", "true")
+		q.Set("order_by", "last_activity_at")
+		q.Set("per_page", fmt.Sprintf("%d", perPage))
+		q.Set("page", fmt.Sprintf("%d", page))
+		if trimmedSearch != "" {
+			q.Set("search", trimmedSearch)
+		}
+		var pageItems []Project
+		if err := c.getJSON(ctx, "/api/v4/projects", q, &pageItems); err != nil {
+			if page == 1 {
+				return nil, err
+			}
+			break
+		}
+		for _, p := range pageItems {
+			key := strings.ToLower(strings.TrimSpace(p.PathWithNamespace))
+			if key == "" {
+				key = fmt.Sprintf("id:%d", p.ID)
+			}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, p)
+			if len(out) >= limit {
+				break
+			}
+		}
+		if len(pageItems) < perPage {
+			break
+		}
+	}
+	return out, nil
+}
+
 func (c *Client) ListProjects(ctx context.Context, search string, limit int) ([]Project, error) {
-	if limit <= 0 || limit > 100 {
-		limit = 30
-	}
-	q := url.Values{}
-	q.Set("membership", "true")
-	q.Set("simple", "true")
-	q.Set("order_by", "last_activity_at")
-	q.Set("per_page", fmt.Sprintf("%d", limit))
-	if s := strings.TrimSpace(search); s != "" {
-		q.Set("search", s)
-	}
-	var out []Project
-	if err := c.getJSON(ctx, "/api/v4/projects", q, &out); err != nil {
+	out, err := c.listProjectsPaged(ctx, search, limit, true)
+	if err != nil {
 		return nil, err
+	}
+	// Fallback without membership=true when searching for visible group/internal repos.
+	if len(out) == 0 && strings.TrimSpace(search) != "" {
+		if fallback, ferr := c.listProjectsPaged(ctx, search, limit, false); ferr == nil && len(fallback) > 0 {
+			return fallback, nil
+		}
 	}
 	return out, nil
 }

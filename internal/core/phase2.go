@@ -542,7 +542,7 @@ func (s *Service) CodeHostProjects(ctx context.Context, connID, search string) (
 	if err != nil {
 		return nil, err
 	}
-	return client.ListProjects(ctx, search, 30)
+	return client.ListProjects(ctx, search, 500)
 }
 
 // CodeHostMergeRequests lists MRs/PRs from any registered CodeHost connection using a unified contract.

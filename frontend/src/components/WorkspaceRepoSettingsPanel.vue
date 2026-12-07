@@ -31,6 +31,7 @@ const syncingId = ref('')
 const deletingId = ref('')
 const loadingProjects = ref(false)
 const remoteProjects = ref<GitLabProject[]>([])
+const manualProjectPath = ref('')
 
 const errMsg = ref('')
 const noticeMsg = ref('')
@@ -118,6 +119,7 @@ function resetForm(keepMode?: RepoSourceMode) {
   form.selected_projects = []
   form.sync_after_save = true
   remoteProjects.value = []
+  manualProjectPath.value = ''
 }
 
 function selectMode(mode: RepoSourceMode) {
@@ -152,8 +154,9 @@ function startEdit(src: RepoSource) {
   form.max_depth = src.max_depth || 5
   form.search_filter = src.search_filter || ''
   form.selected_projects = [...(src.selected_projects || [])]
-  form.sync_after_save = false
+  form.sync_after_save = true
   remoteProjects.value = []
+  manualProjectPath.value = ''
   showSourceModal.value = true
 }
 
@@ -223,6 +226,44 @@ function selectAllRemoteProjects() {
 
 function clearSelectedRemoteProjects() {
   form.selected_projects = []
+}
+
+function normalizeManualProjectPath(raw: string): string {
+  let s = raw.trim()
+  if (!s) return ''
+  if (s.startsWith('git@')) {
+    const colon = s.indexOf(':')
+    if (colon >= 0) s = s.slice(colon + 1)
+  } else if (s.startsWith('http://') || s.startsWith('https://')) {
+    try {
+      const u = new URL(s)
+      s = u.pathname
+    } catch {
+      // keep raw
+    }
+  }
+  const dashIdx = s.indexOf('/-/')
+  if (dashIdx >= 0) s = s.slice(0, dashIdx)
+  s = s.replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '')
+  return s
+}
+
+function addManualRemoteProject() {
+  const path = normalizeManualProjectPath(manualProjectPath.value)
+  if (!path || !path.includes('/')) {
+    errMsg.value = '请输入有效的项目路径（如 group/repo 或完整 GitLab/GitHub 仓库 URL）'
+    return
+  }
+  errMsg.value = ''
+  const exists = form.selected_projects.some((p) => p.toLowerCase() === path.toLowerCase())
+  if (!exists) {
+    form.selected_projects.push(path)
+  }
+  manualProjectPath.value = ''
+}
+
+function removeSelectedRemoteProject(pathWithNs: string) {
+  form.selected_projects = form.selected_projects.filter((p) => p !== pathWithNs)
 }
 
 async function saveSource() {
@@ -687,9 +728,34 @@ onMounted(loadAll)
               </button>
             </div>
             <div class="row" style="flex-wrap: wrap; gap: 6px">
-              <span v-for="p in form.selected_projects" :key="p" class="badge">{{ p }}</span>
+              <span v-for="p in form.selected_projects" :key="p" class="badge selected-proj-chip">
+                <span>{{ p }}</span>
+                <button
+                  type="button"
+                  class="chip-remove-btn"
+                  title="移除该项目"
+                  @click="removeSelectedRemoteProject(p)"
+                >
+                  ×
+                </button>
+              </span>
             </div>
           </div>
+
+          <label class="field">
+            <span>手动添加项目路径（支持 group/repo 或完整仓库链接，列表中未显示时可直接添加）</span>
+            <div class="row" style="gap: 6px">
+              <input
+                v-model="manualProjectPath"
+                placeholder="例如：group/repo 或完整仓库 URL"
+                style="flex: 1; min-width: 0"
+                @keyup.enter.prevent="addManualRemoteProject"
+              />
+              <button type="button" style="flex-shrink: 0" @click="addManualRemoteProject">
+                添加路径
+              </button>
+            </div>
+          </label>
 
           <label class="row" style="cursor: pointer">
             <input v-model="form.sync_after_save" type="checkbox" style="width: auto" />
@@ -824,6 +890,24 @@ onMounted(loadAll)
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.selected-proj-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.chip-remove-btn {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  line-height: 1;
+  font-size: 13px;
+  opacity: 0.7;
+}
+.chip-remove-btn:hover {
+  opacity: 1;
 }
 @media (max-width: 900px) {
   .mode-grid,
