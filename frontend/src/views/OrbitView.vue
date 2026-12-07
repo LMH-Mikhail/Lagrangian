@@ -13,18 +13,28 @@ import {
   PhPause,
   PhPlanet,
   PhPlay,
+  PhSlidersHorizontal,
   PhSquaresFour,
   PhTicket,
   PhX,
 } from '@phosphor-icons/vue'
 import { api } from '../api/client'
-import type { OrbitEdge, OrbitNode, OrbitSnapshot } from '../types/models'
+import type { AppConfig, OrbitEdge, OrbitNode, OrbitSnapshot } from '../types/models'
+import {
+  assignOrbitRings,
+  formatJoinedAtShort,
+  getOrbitSectorConfig,
+  normalizeOrbitConfig,
+  pickProductLineJoinedAt,
+  type OrbitSectorKey,
+} from '../utils/orbitLayout'
 import { useTheme } from '../utils/theme'
 
 const { isDark } = useTheme()
 
 const props = defineProps<{
   snapshot: OrbitSnapshot | null
+  config?: AppConfig | null
   loading: boolean
 }>()
 
@@ -52,6 +62,7 @@ const emit = defineEmits<{
   (e: 'refresh'): void
   (e: 'open-task', taskId: string): void
   (e: 'navigate', tab: NavTab, target?: string | NavTarget): void
+  (e: 'config-updated', cfg: AppConfig): void
 }>()
 
 type SectorId = 'tasks' | 'products' | 'components' | 'repos' | 'issues'
@@ -512,7 +523,7 @@ interface MapStar {
   id: string
   label: string
   sublabel: string
-  ring: 0 | 1 | 2 // 0 = center star, 1 = inner focus ring, 2 = outer ring
+  ring: number // 0 = center star, 1..N = concentric rings (inner to outer)
   radius: number
   colorDark: string
   colorLight: string
@@ -548,6 +559,7 @@ interface SteadyMapData {
   centerColorLight: string
   stars: MapStar[]
   links: MapLink[]
+  ringCount?: number
   ring1Label?: string
   ring2Label?: string
   showAsteroidBelt?: boolean
@@ -661,6 +673,15 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
 
     // Level 1: All Product-Line Clusters + Cross-Product Shared-Repo Gravity Bridges
     const pls = productLineSummaries.value
+    const plCfg = getOrbitSectorConfig(props.config, 'products')
+    const plAssign = assignOrbitRings(
+      pls.map((pl) => ({
+        id: `pl:${pl.name}`,
+        label: pl.name,
+        joinedAt: pickProductLineJoinedAt([...pl.taskNodes, ...pl.repoNodes, ...pl.issueNodes], plCfg.sort_order),
+      })),
+      plCfg,
+    )
     for (const pl of pls) {
       const weight = pl.taskNodes.length * 2 + pl.issueNodes.length + pl.repoNodes.length
       const satD = [
@@ -675,7 +696,7 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
         id: `pl:${pl.name}`,
         label: pl.name,
         sublabel: `${pl.taskNodes.length} 任务 · ${pl.issueNodes.length} 工单 · ${pl.repoNodes.length} 仓库`,
-        ring: 1,
+        ring: plAssign.get(`pl:${pl.name}`)?.ring ?? 1,
         radius: 18 + Math.min(14, Math.sqrt(Math.max(1, weight)) * 3.4),
         colorDark: pl.accentDark,
         colorLight: pl.accentLight,
@@ -720,25 +741,26 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
       centerColorLight: '#7c3aed',
       stars,
       links,
+      ringCount: plCfg.ring_count,
     }
   }
 
-  // --- 2. ACTIVE TASKS STAR MAP (Priority-Ringed + Linked Repo/Issue Orbits!) ---
+  // --- 2. ACTIVE TASKS STAR MAP (User-Configurable Multi-Ring + Join-Time Default!) ---
   if (s === 'tasks') {
     const plFilter = selectedProductLine.value
     const list = plFilter
       ? taskNodes.value.filter((n) => (n.meta?.product_line || '未分组') === plFilter)
       : taskNodes.value
 
-    const innerTasks = list.filter((t) => t.status === 'blocked' || t.status === 'in_progress')
-    const outerTasks = list.filter((t) => t.status !== 'blocked' && t.status !== 'in_progress')
+    const taskCfg = getOrbitSectorConfig(props.config, 'tasks')
+    const taskAssign = assignOrbitRings(
+      list.map((t) => ({ id: t.id, label: t.label, joinedAt: t.meta?.joined_at })),
+      taskCfg,
+    )
 
-    // If all tasks are on one ring and > 7, balance cleanly across 2 rings while keeping blocked/in_progress inner
-    const useTwoRings = list.length > 6
-    const pushTask = (t: OrbitNode, ring: 1 | 2) => {
+    for (const t of list) {
       const [cd, cl] = toneHex(statusTone(t))
       const deg = degMap.get(t.id) || 0
-      // Collect real linked satellite colors (issues + repos bound to this task)
       const satD: string[] = []
       const satL: string[] = []
       for (const e of allEdges.value) {
@@ -756,7 +778,7 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
         id: t.id,
         label: truncateText(t.label, 14),
         sublabel: `${statusLabel(t.status)}${t.meta?.product_line ? ` · ${t.meta.product_line}` : ''}`,
-        ring,
+        ring: taskAssign.get(t.id)?.ring ?? 1,
         radius: 12 + Math.min(9, deg * 2),
         colorDark: cd,
         colorLight: cl,
@@ -773,16 +795,6 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
         leaderNeeded: false,
         node: t,
       })
-    }
-
-    if (!useTwoRings) {
-      list.forEach((t) => pushTask(t, 1))
-    } else if (outerTasks.length >= 2 && innerTasks.length >= 2) {
-      innerTasks.forEach((t) => pushTask(t, 1))
-      outerTasks.forEach((t) => pushTask(t, 2))
-    } else {
-      const splitAt = Math.ceil(list.length * 0.45)
-      list.forEach((t, idx) => pushTask(t, idx < splitAt ? 1 : 2))
     }
 
     // Draw subtle shared-repo gravity arcs between tasks that touch the same repository!
@@ -822,8 +834,7 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
       centerColorLight: '#059669',
       stars,
       links,
-      ring1Label: useTwoRings ? '内环 · 核心推进' : undefined,
-      ring2Label: useTwoRings ? '外环 · 待验收 / 规划' : undefined,
+      ringCount: taskCfg.ring_count,
     }
   }
 
@@ -834,6 +845,12 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
       ? issueNodes.value.filter((n) => splitCSV(n.meta?.product_lines).includes(plFilter))
       : issueNodes.value
 
+    const issCfg = getOrbitSectorConfig(props.config, 'issues')
+    const issAssign = assignOrbitRings(
+      list.map((iss) => ({ id: iss.id, label: iss.label, joinedAt: iss.meta?.joined_at })),
+      issCfg,
+    )
+
     const linkedTaskNodes = new Map<string, OrbitNode>()
     for (const iss of list) {
       const bound = linkedIssueIds.value.has(iss.id)
@@ -841,7 +858,7 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
         id: iss.id,
         label: iss.label,
         sublabel: `${iss.meta?.state || statusLabel(iss.status)}${iss.subtitle ? ` · ${truncateText(iss.subtitle, 10)}` : ''}`,
-        ring: bound ? 1 : 2,
+        ring: issAssign.get(iss.id)?.ring ?? 1,
         radius: bound ? 15 : 13,
         colorDark: '#fbbf24',
         colorLight: '#d97706',
@@ -866,13 +883,14 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
         }
       }
     }
+    const outerTaskRing = Math.max(1, issCfg.ring_count)
     linkedTaskNodes.forEach((tn) => {
       const [cd, cl] = toneHex(statusTone(tn))
       stars.push({
         id: tn.id,
         label: truncateText(tn.label, 12),
         sublabel: `关联任务 · ${statusLabel(tn.status)}`,
-        ring: 2,
+        ring: outerTaskRing,
         radius: 12,
         colorDark: cd,
         colorLight: cl,
@@ -896,6 +914,7 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
       centerColorLight: '#d97706',
       stars,
       links,
+      ringCount: issCfg.ring_count,
     }
   }
 
@@ -906,16 +925,19 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
       ? repoNodes.value.filter((n) => splitCSV(n.meta?.product_lines).includes(plFilter))
       : activeRepoNodes.value
 
-    const splitAt = list.length > 7 ? Math.ceil(list.length * 0.42) : list.length
-    const sorted = [...list].sort((a, b) => (degMap.get(b.id) || 0) - (degMap.get(a.id) || 0) || a.label.localeCompare(b.label))
+    const repoCfg = getOrbitSectorConfig(props.config, 'repos')
+    const repoAssign = assignOrbitRings(
+      list.map((rep) => ({ id: rep.id, label: rep.label, joinedAt: rep.meta?.joined_at })),
+      repoCfg,
+    )
 
-    sorted.forEach((rep, idx) => {
+    for (const rep of list) {
       const deg = degMap.get(rep.id) || 0
       stars.push({
         id: rep.id,
         label: truncateText(rep.label, 16),
         sublabel: `${rep.meta?.default_branch || rep.subtitle || 'main'}${deg > 0 ? ` · ${deg} 任务` : ''}`,
-        ring: idx < splitAt ? 1 : 2,
+        ring: repoAssign.get(rep.id)?.ring ?? 1,
         radius: 12 + Math.min(10, deg * 3),
         colorDark: rep.status === 'dirty' ? '#fbbf24' : '#60a5fa',
         colorLight: rep.status === 'dirty' ? '#d97706' : '#2563eb',
@@ -930,7 +952,7 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
         leaderNeeded: false,
         node: rep,
       })
-    })
+    }
 
     return {
       centerLabel: plFilter || '代码仓库',
@@ -939,6 +961,7 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
       centerColorLight: '#2563eb',
       stars,
       links,
+      ringCount: repoCfg.ring_count,
       showAsteroidBelt: !plFilter && idleRepoCount.value > 0,
     }
   }
@@ -946,17 +969,20 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
   // --- 5. SYSTEM COMPONENTS TELEMETRY STAR MAP ---
   if (s === 'components') {
     const list = sortedComponents.value
-    const inner = list.filter((c) => c.status === 'degraded' || c.status === 'offline')
-    const healthy = list.filter((c) => c.status !== 'degraded' && c.status !== 'offline')
+    const compCfg = getOrbitSectorConfig(props.config, 'components')
+    const compAssign = assignOrbitRings(
+      list.map((c) => ({ id: c.id, label: c.label, joinedAt: c.meta?.joined_at })),
+      compCfg,
+    )
 
-    const pushComp = (c: OrbitNode, ring: 1 | 2) => {
+    for (const c of list) {
       const [cd, cl] = toneHex(statusTone(c))
       const isAlert = c.status === 'degraded' || c.status === 'offline'
       stars.push({
         id: c.id,
         label: truncateText(c.label, 14),
         sublabel: statusLabel(c.status),
-        ring,
+        ring: compAssign.get(c.id)?.ring ?? 1,
         radius: isAlert ? 18 : 11.5,
         colorDark: cd,
         colorLight: cl,
@@ -974,16 +1000,6 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
       links.push({ fromId: '__core__', toId: c.id, kind: 'telemetry', alert: isAlert })
     }
 
-    if (inner.length > 0) {
-      inner.forEach((c) => pushComp(c, 1))
-      // Put a few key online components on ring 1 too if healthy > 10 so ring 2 stays spacious
-      const moveToRing1 = healthy.length > 10 ? Math.min(4, healthy.length - 8) : 0
-      healthy.forEach((c, idx) => pushComp(c, idx < moveToRing1 ? 1 : 2))
-    } else {
-      const splitAt = Math.ceil(healthy.length * 0.4)
-      healthy.forEach((c, idx) => pushComp(c, idx < splitAt ? 1 : 2))
-    }
-
     return {
       centerLabel: '系统核心',
       centerSub: degradedComponents.value.length > 0 ? `${degradedComponents.value.length} 项异常` : '全部健康',
@@ -991,6 +1007,7 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
       centerColorLight: degradedComponents.value.length > 0 ? '#e11d48' : '#0284c7',
       stars,
       links,
+      ringCount: compCfg.ring_count,
     }
   }
 
@@ -1140,12 +1157,31 @@ const selectedProjectBranches = computed<string[]>(() => {
   return Array.from(set)
 })
 
+const savingNodeRing = ref(false)
+const nodeRingDraft = ref<number>(0) // 0 = auto, 1..N = pinned ring
+const nodeRingHint = ref('')
+
+const selectedNodeSector = computed<OrbitSectorKey | null>(() => {
+  const n = selectedNode.value
+  if (!n) return null
+  if (n.ring === 1) return 'tasks'
+  if (n.ring === 2) return 'issues'
+  if (n.ring === 3) return 'repos'
+  if (n.ring === 4) return 'components'
+  return null
+})
+
+const selectedNodeSectorConfig = computed(() =>
+  selectedNodeSector.value ? getOrbitSectorConfig(props.config, selectedNodeSector.value) : null,
+)
+
 watch(
-  selectedNode,
-  (node) => {
+  [selectedNode, () => props.config?.orbit],
+  ([node]) => {
     projectBranchHint.value = ''
     projectBranchCustomMode.value = false
     taskProductLineHint.value = ''
+    nodeRingHint.value = ''
     if (node && node.kind === 'project') {
       projectMainBranchDraft.value = node.meta?.default_branch || node.subtitle || 'main'
     } else {
@@ -1161,9 +1197,43 @@ watch(
     } else {
       taskProductLineDraft.value = ''
     }
+    const sec = selectedNodeSector.value
+    if (node && sec) {
+      const cfg = getOrbitSectorConfig(props.config, sec)
+      nodeRingDraft.value = cfg.node_rings[node.id] || 0
+    } else {
+      nodeRingDraft.value = 0
+    }
   },
   { immediate: true },
 )
+
+async function saveOrbitNodeRing() {
+  const node = selectedNode.value
+  const sec = selectedNodeSector.value
+  if (!node || !sec) return
+  savingNodeRing.value = true
+  nodeRingHint.value = ''
+  try {
+    const nextOrbit = normalizeOrbitConfig(props.config?.orbit)
+    const sc = nextOrbit.sectors[sec]
+    const nextMap = { ...sc.node_rings }
+    const val = Math.floor(Number(nodeRingDraft.value))
+    if (val >= 1 && val <= sc.ring_count) {
+      nextMap[node.id] = val
+    } else {
+      delete nextMap[node.id]
+    }
+    nextOrbit.sectors[sec] = { ...sc, node_rings: nextMap }
+    const updated = await api.updateSystemConfig({ orbit: nextOrbit })
+    emit('config-updated', updated)
+    nodeRingHint.value = val >= 1 ? `已固定至第 ${val} 层` : '已恢复按加入时间自动排布'
+  } catch (err) {
+    nodeRingHint.value = err instanceof Error ? err.message : '保存失败'
+  } finally {
+    savingNodeRing.value = false
+  }
+}
 
 async function saveOrbitTaskProductLine(clearOverride = false) {
   const node = selectedNode.value
@@ -1522,7 +1592,41 @@ function drawParticlePlanet(
   ctx.restore()
 }
 
-// 20-Pass Iterative AABB Label Collision Relaxation for Steady-State Star Map (Guaranteed Zero Overlap!)
+function computeSteadyRingRadii(
+  data: SteadyMapData,
+  w: number,
+  h: number,
+): { ringRadii: Map<number, { rx: number; ry: number }>; maxRing: number; availW: number; availH: number } {
+  const availW = Math.max(320, (w - (inspectorOpen.value ? 340 : 0)) * 0.86)
+  const availH = Math.max(340, (h - 190) * 0.86)
+  const zoom = mapZoom.value
+
+  let highestStarRing = 1
+  for (const st of data.stars) {
+    if (st.ring > highestStarRing) highestStarRing = st.ring
+  }
+  const maxRing = Math.max(highestStarRing, data.ringCount || 1)
+  const ringRadii = new Map<number, { rx: number; ry: number }>()
+
+  if (maxRing === 1) {
+    ringRadii.set(1, { rx: availW * 0.37 * zoom, ry: availH * 0.38 * zoom })
+  } else {
+    const innerFracX = maxRing >= 4 ? 0.16 : maxRing === 3 ? 0.20 : 0.25
+    const innerFracY = maxRing >= 4 ? 0.17 : maxRing === 3 ? 0.21 : 0.27
+    const outerFracX = 0.46
+    const outerFracY = 0.45
+    for (let r = 1; r <= maxRing; r++) {
+      const t = (r - 1) / (maxRing - 1)
+      ringRadii.set(r, {
+        rx: (innerFracX + (outerFracX - innerFracX) * t) * availW * zoom,
+        ry: (innerFracY + (outerFracY - innerFracY) * t) * availH * zoom,
+      })
+    }
+  }
+  return { ringRadii, maxRing, availW, availH }
+}
+
+// 22-Pass Iterative AABB Label Collision Relaxation for Steady-State Star Map (Guaranteed Zero Overlap!)
 function layoutSteadyStars(
   ctx: CanvasRenderingContext2D,
   data: SteadyMapData,
@@ -1534,33 +1638,20 @@ function layoutSteadyStars(
   const stars = data.stars
   if (stars.length === 0) return
 
-  const r1Stars = stars.filter((s) => s.ring === 1)
-  const r2Stars = stars.filter((s) => s.ring === 2)
-  const hasTwoRings = r1Stars.length > 0 && r2Stars.length > 0
+  const { ringRadii, maxRing } = computeSteadyRingRadii(data, w, h)
+  const firstRing = ringRadii.get(1) || { rx: 140, ry: 120 }
 
-  const availW = Math.max(320, (w - (inspectorOpen.value ? 340 : 0)) * 0.86)
-  const availH = Math.max(340, (h - 190) * 0.86)
-  const zoom = mapZoom.value
-
-  const r1X = (hasTwoRings ? availW * 0.25 : availW * 0.37) * zoom
-  const r1Y = (hasTwoRings ? availH * 0.27 : availH * 0.38) * zoom
-  const r2X = availW * 0.45 * zoom
-  const r2Y = availH * 0.44 * zoom
-
-  // Place Ring 1 stars evenly on generous steady-state ellipse
-  r1Stars.forEach((st, idx) => {
-    const a = (idx / Math.max(1, r1Stars.length)) * Math.PI * 2 - Math.PI / 2
-    st.x = cx + Math.cos(a) * r1X
-    st.y = cy + Math.sin(a) * r1Y
-  })
-
-  // Place Ring 2 stars with half-step angular offset so they naturally sit in Ring 1's gaps
-  const phaseOffset = r2Stars.length > 0 ? Math.PI / r2Stars.length : 0
-  r2Stars.forEach((st, idx) => {
-    const a = (idx / Math.max(1, r2Stars.length)) * Math.PI * 2 - Math.PI / 2 + phaseOffset
-    st.x = cx + Math.cos(a) * r2X
-    st.y = cy + Math.sin(a) * r2Y
-  })
+  for (let r = 1; r <= maxRing; r++) {
+    const bucket = stars.filter((s) => s.ring === r)
+    if (bucket.length === 0) continue
+    const geom = ringRadii.get(r) || firstRing
+    const phaseOffset = r % 2 === 0 ? Math.PI / bucket.length : 0
+    bucket.forEach((st, idx) => {
+      const a = (idx / Math.max(1, bucket.length)) * Math.PI * 2 - Math.PI / 2 + phaseOffset
+      st.x = cx + Math.cos(a) * geom.rx
+      st.y = cy + Math.sin(a) * geom.ry
+    })
+  }
 
   // Measure crisp label boxes & initialize outward from center
   ctx.font = '600 12.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
@@ -1576,7 +1667,7 @@ function layoutSteadyStars(
     const dy = st.y - cy
     const dist = Math.hypot(dx, dy) || 1
     // Default label cleanly below planet (or slightly outward near top)
-    if (dy < -r1Y * 0.65 && Math.abs(dx) < r1X * 0.6) {
+    if (dy < -firstRing.ry * 0.65 && Math.abs(dx) < firstRing.rx * 0.6) {
       st.lx = st.x
       st.ly = st.y - st.radius - st.lh * 0.5 - 10
     } else {
@@ -1914,17 +2005,9 @@ function drawFrame(dt: number) {
   }
   const hasFocus = Boolean(focusId)
 
-  // Draw clean steady-state orbital guides matching Ring 1 & Ring 2
-  const r1Stars = mapData.stars.filter((s) => s.ring === 1)
-  const r2Stars = mapData.stars.filter((s) => s.ring === 2)
-  const hasTwoRings = r1Stars.length > 0 && r2Stars.length > 0
-  const availW = Math.max(320, (w - (inspectorOpen.value ? 340 : 0)) * 0.86)
-  const availH = Math.max(340, (h - 190) * 0.86)
+  // Draw clean steady-state orbital guides for all active rings (1..N)
+  const { ringRadii, maxRing, availW, availH } = computeSteadyRingRadii(mapData, w, h)
   const zoom = mapZoom.value
-  const r1X = (hasTwoRings ? availW * 0.25 : availW * 0.37) * zoom
-  const r1Y = (hasTwoRings ? availH * 0.27 : availH * 0.38) * zoom
-  const r2X = availW * 0.45 * zoom
-  const r2Y = availH * 0.44 * zoom
 
   const drawGuideEllipse = (rx: number, ry: number, alpha: number, label?: string, atInner = false) => {
     ctx.save()
@@ -1942,8 +2025,13 @@ function drawFrame(dt: number) {
     ctx.restore()
   }
 
-  if (r1Stars.length > 0) drawGuideEllipse(r1X, r1Y, dark ? 0.16 : 0.18, mapData.ring1Label, true)
-  if (r2Stars.length > 0) drawGuideEllipse(r2X, r2Y, dark ? 0.13 : 0.14, mapData.ring2Label, false)
+  for (let r = 1; r <= maxRing; r++) {
+    const geom = ringRadii.get(r)
+    if (!geom) continue
+    const baseAlpha = dark ? Math.max(0.09, 0.17 - (r - 1) * 0.02) : Math.max(0.10, 0.19 - (r - 1) * 0.02)
+    const label = r === 1 ? mapData.ring1Label : r === 2 ? mapData.ring2Label : undefined
+    drawGuideEllipse(geom.rx, geom.ry, baseAlpha, label, r === 1)
+  }
 
   // Outer Asteroid Belt for idle/unlinked repos in Repos sector
   if (mapData.showAsteroidBelt) {
@@ -2342,6 +2430,14 @@ onUnmounted(() => {
     <!-- Minimal Top-Right Utility Controls -->
     <div class="top-right-controls">
       <button
+        class="util-icon-btn"
+        type="button"
+        title="配置星轨层级"
+        @click="emit('navigate', 'settings', { section: 'orbit_layout' })"
+      >
+        <PhSlidersHorizontal :size="15" />
+      </button>
+      <button
         v-if="activeSector && (mapZoom !== 1 || mapPanX !== 0 || mapPanY !== 0)"
         class="util-icon-btn"
         type="button"
@@ -2497,6 +2593,32 @@ onUnmounted(() => {
             >
               <span>组件配置</span>
             </button>
+          </div>
+
+          <div v-if="selectedNodeSector && selectedNodeSectorConfig" class="drawer-section">
+            <div class="drawer-sec-title">
+              星轨层级
+              <span v-if="selectedNode.meta?.joined_at" class="drawer-sub-meta">
+                · 加入于 {{ formatJoinedAtShort(selectedNode.meta.joined_at) }}
+              </span>
+            </div>
+            <div class="drawer-form-row">
+              <select v-model.number="nodeRingDraft" class="drawer-input">
+                <option :value="0">自动（按加入时间排布）</option>
+                <option v-for="r in selectedNodeSectorConfig.ring_count" :key="r" :value="r">
+                  固定到第 {{ r }} 层{{ r === 1 ? '（最内环）' : r === selectedNodeSectorConfig.ring_count ? '（最外环）' : '' }}
+                </option>
+              </select>
+              <button
+                type="button"
+                class="drawer-small-btn"
+                :disabled="savingNodeRing"
+                @click="saveOrbitNodeRing"
+              >
+                保存
+              </button>
+            </div>
+            <p v-if="nodeRingHint" class="drawer-hint">{{ nodeRingHint }}</p>
           </div>
 
           <div v-if="selectedNode.kind === 'task' && selectedNode.meta?.task_id" class="drawer-section">
@@ -3219,6 +3341,11 @@ onUnmounted(() => {
   font-size: 11.5px;
   font-weight: 600;
   color: var(--orb-fg-soft);
+}
+
+.drawer-sub-meta {
+  font-weight: 400;
+  color: var(--orb-fg-mute);
 }
 
 .drawer-form-row {

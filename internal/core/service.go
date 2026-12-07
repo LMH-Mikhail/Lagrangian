@@ -272,9 +272,10 @@ type SystemConfigPatch struct {
 	Server   *config.ServerConfig   `json:"server,omitempty"`
 	Storage  *config.StorageConfig  `json:"storage,omitempty"`
 	Workflow *config.WorkflowConfig `json:"workflow,omitempty"`
+	Orbit    *config.OrbitConfig    `json:"orbit,omitempty"`
 }
 
-// UpdateSystemConfig updates only base system settings (server/storage/workflow)
+// UpdateSystemConfig updates only base system settings (server/storage/workflow/orbit)
 // without touching any pluggable component configurations.
 func (s *Service) UpdateSystemConfig(patch SystemConfigPatch) (config.Config, error) {
 	s.mu.Lock()
@@ -301,6 +302,9 @@ func (s *Service) UpdateSystemConfig(patch SystemConfigPatch) (config.Config, er
 	}
 	if patch.Workflow != nil {
 		next.Workflow = *patch.Workflow
+	}
+	if patch.Orbit != nil {
+		next.Orbit = *patch.Orbit
 	}
 	return s.saveConfigLocked(next)
 }
@@ -1223,6 +1227,7 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 				"blocker":             t.Blocker,
 				"product_line":        plName,
 				"product_line_source": plSource,
+				"joined_at":           formatOrbitTime(t.CreatedAt),
 			},
 		})
 	}
@@ -1241,15 +1246,35 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		taskSeen      map[string]bool
 	}
 	linkedTasksByIssue := map[string][]string{}
+	issueJoinedAt := map[string]time.Time{}
 	for _, rl := range remoteLinks {
-		if !activeTaskIDs[rl.TaskID] || rl.RemoteKind != "issue" {
+		if rl.RemoteKind != "issue" {
 			continue
 		}
 		key := strings.ToUpper(strings.TrimSpace(rl.RemoteKey))
 		if key == "" {
 			continue
 		}
+		if !rl.CreatedAt.IsZero() {
+			if prev, ok := issueJoinedAt[key]; !ok || rl.CreatedAt.Before(prev) {
+				issueJoinedAt[key] = rl.CreatedAt
+			}
+		}
+		if !activeTaskIDs[rl.TaskID] {
+			continue
+		}
 		linkedTasksByIssue[key] = append(linkedTasksByIssue[key], rl.TaskID)
+	}
+	if followups, ferr := store.ListIssueFollowups(ctx, "", ""); ferr == nil {
+		for _, f := range followups {
+			key := strings.ToUpper(strings.TrimSpace(f.IssueKey))
+			if key == "" || f.CreatedAt.IsZero() {
+				continue
+			}
+			if prev, ok := issueJoinedAt[key]; !ok || f.CreatedAt.Before(prev) {
+				issueJoinedAt[key] = f.CreatedAt
+			}
+		}
 	}
 
 	issueMap := map[string]*issueAgg{}
@@ -1344,6 +1369,9 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		if agg.connectionID != "" {
 			meta["connection_id"] = agg.connectionID
 		}
+		if jt, ok := issueJoinedAt[canon]; ok && !jt.IsZero() {
+			meta["joined_at"] = formatOrbitTime(jt)
+		}
 		nodes = append(nodes, domain.OrbitNode{
 			ID:       agg.nodeID,
 			Ring:     2,
@@ -1370,6 +1398,7 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		status              string
 		dirty               bool
 		branchSet           map[string]bool
+		joinedAt            time.Time
 	}
 	projectMap := map[string]*projectAgg{}
 	aliasToCanon := map[string]string{}
@@ -1513,6 +1542,11 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		} else if p.sourceMode == "remote_host" && p.status == "ready" {
 			p.status = "remote"
 		}
+		for _, ts := range []time.Time{wr.SyncedAt, wr.UpdatedAt} {
+			if !ts.IsZero() && (p.joinedAt.IsZero() || ts.Before(p.joinedAt)) {
+				p.joinedAt = ts
+			}
+		}
 	}
 
 	seenTaskProjEdge := map[string]bool{}
@@ -1520,6 +1554,9 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		p := ensureProject(r.RepoName, r.RepoPath, r.RemoteURL, "")
 		if p == nil {
 			continue
+		}
+		if !r.CreatedAt.IsZero() && (p.joinedAt.IsZero() || r.CreatedAt.Before(p.joinedAt)) {
+			p.joinedAt = r.CreatedAt
 		}
 		if p.repoPath == "" && r.RepoPath != "" {
 			p.repoPath = r.RepoPath
@@ -1585,11 +1622,27 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 				"branches":              strings.Join(branchList, ","),
 				"source_mode":           p.sourceMode,
 				"web_url":               p.webURL,
+				"joined_at":             formatOrbitTime(p.joinedAt),
 			},
 		})
 	}
 
 	// Ring 4: Connected Workstation Nodes + Pluggable Components
+	compJoinedAt := map[string]time.Time{}
+	if conns, cerr := store.ListConnections(ctx, ""); cerr == nil {
+		for _, cn := range conns {
+			if !cn.CreatedAt.IsZero() {
+				compJoinedAt[cn.ID] = cn.CreatedAt
+			}
+		}
+	}
+	if kbs, kerr := store.ListKnowledgeBases(ctx); kerr == nil {
+		for _, kb := range kbs {
+			if !kb.CreatedAt.IsZero() {
+				compJoinedAt[kb.ID] = kb.CreatedAt
+			}
+		}
+	}
 	for _, ws := range workstations {
 		color := "#64748b"
 		status := "offline"
@@ -1611,6 +1664,7 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 				"os":             ws.OS,
 				"arch":           ws.Arch,
 				"agent_version":  ws.AgentVersion,
+				"joined_at":      formatOrbitTime(ws.CreatedAt),
 			},
 		})
 	}
@@ -1627,6 +1681,13 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		case components.HealthDegraded:
 			color = "#fb923c"
 		}
+		meta := map[string]string{
+			"kind":   string(c.Kind),
+			"driver": c.Driver,
+		}
+		if jt, ok := compJoinedAt[c.ID]; ok && !jt.IsZero() {
+			meta["joined_at"] = formatOrbitTime(jt)
+		}
 		nodes = append(nodes, domain.OrbitNode{
 			ID:       c.ID,
 			Ring:     4,
@@ -1635,10 +1696,7 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 			Subtitle: c.Detail,
 			Status:   string(c.State),
 			Color:    color,
-			Meta: map[string]string{
-				"kind":   string(c.Kind),
-				"driver": c.Driver,
-			},
+			Meta:     meta,
 		})
 	}
 
@@ -1962,6 +2020,13 @@ func extractGitRemoteRepoPath(raw string) string {
 		return ""
 	}
 	return s
+}
+
+func formatOrbitTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
 }
 
 func shortRepoName(pathOrName string) string {

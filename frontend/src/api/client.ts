@@ -153,6 +153,7 @@ export const api = {
     server?: AppConfig['server']
     storage?: AppConfig['storage']
     workflow?: AppConfig['workflow']
+    orbit?: AppConfig['orbit']
   }) =>
     request<AppConfig>('/api/v1/config/system', {
       method: 'PATCH',

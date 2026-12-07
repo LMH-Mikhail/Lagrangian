@@ -4,6 +4,7 @@ import { api } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
 import { askConfirm } from '../utils/confirm'
 import CliReferencePanel from '../components/CliReferencePanel.vue'
+import OrbitSettingsPanel from '../components/OrbitSettingsPanel.vue'
 import Phase4SettingsPanels from '../components/Phase4SettingsPanels.vue'
 import Phase45RunnerSettingsPanel from '../components/Phase45RunnerSettingsPanel.vue'
 import WorkspaceRepoSettingsPanel from '../components/WorkspaceRepoSettingsPanel.vue'
@@ -15,12 +16,14 @@ import type {
   MCPClient,
   MCPClientCreated,
   MCPToolsResponse,
+  OrbitSnapshot,
   WorkstationAgentSource,
   WorkstationSummary,
 } from '../types/models'
 
 const props = defineProps<{
   config: AppConfig
+  orbitSnapshot?: OrbitSnapshot | null
   initialSection?: string
 }>()
 
@@ -39,6 +42,7 @@ type SectionKey =
   | 'agent_source'
   | 'mcp_gateway'
   | 'auto_runner'
+  | 'orbit_layout'
   | 'system'
   | 'cli_reference'
 
@@ -126,9 +130,17 @@ const sections: SectionMeta[] = [
     description: '注册本机或开发机上的命令行 AI 工具，按任务契约在隔离分支自动完成编码与验证。',
   },
   {
-    key: 'system',
+    key: 'orbit_layout',
     group: 'stage3',
     step: '9',
+    title: '星轨层级',
+    tag: '自定义',
+    description: '按星区独立设定星轨总层数、每层容量、加入时间排序方向与单节点所属层级。',
+  },
+  {
+    key: 'system',
+    group: 'stage3',
+    step: '10',
     title: '系统基础设置',
     tag: '默认已就绪',
     description: '调整部署方式、端口、数据目录与自定义任务状态流（默认开箱即用，无需改动）。',
@@ -154,14 +166,14 @@ function sectionsInGroup(group: SectionMeta['group']): SectionMeta[] {
 }
 
 function isSectionReady(key: SectionKey): boolean {
-  if (key === 'system' || key === 'cli_reference') return true
+  if (key === 'system' || key === 'cli_reference' || key === 'orbit_layout') return true
   if (key === 'guide') return false
   return statusByKind.value.get(key)?.state === 'ready'
 }
 
 const setupProgress = computed(() => {
   const trackable = sections.filter(
-    (s) => s.key !== 'guide' && s.key !== 'system' && s.key !== 'cli_reference',
+    (s) => s.key !== 'guide' && s.key !== 'system' && s.key !== 'cli_reference' && s.key !== 'orbit_layout',
   )
   const ready = trackable.filter((s) => isSectionReady(s.key)).length
   return { ready, total: trackable.length }
@@ -2707,6 +2719,20 @@ async function copySnippet(text: string, label: string) {
         <Phase4SettingsPanels
           :section="activeSection === 'llm_provider' ? 'llm_provider' : 'bot_channel'"
           @changed="() => { loadComponentStatuses(); emit('changed') }"
+        />
+      </div>
+
+      <!-- Orbit Star Map Layering Settings -->
+      <div v-else-if="activeSection === 'orbit_layout'" class="card stack">
+        <div>
+          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+          <span class="muted">{{ currentMeta.description }}</span>
+        </div>
+
+        <OrbitSettingsPanel
+          :config="props.config"
+          :snapshot="props.orbitSnapshot || null"
+          @updated="(cfg) => { draft = cloneConfig(cfg); emit('updated', cfg) }"
         />
       </div>
 

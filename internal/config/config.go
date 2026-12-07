@@ -22,6 +22,52 @@ type Config struct {
 	Workflow   WorkflowConfig   `yaml:"workflow" json:"workflow"`
 	Git        GitConfig        `yaml:"git" json:"git"`
 	Components ComponentsConfig `yaml:"components" json:"components"`
+	Orbit      OrbitConfig      `yaml:"orbit,omitempty" json:"orbit"`
+}
+
+// OrbitSectorConfig controls per-sector ring layering on the Orbit Star Map.
+type OrbitSectorConfig struct {
+	RingCount      int            `yaml:"ring_count" json:"ring_count"`
+	RingCapacities []int          `yaml:"ring_capacities" json:"ring_capacities"`
+	SortOrder      string         `yaml:"sort_order" json:"sort_order"` // "newest_first" | "oldest_first"
+	NodeRings      map[string]int `yaml:"node_rings,omitempty" json:"node_rings,omitempty"`
+}
+
+// OrbitConfig stores user-customizable ring layering settings across all 5 orbit sectors.
+type OrbitConfig struct {
+	Sectors map[string]OrbitSectorConfig `yaml:"sectors,omitempty" json:"sectors"`
+}
+
+var OrbitSectorKeys = []string{"tasks", "products", "components", "repos", "issues"}
+
+func defaultOrbitRingCapacities(ringCount int) []int {
+	base := []int{4, 8, 12, 16, 20}
+	out := make([]int, ringCount)
+	for i := 0; i < ringCount; i++ {
+		if i < len(base) {
+			out[i] = base[i]
+		} else {
+			out[i] = 20
+		}
+	}
+	return out
+}
+
+func DefaultOrbitSectorConfig() OrbitSectorConfig {
+	return OrbitSectorConfig{
+		RingCount:      2,
+		RingCapacities: defaultOrbitRingCapacities(2),
+		SortOrder:      "newest_first",
+		NodeRings:      map[string]int{},
+	}
+}
+
+func DefaultOrbitConfig() OrbitConfig {
+	sectors := make(map[string]OrbitSectorConfig, len(OrbitSectorKeys))
+	for _, k := range OrbitSectorKeys {
+		sectors[k] = DefaultOrbitSectorConfig()
+	}
+	return OrbitConfig{Sectors: sectors}
 }
 
 type ServerConfig struct {
@@ -147,6 +193,7 @@ func Default(layout paths.Layout) Config {
 				AskDigestTime:    "09:30",
 			},
 		},
+		Orbit: DefaultOrbitConfig(),
 	}
 }
 
@@ -249,6 +296,63 @@ func (c *Config) Normalize(layout paths.Layout) {
 	}
 	if c.Components.MCP.Transport == "" {
 		c.Components.MCP.Transport = "http_sse"
+	}
+	c.normalizeOrbit()
+}
+
+func (c *Config) normalizeOrbit() {
+	if c.Orbit.Sectors == nil {
+		c.Orbit.Sectors = make(map[string]OrbitSectorConfig, len(OrbitSectorKeys))
+	}
+	validKey := make(map[string]bool, len(OrbitSectorKeys))
+	for _, k := range OrbitSectorKeys {
+		validKey[k] = true
+	}
+	for k := range c.Orbit.Sectors {
+		if !validKey[k] {
+			delete(c.Orbit.Sectors, k)
+		}
+	}
+	for _, k := range OrbitSectorKeys {
+		sc, ok := c.Orbit.Sectors[k]
+		if !ok {
+			c.Orbit.Sectors[k] = DefaultOrbitSectorConfig()
+			continue
+		}
+		if sc.RingCount < 1 {
+			sc.RingCount = 2
+		} else if sc.RingCount > 5 {
+			sc.RingCount = 5
+		}
+		defs := defaultOrbitRingCapacities(sc.RingCount)
+		caps := make([]int, sc.RingCount)
+		for i := 0; i < sc.RingCount; i++ {
+			if i < len(sc.RingCapacities) && sc.RingCapacities[i] >= 1 {
+				caps[i] = sc.RingCapacities[i]
+			} else {
+				caps[i] = defs[i]
+			}
+			if caps[i] > 100 {
+				caps[i] = 100
+			}
+		}
+		sc.RingCapacities = caps
+		if sc.SortOrder != "oldest_first" {
+			sc.SortOrder = "newest_first"
+		}
+		cleanNodes := make(map[string]int, len(sc.NodeRings))
+		for nid, r := range sc.NodeRings {
+			id := strings.TrimSpace(nid)
+			if id == "" || r < 1 {
+				continue
+			}
+			if r > sc.RingCount {
+				r = sc.RingCount
+			}
+			cleanNodes[id] = r
+		}
+		sc.NodeRings = cleanNodes
+		c.Orbit.Sectors[k] = sc
 	}
 }
 

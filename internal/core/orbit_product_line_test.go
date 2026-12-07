@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/lagrangian-dev/lagrangian/internal/config"
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
@@ -202,5 +203,40 @@ func TestOrbitSnapshotDeduplicatesRepoMirrorSlugBindings(t *testing.T) {
 	}
 	if len(projNodes) != 1 || projNodes[0].Label != "svc-core" {
 		t.Fatalf("expected mirror slug binding to merge into single svc-core node, got %+v", projNodes)
+	}
+	if projNodes[0].Meta["joined_at"] == "" {
+		t.Fatalf("expected joined_at populated on project node, got meta=%+v", projNodes[0].Meta)
+	}
+	for _, n := range snap.Nodes {
+		if n.ID == t1.ID && n.Meta["joined_at"] == "" {
+			t.Fatalf("expected joined_at populated on task node, got meta=%+v", n.Meta)
+		}
+	}
+
+	// Verify UpdateSystemConfig persists and normalizes OrbitConfig cleanly
+	updatedCfg, err := svc.UpdateSystemConfig(SystemConfigPatch{
+		Orbit: &config.OrbitConfig{
+			Sectors: map[string]config.OrbitSectorConfig{
+				"components": {
+					RingCount:      3,
+					RingCapacities: []int{2, 5, 10},
+					SortOrder:      "oldest_first",
+					NodeRings:      map[string]int{"comp-a": 1, "comp-over": 9},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpdateSystemConfig orbit: %v", err)
+	}
+	compSec := updatedCfg.Orbit.Sectors["components"]
+	if compSec.RingCount != 3 || len(compSec.RingCapacities) != 3 || compSec.RingCapacities[0] != 2 || compSec.SortOrder != "oldest_first" {
+		t.Fatalf("unexpected normalized components orbit config: %+v", compSec)
+	}
+	if compSec.NodeRings["comp-a"] != 1 || compSec.NodeRings["comp-over"] != 3 {
+		t.Fatalf("expected node_rings clamped to RingCount=3, got %+v", compSec.NodeRings)
+	}
+	if updatedCfg.Orbit.Sectors["tasks"].RingCount != 2 || updatedCfg.Orbit.Sectors["tasks"].SortOrder != "newest_first" {
+		t.Fatalf("expected unspecified sectors to retain default orbit config, got %+v", updatedCfg.Orbit.Sectors["tasks"])
 	}
 }

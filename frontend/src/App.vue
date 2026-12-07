@@ -474,10 +474,12 @@ function handleOrbitNavigate(
       <OrbitView
         v-if="activeTab === 'orbit'"
         :snapshot="orbit"
+        :config="appConfig"
         :loading="false"
         @refresh="refreshOrbit"
         @open-task="openTask"
         @navigate="handleOrbitNavigate"
+        @config-updated="(cfg) => { appConfig = cfg; refreshOrbit() }"
       />
 
       <TasksView
@@ -539,6 +541,7 @@ function handleOrbitNavigate(
       <SettingsView
         v-else
         :config="appConfig"
+        :orbit-snapshot="orbit"
         :initial-section="settingsSection"
         @updated="(cfg) => { appConfig = cfg; refreshOrbit() }"
         @changed="refreshOrbit"

@@ -14,6 +14,17 @@ export interface ComponentSlot {
   options?: Record<string, string>
 }
 
+export interface OrbitSectorConfig {
+  ring_count: number
+  ring_capacities: number[]
+  sort_order: 'newest_first' | 'oldest_first'
+  node_rings: Record<string, number>
+}
+
+export interface OrbitConfig {
+  sectors: Record<string, OrbitSectorConfig>
+}
+
 export interface AppConfig {
   version: number
   server: {
@@ -57,6 +68,7 @@ export interface AppConfig {
       ask_digest_time?: string
     }
   }
+  orbit?: OrbitConfig
 }
 
 export interface ComponentStatus {
