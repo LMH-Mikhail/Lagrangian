@@ -22,6 +22,8 @@ import { api } from '../api/client'
 import type { AppConfig, OrbitEdge, OrbitNode, OrbitSnapshot } from '../types/models'
 import {
   assignOrbitRings,
+  countPinnedPerRing,
+  extractSectorNodes,
   formatJoinedAtShort,
   getOrbitSectorConfig,
   normalizeOrbitConfig,
@@ -146,6 +148,7 @@ const hoveredStarId = ref<string>('')
 const selectedProductLine = ref<string>('')
 const showCatalogOverlay = ref(false)
 const catalogSearch = ref('')
+const catalogOnlyOverflow = ref(false)
 const isOrbitRunning = ref(true)
 
 // Pan & Zoom for Steady-State Star Map
@@ -301,26 +304,156 @@ const focusedProductSummary = computed<ProductLineSummary | null>(() => {
   return productLineSummaries.value.find((p) => p.name === selectedProductLine.value) || null
 })
 
-const catalogRepos = computed<OrbitNode[]>(() => {
+interface SectorCatalogItem {
+  id: string
+  label: string
+  subtitle: string
+  searchExtra: string
+  tone: string
+  ring: number // 1..N = on-orbit, 0 = overflow
+  manual: boolean
+  activeTag?: string
+  node?: OrbitNode
+  productName?: string
+}
+
+const sectorCatalogMeta = computed<{ eyebrow: string; title: string; placeholder: string }>(() => {
+  switch (activeSector.value) {
+    case 'tasks':
+      return { eyebrow: 'ALL ACTIVE TASKS', title: '全部活跃任务', placeholder: '搜索任务名称、状态或产品线…' }
+    case 'products':
+      return { eyebrow: 'ALL PRODUCT LINES', title: '全部业务产品线', placeholder: '搜索产品线名称…' }
+    case 'components':
+      return { eyebrow: 'ALL SYSTEM COMPONENTS', title: '全部系统组件', placeholder: '搜索组件名称或状态…' }
+    case 'issues':
+      return { eyebrow: 'ALL EXTERNAL ISSUES', title: '全部外部工单', placeholder: '搜索工单编号、标题或产品线…' }
+    case 'repos':
+    default:
+      return { eyebrow: 'ALL CODE REPOSITORIES', title: '全部代码仓库', placeholder: '搜索仓库名、分支或产品线…' }
+  }
+})
+
+const sectorCatalogAll = computed<SectorCatalogItem[]>(() => {
+  const sec = activeSector.value
+  if (!sec) return []
+  const cfg = getOrbitSectorConfig(props.config, sec)
+  const plFilter = selectedProductLine.value
+
+  if (sec === 'products') {
+    const pls = productLineSummaries.value
+    const assign = assignOrbitRings(
+      pls.map((pl) => ({
+        id: `pl:${pl.name}`,
+        label: pl.name,
+        joinedAt: pickProductLineJoinedAt([...pl.taskNodes, ...pl.repoNodes, ...pl.issueNodes], cfg.sort_order),
+      })),
+      cfg,
+    )
+    return pls
+      .map((pl): SectorCatalogItem => {
+        const a = assign.get(`pl:${pl.name}`) || { ring: 0, manual: false }
+        return {
+          id: `pl:${pl.name}`,
+          label: pl.name,
+          subtitle: `${pl.taskNodes.length} 任务 · ${pl.issueNodes.length} 工单 · ${pl.repoNodes.length} 仓库`,
+          searchExtra: '',
+          tone: pl.blockedCount > 0 ? 'danger' : pl.activeCount > 0 ? 'success' : 'primary',
+          ring: a.ring,
+          manual: a.manual,
+          productName: pl.name,
+        }
+      })
+      .sort((a, b) => {
+        const ra = a.ring > 0 ? a.ring : 999
+        const rb = b.ring > 0 ? b.ring : 999
+        if (ra !== rb) return ra - rb
+        return a.label.localeCompare(b.label, 'zh-CN')
+      })
+  }
+
+  let nodes: OrbitNode[] = []
+  if (sec === 'tasks') {
+    nodes = plFilter ? taskNodes.value.filter((n) => (n.meta?.product_line || '未分组') === plFilter) : taskNodes.value
+  } else if (sec === 'issues') {
+    nodes = plFilter ? issueNodes.value.filter((n) => splitCSV(n.meta?.product_lines).includes(plFilter)) : issueNodes.value
+  } else if (sec === 'repos') {
+    nodes = plFilter ? repoNodes.value.filter((n) => splitCSV(n.meta?.product_lines).includes(plFilter)) : repoNodes.value
+  } else if (sec === 'components') {
+    nodes = sortedComponents.value
+  }
+
+  const assign = assignOrbitRings(
+    nodes.map((n) => ({ id: n.id, label: n.label, joinedAt: n.meta?.joined_at })),
+    cfg,
+  )
+  const linkedRepos = linkedRepoIds.value
+  const linkedIssues = linkedIssueIds.value
+
+  return nodes
+    .map((n): SectorCatalogItem => {
+      const a = assign.get(n.id) || { ring: 0, manual: false }
+      let subtitle = n.subtitle || statusLabel(n.status)
+      let activeTag = ''
+      if (sec === 'repos') {
+        subtitle = n.meta?.default_branch || n.subtitle || 'main'
+        if (linkedRepos.has(n.id)) activeTag = '活跃绑定'
+      } else if (sec === 'tasks') {
+        subtitle = `${statusLabel(n.status)}${n.meta?.product_line ? ` · ${n.meta.product_line}` : ''}`
+      } else if (sec === 'issues') {
+        subtitle = `${n.meta?.state || statusLabel(n.status)}${n.subtitle ? ` · ${n.subtitle}` : ''}`
+        if (linkedIssues.has(n.id)) activeTag = '已关联任务'
+      } else if (sec === 'components') {
+        subtitle = statusLabel(n.status)
+      }
+      return {
+        id: n.id,
+        label: n.label,
+        subtitle,
+        searchExtra: `${n.meta?.product_line || ''} ${n.meta?.product_lines || ''}`,
+        tone: statusTone(n),
+        ring: a.ring,
+        manual: a.manual,
+        activeTag,
+        node: n,
+      }
+    })
+    .sort((a, b) => {
+      const ra = a.ring > 0 ? a.ring : 999
+      const rb = b.ring > 0 ? b.ring : 999
+      if (ra !== rb) return ra - rb
+      return a.label.localeCompare(b.label, 'zh-CN')
+    })
+})
+
+const sectorCatalogOverflowCount = computed<number>(() =>
+  sectorCatalogAll.value.filter((item) => item.ring === 0).length,
+)
+
+const sectorCatalogItems = computed<SectorCatalogItem[]>(() => {
   const q = catalogSearch.value.trim().toLowerCase()
-  const linked = linkedRepoIds.value
-  let list = [...repoNodes.value]
+  let list = sectorCatalogAll.value
+  if (catalogOnlyOverflow.value) {
+    list = list.filter((item) => item.ring === 0)
+  }
   if (q) {
     list = list.filter(
-      (n) =>
-        n.label.toLowerCase().includes(q) ||
-        (n.subtitle || '').toLowerCase().includes(q) ||
-        (n.meta?.product_lines || '').toLowerCase().includes(q),
+      (item) =>
+        item.label.toLowerCase().includes(q) ||
+        item.subtitle.toLowerCase().includes(q) ||
+        item.searchExtra.toLowerCase().includes(q),
     )
   }
-  list.sort((a, b) => {
-    const aAct = linked.has(a.id) ? 0 : 1
-    const bAct = linked.has(b.id) ? 0 : 1
-    if (aAct !== bAct) return aAct - bAct
-    return a.label.localeCompare(b.label)
-  })
   return list
 })
+
+function openCatalogItem(item: SectorCatalogItem) {
+  showCatalogOverlay.value = false
+  if (item.productName) {
+    focusProductLine(item.productName)
+  } else if (item.node) {
+    openNodeInspector(item.node)
+  }
+}
 
 // --- Status & Tone Helpers ---
 function statusLabel(st?: string): string {
@@ -473,7 +606,7 @@ const sectorHeader = computed<{ eyebrow: string; title: string; hint: string }>(
     return {
       eyebrow: 'TASKS STAR MAP',
       title: `${list.length} 项活跃任务 · ${inProg} 进行中 · ${review} 待验收`,
-      hint: '内环推进中 / 阻塞，外环待验收 / 待规划；星体大小反映关联仓库与工单数，悬停查看引力拓扑',
+      hint: '严格按每层容量与加入时间排布，超出总容量的任务收纳至左下角检索；悬停查看引力拓扑',
     }
   }
   if (s === 'products') {
@@ -495,14 +628,14 @@ const sectorHeader = computed<{ eyebrow: string; title: string; hint: string }>(
     return {
       eyebrow: 'EXTERNAL ISSUES MAP',
       title: `${issueNodes.value.length} 项外部工单稳态星图`,
-      hint: '内环已绑定任务工单（连向所属任务星），外环独立跟进工单；点击查看详情或跳转原工单',
+      hint: '严格按每层容量与加入时间排布，已关联任务保持引力连线；点击查看详情或跳转原工单',
     }
   }
   if (s === 'repos') {
     return {
       eyebrow: 'REPOSITORIES STAR MAP',
-      title: `全部 ${repoNodes.value.length} 个代码仓库 · 活跃关联 ${activeRepoNodes.value.length} 个`,
-      hint: '全部已索引仓库均按自定义层级与加入时间排布，星体大小代表活跃关联任务数',
+      title: `共 ${repoNodes.value.length} 个代码仓库 · 活跃关联 ${activeRepoNodes.value.length} 个`,
+      hint: '严格按每层容量与加入时间排布，超出总容量的仓库收纳至左下角检索；星体大小代表活跃关联任务数',
     }
   }
   if (s === 'components') {
@@ -510,7 +643,7 @@ const sectorHeader = computed<{ eyebrow: string; title: string; hint: string }>(
     return {
       eyebrow: 'SYSTEM TELEMETRY MAP',
       title: deg > 0 ? `${componentNodes.value.length} 项系统组件 · ${deg} 项异常警报` : `${componentNodes.value.length} 项系统组件 · 全部在线健康`,
-      hint: '异常组件自动聚拢至内环并红色脉冲提示，点击任意组件查看详情或跳转对应配置页',
+      hint: '严格按每层容量与加入时间排布，异常组件红色脉冲提示；点击查看详情或跳转对应配置页',
     }
   }
   return { eyebrow: 'LAGRANGIAN', title: '星轨总览', hint: '' }
@@ -563,6 +696,8 @@ interface SteadyMapData {
   ring1Label?: string
   ring2Label?: string
   showAsteroidBelt?: boolean
+  overflowCount?: number
+  totalCount?: number
 }
 
 const steadyMapModel = computed<SteadyMapData | null>(() => {
@@ -682,7 +817,11 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
       })),
       plCfg,
     )
+    const onOrbitPlIds = new Set<string>()
     for (const pl of pls) {
+      const assignedRing = plAssign.get(`pl:${pl.name}`)?.ring ?? 0
+      if (assignedRing < 1) continue
+      onOrbitPlIds.add(`pl:${pl.name}`)
       const weight = pl.taskNodes.length * 2 + pl.issueNodes.length + pl.repoNodes.length
       const satD = [
         ...pl.taskNodes.slice(0, 6).map((t) => toneHex(statusTone(t))[0]),
@@ -696,7 +835,7 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
         id: `pl:${pl.name}`,
         label: pl.name,
         sublabel: `${pl.taskNodes.length} 任务 · ${pl.issueNodes.length} 工单 · ${pl.repoNodes.length} 仓库`,
-        ring: plAssign.get(`pl:${pl.name}`)?.ring ?? 1,
+        ring: assignedRing,
         radius: 18 + Math.min(14, Math.sqrt(Math.max(1, weight)) * 3.4),
         colorDark: pl.accentDark,
         colorLight: pl.accentLight,
@@ -715,10 +854,12 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
       })
     }
 
-    // Detect shared repos across product lines -> draw cross-galaxy gravity bridges!
+    // Detect shared repos across on-orbit product lines -> draw cross-galaxy gravity bridges!
     for (let i = 0; i < pls.length; i++) {
+      if (!onOrbitPlIds.has(`pl:${pls[i].name}`)) continue
       const setA = new Set(pls[i].repoNodes.map((r) => r.id))
       for (let j = i + 1; j < pls.length; j++) {
+        if (!onOrbitPlIds.has(`pl:${pls[j].name}`)) continue
         let shared = 0
         for (const r of pls[j].repoNodes) {
           if (setA.has(r.id)) shared++
@@ -734,18 +875,21 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
       }
     }
 
+    const overflowCount = Math.max(0, pls.length - stars.length)
     return {
       centerLabel: '业务星域',
-      centerSub: `${pls.length} 条产品线`,
+      centerSub: overflowCount > 0 ? `上轨 ${stars.length} / 共 ${pls.length}` : `${pls.length} 条产品线`,
       centerColorDark: '#a78bfa',
       centerColorLight: '#7c3aed',
       stars,
       links,
       ringCount: plCfg.ring_count,
+      overflowCount,
+      totalCount: pls.length,
     }
   }
 
-  // --- 2. ACTIVE TASKS STAR MAP (User-Configurable Multi-Ring + Join-Time Default!) ---
+  // --- 2. ACTIVE TASKS STAR MAP (User-Configurable Multi-Ring + Strict Capacity Hard Cap!) ---
   if (s === 'tasks') {
     const plFilter = selectedProductLine.value
     const list = plFilter
@@ -759,6 +903,8 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
     )
 
     for (const t of list) {
+      const assignedRing = taskAssign.get(t.id)?.ring ?? 0
+      if (assignedRing < 1) continue
       const [cd, cl] = toneHex(statusTone(t))
       const deg = degMap.get(t.id) || 0
       const satD: string[] = []
@@ -778,7 +924,7 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
         id: t.id,
         label: truncateText(t.label, 14),
         sublabel: `${statusLabel(t.status)}${t.meta?.product_line ? ` · ${t.meta.product_line}` : ''}`,
-        ring: taskAssign.get(t.id)?.ring ?? 1,
+        ring: assignedRing,
         radius: 12 + Math.min(9, deg * 2),
         colorDark: cd,
         colorLight: cl,
@@ -827,14 +973,17 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
       }
     }
 
+    const overflowCount = Math.max(0, list.length - stars.length)
     return {
       centerLabel: plFilter || '活跃任务',
-      centerSub: `${list.length} 项`,
+      centerSub: overflowCount > 0 ? `上轨 ${stars.length} / 共 ${list.length}` : `${list.length} 项`,
       centerColorDark: '#34d399',
       centerColorLight: '#059669',
       stars,
       links,
       ringCount: taskCfg.ring_count,
+      overflowCount,
+      totalCount: list.length,
     }
   }
 
@@ -852,13 +1001,17 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
     )
 
     const linkedTaskNodes = new Map<string, OrbitNode>()
+    let onOrbitIssues = 0
     for (const iss of list) {
+      const assignedRing = issAssign.get(iss.id)?.ring ?? 0
+      if (assignedRing < 1) continue
+      onOrbitIssues++
       const bound = linkedIssueIds.value.has(iss.id)
       stars.push({
         id: iss.id,
         label: iss.label,
         sublabel: `${iss.meta?.state || statusLabel(iss.status)}${iss.subtitle ? ` · ${truncateText(iss.subtitle, 10)}` : ''}`,
-        ring: issAssign.get(iss.id)?.ring ?? 1,
+        ring: assignedRing,
         radius: bound ? 15 : 13,
         colorDark: '#fbbf24',
         colorLight: '#d97706',
@@ -907,18 +1060,21 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
       })
     })
 
+    const overflowCount = Math.max(0, list.length - onOrbitIssues)
     return {
       centerLabel: plFilter || '外部工单',
-      centerSub: `${list.length} 项`,
+      centerSub: overflowCount > 0 ? `上轨 ${onOrbitIssues} / 共 ${list.length}` : `${list.length} 项`,
       centerColorDark: '#fbbf24',
       centerColorLight: '#d97706',
       stars,
       links,
       ringCount: issCfg.ring_count,
+      overflowCount,
+      totalCount: list.length,
     }
   }
 
-  // --- 4. CODE REPOSITORIES STAR MAP (All Indexed Repos Arranged by Configured Layers) ---
+  // --- 4. CODE REPOSITORIES STAR MAP (Strict Hard-Cap Multi-Ring + Overflow in Catalog) ---
   if (s === 'repos') {
     const plFilter = selectedProductLine.value
     const list = plFilter
@@ -932,12 +1088,14 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
     )
 
     for (const rep of list) {
+      const assignedRing = repoAssign.get(rep.id)?.ring ?? 0
+      if (assignedRing < 1) continue
       const deg = degMap.get(rep.id) || 0
       stars.push({
         id: rep.id,
         label: truncateText(rep.label, 16),
         sublabel: `${rep.meta?.default_branch || rep.subtitle || 'main'}${deg > 0 ? ` · ${deg} 任务` : ''}`,
-        ring: repoAssign.get(rep.id)?.ring ?? 1,
+        ring: assignedRing,
         radius: 11 + Math.min(10, deg * 3),
         colorDark: rep.status === 'dirty' ? '#fbbf24' : '#60a5fa',
         colorLight: rep.status === 'dirty' ? '#d97706' : '#2563eb',
@@ -954,14 +1112,17 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
       })
     }
 
+    const overflowCount = Math.max(0, list.length - stars.length)
     return {
       centerLabel: plFilter || '代码仓库',
-      centerSub: `共 ${list.length} 个`,
+      centerSub: overflowCount > 0 ? `上轨 ${stars.length} / 共 ${list.length}` : `共 ${list.length} 个`,
       centerColorDark: '#60a5fa',
       centerColorLight: '#2563eb',
       stars,
       links,
       ringCount: repoCfg.ring_count,
+      overflowCount,
+      totalCount: list.length,
     }
   }
 
@@ -975,13 +1136,15 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
     )
 
     for (const c of list) {
+      const assignedRing = compAssign.get(c.id)?.ring ?? 0
+      if (assignedRing < 1) continue
       const [cd, cl] = toneHex(statusTone(c))
       const isAlert = c.status === 'degraded' || c.status === 'offline'
       stars.push({
         id: c.id,
         label: truncateText(c.label, 14),
         sublabel: statusLabel(c.status),
-        ring: compAssign.get(c.id)?.ring ?? 1,
+        ring: assignedRing,
         radius: isAlert ? 18 : 11.5,
         colorDark: cd,
         colorLight: cl,
@@ -999,14 +1162,22 @@ const steadyMapModel = computed<SteadyMapData | null>(() => {
       links.push({ fromId: '__core__', toId: c.id, kind: 'telemetry', alert: isAlert })
     }
 
+    const overflowCount = Math.max(0, list.length - stars.length)
     return {
       centerLabel: '系统核心',
-      centerSub: degradedComponents.value.length > 0 ? `${degradedComponents.value.length} 项异常` : '全部健康',
+      centerSub:
+        degradedComponents.value.length > 0
+          ? `${degradedComponents.value.length} 项异常${overflowCount > 0 ? ` · 上轨 ${stars.length}/${list.length}` : ''}`
+          : overflowCount > 0
+            ? `上轨 ${stars.length} / 共 ${list.length}`
+            : '全部健康',
       centerColorDark: degradedComponents.value.length > 0 ? '#fb7185' : '#38bdf8',
       centerColorLight: degradedComponents.value.length > 0 ? '#e11d48' : '#0284c7',
       stars,
       links,
       ringCount: compCfg.ring_count,
+      overflowCount,
+      totalCount: list.length,
     }
   }
 
@@ -1027,6 +1198,7 @@ function enterSector(id: SectorId) {
   selectedProductLine.value = ''
   showCatalogOverlay.value = false
   catalogSearch.value = ''
+  catalogOnlyOverflow.value = false
   resetMapCamera()
 }
 
@@ -1174,6 +1346,38 @@ const selectedNodeSectorConfig = computed(() =>
   selectedNodeSector.value ? getOrbitSectorConfig(props.config, selectedNodeSector.value) : null,
 )
 
+const selectedNodeSectorEntries = computed(() => {
+  const sec = selectedNodeSector.value
+  const cfg = selectedNodeSectorConfig.value
+  if (!sec || !cfg) return []
+  return extractSectorNodes(props.snapshot, sec, cfg.sort_order)
+})
+
+const selectedNodeSectorPinnedCounts = computed<number[]>(() => {
+  const cfg = selectedNodeSectorConfig.value
+  const node = selectedNode.value
+  if (!cfg) return []
+  return countPinnedPerRing(
+    selectedNodeSectorEntries.value.map((n) => n.id),
+    cfg,
+    node?.id,
+  )
+})
+
+const selectedNodeCurrentAssignment = computed(() => {
+  const node = selectedNode.value
+  const cfg = selectedNodeSectorConfig.value
+  if (!node || !cfg) return null
+  return assignOrbitRings(selectedNodeSectorEntries.value, cfg).get(node.id) || null
+})
+
+function isDrawerRingPinFull(ring: number): boolean {
+  const cfg = selectedNodeSectorConfig.value
+  if (!cfg) return false
+  const cap = cfg.ring_capacities[ring - 1] ?? 1
+  return (selectedNodeSectorPinnedCounts.value[ring] || 0) >= cap
+}
+
 watch(
   [selectedNode, () => props.config?.orbit],
   ([node]) => {
@@ -1219,6 +1423,14 @@ async function saveOrbitNodeRing() {
     const nextMap = { ...sc.node_rings }
     const val = Math.floor(Number(nodeRingDraft.value))
     if (val >= 1 && val <= sc.ring_count) {
+      const ids = extractSectorNodes(props.snapshot, sec, sc.sort_order).map((n) => n.id)
+      const pinnedCounts = countPinnedPerRing(ids, sc, node.id)
+      const cap = sc.ring_capacities[val - 1] ?? 1
+      if ((pinnedCounts[val] || 0) >= cap) {
+        nodeRingHint.value = `第 ${val} 层手动固定已达上限（${cap}/${cap}），请先调大该层容量或释放其他节点`
+        savingNodeRing.value = false
+        return
+      }
       nextMap[node.id] = val
     } else {
       delete nextMap[node.id]
@@ -2464,10 +2676,22 @@ onUnmounted(() => {
       <template v-if="!activeSector">
         5 颗主星体积反映实体规模 · 环绕微星代表实时挂载资产 · 点击主星进入稳态星图
       </template>
-      <template v-else-if="activeSector === 'repos' && repoNodes.length > 0">
-        <button type="button" class="inline-catalog-btn" @click="showCatalogOverlay = true">
+      <template
+        v-else-if="
+          !(activeSector === 'products' && focusedProductSummary) &&
+          ((steadyMapModel?.overflowCount || 0) > 0 || (activeSector === 'repos' && repoNodes.length > 0))
+        "
+      >
+        <button
+          type="button"
+          class="inline-catalog-btn"
+          @click="catalogOnlyOverflow = false; showCatalogOverlay = true"
+        >
           <PhMagnifyingGlass :size="13" />
-          <span>检索全部 {{ repoNodes.length }} 个代码仓库</span>
+          <span v-if="(steadyMapModel?.overflowCount || 0) > 0">
+            检索全部 {{ steadyMapModel?.totalCount || sectorCatalogAll.length }} 项（含 {{ steadyMapModel?.overflowCount }} 项未上轨）
+          </span>
+          <span v-else>检索全部 {{ repoNodes.length }} 个代码仓库</span>
         </button>
       </template>
       <template v-else>
@@ -2500,19 +2724,30 @@ onUnmounted(() => {
       </nav>
     </transition>
 
-    <!-- Full Repository Catalog Overlay Modal (Triggered from Repos Sector) -->
+    <!-- Full Sector Catalog Overlay Modal (Supports All 5 Sectors & Off-Orbit Overflow Nodes) -->
     <transition name="fade-fast">
-      <div v-if="showCatalogOverlay" class="catalog-backdrop" @click.self="showCatalogOverlay = false">
+      <div v-if="showCatalogOverlay && activeSector" class="catalog-backdrop" @click.self="showCatalogOverlay = false">
         <div class="catalog-modal">
           <div class="catalog-head">
             <div>
-              <span class="bar-eyebrow">ALL CODE REPOSITORIES</span>
-              <h3>全部代码仓库（{{ catalogRepos.length }} / {{ repoNodes.length }}）</h3>
+              <span class="bar-eyebrow">{{ sectorCatalogMeta.eyebrow }}</span>
+              <h3>
+                {{ sectorCatalogMeta.title }}（{{ sectorCatalogItems.length }} / {{ sectorCatalogAll.length }}）
+              </h3>
             </div>
             <div class="catalog-head-right">
+              <button
+                v-if="sectorCatalogOverflowCount > 0"
+                type="button"
+                class="catalog-filter-pill"
+                :class="{ active: catalogOnlyOverflow }"
+                @click="catalogOnlyOverflow = !catalogOnlyOverflow"
+              >
+                仅看未上轨（{{ sectorCatalogOverflowCount }}）
+              </button>
               <div class="catalog-search">
                 <PhMagnifyingGlass :size="14" />
-                <input v-model="catalogSearch" type="text" placeholder="搜索仓库名、分支或产品线…" />
+                <input v-model="catalogSearch" type="text" :placeholder="sectorCatalogMeta.placeholder" />
               </div>
               <button class="util-icon-btn" type="button" @click="showCatalogOverlay = false">
                 <PhX :size="15" />
@@ -2521,19 +2756,25 @@ onUnmounted(() => {
           </div>
           <div class="catalog-grid">
             <button
-              v-for="node in catalogRepos"
-              :key="node.id"
+              v-for="item in sectorCatalogItems"
+              :key="item.id"
               type="button"
               class="catalog-item"
-              @click="showCatalogOverlay = false; openNodeInspector(node)"
+              @click="openCatalogItem(item)"
             >
               <div class="catalog-item-top">
-                <span class="status-dot" :class="statusTone(node)" />
-                <span class="catalog-item-name">{{ node.label }}</span>
+                <span class="status-dot" :class="item.tone" />
+                <span class="catalog-item-name">{{ item.label }}</span>
+                <span
+                  class="catalog-ring-tag"
+                  :class="{ overflow: item.ring === 0, manual: item.ring > 0 && item.manual }"
+                >
+                  {{ item.ring > 0 ? `第 ${item.ring} 层` : '未上轨' }}
+                </span>
               </div>
               <div class="catalog-item-sub">
-                <span>{{ node.meta?.default_branch || node.subtitle || 'main' }}</span>
-                <span v-if="linkedRepoIds.has(node.id)" class="catalog-active-tag">活跃绑定</span>
+                <span>{{ item.subtitle }}</span>
+                <span v-if="item.activeTag" class="catalog-active-tag">{{ item.activeTag }}</span>
               </div>
             </button>
           </div>
@@ -2597,6 +2838,14 @@ onUnmounted(() => {
           <div v-if="selectedNodeSector && selectedNodeSectorConfig" class="drawer-section">
             <div class="drawer-sec-title">
               星轨层级
+              <span v-if="selectedNodeCurrentAssignment" class="drawer-sub-meta">
+                ·
+                {{
+                  selectedNodeCurrentAssignment.ring > 0
+                    ? `当前第 ${selectedNodeCurrentAssignment.ring} 层`
+                    : '当前未上轨（超出容量）'
+                }}
+              </span>
               <span v-if="selectedNode.meta?.joined_at" class="drawer-sub-meta">
                 · 加入于 {{ formatJoinedAtShort(selectedNode.meta.joined_at) }}
               </span>
@@ -2604,8 +2853,13 @@ onUnmounted(() => {
             <div class="drawer-form-row">
               <select v-model.number="nodeRingDraft" class="drawer-input">
                 <option :value="0">自动（按加入时间排布）</option>
-                <option v-for="r in selectedNodeSectorConfig.ring_count" :key="r" :value="r">
-                  固定到第 {{ r }} 层{{ r === 1 ? '（最内环）' : r === selectedNodeSectorConfig.ring_count ? '（最外环）' : '' }}
+                <option
+                  v-for="r in selectedNodeSectorConfig.ring_count"
+                  :key="r"
+                  :value="r"
+                  :disabled="isDrawerRingPinFull(r)"
+                >
+                  固定到第 {{ r }} 层{{ r === 1 ? '（最内环）' : r === selectedNodeSectorConfig.ring_count ? '（最外环）' : '' }}{{ isDrawerRingPinFull(r) ? `（已满 ${selectedNodeSectorConfig.ring_capacities[r - 1]}/${selectedNodeSectorConfig.ring_capacities[r - 1]}）` : '' }}
                 </option>
               </select>
               <button
@@ -3196,6 +3450,45 @@ onUnmounted(() => {
 .catalog-active-tag {
   color: var(--orb-accent);
   font-weight: 500;
+}
+
+.catalog-ring-tag {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--orb-border);
+  color: var(--orb-fg-soft);
+  background: var(--orb-surface);
+}
+
+.catalog-ring-tag.manual {
+  border-color: var(--orb-accent);
+  color: var(--orb-accent);
+}
+
+.catalog-ring-tag.overflow {
+  border-color: rgba(245, 158, 11, 0.45);
+  color: var(--orb-warning);
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.catalog-filter-pill {
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--orb-border-strong);
+  background: var(--orb-surface);
+  color: var(--orb-fg-soft);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.catalog-filter-pill.active {
+  border-color: var(--orb-warning);
+  color: var(--orb-warning);
+  background: rgba(245, 158, 11, 0.14);
 }
 
 /* Status Dots */

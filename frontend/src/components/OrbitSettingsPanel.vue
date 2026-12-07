@@ -5,6 +5,7 @@ import type { AppConfig, OrbitConfig, OrbitSectorConfig, OrbitSnapshot } from '.
 import {
   ORBIT_SECTORS,
   assignOrbitRings,
+  countPinnedPerRing,
   defaultOrbitSectorConfig,
   defaultRingCapacities,
   extractSectorNodes,
@@ -83,20 +84,41 @@ function updateCurrentSector(updater: (sc: OrbitSectorConfig) => OrbitSectorConf
   errMsg.value = ''
 }
 
+function pruneExcessPins(sc: OrbitSectorConfig): Record<string, number> {
+  const presentIds = new Set(sectorNodes.value.map((n) => n.id))
+  const byRingCount = new Array<number>(sc.ring_count + 1).fill(0)
+  const next: Record<string, number> = {}
+  // Walk current sector nodes in deterministic order so pins stay aligned with capacities
+  for (const node of sectorNodes.value) {
+    const raw = sc.node_rings?.[node.id]
+    if (!raw || raw < 1) continue
+    const r = Math.min(sc.ring_count, Math.floor(raw))
+    if (byRingCount[r] < sc.ring_capacities[r - 1]) {
+      next[node.id] = r
+      byRingCount[r]++
+    }
+  }
+  // Preserve pins for nodes not currently loaded in snapshot (clamped to ring_count)
+  for (const [id, raw] of Object.entries(sc.node_rings || {})) {
+    if (presentIds.has(id) || !raw || raw < 1) continue
+    next[id] = Math.min(sc.ring_count, Math.floor(raw))
+  }
+  return next
+}
+
 function setRingCount(count: number) {
   const n = Math.max(1, Math.min(5, Math.floor(count)))
   updateCurrentSector((sc) => {
     const defs = defaultRingCapacities(n)
     const nextCaps = Array.from({ length: n }, (_, i) => sc.ring_capacities[i] || defs[i])
-    const nextNodes: Record<string, number> = {}
-    for (const [k, v] of Object.entries(sc.node_rings || {})) {
-      if (v >= 1) nextNodes[k] = Math.min(n, v)
-    }
-    return {
+    const draft: OrbitSectorConfig = {
       ...sc,
       ring_count: n,
       ring_capacities: nextCaps,
-      node_rings: nextNodes,
+    }
+    return {
+      ...draft,
+      node_rings: pruneExcessPins(draft),
     }
   })
 }
@@ -106,7 +128,8 @@ function setRingCapacity(ringIdx: number, rawVal: string) {
   updateCurrentSector((sc) => {
     const caps = [...sc.ring_capacities]
     caps[ringIdx] = parsed
-    return { ...sc, ring_capacities: caps }
+    const draft: OrbitSectorConfig = { ...sc, ring_capacities: caps }
+    return { ...draft, node_rings: pruneExcessPins(draft) }
   })
 }
 
@@ -114,8 +137,22 @@ function setSortOrder(order: 'newest_first' | 'oldest_first') {
   updateCurrentSector((sc) => ({ ...sc, sort_order: order }))
 }
 
+function isRingPinFullForNode(nodeId: string, ring: number): boolean {
+  const cap = currentCfg.value.ring_capacities[ring - 1] ?? 1
+  const pinnedCounts = countPinnedPerRing(
+    sectorNodes.value.map((n) => n.id),
+    currentCfg.value,
+    nodeId,
+  )
+  return pinnedCounts[ring] >= cap
+}
+
 function setNodeRing(nodeId: string, rawVal: string) {
   const r = Math.floor(Number(rawVal) || 0)
+  if (r >= 1 && r <= currentCfg.value.ring_count && isRingPinFullForNode(nodeId, r)) {
+    errMsg.value = `第 ${r} 层手动固定数量已达上限（${currentCfg.value.ring_capacities[r - 1]} 个），请先调大该层上限或释放其他固定节点`
+    return
+  }
   updateCurrentSector((sc) => {
     const next = { ...(sc.node_rings || {}) }
     if (r >= 1 && r <= sc.ring_count) {
@@ -144,11 +181,26 @@ const ringAssignments = computed(() => assignOrbitRings(sectorNodes.value, curre
 const perRingCounts = computed<number[]>(() => {
   const counts = new Array<number>(currentCfg.value.ring_count).fill(0)
   ringAssignments.value.forEach((a) => {
-    const idx = Math.max(0, Math.min(counts.length - 1, a.ring - 1))
-    counts[idx]++
+    if (a.ring >= 1 && a.ring <= counts.length) {
+      counts[a.ring - 1]++
+    }
   })
   return counts
 })
+
+const totalCapacity = computed(() =>
+  currentCfg.value.ring_capacities.reduce((sum, v) => sum + v, 0),
+)
+
+const onOrbitCount = computed(() => {
+  let n = 0
+  ringAssignments.value.forEach((a) => {
+    if (a.ring >= 1) n++
+  })
+  return n
+})
+
+const overflowCount = computed(() => Math.max(0, sectorNodes.value.length - onOrbitCount.value))
 
 const filteredNodes = computed(() => {
   const q = nodeSearch.value.trim().toLowerCase()
@@ -162,14 +214,20 @@ const filteredNodes = computed(() => {
     )
   })
   return [...list].sort((a, b) => {
-    const ra = assign.get(a.id)?.ring ?? 99
-    const rb = assign.get(b.id)?.ring ?? 99
+    const ra = assign.get(a.id)?.ring || 99
+    const rb = assign.get(b.id)?.ring || 99
     if (ra !== rb) return ra - rb
     return a.label.localeCompare(b.label, 'zh-CN')
   })
 })
 
-const manualPinCount = computed(() => Object.keys(currentCfg.value.node_rings || {}).length)
+const manualPinCount = computed(() => {
+  let n = 0
+  ringAssignments.value.forEach((a) => {
+    if (a.manual && a.ring >= 1) n++
+  })
+  return n
+})
 
 async function saveOrbitSettings() {
   saving.value = true
@@ -244,7 +302,7 @@ async function saveOrbitSettings() {
             </button>
           </div>
           <span class="muted" style="font-size: 12px">
-            第 1 层为最内环，第 {{ currentCfg.ring_count }} 层为最外环；超出总容量的节点自动归入最外层。
+            第 1 层为最内环，第 {{ currentCfg.ring_count }} 层为最外环；各层均受数量硬上限约束，超出总容量（{{ totalCapacity }} 个）的节点收纳至星轨左下角检索。
           </span>
         </div>
 
@@ -276,7 +334,7 @@ async function saveOrbitSettings() {
 
       <!-- Per-ring Capacity Inputs -->
       <div class="rule-block">
-        <label class="rule-label">每层默认放置数量</label>
+        <label class="rule-label">每层放置数量上限（严格生效 · 总容量 {{ totalCapacity }} 个）</label>
         <div class="cap-grid">
           <div v-for="(cap, idx) in currentCfg.ring_capacities" :key="idx" class="cap-card">
             <div class="cap-head">
@@ -285,7 +343,7 @@ async function saveOrbitSettings() {
                 <span v-if="idx === 0" class="muted">（最内）</span>
                 <span v-else-if="idx === currentCfg.ring_count - 1" class="muted">（最外）</span>
               </span>
-              <span class="badge">当前 {{ perRingCounts[idx] || 0 }} 个</span>
+              <span class="badge">当前 {{ perRingCounts[idx] || 0 }} / {{ cap }}</span>
             </div>
             <div class="row" style="gap: 6px; align-items: center">
               <input
@@ -308,11 +366,12 @@ async function saveOrbitSettings() {
       <div class="row" style="justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap">
         <div>
           <div class="cfg-heading">
-            节点层级归属（共 {{ sectorNodes.length }} 项
+            节点层级归属（共 {{ sectorNodes.length }} 项 · 上轨 {{ onOrbitCount }} / {{ totalCapacity }}
+            <span v-if="overflowCount > 0" class="muted">· 未上轨 {{ overflowCount }} 项</span>
             <span v-if="manualPinCount > 0" class="muted">· 已手动固定 {{ manualPinCount }} 项</span>）
           </div>
           <div class="muted" style="font-size: 12px">
-            手动固定到某一层的节点优先落在该层，不受容量截断；设为「自动」即恢复按加入时间排布。
+            每层严格按设定上限控制数量；某层手动固定满额后需先调大上限或释放其他节点，超出总容量的节点不绘制在轨道上，可在星轨左下角检索。
           </div>
         </div>
         <div class="row" style="gap: 8px; flex-wrap: wrap">
@@ -354,10 +413,18 @@ async function saveOrbitSettings() {
               <strong class="node-title">{{ node.label }}</strong>
               <span
                 class="ring-pill"
-                :class="{ manual: ringAssignments.get(node.id)?.manual }"
+                :class="{
+                  manual: ringAssignments.get(node.id)?.manual,
+                  overflow: (ringAssignments.get(node.id)?.ring || 0) === 0,
+                }"
               >
-                第 {{ ringAssignments.get(node.id)?.ring || 1 }} 层 ·
-                {{ ringAssignments.get(node.id)?.manual ? '手动固定' : '自动排布' }}
+                <template v-if="(ringAssignments.get(node.id)?.ring || 0) >= 1">
+                  第 {{ ringAssignments.get(node.id)?.ring }} 层 ·
+                  {{ ringAssignments.get(node.id)?.manual ? '手动固定' : '自动排布' }}
+                </template>
+                <template v-else>
+                  未上轨 · 收纳于检索
+                </template>
               </span>
             </div>
             <div class="node-meta muted">
@@ -368,12 +435,17 @@ async function saveOrbitSettings() {
 
           <select
             class="ring-select"
-            :value="currentCfg.node_rings[node.id] || 0"
+            :value="ringAssignments.get(node.id)?.manual ? currentCfg.node_rings[node.id] || 0 : 0"
             @change="setNodeRing(node.id, ($event.target as HTMLSelectElement).value)"
           >
             <option :value="0">自动（按加入时间）</option>
-            <option v-for="r in currentCfg.ring_count" :key="r" :value="r">
-              固定到第 {{ r }} 层{{ r === 1 ? '（最内）' : r === currentCfg.ring_count ? '（最外）' : '' }}
+            <option
+              v-for="r in currentCfg.ring_count"
+              :key="r"
+              :value="r"
+              :disabled="isRingPinFullForNode(node.id, r)"
+            >
+              固定到第 {{ r }} 层{{ r === 1 ? '（最内）' : r === currentCfg.ring_count ? '（最外）' : '' }}{{ isRingPinFullForNode(node.id, r) ? `（已满 ${currentCfg.ring_capacities[r - 1]}/${currentCfg.ring_capacities[r - 1]}）` : '' }}
             </option>
           </select>
         </div>
@@ -577,6 +649,11 @@ async function saveOrbitSettings() {
   background: rgba(59, 130, 246, 0.14);
   color: var(--accent);
   font-weight: 600;
+}
+
+.ring-pill.overflow {
+  background: rgba(245, 158, 11, 0.12);
+  color: #d97706;
 }
 
 .ring-select {

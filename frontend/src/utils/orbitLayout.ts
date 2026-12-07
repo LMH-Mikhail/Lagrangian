@@ -79,7 +79,7 @@ export interface RingAssignableItem {
 }
 
 export interface RingAssignment {
-  ring: number
+  ring: number // 1..ring_count = on orbit, 0 = overflow (stored in catalog search, off-orbit)
   manual: boolean
 }
 
@@ -90,12 +90,14 @@ function parseJoinTimestamp(raw?: string): number {
 }
 
 /**
- * Assigns items into rings 1..ring_count:
- * 1) Manually pinned items stay fixed in their target ring (clamped to ring_count),
- *    never truncated by per-ring capacity.
+ * Strictly enforces per-ring hard capacities (1..ring_count):
+ * 1) Manually pinned items are assigned first into their target ring (clamped
+ *    to ring_count) ONLY while that ring has remaining capacity (< cap). Any
+ *    excess manual pins after a capacity reduction fall back to unpinned queue.
  * 2) Unpinned items are ordered by joinedAt according to sort_order
  *    (newest_first or oldest_first), filling remaining slots in rings 1..ring_count.
- * 3) Any overflow beyond total capacity is placed in the outermost ring (ring_count).
+ * 3) Items exceeding total capacity across all rings receive ring = 0
+ *    (off-orbit, accessible via the bottom-left catalog search overlay).
  */
 export function assignOrbitRings<T extends RingAssignableItem>(
   items: T[],
@@ -105,20 +107,8 @@ export function assignOrbitRings<T extends RingAssignableItem>(
   const ringCount = cfg.ring_count
   const result = new Map<string, RingAssignment>()
   const usedCount = new Array<number>(ringCount + 1).fill(0)
-  const unpinned: T[] = []
 
-  for (const item of items) {
-    const pinned = cfg.node_rings[item.id]
-    if (pinned && pinned >= 1) {
-      const r = Math.min(ringCount, Math.floor(pinned))
-      result.set(item.id, { ring: r, manual: true })
-      usedCount[r]++
-    } else {
-      unpinned.push(item)
-    }
-  }
-
-  unpinned.sort((a, b) => {
+  const sortByTime = (a: T, b: T) => {
     const ta = parseJoinTimestamp(a.joinedAt)
     const tb = parseJoinTimestamp(b.joinedAt)
     if (ta !== tb) {
@@ -127,19 +117,68 @@ export function assignOrbitRings<T extends RingAssignableItem>(
       return cfg.sort_order === 'oldest_first' ? ta - tb : tb - ta
     }
     return a.label.localeCompare(b.label, 'zh-CN')
-  })
+  }
+
+  const pinnedCandidates: { item: T; targetRing: number }[] = []
+  const unpinned: T[] = []
+
+  for (const item of items) {
+    const pinned = cfg.node_rings[item.id]
+    if (pinned && pinned >= 1) {
+      pinnedCandidates.push({ item, targetRing: Math.min(ringCount, Math.floor(pinned)) })
+    } else {
+      unpinned.push(item)
+    }
+  }
+
+  // Deterministic order when capacity is shrunk below existing manual pins
+  pinnedCandidates.sort((a, b) => sortByTime(a.item, b.item))
+  for (const { item, targetRing } of pinnedCandidates) {
+    if (usedCount[targetRing] < cfg.ring_capacities[targetRing - 1]) {
+      result.set(item.id, { ring: targetRing, manual: true })
+      usedCount[targetRing]++
+    } else {
+      unpinned.push(item)
+    }
+  }
+
+  unpinned.sort(sortByTime)
 
   let curRing = 1
   for (const item of unpinned) {
-    while (curRing < ringCount && usedCount[curRing] >= cfg.ring_capacities[curRing - 1]) {
+    while (curRing <= ringCount && usedCount[curRing] >= cfg.ring_capacities[curRing - 1]) {
       curRing++
     }
-    const target = Math.min(ringCount, curRing)
-    result.set(item.id, { ring: target, manual: false })
-    usedCount[target]++
+    if (curRing <= ringCount) {
+      result.set(item.id, { ring: curRing, manual: false })
+      usedCount[curRing]++
+    } else {
+      result.set(item.id, { ring: 0, manual: false })
+    }
   }
 
   return result
+}
+
+/**
+ * Counts how many currently present nodes are manually pinned to each ring
+ * (1..ring_count), optionally excluding one nodeId (for dropdown availability).
+ */
+export function countPinnedPerRing(
+  nodeIds: string[],
+  cfg: OrbitSectorConfig,
+  excludeNodeId?: string,
+): number[] {
+  const counts = new Array<number>(cfg.ring_count + 1).fill(0)
+  for (const id of nodeIds) {
+    if (excludeNodeId && id === excludeNodeId) continue
+    const r = cfg.node_rings[id]
+    if (r && r >= 1) {
+      const clamped = Math.min(cfg.ring_count, Math.floor(r))
+      counts[clamped]++
+    }
+  }
+  return counts
 }
 
 export function pickProductLineJoinedAt(
