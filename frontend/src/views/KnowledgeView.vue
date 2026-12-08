@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { api } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
 import KnowledgeGraphView from '../components/KnowledgeGraphView.vue'
@@ -84,6 +84,105 @@ const syncing = ref(false)
 const saving = ref(false)
 const errMsg = ref('')
 const noticeMsg = ref('')
+
+// Mermaid Fullscreen Lightbox (zoom + pan)
+const mermaidLightboxOpen = ref(false)
+const mermaidLightboxSvg = ref('')
+const mermaidZoom = ref(1)
+const mermaidPanX = ref(0)
+const mermaidPanY = ref(0)
+const mermaidFitZoom = ref(1)
+const mermaidDragging = ref(false)
+let mermaidDragStartX = 0
+let mermaidDragStartY = 0
+let mermaidDragOriginX = 0
+let mermaidDragOriginY = 0
+
+function openMermaidLightbox(diagramEl: HTMLElement) {
+  const svgEl = diagramEl.querySelector('svg')
+  if (!svgEl) return
+  const clone = svgEl.cloneNode(true) as SVGSVGElement
+  const vb = svgEl.viewBox?.baseVal
+  const rect = svgEl.getBoundingClientRect()
+  const natW = vb && vb.width > 0 ? vb.width : rect.width || 960
+  const natH = vb && vb.height > 0 ? vb.height : rect.height || 540
+  clone.removeAttribute('width')
+  clone.removeAttribute('height')
+  clone.style.width = `${natW}px`
+  clone.style.height = `${natH}px`
+  clone.style.maxWidth = 'none'
+  mermaidLightboxSvg.value = clone.outerHTML
+
+  const vw = Math.max(480, window.innerWidth * 0.88)
+  const vh = Math.max(360, window.innerHeight * 0.78)
+  const fit = Math.min(2.2, Math.max(0.5, Math.min(vw / natW, vh / natH)))
+  mermaidFitZoom.value = Math.round(fit * 100) / 100
+  mermaidZoom.value = mermaidFitZoom.value
+  mermaidPanX.value = 0
+  mermaidPanY.value = 0
+  mermaidLightboxOpen.value = true
+}
+
+function closeMermaidLightbox() {
+  mermaidLightboxOpen.value = false
+  mermaidDragging.value = false
+}
+
+function zoomMermaidBy(delta: number) {
+  mermaidZoom.value = Math.round(Math.max(0.3, Math.min(4.5, mermaidZoom.value + delta)) * 100) / 100
+}
+
+function resetMermaidFit() {
+  mermaidZoom.value = mermaidFitZoom.value
+  mermaidPanX.value = 0
+  mermaidPanY.value = 0
+}
+
+function setMermaidActualSize() {
+  mermaidZoom.value = 1
+  mermaidPanX.value = 0
+  mermaidPanY.value = 0
+}
+
+function onMermaidWheel(ev: WheelEvent) {
+  ev.preventDefault()
+  const factor = ev.deltaY < 0 ? 1.12 : 0.89
+  mermaidZoom.value = Math.round(Math.max(0.3, Math.min(4.5, mermaidZoom.value * factor)) * 100) / 100
+}
+
+function onMermaidPointerDown(ev: PointerEvent) {
+  if ((ev.target as HTMLElement | null)?.closest('button')) return
+  mermaidDragging.value = true
+  mermaidDragStartX = ev.clientX
+  mermaidDragStartY = ev.clientY
+  mermaidDragOriginX = mermaidPanX.value
+  mermaidDragOriginY = mermaidPanY.value
+  ;(ev.currentTarget as HTMLElement | null)?.setPointerCapture?.(ev.pointerId)
+}
+
+function onMermaidPointerMove(ev: PointerEvent) {
+  if (!mermaidDragging.value) return
+  mermaidPanX.value = mermaidDragOriginX + (ev.clientX - mermaidDragStartX)
+  mermaidPanY.value = mermaidDragOriginY + (ev.clientY - mermaidDragStartY)
+}
+
+function onMermaidPointerUp() {
+  mermaidDragging.value = false
+}
+
+function onWindowKeyDown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape' && mermaidLightboxOpen.value) {
+    closeMermaidLightbox()
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onWindowKeyDown)
+})
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', onWindowKeyDown)
+})
 
 const activeKB = computed(() =>
   bases.value.find((kb) => kb.id === selectedKBId.value) || null,
@@ -353,6 +452,13 @@ function scrollToHeadingText(headingText: string) {
 }
 
 async function onMarkdownClick(ev: MouseEvent) {
+  const mermaidEl = (ev.target as HTMLElement | null)?.closest('.mermaid-diagram') as HTMLElement | null
+  if (mermaidEl) {
+    ev.preventDefault()
+    openMermaidLightbox(mermaidEl)
+    return
+  }
+
   const el = (ev.target as HTMLElement | null)?.closest('a') as HTMLAnchorElement | null
   if (!el || !activeKB.value) return
 
@@ -1022,6 +1128,40 @@ function clearSearch() {
         </div>
       </section>
     </div>
+
+    <!-- Fullscreen Mermaid Zoom & Pan Lightbox -->
+    <div
+      v-if="mermaidLightboxOpen"
+      class="mermaid-lightbox"
+      @click.self="closeMermaidLightbox"
+    >
+      <div class="mermaid-lightbox-bar">
+        <span class="mermaid-lightbox-title">流程图放大预览 · 支持滚轮缩放与拖拽平移</span>
+        <div class="row" style="gap: 6px">
+          <button type="button" class="ghost" @click="zoomMermaidBy(-0.25)">−</button>
+          <span class="mermaid-zoom-pct">{{ Math.round(mermaidZoom * 100) }}%</span>
+          <button type="button" class="ghost" @click="zoomMermaidBy(0.25)">+</button>
+          <button type="button" class="ghost" @click="setMermaidActualSize">100%</button>
+          <button type="button" class="ghost" @click="resetMermaidFit">适应屏幕</button>
+          <button type="button" class="primary" @click="closeMermaidLightbox">关闭 (Esc)</button>
+        </div>
+      </div>
+      <div
+        class="mermaid-lightbox-stage"
+        :class="{ dragging: mermaidDragging }"
+        @wheel="onMermaidWheel"
+        @pointerdown="onMermaidPointerDown"
+        @pointermove="onMermaidPointerMove"
+        @pointerup="onMermaidPointerUp"
+        @pointercancel="onMermaidPointerUp"
+      >
+        <div
+          class="mermaid-lightbox-canvas"
+          :style="{ transform: `translate(${mermaidPanX}px, ${mermaidPanY}px) scale(${mermaidZoom})` }"
+          v-html="mermaidLightboxSvg"
+        />
+      </div>
+    </div>
   </div>
 </template>
 
@@ -1449,18 +1589,97 @@ function clearSearch() {
   line-height: 1.55;
 }
 .md-prose :deep(.mermaid-diagram) {
+  position: relative;
   margin: 1em 0;
-  padding: 16px;
+  padding: 20px 16px 16px;
   border-radius: 10px;
   border: 1px solid var(--hairline);
   background: var(--bg-code);
   overflow-x: auto;
   display: flex;
   justify-content: center;
+  cursor: zoom-in;
+  transition: border-color 0.16s ease;
+}
+.md-prose :deep(.mermaid-diagram:hover) {
+  border-color: var(--accent-primary, var(--accent-cyan));
+}
+.md-prose :deep(.mermaid-zoom-badge) {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--hairline);
+  color: var(--text-secondary);
+  opacity: 0.72;
+  pointer-events: none;
+  transition: opacity 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+.md-prose :deep(.mermaid-diagram:hover .mermaid-zoom-badge) {
+  opacity: 1;
+  color: var(--accent-primary, var(--accent-cyan));
+  border-color: var(--accent-primary, var(--accent-cyan));
 }
 .md-prose :deep(.mermaid-diagram svg) {
   max-width: 100%;
   height: auto;
+}
+.mermaid-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(5, 10, 20, 0.84);
+  backdrop-filter: blur(8px);
+  display: flex;
+  flex-direction: column;
+}
+.mermaid-lightbox-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 20px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--hairline);
+  flex-wrap: wrap;
+}
+.mermaid-lightbox-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.mermaid-zoom-pct {
+  min-width: 48px;
+  text-align: center;
+  font-size: 12.5px;
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+}
+.mermaid-lightbox-stage {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+.mermaid-lightbox-stage.dragging {
+  cursor: grabbing;
+}
+.mermaid-lightbox-canvas {
+  transform-origin: center center;
+  will-change: transform;
+  padding: 24px;
+  border-radius: 12px;
+  background: var(--bg-code);
+  border: 1px solid var(--hairline);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
 }
 .md-prose :deep(.mermaid-error-block) {
   border-color: rgba(245, 158, 11, 0.5);

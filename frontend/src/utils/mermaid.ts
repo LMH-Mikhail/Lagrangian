@@ -67,7 +67,8 @@ export async function renderMermaidBlocks(
       wrapper.className = 'mermaid-diagram'
       wrapper.dataset.mermaidSource = source
       wrapper.dataset.mermaidTheme = targetTheme
-      wrapper.innerHTML = svg
+      wrapper.setAttribute('title', '点击全屏放大查看（支持滚轮缩放与拖拽）')
+      wrapper.innerHTML = `<span class="mermaid-zoom-badge">放大查看</span>${svg}`
       if (bindFunctions) {
         bindFunctions(wrapper)
       }
@@ -93,7 +94,7 @@ export async function renderMermaidBlocks(
       const { svg, bindFunctions } = await mermaid.render(renderId, source)
       if (isStale?.()) return
       el.dataset.mermaidTheme = targetTheme
-      el.innerHTML = svg
+      el.innerHTML = `<span class="mermaid-zoom-badge">放大查看</span>${svg}`
       if (bindFunctions) {
         bindFunctions(el)
       }
