@@ -69,6 +69,22 @@ export interface AppConfig {
     }
   }
   orbit?: OrbitConfig
+  progress_digest?: ProgressDigestConfig
+}
+
+export interface ProgressDigestConfig {
+  enabled: boolean
+  daily_time: string
+  on_status_change: boolean
+}
+
+export interface DigestTaskProgressResult {
+  progress?: ProgressEntry
+  skipped: boolean
+  skip_reason?: string
+  used_ai: boolean
+  used_profile?: string
+  fallback_error?: string
 }
 
 export interface ComponentStatus {
@@ -164,6 +180,8 @@ export interface ProgressEntry {
   body: string
   occurred_on: string
   source: string
+  dedup_key?: string
+  evidence_fingerprint?: string
   created_at: string
   updated_at: string
   attachments?: Attachment[]

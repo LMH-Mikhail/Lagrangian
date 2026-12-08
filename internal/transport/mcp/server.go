@@ -170,12 +170,15 @@ func (g *Gateway) ToolCatalog(allowWrite bool) []ToolSpec {
 		},
 		{
 			Name:        "lagrangian_add_progress",
-			Description: "为指定任务追加一条进展记录，来源自动标记为 mcp（需启用 MCP 写权限 allow_write）",
+			Description: "为指定任务记录阶段性开发进展与关键决策，来源自动标记为 mcp（编码 Agent 完成一个关键步骤/排障结论时建议调用；提供 step_key 可对同一步骤幂等更新不重复刷屏；需启用 MCP 写权限 allow_write）",
 			Write:       true,
 			InputSchema: objSchema(map[string]any{
 				"task_id":     propStr("任务 ID"),
-				"title":       propStr("进展标题"),
-				"body":        propStr("进展详细内容（支持 Markdown）"),
+				"title":       propStr("本步骤进展标题"),
+				"body":        propStr("进展详细内容（支持 Markdown，描述完成了什么与验证结果）"),
+				"decision":    propStr("关键设计决策或排障根因结论（可选）"),
+				"next_step":   propStr("下一步待推进动作或卡点（可选）"),
+				"step_key":    propStr("步骤幂等键（可选，例如 feat-auth-step1；相同 step_key 会原地更新而非新增重复条目）"),
 				"occurred_on": propStr("发生日期 YYYY-MM-DD（可选，默认当天）"),
 			}, []string{"task_id", "title"}),
 		},
@@ -424,11 +427,26 @@ func (g *Gateway) callTool(ctx context.Context, name string, args map[string]any
 		if taskID == "" {
 			return nil, errors.New("task_id 不能为空")
 		}
+		var bodyParts []string
+		if b := strings.TrimSpace(argStr(args, "body")); b != "" {
+			bodyParts = append(bodyParts, b)
+		}
+		if d := strings.TrimSpace(argStr(args, "decision")); d != "" {
+			bodyParts = append(bodyParts, "**关键决策 / 结论**："+d)
+		}
+		if n := strings.TrimSpace(argStr(args, "next_step")); n != "" {
+			bodyParts = append(bodyParts, "**下一步**："+n)
+		}
+		dedupKey := ""
+		if sk := strings.TrimSpace(argStr(args, "step_key")); sk != "" {
+			dedupKey = "mcp:" + sk
+		}
 		return g.svc.AddProgress(ctx, taskID, core.AddProgressInput{
 			Title:      argStr(args, "title"),
-			Body:       argStr(args, "body"),
+			Body:       strings.Join(bodyParts, "\n\n"),
 			OccurredOn: argStr(args, "occurred_on"),
 			Source:     "mcp",
+			DedupKey:   dedupKey,
 		})
 	case "lagrangian_save_knowledge_doc":
 		if !allowWrite {

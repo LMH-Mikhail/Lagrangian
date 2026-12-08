@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { api, attachmentAccessURL } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
 import { askConfirm } from '../utils/confirm'
+import { renderSafeMarkdown } from '../utils/markdown'
 import type {
   AgentRunner,
   AppConfig,
@@ -43,6 +44,7 @@ const showTaskMetaModal = ref(false)
 const savingTaskMeta = ref(false)
 const autoLinkingTask = ref(false)
 const autoSyncingAll = ref(false)
+const digestingProgress = ref(false)
 const scopeTemplates = ref<WorkflowTemplate[]>([])
 const scopeRunners = ref<AgentRunner[]>([])
 const taskMetaDraft = reactive({
@@ -702,6 +704,63 @@ async function deleteProgress(progressId: string) {
   emit('changed')
 }
 
+function progressSourceLabel(source?: string): string {
+  switch (source) {
+    case 'auto_digest':
+      return 'AI 提炼'
+    case 'auto_sync':
+      return '自动草稿'
+    case 'mcp':
+      return 'Agent 上报'
+    case 'auto_runner':
+      return '自主执行'
+    case 'bot':
+      return '机器人'
+    case 'projectbench':
+      return '历史迁移'
+    default:
+      return '手动'
+  }
+}
+
+function progressSourceClass(source?: string): string {
+  switch (source) {
+    case 'auto_digest':
+      return 'prog-src-ai'
+    case 'auto_sync':
+      return 'prog-src-draft'
+    case 'mcp':
+      return 'prog-src-mcp'
+    case 'auto_runner':
+      return 'prog-src-runner'
+    default:
+      return ''
+  }
+}
+
+async function triggerProgressDigest() {
+  if (!detail.value || digestingProgress.value) return
+  digestingProgress.value = true
+  errorMsg.value = ''
+  noticeMsg.value = ''
+  try {
+    const res = await api.digestTaskProgress(detail.value.task.id, { force: true, reason: 'manual' })
+    await Promise.all([loadTasks(), loadDetail(detail.value.task.id)])
+    emit('changed')
+    if (res.skipped) {
+      noticeMsg.value = res.skip_reason || '暂无可提炼的新增活动。'
+    } else if (res.used_ai) {
+      noticeMsg.value = `已完成 AI 阶段进展提炼${res.used_profile ? `（模型：${res.used_profile}）` : ''}。`
+    } else {
+      noticeMsg.value = `模型暂不可用，已生成规则阶段摘要${res.fallback_error ? `（${res.fallback_error}）` : ''}。`
+    }
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '提炼任务进展失败'
+  } finally {
+    digestingProgress.value = false
+  }
+}
+
 async function bindRepo() {
   if (!detail.value || !repoForm.branch_name.trim()) {
     errorMsg.value = '请填写分支名称。'
@@ -1240,22 +1299,37 @@ async function unlinkAgentThread(threadId: string) {
         <div class="card stack">
           <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
             <strong>工作进展与证据附件 ({{ detail.progress.length }})</strong>
-            <button class="primary" @click="openProgressModal">+ 记录进展</button>
+            <div class="row" style="gap: 8px">
+              <button
+                type="button"
+                :disabled="digestingProgress"
+                title="综合近期代码提交、MR/工单、AI 对话与 Agent 步骤记录，由 AI 提炼阶段进展"
+                @click="triggerProgressDigest"
+              >
+                {{ digestingProgress ? 'AI 提炼中…' : 'AI 提炼进展' }}
+              </button>
+              <button class="primary" @click="openProgressModal">+ 记录进展</button>
+            </div>
           </div>
 
           <div v-if="detail.progress.length === 0" class="muted" style="font-size: 12.5px">
-            暂无进展记录，点击右上角「+ 记录进展」添加进度或上传可视化 HTML / 截图。
+            暂无进展记录。同步到新提交/MR/工单/AI 对话时将自动汇总当日草稿，也可点击「AI 提炼进展」立即总结或手动记录。
           </div>
 
           <div v-for="p in visibleProgress" :key="p.id" class="progress-item stack">
-            <div class="row" style="justify-content: space-between">
-              <div class="row">
+            <div class="row" style="justify-content: space-between; gap: 8px; flex-wrap: wrap">
+              <div class="row" style="gap: 6px; flex-wrap: wrap">
                 <strong>{{ p.title }}</strong>
                 <span class="badge">{{ p.occurred_on }}</span>
+                <span class="badge" :class="progressSourceClass(p.source)">{{ progressSourceLabel(p.source) }}</span>
               </div>
               <button class="ghost danger" @click="deleteProgress(p.id)">删除</button>
             </div>
-            <p v-if="p.body" class="progress-body">{{ p.body }}</p>
+            <div
+              v-if="p.body"
+              class="progress-body progress-md"
+              v-html="renderSafeMarkdown(p.body)"
+            />
             <div v-if="p.attachments?.length" class="stack" style="gap: 10px">
               <!-- Inline Live HTML Visualizations -->
               <div
@@ -2037,9 +2111,59 @@ async function unlinkAgentThread(threadId: string) {
 }
 .progress-body {
   margin: 0;
-  white-space: pre-wrap;
   color: var(--text-secondary);
   line-height: 1.65;
+  font-size: 13.5px;
+}
+.progress-md :deep(h1),
+.progress-md :deep(h2),
+.progress-md :deep(h3),
+.progress-md :deep(h4) {
+  margin: 10px 0 4px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.progress-md :deep(h3:first-child),
+.progress-md :deep(p:first-child) {
+  margin-top: 0;
+}
+.progress-md :deep(p) {
+  margin: 6px 0;
+}
+.progress-md :deep(ul),
+.progress-md :deep(ol) {
+  margin: 4px 0 6px;
+  padding-left: 18px;
+}
+.progress-md :deep(li) {
+  margin: 2px 0;
+}
+.progress-md :deep(code) {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  font-size: 12px;
+}
+.progress-md :deep(blockquote) {
+  margin: 8px 0 0;
+  padding: 6px 10px;
+  border-left: 3px solid var(--border-subtle, var(--hairline));
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.prog-src-ai {
+  color: var(--accent-primary);
+  border-color: rgba(96, 165, 250, 0.35);
+}
+.prog-src-draft {
+  color: var(--accent-amber, #f59e0b);
+}
+.prog-src-mcp {
+  color: var(--accent-emerald, #10b981);
+}
+.prog-src-runner {
+  color: var(--accent-purple, #8b5cf6);
 }
 .file-btn {
   display: inline-flex;

@@ -375,9 +375,9 @@ func (s *Store) ListTasks(ctx context.Context, f TaskFilter) ([]domain.Task, err
 
 func (s *Store) CreateProgress(ctx context.Context, p domain.ProgressEntry) (domain.ProgressEntry, error) {
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO task_progress (id, task_id, title, body, occurred_on, source, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`, p.ID, p.TaskID, p.Title, p.Body, p.OccurredOn, p.Source,
+		INSERT INTO task_progress (id, task_id, title, body, occurred_on, source, dedup_key, evidence_fingerprint, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, p.ID, p.TaskID, p.Title, p.Body, p.OccurredOn, p.Source, p.DedupKey, p.EvidenceFingerprint,
 		p.CreatedAt.UTC().Format(time.RFC3339Nano),
 		p.UpdatedAt.UTC().Format(time.RFC3339Nano),
 	)
@@ -388,9 +388,61 @@ func (s *Store) CreateProgress(ctx context.Context, p domain.ProgressEntry) (dom
 	return p, nil
 }
 
+func (s *Store) GetProgressByDedupKey(ctx context.Context, taskID, dedupKey string) (domain.ProgressEntry, error) {
+	dedupKey = strings.TrimSpace(dedupKey)
+	if dedupKey == "" {
+		return domain.ProgressEntry{}, ErrNotFound
+	}
+	var p domain.ProgressEntry
+	var createdRaw, updatedRaw string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, task_id, title, body, occurred_on, source, dedup_key, evidence_fingerprint, created_at, updated_at
+		FROM task_progress
+		WHERE task_id = ? AND dedup_key = ?
+		ORDER BY updated_at DESC
+		LIMIT 1
+	`, taskID, dedupKey).Scan(&p.ID, &p.TaskID, &p.Title, &p.Body, &p.OccurredOn, &p.Source, &p.DedupKey, &p.EvidenceFingerprint, &createdRaw, &updatedRaw)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.ProgressEntry{}, ErrNotFound
+		}
+		return domain.ProgressEntry{}, err
+	}
+	p.CreatedAt = parseTime(createdRaw)
+	p.UpdatedAt = parseTime(updatedRaw)
+	return p, nil
+}
+
+func (s *Store) UpsertProgressByDedupKey(ctx context.Context, p domain.ProgressEntry) (domain.ProgressEntry, error) {
+	p.DedupKey = strings.TrimSpace(p.DedupKey)
+	if p.DedupKey == "" {
+		return s.CreateProgress(ctx, p)
+	}
+	existing, err := s.GetProgressByDedupKey(ctx, p.TaskID, p.DedupKey)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return s.CreateProgress(ctx, p)
+		}
+		return domain.ProgressEntry{}, err
+	}
+	nowStr := p.UpdatedAt.UTC().Format(time.RFC3339Nano)
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE task_progress
+		SET title = ?, body = ?, occurred_on = ?, source = ?, evidence_fingerprint = ?, updated_at = ?
+		WHERE id = ? AND task_id = ?
+	`, p.Title, p.Body, p.OccurredOn, p.Source, p.EvidenceFingerprint, nowStr, existing.ID, p.TaskID)
+	if err != nil {
+		return domain.ProgressEntry{}, err
+	}
+	_, _ = s.db.ExecContext(ctx, `UPDATE tasks SET updated_at = ? WHERE id = ?`, nowStr, p.TaskID)
+	p.ID = existing.ID
+	p.CreatedAt = existing.CreatedAt
+	return p, nil
+}
+
 func (s *Store) ListProgress(ctx context.Context, taskID string) ([]domain.ProgressEntry, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, task_id, title, body, occurred_on, source, created_at, updated_at
+		SELECT id, task_id, title, body, occurred_on, source, dedup_key, evidence_fingerprint, created_at, updated_at
 		FROM task_progress
 		WHERE task_id = ?
 		ORDER BY occurred_on DESC, created_at DESC
@@ -404,7 +456,7 @@ func (s *Store) ListProgress(ctx context.Context, taskID string) ([]domain.Progr
 	for rows.Next() {
 		var p domain.ProgressEntry
 		var createdRaw, updatedRaw string
-		if err := rows.Scan(&p.ID, &p.TaskID, &p.Title, &p.Body, &p.OccurredOn, &p.Source, &createdRaw, &updatedRaw); err != nil {
+		if err := rows.Scan(&p.ID, &p.TaskID, &p.Title, &p.Body, &p.OccurredOn, &p.Source, &p.DedupKey, &p.EvidenceFingerprint, &createdRaw, &updatedRaw); err != nil {
 			return nil, err
 		}
 		p.CreatedAt = parseTime(createdRaw)

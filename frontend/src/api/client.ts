@@ -154,6 +154,7 @@ export const api = {
     storage?: AppConfig['storage']
     workflow?: AppConfig['workflow']
     orbit?: AppConfig['orbit']
+    progress_digest?: AppConfig['progress_digest']
   }) =>
     request<AppConfig>('/api/v1/config/system', {
       method: 'PATCH',
@@ -204,6 +205,14 @@ export const api = {
     request<ProgressEntry>(`/api/v1/tasks/${taskId}/progress`, {
       method: 'POST',
       body: JSON.stringify(body),
+    }),
+  digestTaskProgress: (
+    taskId: string,
+    body?: { date?: string; force?: boolean; reason?: string },
+  ) =>
+    request<import('../types/models').DigestTaskProgressResult>(`/api/v1/tasks/${taskId}/progress/digest`, {
+      method: 'POST',
+      body: JSON.stringify(body || { force: true, reason: 'manual' }),
     }),
   deleteProgress: (taskId: string, progressId: string) =>
     request<{ deleted: boolean }>(`/api/v1/tasks/${taskId}/progress/${progressId}`, {

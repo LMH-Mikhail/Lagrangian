@@ -813,6 +813,11 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 	res.RemoteCommitsBound = boundCommits
 	res.RemoteCommitsUpgraded = upgradedCommits
 
+	if res.RemoteCommitsBound > 0 || res.MRsDiscovered > 0 || res.MRsUpdated > 0 || res.IssuesUpdated > 0 ||
+		res.AutoRunIssuesLinked > 0 || res.AutoRunBranchesBound > 0 || res.CrossRepoBranches > 0 || res.IssueBranchesBound > 0 {
+		s.RefreshTaskAutoProgressDraft(ctx, task.ID)
+	}
+
 	return res, nil
 }
 

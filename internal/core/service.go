@@ -269,10 +269,11 @@ func (s *Service) UpdateConfig(next config.Config) (config.Config, error) {
 }
 
 type SystemConfigPatch struct {
-	Server   *config.ServerConfig   `json:"server,omitempty"`
-	Storage  *config.StorageConfig  `json:"storage,omitempty"`
-	Workflow *config.WorkflowConfig `json:"workflow,omitempty"`
-	Orbit    *config.OrbitConfig    `json:"orbit,omitempty"`
+	Server         *config.ServerConfig         `json:"server,omitempty"`
+	Storage        *config.StorageConfig        `json:"storage,omitempty"`
+	Workflow       *config.WorkflowConfig       `json:"workflow,omitempty"`
+	Orbit          *config.OrbitConfig          `json:"orbit,omitempty"`
+	ProgressDigest *config.ProgressDigestConfig `json:"progress_digest,omitempty"`
 }
 
 // UpdateSystemConfig updates only base system settings (server/storage/workflow/orbit)
@@ -305,6 +306,9 @@ func (s *Service) UpdateSystemConfig(patch SystemConfigPatch) (config.Config, er
 	}
 	if patch.Orbit != nil {
 		next.Orbit = *patch.Orbit
+	}
+	if patch.ProgressDigest != nil {
+		next.ProgressDigest = *patch.ProgressDigest
 	}
 	return s.saveConfigLocked(next)
 }
@@ -636,6 +640,7 @@ func (s *Service) UpdateTask(ctx context.Context, id string, in UpdateTaskInput)
 	if err != nil {
 		return domain.Task{}, err
 	}
+	prevStatus := task.Status
 	if in.Title != nil {
 		t := strings.TrimSpace(*in.Title)
 		if t == "" {
@@ -689,7 +694,15 @@ func (s *Service) UpdateTask(ctx context.Context, id string, in UpdateTaskInput)
 		task.Archived = *in.Archived
 	}
 	task.UpdatedAt = time.Now().UTC()
-	return store.UpdateTask(ctx, task)
+	updated, err := store.UpdateTask(ctx, task)
+	if err != nil {
+		return domain.Task{}, err
+	}
+	if in.Status != nil && updated.Status != prevStatus && !updated.Archived &&
+		cfg.ProgressDigest.Enabled && cfg.ProgressDigest.OnStatusChange {
+		s.triggerProgressDigestAsync(updated.ID, "status_change")
+	}
+	return updated, nil
 }
 
 func (s *Service) DeleteTask(ctx context.Context, id string) error {
@@ -770,6 +783,7 @@ type AddProgressInput struct {
 	Body       string `json:"body"`
 	OccurredOn string `json:"occurred_on"`
 	Source     string `json:"source"`
+	DedupKey   string `json:"dedup_key,omitempty"`
 }
 
 func (s *Service) AddProgress(ctx context.Context, taskID string, in AddProgressInput) (domain.ProgressEntry, error) {
@@ -797,17 +811,23 @@ func (s *Service) AddProgress(ctx context.Context, taskID string, in AddProgress
 	if source == "" {
 		source = "manual"
 	}
+	dedupKey := strings.TrimSpace(in.DedupKey)
 	now := time.Now().UTC()
-	return store.CreateProgress(ctx, domain.ProgressEntry{
+	entry := domain.ProgressEntry{
 		ID:         uuid.NewString(),
 		TaskID:     taskID,
 		Title:      title,
 		Body:       body,
 		OccurredOn: occurredOn,
 		Source:     source,
+		DedupKey:   dedupKey,
 		CreatedAt:  now,
 		UpdatedAt:  now,
-	})
+	}
+	if dedupKey != "" {
+		return store.UpsertProgressByDedupKey(ctx, entry)
+	}
+	return store.CreateProgress(ctx, entry)
 }
 
 func (s *Service) DeleteProgress(ctx context.Context, taskID, progressID string) error {

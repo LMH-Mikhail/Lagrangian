@@ -1160,6 +1160,26 @@ func (s *Service) runCronTick(ctx context.Context, now time.Time) {
 			}
 		}
 	}
+	// Daily AI task progress digest at configured local HH:MM
+	pdCfg := s.Config().ProgressDigest
+	if pdCfg.Enabled && strings.TrimSpace(pdCfg.DailyTime) != "" && now.Format("15:04") == strings.TrimSpace(pdCfg.DailyTime) {
+		dedupeKey := "cron-progress-digest:" + slotKey
+		s.mu.Lock()
+		if s.cronExecuted == nil {
+			s.cronExecuted = map[string]bool{}
+		}
+		already := s.cronExecuted[dedupeKey]
+		s.cronExecuted[dedupeKey] = true
+		s.mu.Unlock()
+		if !already {
+			today := now.Format("2006-01-02")
+			go func() {
+				dctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+				defer cancel()
+				s.RunDailyProgressDigest(dctx, today)
+			}()
+		}
+	}
 }
 
 func (s *Service) syncAIBotHubAsync() {

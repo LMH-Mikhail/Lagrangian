@@ -776,7 +776,11 @@ func (s *Service) LinkTaskAgentThread(ctx context.Context, taskID, threadID stri
 	if _, err := store.GetAgentThreadDetail(ctx, threadID); err != nil {
 		return err
 	}
-	return store.LinkTaskAgentThread(ctx, taskID, threadID)
+	if err := store.LinkTaskAgentThread(ctx, taskID, threadID); err != nil {
+		return err
+	}
+	s.RefreshTaskAutoProgressDraft(ctx, taskID)
+	return nil
 }
 
 func (s *Service) UnlinkTaskAgentThread(ctx context.Context, taskID, threadID string) error {

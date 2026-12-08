@@ -65,15 +65,17 @@ type TaskDetail struct {
 }
 
 type ProgressEntry struct {
-	ID          string       `json:"id"`
-	TaskID      string       `json:"task_id"`
-	Title       string       `json:"title"`
-	Body        string       `json:"body"`
-	OccurredOn  string       `json:"occurred_on"` // YYYY-MM-DD
-	Source      string       `json:"source"`      // "manual" | "bot" | "mcp" | "system"
-	CreatedAt   time.Time    `json:"created_at"`
-	UpdatedAt   time.Time    `json:"updated_at"`
-	Attachments []Attachment `json:"attachments,omitempty"`
+	ID                  string       `json:"id"`
+	TaskID              string       `json:"task_id"`
+	Title               string       `json:"title"`
+	Body                string       `json:"body"`
+	OccurredOn          string       `json:"occurred_on"`                    // YYYY-MM-DD
+	Source              string       `json:"source"`                         // "manual" | "auto_sync" | "auto_digest" | "mcp" | "auto_runner" | "bot" | "system"
+	DedupKey            string       `json:"dedup_key,omitempty"`            // e.g. "auto:2026-12-08" or "mcp:<step_key>"
+	EvidenceFingerprint string       `json:"evidence_fingerprint,omitempty"` // hash of underlying signals covered by this entry
+	CreatedAt           time.Time    `json:"created_at"`
+	UpdatedAt           time.Time    `json:"updated_at"`
+	Attachments         []Attachment `json:"attachments,omitempty"`
 }
 
 type Attachment struct {

@@ -184,7 +184,15 @@ const showAddJiraModal = ref(false)
 const showAddKBModal = ref(false)
 
 function cloneConfig(cfg: AppConfig): AppConfig {
-  return JSON.parse(JSON.stringify(cfg)) as AppConfig
+  const copy = JSON.parse(JSON.stringify(cfg)) as AppConfig
+  if (!copy.progress_digest) {
+    copy.progress_digest = {
+      enabled: true,
+      daily_time: '18:30',
+      on_status_change: true,
+    }
+  }
+  return copy
 }
 
 function normalizeSectionKey(raw?: string): SectionKey {
@@ -630,6 +638,7 @@ async function saveSystem() {
       },
       storage: draft.value.storage,
       workflow: draft.value.workflow,
+      progress_digest: draft.value.progress_digest,
     })
     draft.value = cloneConfig(updated)
     emit('updated', updated)
@@ -1684,6 +1693,38 @@ async function copySnippet(text: string, label: string) {
                 @click="removeStatusRow(idx)"
               >删</button>
             </div>
+          </div>
+        </div>
+
+        <div v-if="draft.progress_digest" class="sub-card stack">
+          <div>
+            <strong>自动任务进展提炼</strong>
+            <div class="muted" style="font-size: 12px">
+              白天检测到新提交、MR/工单变更或 AI 对话时自动滚动汇总当日草稿；每日定点及切换任务状态时由「摘要（digest）」大模型提炼为可读阶段进展（同任务同日仅维护 1 条，不刷屏）。
+            </div>
+          </div>
+          <label class="row" style="gap: 8px; cursor: pointer">
+            <input v-model="draft.progress_digest.enabled" type="checkbox" style="width: auto" />
+            <span>启用自动任务进展汇总与 AI 提炼</span>
+          </label>
+          <div class="grid-2" style="align-items: center">
+            <label class="field">
+              <span>每日定时 AI 提炼时间（本机时间 HH:MM）</span>
+              <input
+                v-model="draft.progress_digest.daily_time"
+                type="time"
+                :disabled="!draft.progress_digest.enabled"
+              />
+            </label>
+            <label class="row" style="gap: 8px; cursor: pointer; align-self: end; padding-bottom: 8px">
+              <input
+                v-model="draft.progress_digest.on_status_change"
+                type="checkbox"
+                style="width: auto"
+                :disabled="!draft.progress_digest.enabled"
+              />
+              <span>任务切换状态时自动触发 AI 提炼</span>
+            </label>
           </div>
         </div>
 

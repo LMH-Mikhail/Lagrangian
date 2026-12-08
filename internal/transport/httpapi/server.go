@@ -69,6 +69,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/tasks/{id}", s.auth(s.handleDeleteTask))
 
 	s.mux.HandleFunc("POST /api/v1/tasks/{id}/progress", s.auth(s.handleAddProgress))
+	s.mux.HandleFunc("POST /api/v1/tasks/{id}/progress/digest", s.auth(s.handleDigestTaskProgress))
 	s.mux.HandleFunc("DELETE /api/v1/tasks/{id}/progress/{pid}", s.auth(s.handleDeleteProgress))
 
 	s.mux.HandleFunc("POST /api/v1/tasks/{id}/attachments", s.auth(s.handleUploadAttachment))
@@ -280,6 +281,25 @@ func (s *Server) handleAddProgress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, entry)
+}
+
+func (s *Server) handleDigestTaskProgress(w http.ResponseWriter, r *http.Request) {
+	var in core.DigestTaskProgressInput
+	if r.ContentLength > 0 {
+		if err := decodeJSON(r, &in); err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+	}
+	if strings.TrimSpace(in.Reason) == "" {
+		in.Reason = "manual"
+	}
+	res, err := s.svc.DigestTaskProgress(r.Context(), r.PathValue("id"), in)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleDeleteProgress(w http.ResponseWriter, r *http.Request) {

@@ -21,8 +21,24 @@ type Config struct {
 	Storage    StorageConfig    `yaml:"storage" json:"storage"`
 	Workflow   WorkflowConfig   `yaml:"workflow" json:"workflow"`
 	Git        GitConfig        `yaml:"git" json:"git"`
-	Components ComponentsConfig `yaml:"components" json:"components"`
-	Orbit      OrbitConfig      `yaml:"orbit,omitempty" json:"orbit"`
+	Components     ComponentsConfig     `yaml:"components" json:"components"`
+	Orbit          OrbitConfig          `yaml:"orbit,omitempty" json:"orbit"`
+	ProgressDigest ProgressDigestConfig `yaml:"progress_digest,omitempty" json:"progress_digest"`
+}
+
+// ProgressDigestConfig controls automatic task progress drafting and AI summarization.
+type ProgressDigestConfig struct {
+	Enabled        bool   `yaml:"enabled" json:"enabled"`
+	DailyTime      string `yaml:"daily_time" json:"daily_time"`             // "HH:MM" local time, e.g. "18:30"
+	OnStatusChange bool   `yaml:"on_status_change" json:"on_status_change"` // auto-trigger AI digest on task status change
+}
+
+func DefaultProgressDigestConfig() ProgressDigestConfig {
+	return ProgressDigestConfig{
+		Enabled:        true,
+		DailyTime:      "18:30",
+		OnStatusChange: true,
+	}
 }
 
 // OrbitSectorConfig controls per-sector ring layering on the Orbit Star Map.
@@ -193,7 +209,8 @@ func Default(layout paths.Layout) Config {
 				AskDigestTime:    "09:30",
 			},
 		},
-		Orbit: DefaultOrbitConfig(),
+		Orbit:          DefaultOrbitConfig(),
+		ProgressDigest: DefaultProgressDigestConfig(),
 	}
 }
 
@@ -298,6 +315,10 @@ func (c *Config) Normalize(layout paths.Layout) {
 		c.Components.MCP.Transport = "http_sse"
 	}
 	c.normalizeOrbit()
+	c.ProgressDigest.DailyTime = strings.TrimSpace(c.ProgressDigest.DailyTime)
+	if c.ProgressDigest.DailyTime == "" {
+		c.ProgressDigest.DailyTime = "18:30"
+	}
 }
 
 func (c *Config) normalizeOrbit() {
@@ -373,6 +394,19 @@ func (c Config) Validate() error {
 			return fmt.Errorf("duplicate workflow status key %q", key)
 		}
 		seen[key] = true
+	}
+	if dt := strings.TrimSpace(c.ProgressDigest.DailyTime); dt != "" {
+		parts := strings.Split(dt, ":")
+		if len(parts) != 2 || len(parts[0]) != 2 || len(parts[1]) != 2 {
+			return fmt.Errorf("invalid progress_digest.daily_time %q: expected HH:MM", dt)
+		}
+		h := (int(parts[0][0]-'0') * 10) + int(parts[0][1]-'0')
+		m := (int(parts[1][0]-'0') * 10) + int(parts[1][1]-'0')
+		if parts[0][0] < '0' || parts[0][0] > '9' || parts[0][1] < '0' || parts[0][1] > '9' ||
+			parts[1][0] < '0' || parts[1][0] > '9' || parts[1][1] < '0' || parts[1][1] > '9' ||
+			h < 0 || h > 23 || m < 0 || m > 59 {
+			return fmt.Errorf("invalid progress_digest.daily_time %q: expected 00:00..23:59", dt)
+		}
 	}
 	return nil
 }

@@ -277,3 +277,12 @@ export function renderKnowledgeMarkdown(
 
   return { frontmatter: fields, html: safeHtml, toc }
 }
+
+export function renderSafeMarkdown(raw: string): string {
+  const text = (raw || '').trim()
+  if (!text) return ''
+  const rawHtml = marked.parse(text, { gfm: true, breaks: true, async: false }) as string
+  return DOMPurify.sanitize(rawHtml, {
+    ADD_ATTR: ['target', 'rel'],
+  })
+}

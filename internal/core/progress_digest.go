@@ -1,0 +1,575 @@
+package core
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/lagrangian-dev/lagrangian/internal/components"
+	"github.com/lagrangian-dev/lagrangian/internal/domain"
+	"github.com/lagrangian-dev/lagrangian/internal/storage"
+)
+
+const pendingDigestMarker = "\n\n---\n> _后续已捕获新增工程活动，待下次 AI 提炼自动合并。_"
+
+type DigestTaskProgressInput struct {
+	Date   string `json:"date,omitempty"`   // YYYY-MM-DD (local); default today
+	Force  bool   `json:"force,omitempty"`  // re-generate even if fingerprint unchanged
+	Reason string `json:"reason,omitempty"` // "manual" | "daily_cron" | "status_change"
+}
+
+type DigestTaskProgressResult struct {
+	Progress    *domain.ProgressEntry `json:"progress,omitempty"`
+	Skipped     bool                  `json:"skipped"`
+	SkipReason  string                `json:"skip_reason,omitempty"`
+	UsedAI      bool                  `json:"used_ai"`
+	UsedProfile string                `json:"used_profile,omitempty"`
+	FallbackErr string                `json:"fallback_error,omitempty"`
+}
+
+type taskActivityBundle struct {
+	Date           string
+	RecentFallback bool
+	Commits        []domain.CommitLink
+	RemoteLinks    []domain.RemoteLink
+	Threads        []domain.AgentThread
+	ThreadSnippets map[string]string
+	MCPSteps       []domain.ProgressEntry
+	Fingerprint    string
+}
+
+func (b taskActivityBundle) HasSignals() bool {
+	return len(b.Commits) > 0 || len(b.RemoteLinks) > 0 || len(b.Threads) > 0 || len(b.MCPSteps) > 0
+}
+
+func localDateOfRFC3339(raw string, fallback time.Time) string {
+	raw = strings.TrimSpace(raw)
+	if raw != "" {
+		if len(raw) >= 10 && raw[4] == '-' && raw[7] == '-' && len(raw) == 10 {
+			return raw
+		}
+		for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05"} {
+			if t, err := time.Parse(layout, raw); err == nil {
+				return t.In(time.Local).Format("2006-01-02")
+			}
+		}
+	}
+	if !fallback.IsZero() {
+		return fallback.In(time.Local).Format("2006-01-02")
+	}
+	return ""
+}
+
+func (s *Service) collectTaskActivity(ctx context.Context, store *storage.Store, detail domain.TaskDetail, date string, allowRecentFallback bool) taskActivityBundle {
+	date = strings.TrimSpace(date)
+	if date == "" {
+		date = time.Now().Format("2006-01-02")
+	}
+
+	collectForWindow := func(matchDate func(d string) bool) taskActivityBundle {
+		b := taskActivityBundle{
+			Date:           date,
+			ThreadSnippets: map[string]string{},
+		}
+		for _, c := range detail.Commits {
+			if strings.TrimSpace(c.SupersededBy) != "" {
+				continue
+			}
+			d := localDateOfRFC3339(c.CommittedAt, c.CreatedAt)
+			if matchDate(d) {
+				b.Commits = append(b.Commits, c)
+			}
+		}
+		for _, rl := range detail.RemoteLinks {
+			dSync := localDateOfRFC3339("", rl.SyncedAt)
+			dCre := localDateOfRFC3339("", rl.CreatedAt)
+			if matchDate(dSync) || matchDate(dCre) {
+				b.RemoteLinks = append(b.RemoteLinks, rl)
+			}
+		}
+		for _, th := range detail.AgentThreads {
+			dUpd := localDateOfRFC3339("", th.UpdatedAt)
+			dStart := localDateOfRFC3339("", th.StartedAt)
+			dSync := localDateOfRFC3339("", th.SyncedAt)
+			if matchDate(dUpd) || matchDate(dStart) || matchDate(dSync) {
+				b.Threads = append(b.Threads, th)
+			}
+		}
+		for _, p := range detail.Progress {
+			if p.Source == "mcp" && matchDate(strings.TrimSpace(p.OccurredOn)) {
+				b.MCPSteps = append(b.MCPSteps, p)
+			}
+		}
+		return b
+	}
+
+	bundle := collectForWindow(func(d string) bool { return d == date })
+	if !bundle.HasSignals() && allowRecentFallback {
+		refDate, err := time.ParseInLocation("2006-01-02", date, time.Local)
+		if err != nil {
+			refDate = time.Now()
+		}
+		minDate := refDate.AddDate(0, 0, -7).Format("2006-01-02")
+		bundle = collectForWindow(func(d string) bool { return d != "" && d >= minDate && d <= date })
+		if bundle.HasSignals() {
+			bundle.RecentFallback = true
+		}
+	}
+
+	// Enrich up to 2 updated threads with concise tail snippets when Summary is short
+	for i, th := range bundle.Threads {
+		if i >= 2 {
+			break
+		}
+		if len([]rune(strings.TrimSpace(th.Summary))) >= 60 {
+			bundle.ThreadSnippets[th.ID] = truncateRunes(strings.TrimSpace(th.Summary), 360)
+			continue
+		}
+		if td, err := store.GetAgentThreadDetail(ctx, th.ID); err == nil && len(td.Messages) > 0 {
+			start := len(td.Messages) - 4
+			if start < 0 {
+				start = 0
+			}
+			var parts []string
+			for _, m := range td.Messages[start:] {
+				txt := strings.TrimSpace(m.Content)
+				if txt == "" {
+					continue
+				}
+				parts = append(parts, fmt.Sprintf("[%s] %s", m.Role, truncateRunes(txt, 180)))
+			}
+			if len(parts) > 0 {
+				bundle.ThreadSnippets[th.ID] = truncateRunes(strings.Join(parts, " | "), 420)
+			}
+		}
+	}
+
+	bundle.Fingerprint = computeTaskActivityFingerprint(detail.Task.Status, bundle)
+	return bundle
+}
+
+func computeTaskActivityFingerprint(taskStatus string, b taskActivityBundle) string {
+	tokens := make([]string, 0, 1+len(b.Commits)+len(b.RemoteLinks)+len(b.Threads)+len(b.MCPSteps))
+	tokens = append(tokens, "status:"+strings.TrimSpace(taskStatus))
+	for _, c := range b.Commits {
+		tokens = append(tokens, fmt.Sprintf("c:%s:%s", c.RepoName, c.SHA))
+	}
+	for _, rl := range b.RemoteLinks {
+		tokens = append(tokens, fmt.Sprintf("r:%s:%s:%s:%s", rl.RemoteKind, rl.RemoteKey, rl.RemoteState, rl.StateCategory))
+	}
+	for _, th := range b.Threads {
+		tokens = append(tokens, fmt.Sprintf("t:%s:%d", th.ID, th.UpdatedAt.Unix()))
+	}
+	for _, m := range b.MCPSteps {
+		tokens = append(tokens, fmt.Sprintf("m:%s:%d", m.ID, m.UpdatedAt.Unix()))
+	}
+	sort.Strings(tokens)
+	sum := sha256.Sum256([]byte(strings.Join(tokens, "\n")))
+	return hex.EncodeToString(sum[:8])
+}
+
+func buildRuleProgressSummary(task domain.Task, statusLabel string, b taskActivityBundle) (string, string) {
+	scopeTag := "当日"
+	if b.RecentFallback {
+		scopeTag = "近 7 天"
+	}
+	title := fmt.Sprintf("%s 进展草稿（%s）", b.Date, statusLabel)
+
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("### %s活动概览（自动汇总草稿）\n", scopeTag))
+	var counts []string
+	if len(b.Commits) > 0 {
+		repos := map[string]bool{}
+		for _, c := range b.Commits {
+			if c.RepoName != "" {
+				repos[c.RepoName] = true
+			}
+		}
+		counts = append(counts, fmt.Sprintf("代码提交 %d 次（涉及 %d 仓）", len(b.Commits), len(repos)))
+	}
+	if len(b.RemoteLinks) > 0 {
+		counts = append(counts, fmt.Sprintf("MR/工单更新 %d 项", len(b.RemoteLinks)))
+	}
+	if len(b.Threads) > 0 {
+		counts = append(counts, fmt.Sprintf("关联 AI 对话 %d 条", len(b.Threads)))
+	}
+	if len(b.MCPSteps) > 0 {
+		counts = append(counts, fmt.Sprintf("Agent 主动上报步骤 %d 条", len(b.MCPSteps)))
+	}
+	sb.WriteString("- 本阶段捕获：" + strings.Join(counts, " · ") + "。\n")
+
+	if len(b.MCPSteps) > 0 {
+		sb.WriteString("\n### Agent 关键步骤\n")
+		for i, m := range b.MCPSteps {
+			if i >= 5 {
+				break
+			}
+			sb.WriteString(fmt.Sprintf("- **%s**：%s\n", m.Title, truncateRunes(strings.ReplaceAll(m.Body, "\n", " "), 140)))
+		}
+	}
+
+	if len(b.Commits) > 0 {
+		sb.WriteString("\n### 关键提交要点\n")
+		for i, c := range b.Commits {
+			if i >= 6 {
+				sb.WriteString(fmt.Sprintf("- …其余 %d 条提交见下方提交记录\n", len(b.Commits)-6))
+				break
+			}
+			sb.WriteString(fmt.Sprintf("- `%s` `%s` %s\n", c.RepoName, shortSHA(c.SHA), truncateRunes(c.Title, 90)))
+		}
+	}
+
+	if len(b.RemoteLinks) > 0 {
+		sb.WriteString("\n### 工单与 MR 进展\n")
+		for i, rl := range b.RemoteLinks {
+			if i >= 6 {
+				break
+			}
+			sb.WriteString(fmt.Sprintf("- [%s] `%s`（%s）%s\n", strings.ToUpper(rl.RemoteKind), rl.RemoteKey, rl.RemoteState, truncateRunes(rl.Title, 80)))
+		}
+	}
+
+	if len(b.Threads) > 0 {
+		sb.WriteString("\n### 关联 AI 对话\n")
+		for i, th := range b.Threads {
+			if i >= 4 {
+				break
+			}
+			sb.WriteString(fmt.Sprintf("- [%s] %s\n", th.Source, truncateRunes(th.Title, 80)))
+		}
+	}
+
+	sb.WriteString("\n> _当前为白天规则自动汇总草稿，待每日定时（或手动点击「AI 提炼进展」/任务切换状态）时由大模型提炼为阶段总结。_")
+	return title, strings.TrimSpace(sb.String())
+}
+
+func (s *Service) taskStatusLabel(statusKey string) string {
+	cfg := s.Config()
+	for _, st := range cfg.Workflow.TaskStatuses {
+		if st.Key == statusKey {
+			return st.Label
+		}
+	}
+	return statusKey
+}
+
+// RefreshTaskAutoProgressDraft updates today's rolling rule-based progress draft
+// for an active task when new engineering signals arrive. Zero LLM calls.
+func (s *Service) RefreshTaskAutoProgressDraft(ctx context.Context, taskID string) {
+	store, cfg, err := s.requireStore()
+	if err != nil || !cfg.ProgressDigest.Enabled {
+		return
+	}
+	detail, err := s.GetTaskDetail(ctx, taskID)
+	if err != nil || detail.Task.Archived {
+		return
+	}
+	today := time.Now().Format("2006-01-02")
+	bundle := s.collectTaskActivity(ctx, store, detail, today, false)
+	if !bundle.HasSignals() {
+		return
+	}
+
+	dedupKey := "auto:" + today
+	existing, gerr := store.GetProgressByDedupKey(ctx, taskID, dedupKey)
+	if gerr == nil {
+		if existing.EvidenceFingerprint == bundle.Fingerprint {
+			return
+		}
+		// Never overwrite an already AI-synthesized digest with a rule draft;
+		// only append a subtle pending notice while preserving the old fingerprint
+		// so the next scheduled/status/manual AI digest knows to re-synthesize.
+		if existing.Source == "auto_digest" {
+			if !strings.Contains(existing.Body, strings.TrimSpace(pendingDigestMarker)) {
+				now := time.Now().UTC()
+				_, _ = store.UpsertProgressByDedupKey(ctx, domain.ProgressEntry{
+					ID:                  existing.ID,
+					TaskID:              taskID,
+					Title:               existing.Title,
+					Body:                strings.TrimSpace(existing.Body) + pendingDigestMarker,
+					OccurredOn:          existing.OccurredOn,
+					Source:              existing.Source,
+					DedupKey:            dedupKey,
+					EvidenceFingerprint: existing.EvidenceFingerprint,
+					CreatedAt:           existing.CreatedAt,
+					UpdatedAt:           now,
+				})
+			}
+			return
+		}
+	}
+
+	title, body := buildRuleProgressSummary(detail.Task, s.taskStatusLabel(detail.Task.Status), bundle)
+	now := time.Now().UTC()
+	_, _ = store.UpsertProgressByDedupKey(ctx, domain.ProgressEntry{
+		ID:                  uuid.NewString(),
+		TaskID:              taskID,
+		Title:               title,
+		Body:                body,
+		OccurredOn:          today,
+		Source:              "auto_sync",
+		DedupKey:            dedupKey,
+		EvidenceFingerprint: bundle.Fingerprint,
+		CreatedAt:           now,
+		UpdatedAt:           now,
+	})
+}
+
+func buildProgressDigestPrompt(task domain.Task, statusLabel string, b taskActivityBundle) string {
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("任务名称：%s\n", task.Title))
+	if task.ProductLine != "" {
+		sb.WriteString(fmt.Sprintf("产品线：%s\n", task.ProductLine))
+	}
+	sb.WriteString(fmt.Sprintf("当前状态：%s（%s）\n", statusLabel, task.Status))
+	if task.Description != "" {
+		sb.WriteString(fmt.Sprintf("任务背景：%s\n", truncateRunes(task.Description, 300)))
+	}
+	if task.NextAction != "" {
+		sb.WriteString(fmt.Sprintf("既有下一步：%s\n", task.NextAction))
+	}
+	if task.Blocker != "" {
+		sb.WriteString(fmt.Sprintf("既有阻塞：%s\n", task.Blocker))
+	}
+	if b.RecentFallback {
+		sb.WriteString(fmt.Sprintf("统计窗口：%s 及近 7 天最新活动\n\n", b.Date))
+	} else {
+		sb.WriteString(fmt.Sprintf("统计日期：%s\n\n", b.Date))
+	}
+
+	if len(b.MCPSteps) > 0 {
+		sb.WriteString("## 编码 Agent 主动上报的步骤与决策\n")
+		for _, m := range b.MCPSteps {
+			sb.WriteString(fmt.Sprintf("- [%s] %s\n  %s\n", m.OccurredOn, m.Title, truncateRunes(m.Body, 450)))
+		}
+		sb.WriteString("\n")
+	}
+
+	if len(b.Commits) > 0 {
+		sb.WriteString("## Git 提交记录\n")
+		for i, c := range b.Commits {
+			if i >= 20 {
+				sb.WriteString(fmt.Sprintf("... 共 %d 条提交\n", len(b.Commits)))
+				break
+			}
+			sb.WriteString(fmt.Sprintf("- repo=%s branch=%s sha=%s msg=%s\n", c.RepoName, c.BranchName, shortSHA(c.SHA), truncateRunes(c.Title, 140)))
+		}
+		sb.WriteString("\n")
+	}
+
+	if len(b.RemoteLinks) > 0 {
+		sb.WriteString("## 关联 MR 与 Jira 工单\n")
+		for i, rl := range b.RemoteLinks {
+			if i >= 15 {
+				break
+			}
+			sb.WriteString(fmt.Sprintf("- [%s] %s (%s / %s): %s\n", rl.RemoteKind, rl.RemoteKey, rl.RemoteState, rl.StateCategory, truncateRunes(rl.Title, 120)))
+		}
+		sb.WriteString("\n")
+	}
+
+	if len(b.Threads) > 0 {
+		sb.WriteString("## 关联 AI 开发对话\n")
+		for i, th := range b.Threads {
+			if i >= 5 {
+				break
+			}
+			sb.WriteString(fmt.Sprintf("- [%s] %s", th.Source, truncateRunes(th.Title, 100)))
+			if sn := strings.TrimSpace(b.ThreadSnippets[th.ID]); sn != "" {
+				sb.WriteString(" | 摘要: " + sn)
+			}
+			sb.WriteString("\n")
+		}
+		sb.WriteString("\n")
+	}
+
+	sb.WriteString(`请严格基于上述事实，提炼一份精炼、可读、便于研发溯源的阶段进展记录（Markdown 格式，控制在 250~500 字内）。
+禁止逐条照搬提交列表或 MR/Jira 明细（这些在任务页其他区域已有展示），请按以下 4 个小节归纳：
+### 阶段进展
+（概括本阶段实际推进或完成了什么功能/修复）
+### 关键改动与设计决策
+（综合代码提交、AI 对话与 Agent 上报，提炼关键模块改动或设计取舍；若输入中无明确决策理由则仅概括关键实现，不要编造）
+### 当前状态与下一步
+（说明当前所处节点、阻塞点或下一步动作）
+### 溯源索引
+（用 1~3 行紧凑列出关键仓库/Commit 短 SHA、MR、Jira 编号或对话标题，方便回查）`)
+	return sb.String()
+}
+
+// DigestTaskProgress synthesizes a structured, human-readable progress entry for
+// the given task on input.Date using the configured "digest" LLM route, with
+// automatic fallback to rule-based summary if the LLM is unavailable.
+func (s *Service) DigestTaskProgress(ctx context.Context, taskID string, in DigestTaskProgressInput) (DigestTaskProgressResult, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return DigestTaskProgressResult{}, err
+	}
+	detail, err := s.GetTaskDetail(ctx, taskID)
+	if err != nil {
+		return DigestTaskProgressResult{}, err
+	}
+
+	date := strings.TrimSpace(in.Date)
+	if date == "" {
+		date = time.Now().Format("2006-01-02")
+	}
+	reason := strings.TrimSpace(in.Reason)
+	if reason == "" {
+		reason = "manual"
+	}
+	allowRecent := reason == "manual" || reason == "status_change"
+	bundle := s.collectTaskActivity(ctx, store, detail, date, allowRecent)
+	if !bundle.HasSignals() {
+		return DigestTaskProgressResult{
+			Skipped:    true,
+			SkipReason: "该任务暂无可提炼的提交、MR/工单、AI 对话或 Agent 步骤活动",
+		}, nil
+	}
+
+	dedupKey := "auto:" + date
+	if !in.Force {
+		if existing, gerr := store.GetProgressByDedupKey(ctx, taskID, dedupKey); gerr == nil {
+			if existing.Source == "auto_digest" && existing.EvidenceFingerprint == bundle.Fingerprint {
+				return DigestTaskProgressResult{
+					Progress:   &existing,
+					Skipped:    true,
+					SkipReason: "该日进展已是最新 AI 提炼结果，无新增活动",
+					UsedAI:     true,
+				}, nil
+			}
+		}
+	}
+
+	statusLabel := s.taskStatusLabel(detail.Task.Status)
+	prompt := buildProgressDigestPrompt(detail.Task, statusLabel, bundle)
+
+	llmCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	aiOut, profile, llmErr := s.GenerateWithLLM(llmCtx, "digest", "", prompt, components.GenerateOptions{
+		System:      "你是严谨的研发工程进展提炼助手。只依据提供的真实提交、MR、工单、AI对话和Agent步骤归纳阶段进展，绝不编造未出现的事实或结论，输出精炼客观的中文 Markdown。",
+		MaxTokens:   900,
+		Temperature: 0.25,
+	})
+
+	now := time.Now().UTC()
+	cleanedAI := strings.TrimSpace(aiOut)
+	if llmErr == nil && cleanedAI != "" {
+		title := fmt.Sprintf("%s 阶段进展（%s）", date, statusLabel)
+		saved, serr := store.UpsertProgressByDedupKey(ctx, domain.ProgressEntry{
+			ID:                  uuid.NewString(),
+			TaskID:              taskID,
+			Title:               title,
+			Body:                cleanedAI,
+			OccurredOn:          date,
+			Source:              "auto_digest",
+			DedupKey:            dedupKey,
+			EvidenceFingerprint: bundle.Fingerprint,
+			CreatedAt:           now,
+			UpdatedAt:           now,
+		})
+		if serr != nil {
+			return DigestTaskProgressResult{}, serr
+		}
+		return DigestTaskProgressResult{
+			Progress:    &saved,
+			UsedAI:      true,
+			UsedProfile: profile.Name,
+		}, nil
+	}
+
+	// Graceful fallback to rule-based summary so sync/manual click never hard-fails
+	fbErr := ""
+	if llmErr != nil {
+		fbErr = llmErr.Error()
+		log.Printf("[progress_digest] task=%s llm fallback to rule summary: %v", taskID, llmErr)
+	}
+	title, body := buildRuleProgressSummary(detail.Task, statusLabel, bundle)
+	if fbErr != "" {
+		body += fmt.Sprintf("\n\n> _AI 提炼暂不可用（%s），已自动降级为规则摘要。_", truncateRunes(fbErr, 120))
+	}
+	saved, serr := store.UpsertProgressByDedupKey(ctx, domain.ProgressEntry{
+		ID:                  uuid.NewString(),
+		TaskID:              taskID,
+		Title:               title,
+		Body:                body,
+		OccurredOn:          date,
+		Source:              "auto_sync",
+		DedupKey:            dedupKey,
+		EvidenceFingerprint: bundle.Fingerprint,
+		CreatedAt:           now,
+		UpdatedAt:           now,
+	})
+	if serr != nil {
+		return DigestTaskProgressResult{}, serr
+	}
+	return DigestTaskProgressResult{
+		Progress:    &saved,
+		UsedAI:      false,
+		FallbackErr: fbErr,
+	}, nil
+}
+
+// RunDailyProgressDigest scans all active (non-archived) tasks and synthesizes
+// today's progress for tasks that had new activity on date.
+func (s *Service) RunDailyProgressDigest(ctx context.Context, date string) (processed, digested, skipped int) {
+	store, cfg, err := s.requireStore()
+	if err != nil || !cfg.ProgressDigest.Enabled {
+		return 0, 0, 0
+	}
+	if strings.TrimSpace(date) == "" {
+		date = time.Now().Format("2006-01-02")
+	}
+	tasks, err := store.ListTasks(ctx, storage.TaskFilter{IncludeArchived: false})
+	if err != nil {
+		log.Printf("[progress_digest] daily list tasks failed: %v", err)
+		return 0, 0, 0
+	}
+	for _, t := range tasks {
+		if ctx.Err() != nil {
+			break
+		}
+		processed++
+		res, derr := s.DigestTaskProgress(ctx, t.ID, DigestTaskProgressInput{
+			Date:   date,
+			Reason: "daily_cron",
+		})
+		if derr != nil {
+			if !errors.Is(derr, context.Canceled) {
+				log.Printf("[progress_digest] daily task=%s (%s) error: %v", t.ID, t.Title, derr)
+			}
+			continue
+		}
+		if res.Skipped {
+			skipped++
+		} else if res.UsedAI {
+			digested++
+		}
+	}
+	if digested > 0 {
+		log.Printf("[progress_digest] daily date=%s processed=%d digested=%d skipped=%d", date, processed, digested, skipped)
+	}
+	return processed, digested, skipped
+}
+
+func (s *Service) triggerProgressDigestAsync(taskID, reason string) {
+	s.mu.RLock()
+	baseCtx := s.schedulerCtx
+	s.mu.RUnlock()
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	go func() {
+		dctx, cancel := context.WithTimeout(baseCtx, 2*time.Minute)
+		defer cancel()
+		if _, err := s.DigestTaskProgress(dctx, taskID, DigestTaskProgressInput{Reason: reason}); err != nil {
+			log.Printf("[progress_digest] async trigger task=%s reason=%s err=%v", taskID, reason, err)
+		}
+	}()
+}
