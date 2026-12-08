@@ -11,6 +11,10 @@ import type {
   KnowledgeSearchHit,
 } from '../types/models'
 import { renderKnowledgeMarkdown, resolveWikiTarget } from '../utils/markdown'
+import { renderMermaidBlocks } from '../utils/mermaid'
+import { useTheme } from '../utils/theme'
+
+const { isDark } = useTheme()
 
 const props = defineProps<{
   initialKbId?: string
@@ -121,6 +125,22 @@ watch(
     updateActiveTocHeading()
   },
   { immediate: true },
+)
+
+let mermaidRenderSeq = 0
+
+watch(
+  [() => renderedDoc.value.html, docViewMode, workspaceMode, showNewDoc, isDark],
+  async ([html, mode, wsMode, isNew, dark]) => {
+    if (!html || isNew || wsMode !== 'doc' || (mode !== 'read' && mode !== 'split')) {
+      return
+    }
+    const seq = ++mermaidRenderSeq
+    await nextTick()
+    if (seq !== mermaidRenderSeq) return
+    await renderMermaidBlocks(previewPaneRef.value, dark, () => seq !== mermaidRenderSeq)
+  },
+  { immediate: true, flush: 'post' },
 )
 
 const activeBacklinks = computed(() => {
@@ -1427,6 +1447,28 @@ function clearSearch() {
   padding: 0;
   font-size: 12.5px;
   line-height: 1.55;
+}
+.md-prose :deep(.mermaid-diagram) {
+  margin: 1em 0;
+  padding: 16px;
+  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  background: var(--bg-code);
+  overflow-x: auto;
+  display: flex;
+  justify-content: center;
+}
+.md-prose :deep(.mermaid-diagram svg) {
+  max-width: 100%;
+  height: auto;
+}
+.md-prose :deep(.mermaid-error-block) {
+  border-color: rgba(245, 158, 11, 0.5);
+}
+.md-prose :deep(.mermaid-error-note) {
+  margin: -4px 0 10px;
+  font-size: 12px;
+  color: var(--accent-amber, #f59e0b);
 }
 .md-prose :deep(table) {
   width: 100%;
