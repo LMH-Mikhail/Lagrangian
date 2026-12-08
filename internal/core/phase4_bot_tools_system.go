@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/lagrangian-dev/lagrangian/internal/components"
+	"github.com/lagrangian-dev/lagrangian/internal/config"
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
@@ -13,7 +14,7 @@ import (
 func buildBotSystemConfigTools(allowWrite bool) []components.ToolDefinition {
 	sysActions := []string{"status", "get_config", "list_mcp"}
 	if allowWrite {
-		sysActions = append(sysActions, "update_git_config", "update_runner_config", "toggle_component")
+		sysActions = append(sysActions, "update_orbit_layout", "update_git_config", "update_runner_config", "toggle_component")
 	}
 	connActions := []string{"list", "test"}
 	if allowWrite {
@@ -31,11 +32,20 @@ func buildBotSystemConfigTools(allowWrite bool) []components.ToolDefinition {
 	tools := []components.ToolDefinition{
 		{
 			Name:        "manage_system_overview",
-			Description: "查看与运维系统级非敏感配置：组件状态（status）、配置概览（get_config）、只读查看 MCP 客户端（list_mcp）、更新 Git 别名与 Rebase 开关（update_git_config）、更新自主执行器并发/夜间静默窗口配置（update_runner_config）、启停 MCP/Runner 组件（toggle_component，停用需 C# 二次确认）。严禁通过对话操作 API Token 等密钥。",
+			Description: "查看与运维系统级非敏感配置：组件状态（status）、配置概览（get_config，含星轨层级配置）、只读查看 MCP 客户端（list_mcp）、修改星轨层级参数与节点固定（update_orbit_layout，支持调整层数/单层或各层容量/排序方向/固定或取消固定节点）、更新 Git 别名与 Rebase 开关（update_git_config）、更新自主执行器并发/夜间静默窗口配置（update_runner_config）、启停 MCP/Runner 组件（toggle_component，停用需 C# 二次确认）。严禁通过对话操作 API Token 等密钥。",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"action":                map[string]any{"type": "string", "enum": sysActions, "description": "操作类型"},
+					"sector":                map[string]any{"type": "string", "enum": []string{"tasks", "products", "components", "repos", "issues"}, "description": "update_orbit_layout 时的目标星区（tasks=活跃任务/products=业务产品线/components=系统组件/repos=代码仓库/issues=外部工单）"},
+					"ring_count":            map[string]any{"type": "integer", "description": "update_orbit_layout 时的轨道总层数（1~5）"},
+					"ring_capacities":       map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "update_orbit_layout 时的各层容量数组（如 [4,8,12]）"},
+					"ring_index":            map[string]any{"type": "integer", "description": "update_orbit_layout 时要单独调整容量的层序号（1 为最内层）"},
+					"ring_capacity":         map[string]any{"type": "integer", "description": "update_orbit_layout 时与 ring_index 配合使用的该层新容量上限（1~100）"},
+					"sort_order":            map[string]any{"type": "string", "enum": []string{"newest_first", "oldest_first"}, "description": "update_orbit_layout 时的默认排序方向（newest_first=最新加入在内环，oldest_first=最早加入在内环）"},
+					"pin_node":              map[string]any{"type": "string", "description": "update_orbit_layout 时要固定或取消固定的节点 ID 或名称（如任务名、仓库名、产品线名）"},
+					"pin_ring":              map[string]any{"type": "integer", "description": "update_orbit_layout 时配合 pin_node 使用：1~N 固定到指定层，0 表示取消固定恢复自动排布"},
+					"clear_pins":            map[string]any{"type": "boolean", "description": "update_orbit_layout 时是否清空该星区全部手动固定"},
 					"author_aliases":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "update_git_config 时的 Git 作者别名列表"},
 					"auto_reconcile_rebase": map[string]any{"type": "boolean", "description": "update_git_config 时是否开启自动 Rebase 核对"},
 					"max_concurrent":        map[string]any{"type": "integer", "description": "update_runner_config 时的全局最大并发数"},
@@ -214,9 +224,225 @@ func (s *Service) executeBotSystemConfigTool(
 					"port":         cfg.Server.Port,
 					"auth_enabled": cfg.Server.AuthEnabled,
 				},
-				"git":    cfg.Git,
-				"mcp":    cfg.Components.MCP,
-				"runner": cfg.Components.Runner,
+				"git":             cfg.Git,
+				"mcp":             cfg.Components.MCP,
+				"runner":          cfg.Components.Runner,
+				"orbit":           cfg.Orbit,
+				"progress_digest": cfg.ProgressDigest,
+			}), true
+
+		case "update_orbit_layout":
+			if !allowWrite {
+				return toolErrJSON(fmt.Errorf("当前机器人未开启写入权限")), true
+			}
+			sector := strings.ToLower(strings.TrimSpace(args.str("sector")))
+			validSector := false
+			for _, k := range config.OrbitSectorKeys {
+				if k == sector {
+					validSector = true
+					break
+				}
+			}
+			if !validSector {
+				return toolErrJSON(fmt.Errorf("sector 必填且必须为 tasks / products / components / repos / issues 之一")), true
+			}
+
+			cfg := s.Config()
+			nextOrbit := cfg.Orbit
+			if nextOrbit.Sectors == nil {
+				nextOrbit = config.DefaultOrbitConfig()
+			}
+			// Deep copy sectors map so we don't mutate in-memory config before saving
+			copiedSectors := make(map[string]config.OrbitSectorConfig, len(nextOrbit.Sectors))
+			for k, v := range nextOrbit.Sectors {
+				cpCaps := append([]int(nil), v.RingCapacities...)
+				cpPins := make(map[string]int, len(v.NodeRings))
+				for nk, nv := range v.NodeRings {
+					cpPins[nk] = nv
+				}
+				v.RingCapacities = cpCaps
+				v.NodeRings = cpPins
+				copiedSectors[k] = v
+			}
+			nextOrbit.Sectors = copiedSectors
+
+			sc, ok := nextOrbit.Sectors[sector]
+			if !ok {
+				sc = config.DefaultOrbitSectorConfig()
+			}
+			if sc.NodeRings == nil {
+				sc.NodeRings = map[string]int{}
+			}
+			defaultCaps := []int{4, 8, 12, 16, 20}
+
+			if rc := args.optIntPtr("ring_count"); rc != nil {
+				n := *rc
+				if n < 1 || n > 5 {
+					return toolErrJSON(fmt.Errorf("ring_count 必须在 1~5 之间，当前为 %d", n)), true
+				}
+				sc.RingCount = n
+			}
+			if sc.RingCount < 1 {
+				sc.RingCount = 2
+			}
+			if sc.RingCount > 5 {
+				sc.RingCount = 5
+			}
+			// Ensure RingCapacities matches RingCount
+			resized := make([]int, sc.RingCount)
+			for i := 0; i < sc.RingCount; i++ {
+				if i < len(sc.RingCapacities) && sc.RingCapacities[i] >= 1 {
+					resized[i] = sc.RingCapacities[i]
+				} else {
+					resized[i] = defaultCaps[i]
+				}
+			}
+			sc.RingCapacities = resized
+
+			// Apply full ring_capacities array if provided
+			if rawCaps, exists := args.raw["ring_capacities"]; exists && rawCaps != nil {
+				arr, ok := rawCaps.([]any)
+				if !ok || len(arr) == 0 {
+					return toolErrJSON(fmt.Errorf("ring_capacities 必须为正整数数组")), true
+				}
+				newCaps := make([]int, sc.RingCount)
+				copy(newCaps, sc.RingCapacities)
+				for i := 0; i < len(arr) && i < sc.RingCount; i++ {
+					var val int
+					switch v := arr[i].(type) {
+					case float64:
+						val = int(v)
+					case int:
+						val = v
+					}
+					if val < 1 || val > 100 {
+						return toolErrJSON(fmt.Errorf("第 %d 层容量必须在 1~100 之间", i+1)), true
+					}
+					newCaps[i] = val
+				}
+				sc.RingCapacities = newCaps
+			}
+
+			// Apply single-ring update (ring_index + ring_capacity) if provided
+			if rIdx := args.optIntPtr("ring_index"); rIdx != nil {
+				rCap := args.optIntPtr("ring_capacity")
+				if rCap == nil {
+					return toolErrJSON(fmt.Errorf("指定 ring_index 时必须同时提供 ring_capacity")), true
+				}
+				if *rIdx < 1 || *rIdx > sc.RingCount {
+					return toolErrJSON(fmt.Errorf("ring_index=%d 超出当前星区层数（1~%d）", *rIdx, sc.RingCount)), true
+				}
+				if *rCap < 1 || *rCap > 100 {
+					return toolErrJSON(fmt.Errorf("ring_capacity=%d 必须在 1~100 之间", *rCap)), true
+				}
+				sc.RingCapacities[*rIdx-1] = *rCap
+			}
+
+			if so := strings.TrimSpace(args.str("sort_order")); so != "" {
+				if so != "newest_first" && so != "oldest_first" {
+					return toolErrJSON(fmt.Errorf("sort_order 仅支持 newest_first 或 oldest_first")), true
+				}
+				sc.SortOrder = so
+			}
+
+			if args.bool("clear_pins", false) {
+				sc.NodeRings = map[string]int{}
+			}
+
+			// Prune out-of-range or excess pins after ring_count / capacity changes
+			snap, err := s.OrbitSnapshot(ctx)
+			if err != nil {
+				return toolErrJSON(err), true
+			}
+			sectorItems := extractSectorLayoutItems(snap, sector, sc.SortOrder)
+			presentSet := make(map[string]bool, len(sectorItems))
+			for _, it := range sectorItems {
+				presentSet[it.ID] = true
+			}
+			usedPins := make([]int, sc.RingCount+1)
+			prunedPins := map[string]int{}
+			for _, it := range sectorItems {
+				r := sc.NodeRings[it.ID]
+				if r >= 1 && r <= sc.RingCount && usedPins[r] < sc.RingCapacities[r-1] {
+					prunedPins[it.ID] = r
+					usedPins[r]++
+				}
+			}
+			// Keep pins for nodes not currently in snapshot if within ring_count
+			for nid, r := range sc.NodeRings {
+				if !presentSet[nid] && r >= 1 && r <= sc.RingCount {
+					prunedPins[nid] = r
+				}
+			}
+			sc.NodeRings = prunedPins
+
+			// Apply pin_node / pin_ring if provided
+			if pinHint := strings.TrimSpace(args.str("pin_node")); pinHint != "" {
+				pinRingPtr := args.optIntPtr("pin_ring")
+				if pinRingPtr == nil {
+					return toolErrJSON(fmt.Errorf("指定 pin_node 时必须提供 pin_ring（1~%d 固定，0 取消固定）", sc.RingCount)), true
+				}
+				targetRing := *pinRingPtr
+				if targetRing < 0 || targetRing > sc.RingCount {
+					return toolErrJSON(fmt.Errorf("pin_ring=%d 超出范围（0~%d）", targetRing, sc.RingCount)), true
+				}
+				lowerHint := strings.ToLower(pinHint)
+				var exactID string
+				var partials []OrbitSectorNodeLayout
+				for _, it := range sectorItems {
+					if it.ID == pinHint || strings.EqualFold(it.Label, pinHint) {
+						exactID = it.ID
+						break
+					}
+					if strings.Contains(strings.ToLower(it.Label), lowerHint) || strings.Contains(strings.ToLower(it.ID), lowerHint) {
+						partials = append(partials, it)
+					}
+				}
+				if exactID == "" {
+					if len(partials) == 1 {
+						exactID = partials[0].ID
+					} else if len(partials) > 1 {
+						cands := make([]string, 0, len(partials))
+						for _, p := range partials {
+							cands = append(cands, fmt.Sprintf("%s (%s)", p.Label, p.ID))
+						}
+						return mustToolJSON(map[string]any{
+							"needs_disambiguation": true,
+							"candidates":           cands,
+							"message":              fmt.Sprintf("节点「%s」匹配到多个候选，请明确指定完整名称或 ID", pinHint),
+						}), true
+					} else {
+						return toolErrJSON(fmt.Errorf("在星区 %s 中未找到匹配「%s」的节点", sector, pinHint)), true
+					}
+				}
+				if targetRing == 0 {
+					delete(sc.NodeRings, exactID)
+				} else {
+					otherPins := 0
+					for _, it := range sectorItems {
+						if it.ID != exactID && sc.NodeRings[it.ID] == targetRing {
+							otherPins++
+						}
+					}
+					capLimit := sc.RingCapacities[targetRing-1]
+					if otherPins >= capLimit {
+						return toolErrJSON(fmt.Errorf("第 %d 层手动固定已达上限（%d/%d），请先调大该层容量或取消其他节点固定", targetRing, capLimit, capLimit)), true
+					}
+					sc.NodeRings[exactID] = targetRing
+				}
+			}
+
+			nextOrbit.Sectors[sector] = sc
+			updated, err := s.UpdateSystemConfig(SystemConfigPatch{Orbit: &nextOrbit})
+			if err != nil {
+				return toolErrJSON(err), true
+			}
+			newLayout := ComputeOrbitSectorLayout(snap, updated.Orbit, sector)
+			return mustToolJSON(map[string]any{
+				"ok":           true,
+				"sector":       sector,
+				"orbit_config": updated.Orbit.Sectors[sector],
+				"orbit_layout": newLayout,
 			}), true
 
 		case "list_mcp":

@@ -150,4 +150,17 @@ func TestBotQueryMergeRequestsFallbackAndOrbitSnapshotLayers(t *testing.T) {
 	if !ok || tasksLay.RingCount != 3 || len(tasksLay.Rings[2]) != 1 || tasksLay.Rings[2][0].ID != t1.ID || !tasksLay.Rings[2][0].Manual {
 		t.Fatalf("expected real configured ring 2 pin for %s, got %+v", t1.ID, tasksLay)
 	}
+
+	// 3. manage_system_overview update_orbit_layout changes ring 1 capacity to 4 & pins/unpins by label
+	rawUpd := svc.executeBotTool(ctx, botInst, "u1", true, false, "manage_system_overview", `{"action":"update_orbit_layout","sector":"tasks","ring_index":1,"ring_capacity":4,"pin_node":"任务A","pin_ring":1}`)
+	var updOut struct {
+		OK          bool              `json:"ok"`
+		OrbitLayout OrbitSectorLayout `json:"orbit_layout"`
+	}
+	if err := json.Unmarshal([]byte(rawUpd), &updOut); err != nil {
+		t.Fatalf("unmarshal updOut: %v raw=%s", err, rawUpd)
+	}
+	if !updOut.OK || len(updOut.OrbitLayout.RingCapacities) != 3 || updOut.OrbitLayout.RingCapacities[0] != 4 || len(updOut.OrbitLayout.Rings[1]) != 1 || updOut.OrbitLayout.Rings[1][0].ID != t1.ID {
+		t.Fatalf("unexpected update_orbit_layout output: %+v raw=%s", updOut, rawUpd)
+	}
 }
