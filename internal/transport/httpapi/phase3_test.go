@@ -917,7 +917,7 @@ func TestPhase3_GitCommitSync_MCPClientTokens_PatchBaseDir(t *testing.T) {
 		t.Fatalf("expected MCP client token rejected on /api/v1/config with 401, got %d", adminAttempt.Code)
 	}
 
-	// Client token in read-only mode sees 7 tools & gets -32003 on write
+	// Client token in read-only mode sees 9 tools & gets -32003 on write
 	roListRR := doAuthedJSON(t, srv, createdClient.Token, http.MethodPost, "/mcp", map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "tools/list",
 	})
@@ -930,8 +930,8 @@ func TestPhase3_GitCommitSync_MCPClientTokens_PatchBaseDir(t *testing.T) {
 		} `json:"result"`
 	}
 	_ = json.Unmarshal(roListRR.Body.Bytes(), &roResp)
-	if len(roResp.Result.Tools) != 7 {
-		t.Fatalf("expected 7 read-only tools for RO client token, got %d", len(roResp.Result.Tools))
+	if len(roResp.Result.Tools) != 9 {
+		t.Fatalf("expected 9 read-only tools for RO client token, got %d", len(roResp.Result.Tools))
 	}
 	for _, tool := range roResp.Result.Tools {
 		if tool.Name == "lagrangian_list_agent_threads" && strings.Contains(tool.Description, "已脱敏") {
@@ -946,7 +946,7 @@ func TestPhase3_GitCommitSync_MCPClientTokens_PatchBaseDir(t *testing.T) {
 		t.Fatalf("expected -32003 write denied for RO client token, got %s", roWriteRR.Body.String())
 	}
 
-	// Upgrade client token to allow_write=true -> now 12 tools & write succeeds
+	// Upgrade client token to allow_write=true -> now 15 tools & write succeeds
 	upRR := doAuthedJSON(t, srv, token, http.MethodPatch, "/api/v1/mcp/clients/"+createdClient.ID, map[string]any{
 		"allow_write": true,
 	})
@@ -962,8 +962,8 @@ func TestPhase3_GitCommitSync_MCPClientTokens_PatchBaseDir(t *testing.T) {
 		} `json:"result"`
 	}
 	_ = json.Unmarshal(rwListRR.Body.Bytes(), &rwResp)
-	if len(rwResp.Result.Tools) != 12 {
-		t.Fatalf("expected 12 tools after granting write, got %d", len(rwResp.Result.Tools))
+	if len(rwResp.Result.Tools) != 15 {
+		t.Fatalf("expected 15 tools after granting write, got %d", len(rwResp.Result.Tools))
 	}
 
 	// Rotate token -> old token returns 401, new token returns 200

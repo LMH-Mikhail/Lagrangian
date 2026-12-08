@@ -115,20 +115,36 @@ func (g *Gateway) ToolCatalog(allowWrite bool) []ToolSpec {
 			InputSchema: objSchema(nil, nil),
 		},
 		{
+			Name:        "lagrangian_list_knowledge_docs",
+			Description: "列出指定知识库内的文档路径与标题（支持按目录前缀过滤，写新文档前可用于查看既有目录结构、Rule 规范与总索引位置）",
+			InputSchema: objSchema(map[string]any{
+				"base_id": propStr("知识库 ID 或名称（如「开发知识库」「项目知识库」「售后知识库」「基础知识库」或仓库名）"),
+				"prefix":  propStr("可选：目录前缀过滤，例如 Rule/、00-索引/ 或产品线目录"),
+				"limit":   propInt("最大返回条数（默认 100，最大 500）"),
+			}, []string{"base_id"}),
+		},
+		{
+			Name:        "lagrangian_sync_knowledge_base",
+			Description: "同步指定知识库（远端 Git 知识库将拉取最新提交并重建检索索引；写入文档前建议先同步一次）",
+			InputSchema: objSchema(map[string]any{
+				"base_id": propStr("知识库 ID 或名称"),
+			}, []string{"base_id"}),
+		},
+		{
 			Name:        "lagrangian_search_knowledge",
 			Description: "跨知识库执行 FTS5 全文检索（支持中英文）",
 			InputSchema: objSchema(map[string]any{
 				"query":   propStr("检索关键词"),
-				"base_id": propStr("可选：限定单个知识库 ID"),
+				"base_id": propStr("可选：限定单个知识库 ID 或名称"),
 				"limit":   propInt("最大返回条数（默认 20）"),
 			}, []string{"query"}),
 		},
 		{
 			Name:        "lagrangian_read_knowledge_doc",
-			Description: "读取指定知识库内某篇 Markdown 文档的完整内容",
+			Description: "读取指定知识库内某篇 Markdown 文档的完整内容（可用于读取 Rule 规范、模板与总索引）",
 			InputSchema: objSchema(map[string]any{
-				"base_id": propStr("知识库 ID"),
-				"path":    propStr("文档相对路径，例如 00-索引/概览.md"),
+				"base_id": propStr("知识库 ID 或名称"),
+				"path":    propStr("文档相对路径，例如 00-索引/概览.md 或 Rule/开发文档规范.md"),
 			}, []string{"base_id", "path"}),
 		},
 		{
@@ -183,11 +199,21 @@ func (g *Gateway) ToolCatalog(allowWrite bool) []ToolSpec {
 			}, []string{"task_id", "title"}),
 		},
 		{
+			Name:        "lagrangian_digest_task_progress",
+			Description: "触发服务端基于任务近期提交、MR/工单、AI 对话与 Agent 步骤记录，由 AI 提炼并更新当日阶段进展（需启用 allow_write）",
+			Write:       true,
+			InputSchema: objSchema(map[string]any{
+				"task_id": propStr("任务 ID"),
+				"date":    propStr("目标日期 YYYY-MM-DD（可选，默认当天）"),
+				"force":   propBool("是否强制重新提炼（可选，默认 true）"),
+			}, []string{"task_id"}),
+		},
+		{
 			Name:        "lagrangian_save_knowledge_doc",
 			Description: "向可写知识库创建或更新一篇 Markdown 文档（远端 Git 知识库将自动安全提交推送；需启用 allow_write）",
 			Write:       true,
 			InputSchema: objSchema(map[string]any{
-				"base_id": propStr("知识库 ID"),
+				"base_id": propStr("知识库 ID 或名称"),
 				"path":    propStr("文档相对路径（必须以 .md 结尾）"),
 				"content": propStr("Markdown 全文内容"),
 			}, []string{"base_id", "path", "content"}),
@@ -241,7 +267,9 @@ func (g *Gateway) HandleRequest(ctx context.Context, req JSONRPCRequest) (JSONRP
 				"name":    ServerName,
 				"version": ServerVersion,
 			},
-			"instructions": "Lagrangian universal engineering workbench MCP gateway. Use tools to inspect tasks, knowledge bases, and synced agent threads.",
+			"instructions": "Lagrangian universal engineering workbench MCP gateway.\n" +
+				"Workflow 1 (记录任务进展): When the user asks to record task progress (e.g. 'Lagrangian记录一下进展'), first call lagrangian_list_tasks to identify the matching active task (ask the user if ambiguous), summarize what was accomplished, key design/debugging decisions, and next steps from the current session, then call lagrangian_add_progress (with step_key for idempotent updates of the same milestone).\n" +
+				"Workflow 2 (写入知识库): When writing to a knowledge base, first call lagrangian_list_knowledge_bases and lagrangian_list_knowledge_docs to inspect existing folders, Rule/*.md specs/templates, and 00-索引/*.md; read the relevant Rule doc and index before calling lagrangian_save_knowledge_doc, and update the index/README if the spec requires it.",
 		}
 	case "ping":
 		resp.Result = map[string]any{}
@@ -359,17 +387,82 @@ func (g *Gateway) callTool(ctx context.Context, name string, args map[string]any
 		return g.svc.GetTaskDetail(ctx, taskID)
 	case "lagrangian_list_knowledge_bases":
 		return g.svc.ListKnowledgeBases(ctx)
+	case "lagrangian_list_knowledge_docs":
+		kbRef := argStr(args, "base_id")
+		if kbRef == "" {
+			return nil, errors.New("base_id 不能为空")
+		}
+		baseID, err := g.resolveKnowledgeBaseID(ctx, kbRef)
+		if err != nil {
+			return nil, err
+		}
+		docs, err := g.svc.ListKnowledgeDocs(ctx, baseID)
+		if err != nil {
+			return nil, err
+		}
+		prefix := strings.TrimPrefix(strings.TrimSpace(argStr(args, "prefix")), "/")
+		limit := argInt(args, "limit", 100)
+		if limit <= 0 {
+			limit = 100
+		}
+		if limit > 500 {
+			limit = 500
+		}
+		out := make([]any, 0, min(len(docs), limit))
+		totalMatched := 0
+		for _, d := range docs {
+			if prefix != "" && !strings.HasPrefix(strings.ToLower(d.RelPath), strings.ToLower(prefix)) {
+				continue
+			}
+			totalMatched++
+			if len(out) < limit {
+				out = append(out, map[string]any{
+					"path":       d.RelPath,
+					"title":      d.Title,
+					"size_bytes": d.SizeBytes,
+					"updated_at": d.UpdatedAt,
+				})
+			}
+		}
+		return map[string]any{
+			"base_id":   baseID,
+			"total":     totalMatched,
+			"truncated": totalMatched > len(out),
+			"docs":      out,
+		}, nil
+	case "lagrangian_sync_knowledge_base":
+		kbRef := argStr(args, "base_id")
+		if kbRef == "" {
+			return nil, errors.New("base_id 不能为空")
+		}
+		baseID, err := g.resolveKnowledgeBaseID(ctx, kbRef)
+		if err != nil {
+			return nil, err
+		}
+		return g.svc.SyncKnowledgeBase(ctx, baseID)
 	case "lagrangian_search_knowledge":
 		q := argStr(args, "query")
 		if q == "" {
 			return nil, errors.New("query 不能为空")
 		}
-		return g.svc.SearchKnowledge(ctx, q, argStr(args, "base_id"), argInt(args, "limit", 20))
+		baseID := ""
+		if kbRef := argStr(args, "base_id"); kbRef != "" {
+			resolved, err := g.resolveKnowledgeBaseID(ctx, kbRef)
+			if err != nil {
+				return nil, err
+			}
+			baseID = resolved
+		}
+		return g.svc.SearchKnowledge(ctx, q, baseID, argInt(args, "limit", 20))
 	case "lagrangian_read_knowledge_doc":
-		baseID := argStr(args, "base_id")
+		kbRef := argStr(args, "base_id")
 		relPath := argStr(args, "path")
-		if baseID == "" || relPath == "" {
+		if kbRef == "" || relPath == "" {
 			return nil, errors.New("base_id 和 path 不能为空")
+		}
+		baseID, err := g.resolveKnowledgeBaseID(ctx, kbRef)
+		if err != nil {
+			return nil, err
 		}
 		return g.svc.ReadKnowledgeDoc(ctx, baseID, relPath)
 	case "lagrangian_list_agent_threads":
@@ -448,15 +541,36 @@ func (g *Gateway) callTool(ctx context.Context, name string, args map[string]any
 			Source:     "mcp",
 			DedupKey:   dedupKey,
 		})
+	case "lagrangian_digest_task_progress":
+		if !allowWrite {
+			return nil, errWriteDenied
+		}
+		taskID := argStr(args, "task_id")
+		if taskID == "" {
+			return nil, errors.New("task_id 不能为空")
+		}
+		force := true
+		if _, exists := args["force"]; exists {
+			force = argBool(args, "force")
+		}
+		return g.svc.DigestTaskProgress(ctx, taskID, core.DigestTaskProgressInput{
+			Date:   argStr(args, "date"),
+			Force:  force,
+			Reason: "manual",
+		})
 	case "lagrangian_save_knowledge_doc":
 		if !allowWrite {
 			return nil, errWriteDenied
 		}
-		baseID := argStr(args, "base_id")
+		kbRef := argStr(args, "base_id")
 		relPath := argStr(args, "path")
 		content, _ := args["content"].(string)
-		if baseID == "" || relPath == "" {
+		if kbRef == "" || relPath == "" {
 			return nil, errors.New("base_id 和 path 不能为空")
+		}
+		baseID, err := g.resolveKnowledgeBaseID(ctx, kbRef)
+		if err != nil {
+			return nil, err
 		}
 		return g.svc.SaveKnowledgeDoc(ctx, baseID, relPath, content)
 	case "lagrangian_link_agent_thread":
@@ -475,6 +589,49 @@ func (g *Gateway) callTool(ctx context.Context, name string, args map[string]any
 	default:
 		return nil, fmt.Errorf("%w: %s", errUnknownTool, name)
 	}
+}
+
+func (g *Gateway) resolveKnowledgeBaseID(ctx context.Context, ref string) (string, error) {
+	needle := strings.TrimSpace(ref)
+	if needle == "" {
+		return "", errors.New("base_id 不能为空")
+	}
+	bases, err := g.svc.ListKnowledgeBases(ctx)
+	if err != nil {
+		return "", err
+	}
+	if len(bases) == 0 {
+		return "", errors.New("当前尚未挂载任何知识库")
+	}
+	lower := strings.ToLower(needle)
+	// 1. Exact ID or exact case-insensitive name match
+	for _, kb := range bases {
+		if kb.ID == needle || strings.EqualFold(strings.TrimSpace(kb.Name), needle) {
+			return kb.ID, nil
+		}
+	}
+	// 2. Match repo basename in location (e.g. "DevKnowledge" -> ".../DevKnowledge.git")
+	var matches []string
+	var matchedNames []string
+	for _, kb := range bases {
+		loc := strings.ToLower(strings.TrimSuffix(strings.TrimRight(kb.Location, "/"), ".git"))
+		nameL := strings.ToLower(kb.Name)
+		if strings.HasSuffix(loc, "/"+lower) || strings.HasSuffix(loc, ":"+lower) || strings.Contains(nameL, lower) {
+			matches = append(matches, kb.ID)
+			matchedNames = append(matchedNames, fmt.Sprintf("%s (%s)", kb.Name, kb.ID))
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) > 1 {
+		return "", fmt.Errorf("知识库标识 %q 命中多个候选，请改用精确 ID：%s", needle, strings.Join(matchedNames, "、"))
+	}
+	avail := make([]string, 0, len(bases))
+	for _, kb := range bases {
+		avail = append(avail, fmt.Sprintf("%s (%s)", kb.Name, kb.ID))
+	}
+	return "", fmt.Errorf("未找到匹配 %q 的知识库；可用知识库：%s", needle, strings.Join(avail, "、"))
 }
 
 func (g *Gateway) readResource(ctx context.Context, uri string) (any, error) {
