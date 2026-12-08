@@ -27,8 +27,17 @@ func buildBotKnowledgeReportsOrbitAgentTools(allowWrite bool) []components.ToolD
 	return []components.ToolDefinition{
 		{
 			Name:        "get_orbit_snapshot",
-			Description: "获取星轨总览全局态势快照（任务分布、活跃/阻塞数、绑定仓库与提交数、在线工作站、组件状态及重点节点概览）。",
-			Parameters:  map[string]any{"type": "object", "properties": map[string]any{}},
+			Description: "获取星轨总览全局态势快照与真实星轨层级排布（按用户配置的层数、每层容量上限、加入时间排序与手动固定规则，返回各星区第 1..N 层与未上轨节点列表）。当用户询问星轨层级、第几层有哪些任务/仓库/组件/工单/产品线时必须调用此工具。",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"sector": map[string]any{
+						"type":        "string",
+						"enum":        []string{"all", "tasks", "products", "components", "repos", "issues"},
+						"description": "可选：指定要展开完整星轨层级列表的星区（tasks/products/components/repos/issues/all）；留空默认展开 tasks 完整层级并返回其余星区汇总。",
+					},
+				},
+			},
 		},
 		{
 			Name:        "manage_knowledge",
@@ -160,30 +169,39 @@ func (s *Service) executeBotKnowledgeReportsOrbitAgentTool(
 ) (string, bool) {
 	switch name {
 	case "get_orbit_snapshot":
-		snap, err := s.OrbitSnapshot(ctx)
+		reqSector := strings.ToLower(strings.TrimSpace(args.str("sector")))
+		snap, allLayouts, err := s.OrbitSectorLayouts(ctx, "all")
 		if err != nil {
 			return toolErrJSON(err), true
 		}
 		nodesByKind := map[string]int{}
-		highlights := make([]map[string]any, 0, 15)
 		for _, n := range snap.Nodes {
 			nodesByKind[n.Kind]++
-			if len(highlights) < 15 && (n.Kind == "task" || n.Kind == "workstation" || n.Kind == "issue") {
-				highlights = append(highlights, map[string]any{
-					"kind":     n.Kind,
-					"label":    n.Label,
-					"subtitle": n.Subtitle,
-					"status":   n.Status,
-				})
+		}
+		sectorSummary := map[string]any{}
+		detailedLayers := map[string]OrbitSectorLayout{}
+		for k, lay := range allLayouts {
+			sectorSummary[k] = map[string]any{
+				"ring_count":      lay.RingCount,
+				"ring_capacities": lay.RingCapacities,
+				"total_capacity":  lay.TotalCapacity,
+				"sort_order":      lay.SortOrder,
+				"total_nodes":     lay.TotalNodes,
+				"on_orbit_count":  lay.OnOrbitCount,
+				"overflow_count":  lay.OverflowCount,
+			}
+			if reqSector == "all" || (reqSector == "" && k == "tasks") || reqSector == k {
+				detailedLayers[k] = lay
 			}
 		}
 		return mustToolJSON(map[string]any{
-			"center_label":  snap.CenterLabel,
-			"mode":          snap.Mode,
-			"host_os":       snap.HostOS,
-			"stats":         snap.Stats,
-			"nodes_by_kind": nodesByKind,
-			"highlights":    highlights,
+			"center_label":   snap.CenterLabel,
+			"mode":           snap.Mode,
+			"host_os":        snap.HostOS,
+			"stats":          snap.Stats,
+			"nodes_by_kind":  nodesByKind,
+			"sector_summary": sectorSummary,
+			"orbit_layers":   detailedLayers,
 		}), true
 
 	case "manage_knowledge":

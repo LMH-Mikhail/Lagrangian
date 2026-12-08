@@ -655,7 +655,7 @@ func buildBotSystemPrompt(b domain.BotInstance, hasIssueTracker, hasCodeHost, ha
 		}
 		parts = append(parts, strings.Join(alines, "\n"))
 	}
-	parts = append(parts, "回答要求：简洁、准确、客观，输出结构清晰的 Markdown；若用户询问上一轮巡检或追问某条记录，请结合会话历史并调用工具查证。")
+	parts = append(parts, "回答要求：简洁、准确、客观，输出结构清晰的 Markdown；1) 输出巡检或工具返回的工单/MR/仓库链接时，必须原样保留工具返回的 URL 与编号，严禁改写域名或截断拼写；2) 回答「星轨层级 / 轨道分层」问题时，必须严格依据 get_orbit_snapshot 返回的 orbit_layers（层数、每层容量、第 1..N 层与未上轨节点列表及是否手动固定），严禁按任务状态自行编造层级；3) 若同一轮已通过 run_inspection 与其他查询拿到数据，必须核对一致，不得前后自相矛盾。")
 	if custom := strings.TrimSpace(b.Options["system_prompt"]); custom != "" {
 		parts = append(parts, "\n用户自定义机器人规则与偏好：\n"+custom)
 	}
@@ -764,14 +764,14 @@ func buildDynamicBotTools(b domain.BotInstance, hasIssueTracker, hasCodeHost, ha
 	if hasCodeHost {
 		tools = append(tools, components.ToolDefinition{
 			Name:        "query_merge_requests",
-			Description: "实时查询已接入代码托管平台（GitLab / GitHub）的 MR / PR 列表。",
+			Description: "实时查询已接入代码托管平台（GitLab / GitHub）的 MR / PR 列表（默认合并查 assigned_to_me 与 created_by_me，关键字同时匹配标题与源/目标分支名）。",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"scope":   map[string]any{"type": "string", "description": "assigned_to_me / created_by_me / all（默认 assigned_to_me）"},
+					"scope":   map[string]any{"type": "string", "description": "assigned_to_me / created_by_me / all，也支持逗号分隔（留空默认同时查 assigned_to_me,created_by_me）"},
 					"state":   map[string]any{"type": "string", "description": "opened / merged / closed / all（默认 opened）"},
 					"project": map[string]any{"type": "string", "description": "可选仓库路径"},
-					"keyword": map[string]any{"type": "string", "description": "可选标题关键词"},
+					"keyword": map[string]any{"type": "string", "description": "可选标题或分支关键词（支持本地兜底匹配分支名与标题）"},
 				},
 			},
 		})
@@ -1051,43 +1051,100 @@ func (s *Service) executeBotTool(ctx context.Context, b domain.BotInstance, send
 
 	case "query_merge_requests":
 		conns, _ := store.ListConnections(ctx, "code_host")
-		scope := strArg("scope")
-		if scope == "" {
-			scope = "assigned_to_me"
+		rawScope := strings.TrimSpace(strArg("scope"))
+		var scopes []string
+		if rawScope == "" || strings.EqualFold(rawScope, "mine") || strings.EqualFold(rawScope, "default") {
+			scopes = []string{"assigned_to_me", "created_by_me"}
+		} else {
+			for _, sc := range strings.Split(rawScope, ",") {
+				if clean := strings.TrimSpace(sc); clean != "" {
+					scopes = append(scopes, clean)
+				}
+			}
+			if len(scopes) == 0 {
+				scopes = []string{"assigned_to_me", "created_by_me"}
+			}
 		}
 		state := strArg("state")
 		if state == "" {
 			state = "opened"
 		}
+		project := strings.TrimSpace(strArg("project"))
+		keyword := strings.TrimSpace(strArg("keyword"))
+		needle := strings.ToLower(keyword)
+
+		matchesKeyword := func(mr components.MergeRequest) bool {
+			if needle == "" {
+				return true
+			}
+			return strings.Contains(strings.ToLower(mr.Title), needle) ||
+				strings.Contains(strings.ToLower(mr.SourceBranch), needle) ||
+				strings.Contains(strings.ToLower(mr.TargetBranch), needle) ||
+				strings.Contains(strings.ToLower(mr.ID), needle) ||
+				strings.Contains(strings.ToLower(mr.WebURL), needle)
+		}
+
 		var all []map[string]any
 		var errs []string
+		seen := map[string]bool{}
+		appendMR := func(connName, connID string, mr components.MergeRequest) {
+			if len(all) >= 30 || !matchesKeyword(mr) {
+				return
+			}
+			dedup := connID + ":" + strings.ToLower(strings.TrimSpace(mr.ID))
+			if seen[dedup] {
+				return
+			}
+			seen[dedup] = true
+			all = append(all, map[string]any{
+				"connection_name": connName,
+				"id":              mr.ID,
+				"title":           mr.Title,
+				"state":           mr.State,
+				"source_branch":   mr.SourceBranch,
+				"target_branch":   mr.TargetBranch,
+				"web_url":         mr.WebURL,
+			})
+		}
+
 		for _, conn := range conns {
 			if !conn.Enabled {
 				continue
 			}
-			pollCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-			mrs, err := s.CodeHostMergeRequests(pollCtx, conn.ID, strArg("project"), scope, state, strArg("keyword"))
-			cancel()
-			if err != nil {
-				errs = append(errs, fmt.Sprintf("%s: %v", conn.Name, err))
-				continue
-			}
-			for _, mr := range mrs {
-				if len(all) >= 25 {
-					break
+			for _, sc := range scopes {
+				pollCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+				mrs, err := s.CodeHostMergeRequests(pollCtx, conn.ID, project, sc, state, keyword)
+				cancel()
+				if err != nil {
+					errs = append(errs, fmt.Sprintf("%s(%s): %v", conn.Name, sc, err))
+					continue
 				}
-				all = append(all, map[string]any{
-					"connection_name": conn.Name,
-					"id":              mr.ID,
-					"title":           mr.Title,
-					"state":           mr.State,
-					"source_branch":   mr.SourceBranch,
-					"target_branch":   mr.TargetBranch,
-					"web_url":         mr.WebURL,
-				})
+				for _, mr := range mrs {
+					appendMR(conn.Name, conn.ID, mr)
+				}
+				// GitLab server-side `search` does not match branch names and can miss
+				// CJK bracketed tokens like 【QADB-000】; fall back to fetching the unfiltered
+				// list for this scope and matching title/branch locally.
+				if keyword != "" && len(mrs) == 0 {
+					fbCtx, fbCancel := context.WithTimeout(ctx, 12*time.Second)
+					fbMRs, fbErr := s.CodeHostMergeRequests(fbCtx, conn.ID, project, sc, state, "")
+					fbCancel()
+					if fbErr == nil {
+						for _, mr := range fbMRs {
+							appendMR(conn.Name, conn.ID, mr)
+						}
+					}
+				}
 			}
 		}
-		return mustToolJSON(map[string]any{"count": len(all), "merge_requests": all, "errors": errs})
+		return mustToolJSON(map[string]any{
+			"count":          len(all),
+			"scopes":         scopes,
+			"state":          state,
+			"keyword":        keyword,
+			"merge_requests": all,
+			"errors":         errs,
+		})
 
 	case "run_inspection":
 		filter := s.resolveBotInspectionFilter(ctx, b)
