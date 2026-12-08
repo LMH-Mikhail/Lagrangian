@@ -362,6 +362,9 @@ func (s *Service) IngestWorkstationSync(ctx context.Context, payload domain.Work
 			res.Warnings = append(res.Warnings, "跳过缺少 external_id 的对话记录")
 			continue
 		}
+		if isSubagentNoiseThread(src, pt) {
+			continue
+		}
 
 		// Respect per-source redact flag (do not force redaction when disabled).
 		redact := pt.Redacted
@@ -1198,4 +1201,23 @@ func generateMCPClientToken() (rawToken, tokenHash, prefix string, err error) {
 func sha256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
+}
+
+func isSubagentNoiseThread(src string, pt domain.PushedAgentThread) bool {
+	if src != "antigravity" {
+		return false
+	}
+	title := strings.TrimSpace(pt.Title)
+	if title != "工具执行" && !strings.HasPrefix(title, "Antigravity 会话 ") {
+		return false
+	}
+	if strings.Contains(pt.Summary, "诉求:") {
+		return false
+	}
+	for _, m := range pt.Messages {
+		if strings.EqualFold(strings.TrimSpace(m.Role), "user") && strings.TrimSpace(m.Content) != "" {
+			return false
+		}
+	}
+	return true
 }

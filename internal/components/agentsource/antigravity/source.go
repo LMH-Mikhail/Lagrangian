@@ -158,20 +158,23 @@ func ScanThreads(ctx context.Context, opts agentsource.ScanOptions) ([]domain.Pu
 		return dirs[i].modTime.After(dirs[j].modTime)
 	})
 	maxThreads := opts.EffectiveMaxThreads()
-	if len(dirs) > maxThreads {
-		dirs = dirs[:maxThreads]
-	}
-
 	metaIndex := loadAntigravityMetaIndex(baseDir)
 
-	threads := make([]domain.PushedAgentThread, 0, len(dirs))
+	threads := make([]domain.PushedAgentThread, 0, min(len(dirs), maxThreads))
 	for _, d := range dirs {
 		if ctx.Err() != nil {
 			break
 		}
-		t, ok := parseConversationDir(d.id, d.path, d.modTime, opts.RedactSecrets, metaIndex[d.id])
+		meta := metaIndex[d.id]
+		if meta.isSubagent {
+			continue
+		}
+		t, ok := parseConversationDir(d.id, d.path, d.modTime, opts.RedactSecrets, meta)
 		if ok {
 			threads = append(threads, t)
+			if len(threads) >= maxThreads {
+				break
+			}
 		}
 	}
 	sort.Slice(threads, func(i, j int) bool {
@@ -192,16 +195,20 @@ func newestTime(convPath string) time.Time {
 }
 
 func parseConversationDir(convID, convPath string, fallbackMod time.Time, redact bool, meta conversationMeta) (domain.PushedAgentThread, bool) {
+	if meta.isSubagent {
+		return domain.PushedAgentThread{}, false
+	}
 	transcriptPath := filepath.Join(convPath, ".system_generated", "logs", "transcript.jsonl")
 	var (
-		firstUserMsg  string
-		lastAssistMsg string
-		workspace     = strings.TrimSpace(meta.workspace)
-		startedAt     time.Time
-		updatedAt     time.Time
-		pendingTools  []string
-		messages      []domain.PushedAgentMessage
-		evidence      []domain.PushedEvidenceItem
+		firstUserMsg         string
+		lastAssistMsg        string
+		workspace            = strings.TrimSpace(meta.workspace)
+		startedAt            time.Time
+		updatedAt            time.Time
+		pendingTools         []string
+		messages             []domain.PushedAgentMessage
+		evidence             []domain.PushedEvidenceItem
+		hasSubagentSystemMsg bool
 	)
 
 	if f, err := os.Open(transcriptPath); err == nil {
@@ -233,7 +240,9 @@ func parseConversationDir(convID, convPath string, fallbackMod time.Time, redact
 				workspace = ws
 			}
 
-			if stepType == "USER_INPUT" {
+			if stepType == "SYSTEM_MESSAGE" && (strings.Contains(content, "sender=") || strings.Contains(content, "<SYSTEM_MESSAGE>")) {
+				hasSubagentSystemMsg = true
+			} else if stepType == "USER_INPUT" {
 				cleaned := cleanAntigravityUserInput(content)
 				if cleaned != "" {
 					if firstUserMsg == "" {
@@ -341,6 +350,10 @@ func parseConversationDir(convID, convPath string, fallbackMod time.Time, redact
 	}
 
 	if len(messages) == 0 && len(evidence) == 0 {
+		return domain.PushedAgentThread{}, false
+	}
+	// Skip internal subagent / tool-only runs that have no explicit user prompt.
+	if firstUserMsg == "" && (hasSubagentSystemMsg || strings.TrimSpace(meta.title) == "") {
 		return domain.PushedAgentThread{}, false
 	}
 	if startedAt.IsZero() {
@@ -453,8 +466,9 @@ func nonZeroTime(t, fallback time.Time) time.Time {
 }
 
 type conversationMeta struct {
-	title     string
-	workspace string
+	title      string
+	workspace  string
+	isSubagent bool
 }
 
 var (
@@ -464,8 +478,8 @@ var (
 	reUserSetBlock = regexp.MustCompile(`(?s)<USER_SETTINGS>.*?</USER_SETTINGS>`)
 )
 
-// loadAntigravityMetaIndex resolves renamed conversation titles and workspaces:
-//  1. conversation_summaries.db (title + workspace_uris) as baseline
+// loadAntigravityMetaIndex resolves renamed conversation titles, workspaces, and subagent flags:
+//  1. conversation_summaries.db (title + workspace_uris + parent_conversation_id/nesting_depth) as baseline
 //  2. annotations/<conversation-id>.pbtxt (title:"...") overriding with user's latest rename
 func loadAntigravityMetaIndex(baseDir string) map[string]conversationMeta {
 	index := map[string]conversationMeta{}
@@ -474,8 +488,27 @@ func loadAntigravityMetaIndex(baseDir string) map[string]conversationMeta {
 	if _, err := os.Stat(dbPath); err == nil {
 		dsn := "file:" + filepath.ToSlash(dbPath) + "?mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(2000)"
 		if db, err := sql.Open("sqlite", dsn); err == nil {
-			rows, qErr := db.Query(`SELECT conversation_id, title, workspace_uris FROM conversation_summaries`)
+			rows, qErr := db.Query(`SELECT conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth FROM conversation_summaries`)
 			if qErr == nil {
+				for rows.Next() {
+					var (
+						id, title, wsURIs, parentID string
+						nestingDepth                int
+					)
+					if err := rows.Scan(&id, &title, &wsURIs, &parentID, &nestingDepth); err == nil {
+						id = strings.TrimSpace(id)
+						if id == "" {
+							continue
+						}
+						index[id] = conversationMeta{
+							title:      strings.TrimSpace(title),
+							workspace:  firstWorkspaceFromURIs(wsURIs),
+							isSubagent: strings.TrimSpace(parentID) != "" || nestingDepth > 0,
+						}
+					}
+				}
+				_ = rows.Close()
+			} else if rows, qErr = db.Query(`SELECT conversation_id, title, workspace_uris FROM conversation_summaries`); qErr == nil {
 				for rows.Next() {
 					var id, title, wsURIs string
 					if err := rows.Scan(&id, &title, &wsURIs); err == nil {

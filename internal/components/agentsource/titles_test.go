@@ -2,6 +2,7 @@ package agentsource_test
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/components/agentsource"
 	"github.com/lagrangian-dev/lagrangian/internal/components/agentsource/antigravity"
 	"github.com/lagrangian-dev/lagrangian/internal/components/agentsource/codex"
+	_ "modernc.org/sqlite"
 )
 
 func TestCodexRenamedTitleAndSkipsAgentsPreamble(t *testing.T) {
@@ -158,5 +160,112 @@ func TestParsersExcludeToolOutputsAndCommentary(t *testing.T) {
 	}
 	if cxThreads[0].Messages[1].Content != "已修复编译报错并通过测试。" || cxThreads[0].Messages[1].ToolSummary != "apply_patch" {
 		t.Fatalf("unexpected codex final answer: %+v", cxThreads[0].Messages[1])
+	}
+}
+
+func TestScannersSkipSubagentNoiseThreads(t *testing.T) {
+	// 1. Antigravity: skip subagents from conversation_summaries.db and tool-only SYSTEM_MESSAGE transcripts
+	agBase := t.TempDir()
+	db, err := sql.Open("sqlite", filepath.Join(agBase, "conversation_summaries.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`
+		CREATE TABLE conversation_summaries (
+			conversation_id TEXT PRIMARY KEY,
+			title TEXT NOT NULL DEFAULT '',
+			workspace_uris TEXT NOT NULL DEFAULT '',
+			parent_conversation_id TEXT NOT NULL DEFAULT '',
+			nesting_depth INTEGER NOT NULL DEFAULT 0
+		);
+		INSERT INTO conversation_summaries VALUES ('conv-root', '主会话', '["file:///work/app"]', '', 0);
+		INSERT INTO conversation_summaries VALUES ('conv-sub-db', '', '["file:///work/app"]', 'conv-root', 1);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	writeAG := func(id string, lines []string) {
+		t.Helper()
+		logDir := filepath.Join(agBase, "brain", id, ".system_generated", "logs")
+		if err := os.MkdirAll(logDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(logDir, "transcript.jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeAG("conv-root", []string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-08T09:00:00Z","content":"<USER_REQUEST>\n实现日志中心优化\n</USER_REQUEST>"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-08T09:01:00Z","content":"已完成优化。"}`,
+	})
+	writeAG("conv-sub-db", []string{
+		`{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-12-08T10:00:00Z","content":"<SYSTEM_MESSAGE>\n[Message] sender=conv-root content=review diff\n</SYSTEM_MESSAGE>"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-08T10:00:01Z","tool_calls":[{"name":"run_command"}],"content":"审查完成，已上报。"}`,
+	})
+	writeAG("conv-sub-nodb", []string{
+		`{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-12-08T10:05:00Z","content":"<SYSTEM_MESSAGE>\n[Message] sender=conv-root content=check tests\n</SYSTEM_MESSAGE>"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-08T10:05:01Z","tool_calls":[{"name":"read_file"}]}`,
+	})
+
+	agThreads, err := antigravity.ScanThreads(context.Background(), agentsource.ScanOptions{BaseDir: agBase, MaxThreads: 1})
+	if err != nil {
+		t.Fatalf("antigravity ScanThreads: %v", err)
+	}
+	if len(agThreads) != 1 || agThreads[0].ExternalID != "conv-root" {
+		t.Fatalf("expected only conv-root (skipping subagents without eating MaxThreads), got %+v", agThreads)
+	}
+
+	// 2. Codex: skip subagent rollouts by session_meta.source and state_*.sqlite thread_source
+	cxBase := t.TempDir()
+	cxDir := filepath.Join(cxBase, "sessions", "2026", "12", "08")
+	if err := os.MkdirAll(cxDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cxDB, err := sql.Open("sqlite", filepath.Join(cxBase, "state_5.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = cxDB.Exec(`
+		CREATE TABLE threads (
+			id TEXT PRIMARY KEY,
+			title TEXT NOT NULL DEFAULT '',
+			source TEXT NOT NULL DEFAULT '',
+			thread_source TEXT NOT NULL DEFAULT ''
+		);
+		INSERT INTO threads VALUES ('cx-root', '主任务', 'vscode', 'user');
+		INSERT INTO threads VALUES ('cx-sub-db', '内部复核', '{"subagent":{"thread_spawn":{"parent_thread_id":"cx-root"}}}', 'subagent');
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cxDB.Close()
+
+	writeCX := func(name string, lines []string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(cxDir, name), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCX("rollout-1.jsonl", []string{
+		`{"timestamp":"2026-12-08T09:00:00Z","type":"session_meta","payload":{"id":"cx-root","cwd":"/work/app","source":"vscode"}}`,
+		`{"timestamp":"2026-12-08T09:00:01Z","type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"修复配置解析"}]}}`,
+	})
+	writeCX("rollout-2.jsonl", []string{
+		`{"timestamp":"2026-12-08T10:00:00Z","type":"session_meta","payload":{"id":"cx-sub-meta","cwd":"/work/app","source":{"subagent":{"thread_spawn":{"parent_thread_id":"cx-root","depth":1}}}}}`,
+		`{"timestamp":"2026-12-08T10:00:01Z","type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"subagent task"}]}}`,
+	})
+	writeCX("rollout-3.jsonl", []string{
+		`{"timestamp":"2026-12-08T10:05:00Z","type":"session_meta","payload":{"id":"cx-sub-db","cwd":"/work/app"}}`,
+		`{"timestamp":"2026-12-08T10:05:01Z","type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"db subagent task"}]}}`,
+	})
+
+	cxThreads, err := codex.ScanThreads(context.Background(), agentsource.ScanOptions{BaseDir: cxBase, MaxThreads: 1})
+	if err != nil {
+		t.Fatalf("codex ScanThreads: %v", err)
+	}
+	if len(cxThreads) != 1 || cxThreads[0].ExternalID != "cx-root" {
+		t.Fatalf("expected only cx-root (skipping subagents), got %+v", cxThreads)
 	}
 }

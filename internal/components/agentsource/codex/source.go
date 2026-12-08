@@ -161,20 +161,19 @@ func ScanThreads(ctx context.Context, opts agentsource.ScanOptions) ([]domain.Pu
 		return candidates[i].modTime.After(candidates[j].modTime)
 	})
 	maxThreads := opts.EffectiveMaxThreads()
-	if len(candidates) > maxThreads {
-		candidates = candidates[:maxThreads]
-	}
+	metaIndex := loadCodexMetaIndex(baseDir)
 
-	titleIndex := loadCodexTitleIndex(baseDir)
-
-	threads := make([]domain.PushedAgentThread, 0, len(candidates))
+	threads := make([]domain.PushedAgentThread, 0, min(len(candidates), maxThreads))
 	for _, c := range candidates {
 		if ctx.Err() != nil {
 			break
 		}
-		t, ok := parseRolloutFile(c.path, c.modTime, opts.RedactSecrets, titleIndex)
+		t, ok := parseRolloutFile(c.path, c.modTime, opts.RedactSecrets, metaIndex)
 		if ok {
 			threads = append(threads, t)
+			if len(threads) >= maxThreads {
+				break
+			}
 		}
 	}
 
@@ -182,7 +181,7 @@ func ScanThreads(ctx context.Context, opts agentsource.ScanOptions) ([]domain.Pu
 	if len(threads) == 0 {
 		historyPath := filepath.Join(baseDir, "history.jsonl")
 		if _, err := os.Stat(historyPath); err == nil {
-			threads = append(threads, parseHistoryFile(historyPath, maxThreads, opts.RedactSecrets, titleIndex)...)
+			threads = append(threads, parseHistoryFile(historyPath, maxThreads, opts.RedactSecrets, metaIndex)...)
 		}
 	}
 
@@ -192,7 +191,7 @@ func ScanThreads(ctx context.Context, opts agentsource.ScanOptions) ([]domain.Pu
 	return threads, nil
 }
 
-func parseRolloutFile(path string, fallbackMod time.Time, redact bool, titleIndex map[string]string) (domain.PushedAgentThread, bool) {
+func parseRolloutFile(path string, fallbackMod time.Time, redact bool, metaIndex map[string]codexThreadMeta) (domain.PushedAgentThread, bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		return domain.PushedAgentThread{}, false
@@ -271,8 +270,14 @@ func parseRolloutFile(path string, fallbackMod time.Time, redact bool, titleInde
 		switch recType {
 		case "session_meta":
 			if payload != nil {
+				if isCodexSubagentPayloadSource(payload["source"]) {
+					return domain.PushedAgentThread{}, false
+				}
 				if id := strVal(payload["id"]); id != "" {
 					externalID = id
+					if metaIndex[externalID].isSubagent {
+						return domain.PushedAgentThread{}, false
+					}
 				}
 				if cwd := strVal(payload["cwd"]); cwd != "" {
 					workspace = cwd
@@ -390,6 +395,9 @@ func parseRolloutFile(path string, fallbackMod time.Time, redact bool, titleInde
 		}
 	}
 
+	if metaIndex[externalID].isSubagent {
+		return domain.PushedAgentThread{}, false
+	}
 	if len(messages) == 0 && firstUserMsg == "" && lastAssistMsg == "" && workspace == "" {
 		return domain.PushedAgentThread{}, false
 	}
@@ -400,7 +408,7 @@ func parseRolloutFile(path string, fallbackMod time.Time, redact bool, titleInde
 		updatedAt = fallbackMod
 	}
 
-	titleRaw := strings.TrimSpace(titleIndex[externalID])
+	titleRaw := strings.TrimSpace(metaIndex[externalID].title)
 	if titleRaw == "" {
 		titleRaw = agentsource.FirstLine(firstUserMsg)
 	}
@@ -465,7 +473,7 @@ func dedupTools(in []string) []string {
 	return out
 }
 
-func parseHistoryFile(path string, maxThreads int, redact bool, titleIndex map[string]string) []domain.PushedAgentThread {
+func parseHistoryFile(path string, maxThreads int, redact bool, metaIndex map[string]codexThreadMeta) []domain.PushedAgentThread {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil
@@ -495,7 +503,10 @@ func parseHistoryFile(path string, maxThreads int, redact bool, titleIndex map[s
 		}
 		t, exists := grouped[sid]
 		if !exists {
-			titleRaw := strings.TrimSpace(titleIndex[sid])
+			if metaIndex[sid].isSubagent {
+				continue
+			}
+			titleRaw := strings.TrimSpace(metaIndex[sid].title)
 			if titleRaw == "" {
 				titleRaw = agentsource.FirstLine(text)
 			}
@@ -597,27 +608,78 @@ func nonZeroTime(t, fallback time.Time) time.Time {
 	return time.Now().UTC()
 }
 
-// loadCodexTitleIndex builds a map of session_id -> title by reading:
-//  1. state_*.sqlite (threads.title) as baseline
-//  2. session_index.jsonl (thread_name) overriding with user's latest rename
-func loadCodexTitleIndex(baseDir string) map[string]string {
-	titles := map[string]string{}
+type codexThreadMeta struct {
+	title      string
+	isSubagent bool
+}
 
-	// Baseline: newest state_*.sqlite threads.title (read-only)
+func isCodexSubagentPayloadSource(v any) bool {
+	switch val := v.(type) {
+	case map[string]any:
+		if _, ok := val["subagent"]; ok {
+			return true
+		}
+	case string:
+		low := strings.ToLower(strings.TrimSpace(val))
+		if low == "subagent" || low == "guardian_review" || strings.Contains(low, `"subagent"`) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCodexSubagentColumns(source, threadSource string) bool {
+	ts := strings.ToLower(strings.TrimSpace(threadSource))
+	if ts == "subagent" || ts == "guardian_review" {
+		return true
+	}
+	src := strings.ToLower(strings.TrimSpace(source))
+	return strings.HasPrefix(src, `{"subagent"`) || src == "subagent" || src == "guardian_review"
+}
+
+// loadCodexMetaIndex builds a map of session_id -> metadata (title + subagent flag) by reading:
+//  1. state_*.sqlite (threads.title, source, thread_source) as baseline
+//  2. session_index.jsonl (thread_name) overriding with user's latest rename
+func loadCodexMetaIndex(baseDir string) map[string]codexThreadMeta {
+	meta := map[string]codexThreadMeta{}
+
+	// Baseline: newest state_*.sqlite threads table (read-only)
 	if matches, err := filepath.Glob(filepath.Join(baseDir, "state_*.sqlite")); err == nil && len(matches) > 0 {
 		sort.Strings(matches)
 		dbPath := matches[len(matches)-1]
 		dsn := "file:" + filepath.ToSlash(dbPath) + "?mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(2000)"
 		if db, err := sql.Open("sqlite", dsn); err == nil {
-			rows, qErr := db.Query(`SELECT id, title FROM threads WHERE title != ''`)
+			rows, qErr := db.Query(`SELECT id, title, COALESCE(source, ''), COALESCE(thread_source, '') FROM threads`)
 			if qErr == nil {
+				for rows.Next() {
+					var id, title, source, threadSource string
+					if err := rows.Scan(&id, &title, &source, &threadSource); err == nil {
+						id = strings.TrimSpace(id)
+						if id == "" {
+							continue
+						}
+						m := meta[id]
+						if isCodexSubagentColumns(source, threadSource) {
+							m.isSubagent = true
+						}
+						line := agentsource.FirstLine(title)
+						if line != "" && !isCodexSystemPreamble(line) {
+							m.title = line
+						}
+						meta[id] = m
+					}
+				}
+				_ = rows.Close()
+			} else if rows, qErr = db.Query(`SELECT id, title FROM threads WHERE title != ''`); qErr == nil {
 				for rows.Next() {
 					var id, title string
 					if err := rows.Scan(&id, &title); err == nil {
 						id = strings.TrimSpace(id)
 						line := agentsource.FirstLine(title)
 						if id != "" && line != "" && !isCodexSystemPreamble(line) {
-							titles[id] = line
+							m := meta[id]
+							m.title = line
+							meta[id] = m
 						}
 					}
 				}
@@ -648,11 +710,13 @@ func loadCodexTitleIndex(baseDir string) map[string]string {
 			id := strings.TrimSpace(entry.ID)
 			name := strings.TrimSpace(entry.ThreadName)
 			if id != "" && name != "" {
-				titles[id] = name
+				m := meta[id]
+				m.title = name
+				meta[id] = m
 			}
 		}
 	}
-	return titles
+	return meta
 }
 
 func isCodexSystemPreamble(text string) bool {
