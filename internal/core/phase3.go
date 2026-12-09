@@ -15,8 +15,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/lagrangian-dev/lagrangian/internal/components"
 	"github.com/lagrangian-dev/lagrangian/internal/components/agentsource"
-	"github.com/lagrangian-dev/lagrangian/internal/components/agentsource/antigravity"
-	"github.com/lagrangian-dev/lagrangian/internal/components/agentsource/codex"
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
@@ -162,16 +160,13 @@ func (s *Service) CreateWorkstationSource(ctx context.Context, workstationID str
 		return domain.WorkstationAgentSource{}, err
 	}
 	driver := strings.ToLower(strings.TrimSpace(in.Driver))
-	if driver != "codex" && driver != "antigravity" {
-		return domain.WorkstationAgentSource{}, fmt.Errorf("%w: 不支持的对话源驱动 %q（仅支持 codex / antigravity）", ErrValidation, in.Driver)
+	spec, ok := agentsource.LookupDriver(driver)
+	if !ok {
+		return domain.WorkstationAgentSource{}, fmt.Errorf("%w: 不支持的对话源驱动 %q（仅支持 %s）", ErrValidation, in.Driver, strings.Join(agentsource.SupportedDrivers(), " / "))
 	}
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
-		if driver == "codex" {
-			name = "Codex"
-		} else {
-			name = "Antigravity"
-		}
+		name = spec.DisplayName
 	}
 	enabled := true
 	if in.Enabled != nil {
@@ -209,7 +204,7 @@ func (s *Service) UpdateWorkstationSource(ctx context.Context, workstationID, so
 	}
 	return store.UpdateWorkstationSource(ctx, strings.TrimSpace(workstationID), strings.TrimSpace(sourceID), func(src *domain.WorkstationAgentSource) error {
 		if d := strings.ToLower(strings.TrimSpace(in.Driver)); d != "" {
-			if d != "codex" && d != "antigravity" {
+			if _, ok := agentsource.LookupDriver(d); !ok {
 				return fmt.Errorf("%w: 不支持的对话源驱动 %q", ErrValidation, d)
 			}
 			src.Driver = d
@@ -353,7 +348,7 @@ func (s *Service) IngestWorkstationSync(ctx context.Context, payload domain.Work
 
 	for _, pt := range payload.Threads {
 		src := strings.ToLower(strings.TrimSpace(pt.Source))
-		if src != "codex" && src != "antigravity" {
+		if _, ok := agentsource.LookupDriver(src); !ok {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("跳过不支持的 Agent 来源: %q", pt.Source))
 			continue
 		}
@@ -362,7 +357,7 @@ func (s *Service) IngestWorkstationSync(ctx context.Context, payload domain.Work
 			res.Warnings = append(res.Warnings, "跳过缺少 external_id 的对话记录")
 			continue
 		}
-		if isSubagentNoiseThread(src, pt) {
+		if agentsource.IsNoiseThread(src, pt) {
 			continue
 		}
 
@@ -587,22 +582,12 @@ func (s *Service) SyncLocalWorkstation(ctx context.Context, workstationID string
 			MaxThreads:    src.MaxThreads,
 			RedactSecrets: src.RedactSecrets,
 		}
-		switch src.Driver {
-		case "codex":
-			threads, scanErr := codex.ScanThreads(ctx, opts)
-			if scanErr != nil {
-				warnings = append(warnings, fmt.Sprintf("扫描 %s 失败: %v", src.Name, scanErr))
-				continue
-			}
-			allThreads = append(allThreads, threads...)
-		case "antigravity":
-			threads, scanErr := antigravity.ScanThreads(ctx, opts)
-			if scanErr != nil {
-				warnings = append(warnings, fmt.Sprintf("扫描 %s 失败: %v", src.Name, scanErr))
-				continue
-			}
-			allThreads = append(allThreads, threads...)
+		threads, scanErr := agentsource.ScanByDriver(ctx, src.Driver, opts)
+		if scanErr != nil {
+			warnings = append(warnings, fmt.Sprintf("扫描 %s 失败: %v", src.Name, scanErr))
+			continue
 		}
+		allThreads = append(allThreads, threads...)
 	}
 	if !scannedAny {
 		if len(driverAllow) > 0 {
@@ -700,24 +685,12 @@ func (s *Service) SyncLocalAgents(ctx context.Context, slotID string) (domain.Wo
 			RedactSecrets: redact,
 			MaxThreads:    maxThreads,
 		})
-		switch driver {
-		case "codex":
-			threads, scanErr := codex.ScanThreads(ctx, opts)
-			if scanErr != nil {
-				warnings = append(warnings, fmt.Sprintf("扫描 %s 失败: %v", slot.Name, scanErr))
-				continue
-			}
-			allThreads = append(allThreads, threads...)
-		case "antigravity":
-			threads, scanErr := antigravity.ScanThreads(ctx, opts)
-			if scanErr != nil {
-				warnings = append(warnings, fmt.Sprintf("扫描 %s 失败: %v", slot.Name, scanErr))
-				continue
-			}
-			allThreads = append(allThreads, threads...)
-		default:
-			warnings = append(warnings, fmt.Sprintf("不支持的 AgentSource 驱动: %s", slot.Driver))
+		threads, scanErr := agentsource.ScanByDriver(ctx, driver, opts)
+		if scanErr != nil {
+			warnings = append(warnings, fmt.Sprintf("扫描 %s 失败: %v", slot.Name, scanErr))
+			continue
 		}
+		allThreads = append(allThreads, threads...)
 	}
 
 	if !scannedAny && len(warnings) == 0 {
@@ -977,42 +950,20 @@ func (s *Service) liveComponentStatuses(ctx context.Context) []components.Status
 }
 
 func defaultWorkstationSources(wsID string) []domain.WorkstationAgentSource {
-	return []domain.WorkstationAgentSource{
-		{
-			WorkstationID: wsID,
-			Driver:        "codex",
-			Name:          "Codex",
-			BaseDir:       "",
-			Enabled:       true,
-			RedactSecrets: false,
-			MaxThreads:    60,
-		},
-		{
-			WorkstationID: wsID,
-			Driver:        "antigravity",
-			Name:          "Antigravity",
-			BaseDir:       "",
-			Enabled:       true,
-			RedactSecrets: false,
-			MaxThreads:    60,
-		},
-	}
+	return agentsource.DefaultWorkstationSources(wsID)
 }
 
 func normalizeInitialSources(wsID string, in []domain.WorkstationAgentSource) []domain.WorkstationAgentSource {
 	out := make([]domain.WorkstationAgentSource, 0, len(in))
 	for _, s := range in {
 		driver := strings.ToLower(strings.TrimSpace(s.Driver))
-		if driver != "codex" && driver != "antigravity" {
+		spec, ok := agentsource.LookupDriver(driver)
+		if !ok {
 			continue
 		}
 		name := strings.TrimSpace(s.Name)
 		if name == "" {
-			if driver == "codex" {
-				name = "Codex"
-			} else {
-				name = "Antigravity"
-			}
+			name = spec.DisplayName
 		}
 		maxThreads := s.MaxThreads
 		if maxThreads <= 0 {
@@ -1201,23 +1152,4 @@ func generateMCPClientToken() (rawToken, tokenHash, prefix string, err error) {
 func sha256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
-}
-
-func isSubagentNoiseThread(src string, pt domain.PushedAgentThread) bool {
-	if src != "antigravity" {
-		return false
-	}
-	title := strings.TrimSpace(pt.Title)
-	if title != "工具执行" && !strings.HasPrefix(title, "Antigravity 会话 ") {
-		return false
-	}
-	if strings.Contains(pt.Summary, "诉求:") {
-		return false
-	}
-	for _, m := range pt.Messages {
-		if strings.EqualFold(strings.TrimSpace(m.Role), "user") && strings.TrimSpace(m.Content) != "" {
-			return false
-		}
-	}
-	return true
 }

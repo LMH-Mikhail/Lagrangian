@@ -71,7 +71,7 @@ PROJ-1489 已完成修复、推送与验收。
 	// Bullet "- 步骤 k：" format with range (like historical PROJ-1494 output)
 	bulletMD := `PROJ-1494 已完成修复。
 
-- 步骤 1–2：已复现并确认根因位于 log-hub。
+- 步骤 1–2：已复现并确认根因位于 svc-core。
 - 步骤 3：创建分支 fix/PROJ-1494。
 - 步骤 4：
   - 添加失败测试并修复排序。
@@ -80,7 +80,7 @@ PROJ-1489 已完成修复、推送与验收。
 - screenshot.png
 `
 	bSecs := extractStepSectionsFromMarkdown(bulletMD, 4)
-	if len(bSecs) != 4 || !strings.Contains(bSecs[1].Summary, "log-hub") || !strings.Contains(bSecs[2].Summary, "log-hub") || !strings.Contains(bSecs[4].Summary, "失败测试") {
+	if len(bSecs) != 4 || !strings.Contains(bSecs[1].Summary, "svc-core") || !strings.Contains(bSecs[2].Summary, "svc-core") || !strings.Contains(bSecs[4].Summary, "失败测试") {
 		t.Fatalf("expected bullet step sections extracted, got %+v", bSecs)
 	}
 }

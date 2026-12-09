@@ -30,6 +30,33 @@ type Source struct {
 	redactSecrets bool
 }
 
+func init() {
+	agentsource.RegisterDriver(agentsource.DriverSpec{
+		Driver:      "antigravity",
+		DisplayName: "Antigravity",
+		Scan:        ScanThreads,
+		IsNoise:     IsNoiseThread,
+	})
+}
+
+// IsNoiseThread identifies legacy pushed Antigravity subagent threads that have
+// no explicit user prompt (defense-in-depth for older remote agents).
+func IsNoiseThread(pt domain.PushedAgentThread) bool {
+	title := strings.TrimSpace(pt.Title)
+	if title != "工具执行" && !strings.HasPrefix(title, "Antigravity 会话 ") {
+		return false
+	}
+	if strings.Contains(pt.Summary, "诉求:") {
+		return false
+	}
+	for _, m := range pt.Messages {
+		if strings.EqualFold(strings.TrimSpace(m.Role), "user") && strings.TrimSpace(m.Content) != "" {
+			return false
+		}
+	}
+	return true
+}
+
 func New(id, name, baseDir string, redactSecrets bool) *Source {
 	if strings.TrimSpace(id) == "" {
 		id = "agent_source:antigravity"

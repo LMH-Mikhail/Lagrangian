@@ -1,7 +1,6 @@
 package core
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -16,19 +15,12 @@ import (
 )
 
 const (
-	CodexCmdWorkspaceOnly = `codex exec --sandbox workspace-write -C {worktree} "{prompt}"`
-	CodexCmdWorkspaceNet  = `codex exec --sandbox workspace-write -c sandbox_workspace_write.network_access=true -C {worktree} "{prompt}"`
-	CodexCmdFullAccess    = `codex exec --sandbox danger-full-access -C {worktree} "{prompt}"`
+	CodexCmdWorkspaceOnly = runner.CodexCmdWorkspaceOnly
+	CodexCmdWorkspaceNet  = runner.CodexCmdWorkspaceNet
+	CodexCmdFullAccess    = runner.CodexCmdFullAccess
 )
 
-type RunnerCheckItem struct {
-	ID        string `json:"id"`
-	Label     string `json:"label"`
-	Status    string `json:"status"` // "ok" | "warn" | "error" | "info"
-	Detail    string `json:"detail"`
-	FixAction string `json:"fix_action,omitempty"`
-	FixLabel  string `json:"fix_label,omitempty"`
-}
+type RunnerCheckItem = runner.DriverCheckItem
 
 type RunnerHealthCheckResult struct {
 	RunnerID   string            `json:"runner_id"`
@@ -54,76 +46,9 @@ type RunPreflightResult struct {
 	Items    []RunnerCheckItem `json:"items"`
 }
 
-func firstCommandToken(tpl string) string {
-	t := strings.TrimSpace(tpl)
-	if t == "" {
-		return ""
-	}
-	fields := strings.Fields(t)
-	if len(fields) == 0 {
-		return ""
-	}
-	return strings.Trim(fields[0], `"'`)
-}
-
-func detectCodexSandboxProfile(tpl string) string {
-	low := strings.ToLower(tpl)
-	if strings.Contains(low, "danger-full-access") || strings.Contains(low, "dangerously-bypass-approvals-and-sandbox") {
-		return "full_access"
-	}
-	if strings.Contains(low, "network_access=true") {
-		return "workspace_net"
-	}
-	if strings.Contains(low, "--full-auto") {
-		return "deprecated_full_auto"
-	}
-	if strings.Contains(low, "workspace-write") {
-		return "workspace_only"
-	}
-	if strings.Contains(low, "read-only") {
-		return "read_only"
-	}
-	return "custom"
-}
-
-func inspectLocalHeadlessPlaywright() (hasBrowser bool, hasMCPBin bool, configuredInCodex bool, browserName string) {
-	// 1. Check installed Chrome / Chromium
-	browserCandidates := []struct {
-		name string
-		path string
-	}{
-		{"Google Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"},
-		{"Chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium"},
-		{"google-chrome", "/usr/bin/google-chrome"},
-		{"chromium", "/usr/bin/chromium"},
-		{"chromium-browser", "/usr/bin/chromium-browser"},
-	}
-	for _, bc := range browserCandidates {
-		if st, err := os.Stat(bc.path); err == nil && !st.IsDir() {
-			hasBrowser = true
-			browserName = bc.name
-			break
-		}
-	}
-	// 2. Check playwright-mcp binary
-	if _, _, found := runner.ResolveAgentCLIExec("playwright-mcp"); found {
-		hasMCPBin = true
-	}
-	// 3. Check ~/.codex/config.toml
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		if raw, err := os.ReadFile(filepath.Join(home, ".codex", "config.toml")); err == nil {
-			txt := string(raw)
-			if strings.Contains(txt, "[mcp_servers.playwright]") && strings.Contains(txt, "--headless") {
-				configuredInCodex = true
-			}
-		}
-	}
-	return hasBrowser, hasMCPBin, configuredInCodex, browserName
-}
-
 // CheckAgentRunnerHealth diagnoses a registered AgentRunner's CLI availability,
-// sandbox permissions, headless browser readiness, remote node heartbeat, and
-// (when probeModel=true) live model/auth connectivity.
+// driver-specific runtime checks, remote node heartbeat, and (when probeModel=true)
+// live model/auth connectivity.
 func (s *Service) CheckAgentRunnerHealth(ctx context.Context, runnerID string, probeModel bool) (RunnerHealthCheckResult, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -184,14 +109,9 @@ func (s *Service) CheckAgentRunnerHealth(ctx context.Context, runnerID string, p
 		}
 	} else {
 		// 1. Local CLI binary check
-		binTok := firstCommandToken(ag.CommandTemplate)
+		binTok := runner.FirstCommandToken(ag.CommandTemplate)
 		if binTok == "" {
-			switch ag.Driver {
-			case "codex_cli":
-				binTok = "codex"
-			case "claude_code":
-				binTok = "claude"
-			}
+			binTok = runner.DefaultCLIBinary(ag.Driver)
 		}
 		if binTok == "" {
 			addCheck(RunnerCheckItem{
@@ -232,73 +152,9 @@ func (s *Service) CheckAgentRunnerHealth(ctx context.Context, runnerID string, p
 		}
 	}
 
-	// 2. Sandbox & network capability check (Codex CLI)
-	isCodex := ag.Driver == "codex_cli" || strings.EqualFold(filepath.Base(firstCommandToken(ag.CommandTemplate)), "codex")
-	if isCodex {
-		prof := detectCodexSandboxProfile(ag.CommandTemplate)
-		switch prof {
-		case "full_access":
-			addCheck(RunnerCheckItem{
-				ID:     "sandbox_policy",
-				Label:  "执行权限与网络策略",
-				Status: "ok",
-				Detail: "完全宿主机访问（danger-full-access）：支持内网访问、Git 推送、SSH、浏览器截图与外部环境操作",
-			})
-		case "workspace_net":
-			addCheck(RunnerCheckItem{
-				ID:        "sandbox_policy",
-				Label:     "执行权限与网络策略",
-				Status:    "ok",
-				Detail:    "代码目录隔离 + 已开放出站网络：支持访问外部接口、工单系统、测试环境与拉取依赖",
-				FixAction: "switch_full_access",
-				FixLabel:  "升级为完全访问",
-			})
-		case "deprecated_full_auto", "workspace_only":
-			addCheck(RunnerCheckItem{
-				ID:        "sandbox_policy",
-				Label:     "执行权限与网络策略",
-				Status:    "warn",
-				Detail:    "当前沙箱默认禁止出站网络（无法访问内网服务、工单系统、测试环境、SSH 或推送代码）；建议开启联网权限",
-				FixAction: "enable_network",
-				FixLabel:  "一键开启联网权限",
-			})
-		default:
-			addCheck(RunnerCheckItem{
-				ID:     "sandbox_policy",
-				Label:  "执行权限与网络策略",
-				Status: "info",
-				Detail: "使用自定义启动命令模板",
-			})
-		}
-	}
-
-	// 3. Headless browser readiness (local Codex)
-	if ag.ExecutionMode == "local_runner" && isCodex {
-		hasBrowser, hasMCP, configured, bName := inspectLocalHeadlessPlaywright()
-		if hasBrowser && hasMCP && configured {
-			addCheck(RunnerCheckItem{
-				ID:     "headless_browser",
-				Label:  "无头浏览器自动化（页面复现与截图）",
-				Status: "ok",
-				Detail: fmt.Sprintf("已配置无头 Playwright MCP（复用本机 %s），可在后台稳定打开页面并截图", bName),
-			})
-		} else if !hasBrowser {
-			addCheck(RunnerCheckItem{
-				ID:     "headless_browser",
-				Label:  "无头浏览器自动化（页面复现与截图）",
-				Status: "warn",
-				Detail: "未检测到本机 Chrome/Chromium；纯代码任务不受影响，若需页面复现与截图请先在服务端安装 Chrome",
-			})
-		} else {
-			addCheck(RunnerCheckItem{
-				ID:        "headless_browser",
-				Label:     "无头浏览器自动化（页面复现与截图）",
-				Status:    "warn",
-				Detail:    fmt.Sprintf("已检测到 %s，但尚未为 Codex 配置无头 Playwright MCP；纯代码任务不受影响，需要页面复现/截图时可一键配置", bName),
-				FixAction: "install_playwright_mcp",
-				FixLabel:  "一键安装并配置无头浏览器",
-			})
-		}
+	// 2. Driver-specific capability & headless browser readiness checks (delegated to L2 runner adapter)
+	for _, chk := range runner.CheckDriverHealth(ag) {
+		addCheck(chk)
 	}
 
 	// 4. Optional live model / auth probe (local_runner only)
@@ -338,34 +194,25 @@ func (s *Service) FixAgentRunnerIssue(ctx context.Context, runnerID, action stri
 		return domain.AgentRunner{}, RunnerHealthCheckResult{}, err
 	}
 
-	switch strings.TrimSpace(action) {
-	case "enable_network":
-		updated, uerr := store.UpdateAgentRunner(ctx, ag.ID, func(cur *domain.AgentRunner) error {
-			cur.CommandTemplate = CodexCmdWorkspaceNet
-			return nil
-		})
-		if uerr != nil {
-			return domain.AgentRunner{}, RunnerHealthCheckResult{}, uerr
-		}
-		ag = updated
-	case "switch_full_access":
-		updated, uerr := store.UpdateAgentRunner(ctx, ag.ID, func(cur *domain.AgentRunner) error {
-			cur.CommandTemplate = CodexCmdFullAccess
-			return nil
-		})
-		if uerr != nil {
-			return domain.AgentRunner{}, RunnerHealthCheckResult{}, uerr
-		}
-		ag = updated
-	case "install_playwright_mcp":
-		if ag.ExecutionMode != "local_runner" {
-			return domain.AgentRunner{}, RunnerHealthCheckResult{}, fmt.Errorf("%w: 远端工作节点需在对应开发机上安装 Playwright MCP", ErrValidation)
-		}
-		if err := installAndRegisterHeadlessPlaywrightForCodex(ctx); err != nil {
-			return domain.AgentRunner{}, RunnerHealthCheckResult{}, fmt.Errorf("自动配置无头 Playwright MCP 失败: %w", err)
-		}
-	default:
+	newCmd, handled, fixErr := runner.ApplyDriverFix(ctx, ag, action)
+	if !handled {
 		return domain.AgentRunner{}, RunnerHealthCheckResult{}, fmt.Errorf("%w: 不支持的修复动作 %q", ErrValidation, action)
+	}
+	if fixErr != nil {
+		if ag.ExecutionMode != "local_runner" {
+			return domain.AgentRunner{}, RunnerHealthCheckResult{}, fmt.Errorf("%w: %v", ErrValidation, fixErr)
+		}
+		return domain.AgentRunner{}, RunnerHealthCheckResult{}, fixErr
+	}
+	if newCmd != "" {
+		updated, uerr := store.UpdateAgentRunner(ctx, ag.ID, func(cur *domain.AgentRunner) error {
+			cur.CommandTemplate = newCmd
+			return nil
+		})
+		if uerr != nil {
+			return domain.AgentRunner{}, RunnerHealthCheckResult{}, uerr
+		}
+		ag = updated
 	}
 
 	checkRes, cerr := s.CheckAgentRunnerHealth(ctx, ag.ID, false)
@@ -373,94 +220,6 @@ func (s *Service) FixAgentRunnerIssue(ctx context.Context, runnerID, action stri
 		return ag, RunnerHealthCheckResult{}, cerr
 	}
 	return ag, checkRes, nil
-}
-
-func installAndRegisterHeadlessPlaywrightForCodex(ctx context.Context) error {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return fmt.Errorf("无法解析当前用户主目录")
-	}
-	npmGlobal := filepath.Join(home, ".npm-global")
-	pwBin := filepath.Join(npmGlobal, "bin", "playwright-mcp")
-
-	// Install @playwright/mcp if binary not already present
-	if _, _, found := runner.ResolveAgentCLIExec("playwright-mcp"); !found {
-		env, npmBin, npmFound := runner.ResolveAgentCLIExec("npm")
-		if !npmFound {
-			return fmt.Errorf("当前主机未安装 npm，无法自动安装 @playwright/mcp")
-		}
-		iCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(iCtx, npmBin, "install", "-g", "@playwright/mcp@latest", "--prefix", npmGlobal)
-		cmd.Env = env
-		var buf bytes.Buffer
-		cmd.Stdout = &buf
-		cmd.Stderr = &buf
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("npm install @playwright/mcp 失败: %v (%s)", err, truncateRunes(strings.TrimSpace(buf.String()), 240))
-		}
-	} else {
-		_, resolved, _ := runner.ResolveAgentCLIExec("playwright-mcp")
-		if resolved != "" {
-			pwBin = resolved
-		}
-	}
-
-	outDir := filepath.Join(os.TempDir(), "playwright-mcp-output")
-	_ = os.MkdirAll(outDir, 0o755)
-
-	codexDir := filepath.Join(home, ".codex")
-	_ = os.MkdirAll(codexDir, 0o700)
-	cfgPath := filepath.Join(codexDir, "config.toml")
-	rawBytes, _ := os.ReadFile(cfgPath)
-	text := string(rawBytes)
-	if len(rawBytes) > 0 {
-		bakPath := fmt.Sprintf("%s.bak.%s", cfgPath, time.Now().Format("20060102150405"))
-		_ = os.WriteFile(bakPath, rawBytes, 0o600)
-	}
-
-	// Disable desktop-only browser@openai-bundled plugin if present
-	text = strings.ReplaceAll(text, "[plugins.\"browser@openai-bundled\"]\nenabled = true", "[plugins.\"browser@openai-bundled\"]\nenabled = false")
-
-	// Strip any prior [mcp_servers.playwright] section cleanly
-	lines := strings.Split(text, "\n")
-	cleaned := make([]string, 0, len(lines))
-	skip := false
-	for _, line := range lines {
-		s := strings.TrimSpace(line)
-		if strings.HasPrefix(s, "[") {
-			if s == "[mcp_servers.playwright]" || strings.HasPrefix(s, "[mcp_servers.playwright.") {
-				skip = true
-				continue
-			}
-			skip = false
-		}
-		if !skip {
-			cleaned = append(cleaned, line)
-		}
-	}
-
-	pwBlock := fmt.Sprintf(`
-[mcp_servers.playwright]
-command = %q
-args = [
-  "--headless",
-  "--browser", "chrome",
-  "--ignore-https-errors",
-  "--isolated",
-  "--viewport-size", "1440x900",
-  "--output-dir", %q,
-  "--allow-unrestricted-file-access"
-]
-startup_timeout_sec = 30
-tool_timeout_sec = 60
-
-[mcp_servers.playwright.env]
-PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-`, pwBin, outDir)
-
-	finalText := strings.TrimRight(strings.Join(cleaned, "\n"), "\n") + "\n" + pwBlock
-	return os.WriteFile(cfgPath, []byte(finalText), 0o600)
 }
 
 // PreflightAutoRun runs a fast, read-only pre-submission validation checking
@@ -505,7 +264,6 @@ func (s *Service) PreflightAutoRun(ctx context.Context, in RunPreflightInput) (R
 		}
 	}
 
-	isCodex := ag.ID != "" && (ag.Driver == "codex_cli" || strings.EqualFold(filepath.Base(firstCommandToken(ag.CommandTemplate)), "codex"))
 	if ag.ID != "" {
 		res.RunnerID = ag.ID
 		hc, herr := s.CheckAgentRunnerHealth(ctx, ag.ID, false)
@@ -624,34 +382,9 @@ func (s *Service) PreflightAutoRun(ctx context.Context, in RunPreflightInput) (R
 			break
 		}
 	}
-	if needsBrowser && ag.ExecutionMode == "local_runner" && isCodex {
-		hasBrowser, hasMCP, configured, bName := inspectLocalHeadlessPlaywright()
-		if !hasBrowser {
-			add(RunnerCheckItem{
-				ID:     "intent_browser",
-				Label:  "流程涉及页面操作/截图，但未检测到浏览器",
-				Status: "warn",
-				Detail: "步骤中提到了页面复现或截图，但当前服务端未检测到 Chrome/Chromium",
-			})
-		} else if !hasMCP || !configured {
-			add(RunnerCheckItem{
-				ID:        "intent_browser",
-				Label:     "流程涉及页面操作/截图，需启用无头浏览器",
-				Status:    "warn",
-				Detail:    fmt.Sprintf("已检测到本机 %s，但 Codex 尚未接入无头 Playwright MCP", bName),
-				FixAction: "install_playwright_mcp",
-				FixLabel:  "一键安装并配置",
-			})
-		}
-		if detectCodexSandboxProfile(ag.CommandTemplate) != "full_access" {
-			add(RunnerCheckItem{
-				ID:        "intent_browser_sandbox",
-				Label:     "页面操作建议授予完全访问权限",
-				Status:    "warn",
-				Detail:    "当前执行器受目录写沙箱限制，拉起本机无头 Chrome/MCP 时建议切换为「完全宿主机访问」",
-				FixAction: "switch_full_access",
-				FixLabel:  "一键切换为完全访问",
-			})
+	if needsBrowser && ag.ID != "" {
+		for _, chk := range runner.PreflightDriverBrowser(ag) {
+			add(chk)
 		}
 	}
 

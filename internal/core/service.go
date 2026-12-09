@@ -332,6 +332,7 @@ func (s *Service) UpdateComponentConfig(kind components.Kind, in ComponentConfig
 			next.Git = config.GitConfig{
 				AuthorAliases:       cleanStrings(in.Git.AuthorAliases),
 				AutoReconcileRebase: in.Git.AutoReconcileRebase,
+				BaseBranchPatterns:  cleanStrings(in.Git.BaseBranchPatterns),
 			}
 		}
 		if in.Slots != nil {

@@ -45,6 +45,7 @@ export interface AppConfig {
   git: {
     author_aliases: string[]
     auto_reconcile_rebase: boolean
+    base_branch_patterns?: string[]
   }
   components: {
     code_hosts: ComponentSlot[]
@@ -76,6 +77,7 @@ export interface ProgressDigestConfig {
   enabled: boolean
   daily_time: string
   on_status_change: boolean
+  template?: string
 }
 
 export interface DigestTaskProgressResult {

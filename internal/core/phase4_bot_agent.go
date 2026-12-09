@@ -451,8 +451,9 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 	openDecisions, _ := store.ListAutoRunDecisions(ctx, "open", "", 20)
 	pendingActions, _ := store.ListBotPendingActions(ctx, b.ID, normalizeBotSenderKey(sender), "pending", 10)
 
-	tools := buildDynamicBotTools(b, hasIssueTracker, hasCodeHost, hasKB, allowWrite, allowDecisionReply)
-	sysPrompt := buildBotSystemPrompt(b, hasIssueTracker, hasCodeHost, hasKB, allowWrite, allowDecisionReply, openDecisions, pendingActions)
+	enableAutoPickup := s.Config().Components.Runner.EnableAutoPickup
+	tools := buildDynamicBotTools(b, hasIssueTracker, hasCodeHost, hasKB, allowWrite, allowDecisionReply, enableAutoPickup)
+	sysPrompt := buildBotSystemPrompt(b, hasIssueTracker, hasCodeHost, hasKB, allowWrite, allowDecisionReply, enableAutoPickup, openDecisions, pendingActions)
 
 	messages := filterBotConversationHistory(history, historyLimit)
 	messages = append(messages, components.ChatMessage{
@@ -608,11 +609,11 @@ func (s *Service) runBotExternalRunner(ctx context.Context, b domain.BotInstance
 		}
 		bld.WriteString("\n")
 	}
-	bld.WriteString(fmt.Sprintf("## 当前用户消息 (sender=%s)\n%s\n\n请直接输出适合企业微信 Markdown 展示的简洁中文回复。", sender, userText))
+	bld.WriteString(fmt.Sprintf("## 当前用户消息 (sender=%s)\n%s\n\n请直接输出结构清晰、简洁的 Markdown 回复。", sender, userText))
 	return cliProv.Generate(ctx, bld.String(), components.GenerateOptions{})
 }
 
-func buildBotSystemPrompt(b domain.BotInstance, hasIssueTracker, hasCodeHost, hasKB, allowWrite, allowDecisionReply bool, openDecisions []domain.AutoRunDecision, pendingActions []domain.BotPendingAction) string {
+func buildBotSystemPrompt(b domain.BotInstance, hasIssueTracker, hasCodeHost, hasKB, allowWrite, allowDecisionReply, enableAutoPickup bool, openDecisions []domain.AutoRunDecision, pendingActions []domain.BotPendingAction) string {
 	var parts []string
 	parts = append(parts,
 		"你是 Lagrangian 工程工作台的通用助手，通过工具获取真实实时数据并执行操作后再回答用户。",
@@ -621,7 +622,12 @@ func buildBotSystemPrompt(b domain.BotInstance, hasIssueTracker, hasCodeHost, ha
 	var caps []string
 	caps = append(caps, "星轨总览（get_orbit_snapshot 查全局态势与各星区真实层级；写权限下可通过 manage_system_overview(action=update_orbit_layout) 修改星区层数、单层/各层容量上限、排序方向及节点固定/取消固定）")
 	caps = append(caps, "任务台账（查询/详情；写权限下支持新建/更新/归档/删除、记进展/删进展、绑定解绑仓库分支、扫描绑定提交与 Rebase 核对、绑定解绑及一键同步外部工单与分支 MR）")
-	caps = append(caps, "自主执行（查询模板/Runner/运行队列/分步结果与最终结果、预检与 Runner 健康检查；写权限下支持单条及按工单批量入队、编辑、启动、取消运行/批次、清理 Worktree、回复待决策问题、管理模板与自动接单规则）")
+	runnerCap := "自主执行（查询模板/Runner/运行队列/分步结果与最终结果、预检与 Runner 健康检查；写权限下支持单条及按工单批量入队、编辑、启动、取消运行/批次、清理 Worktree、回复待决策问题、管理工作流模板"
+	if enableAutoPickup {
+		runnerCap += "与自动接单规则"
+	}
+	runnerCap += "）"
+	caps = append(caps, runnerCap)
 	caps = append(caps, "项目与代码（查询工作站/本地及远端仓库/仓库源/分支操作历史；写权限下支持同步仓库源、扫描本地仓、设置默认基线分支、刷新远端分支、两阶段切/建分支、管理仓库源与工作站扫描/采集源）")
 	if hasIssueTracker {
 		caps = append(caps, "外部工单（query_issues 默认仅查指派给当前用户且未完成的工单、get_issue_detail 查正文与评论、list_issue_followups / set_issue_followup 管理本地跟进状态）")
@@ -662,7 +668,7 @@ func buildBotSystemPrompt(b domain.BotInstance, hasIssueTracker, hasCodeHost, ha
 	return strings.Join(parts, "\n")
 }
 
-func buildDynamicBotTools(b domain.BotInstance, hasIssueTracker, hasCodeHost, hasKB, allowWrite, allowDecisionReply bool) []components.ToolDefinition {
+func buildDynamicBotTools(b domain.BotInstance, hasIssueTracker, hasCodeHost, hasKB, allowWrite, allowDecisionReply, enableAutoPickup bool) []components.ToolDefinition {
 	tools := []components.ToolDefinition{
 		{
 			Name:        "list_tasks",
@@ -869,10 +875,10 @@ func buildDynamicBotTools(b domain.BotInstance, hasIssueTracker, hasCodeHost, ha
 	}
 
 	tools = append(tools, buildBotTaskAndIssueTools(hasIssueTracker, hasCodeHost, allowWrite)...)
-	tools = append(tools, buildBotRunnerTools(b, allowWrite)...)
+	tools = append(tools, buildBotRunnerTools(b, allowWrite, enableAutoPickup)...)
 	tools = append(tools, buildBotRepoTools(hasCodeHost, allowWrite)...)
 	tools = append(tools, buildBotKnowledgeReportsOrbitAgentTools(allowWrite)...)
-	tools = append(tools, buildBotSystemConfigTools(allowWrite)...)
+	tools = append(tools, buildBotSystemConfigTools(allowWrite, enableAutoPickup)...)
 
 	return tools
 }
@@ -1123,7 +1129,7 @@ func (s *Service) executeBotTool(ctx context.Context, b domain.BotInstance, send
 					appendMR(conn.Name, conn.ID, mr)
 				}
 				// GitLab server-side `search` does not match branch names and can miss
-				// CJK bracketed tokens like 【QADB-000】; fall back to fetching the unfiltered
+				// CJK bracketed tokens like 【PROJ-000】; fall back to fetching the unfiltered
 				// list for this scope and matching title/branch locally.
 				if keyword != "" && len(mrs) == 0 {
 					fbCtx, fbCancel := context.WithTimeout(ctx, 12*time.Second)

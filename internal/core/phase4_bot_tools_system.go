@@ -11,7 +11,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
-func buildBotSystemConfigTools(allowWrite bool) []components.ToolDefinition {
+func buildBotSystemConfigTools(allowWrite, enableAutoPickup bool) []components.ToolDefinition {
 	sysActions := []string{"status", "get_config", "list_mcp"}
 	if allowWrite {
 		sysActions = append(sysActions, "update_orbit_layout", "update_git_config", "update_runner_config", "toggle_component")
@@ -48,6 +48,7 @@ func buildBotSystemConfigTools(allowWrite bool) []components.ToolDefinition {
 					"clear_pins":            map[string]any{"type": "boolean", "description": "update_orbit_layout 时是否清空该星区全部手动固定"},
 					"author_aliases":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "update_git_config 时的 Git 作者别名列表"},
 					"auto_reconcile_rebase": map[string]any{"type": "boolean", "description": "update_git_config 时是否开启自动 Rebase 核对"},
+					"base_branch_patterns":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "update_git_config 时的额外基线/公共分支通配排除规则列表"},
 					"max_concurrent":        map[string]any{"type": "integer", "description": "update_runner_config 时的全局最大并发数"},
 					"default_window":        map[string]any{"type": "string", "description": "update_runner_config 时的默认执行窗口（如 23:00-07:00）"},
 					"ask_window":            map[string]any{"type": "string", "description": "update_runner_config 时的人工决策即时提问窗口（如 09:30-00:30）"},
@@ -145,27 +146,33 @@ func buildBotSystemConfigTools(allowWrite bool) []components.ToolDefinition {
 					"required": []string{"action"},
 				},
 			},
-			components.ToolDefinition{
-				Name:        "manage_pickup_rules",
-				Description: "管理自主执行自动接单规则：新建规则（create）或删除规则（delete，需 C# 二次确认）。查询和手动评估规则请用 preflight_and_runner_health。",
-				Parameters: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"action":          map[string]any{"type": "string", "enum": []string{"create", "delete"}, "description": "操作类型"},
-						"rule_id":         map[string]any{"type": "string", "description": "delete 时的规则 ID 或名称"},
-						"name":            map[string]any{"type": "string", "description": "create 时的规则名称"},
-						"task_status":     map[string]any{"type": "string", "description": "匹配的任务状态，默认 ready"},
-						"required_tags":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "需命中的标签列表"},
-						"template_id":     map[string]any{"type": "string", "description": "触发的工作流模板 ID"},
-						"runner_id":       map[string]any{"type": "string", "description": "可选指定 Runner ID"},
-						"schedule_mode":   map[string]any{"type": "string", "description": "调度方式：immediate / window"},
-						"schedule_window": map[string]any{"type": "string", "description": "调度时段"},
-						"delivery_policy": map[string]any{"type": "string", "description": "可选交付策略"},
-						"enabled":         map[string]any{"type": "boolean", "description": "是否启用"},
+		)
+		if enableAutoPickup {
+			tools = append(tools,
+				components.ToolDefinition{
+					Name:        "manage_pickup_rules",
+					Description: "管理自主执行自动接单规则：新建规则（create）或删除规则（delete，需 C# 二次确认）。查询和手动评估规则请用 preflight_and_runner_health。",
+					Parameters: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"action":          map[string]any{"type": "string", "enum": []string{"create", "delete"}, "description": "操作类型"},
+							"rule_id":         map[string]any{"type": "string", "description": "delete 时的规则 ID 或名称"},
+							"name":            map[string]any{"type": "string", "description": "create 时的规则名称"},
+							"task_status":     map[string]any{"type": "string", "description": "匹配的任务状态，默认 ready"},
+							"required_tags":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "需命中的标签列表"},
+							"template_id":     map[string]any{"type": "string", "description": "触发的工作流模板 ID"},
+							"runner_id":       map[string]any{"type": "string", "description": "可选指定 Runner ID"},
+							"schedule_mode":   map[string]any{"type": "string", "description": "调度方式：immediate / window"},
+							"schedule_window": map[string]any{"type": "string", "description": "调度时段"},
+							"delivery_policy": map[string]any{"type": "string", "description": "可选交付策略"},
+							"enabled":         map[string]any{"type": "boolean", "description": "是否启用"},
+						},
+						"required": []string{"action"},
 					},
-					"required": []string{"action"},
 				},
-			},
+			)
+		}
+		tools = append(tools,
 			components.ToolDefinition{
 				Name:        "manage_repo_and_workstation_sources",
 				Description: "管理代码仓库源、工作站扫描目录配置与工作站 AI 对话采集源：create/update/delete_repo_source、get/save_workspace_config、list/create/update/delete_workstation_source、sync_local_workstation。所有删除操作均走 C# 二次确认。",
@@ -467,6 +474,9 @@ func (s *Service) executeBotSystemConfigTool(
 			}
 			if args.has("auto_reconcile_rebase") {
 				nextGit.AutoReconcileRebase = args.bool("auto_reconcile_rebase", nextGit.AutoReconcileRebase)
+			}
+			if args.has("base_branch_patterns") {
+				nextGit.BaseBranchPatterns = args.strSlice("base_branch_patterns")
 			}
 			updated, err := s.UpdateComponentConfig(components.KindCodeHost, ComponentConfigInput{Git: &nextGit})
 			if err != nil {

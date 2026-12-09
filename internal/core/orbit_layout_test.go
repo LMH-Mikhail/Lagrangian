@@ -47,8 +47,8 @@ func TestBotQueryMergeRequestsFallbackAndOrbitSnapshotLayers(t *testing.T) {
 	ctx := context.Background()
 	svc := setupAutoLinkTestService(t)
 
-	// Mock GitLab server: search=QADB returns empty (simulating CJK/branch search miss),
-	// unfiltered created_by_me returns the QADB MR, assigned_to_me returns another MR.
+	// Mock GitLab server: search=PROJ returns empty (simulating CJK/branch search miss),
+	// unfiltered created_by_me returns the PROJ MR, assigned_to_me returns another MR.
 	glSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/api/v4/user" {
@@ -69,9 +69,9 @@ func TestBotQueryMergeRequestsFallbackAndOrbitSnapshotLayers(t *testing.T) {
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{
 					"iid":           4045,
-					"title":         "feat: 【QADB-000】支持双存储日志中心",
+					"title":         "feat: 【PROJ-000】支持双存储日志中心",
 					"state":         "opened",
-					"source_branch": "feat/QADB-000-adb-log-center",
+					"source_branch": "feat/PROJ-000-log-center",
 					"target_branch": "master",
 					"web_url":       "https://gitlab.example.com/grp/repo/-/merge_requests/4045",
 					"references":    map[string]any{"full": "grp/repo!4045"},
@@ -110,8 +110,8 @@ func TestBotQueryMergeRequestsFallbackAndOrbitSnapshotLayers(t *testing.T) {
 
 	botInst := domain.BotInstance{ID: "bot-test", Name: "TestBot"}
 
-	// 1. query_merge_requests with default scope + keyword=QADB must find !4045 via created_by_me local fallback
-	rawMR := svc.executeBotTool(ctx, botInst, "u1", false, false, "query_merge_requests", `{"keyword":"QADB"}`)
+	// 1. query_merge_requests with default scope + keyword=PROJ must find !4045 via created_by_me local fallback
+	rawMR := svc.executeBotTool(ctx, botInst, "u1", false, false, "query_merge_requests", `{"keyword":"PROJ"}`)
 	var mrOut struct {
 		Count         int              `json:"count"`
 		MergeRequests []map[string]any `json:"merge_requests"`

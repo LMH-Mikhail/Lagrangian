@@ -190,7 +190,10 @@ function cloneConfig(cfg: AppConfig): AppConfig {
       enabled: true,
       daily_time: '18:30',
       on_status_change: true,
+      template: '',
     }
+  } else if (copy.progress_digest.template === undefined) {
+    copy.progress_digest.template = ''
   }
   return copy
 }
@@ -213,6 +216,7 @@ watch(
 )
 const draft = ref<AppConfig>(cloneConfig(props.config))
 const aliasesText = ref((props.config.git?.author_aliases || []).join(', '))
+const baseBranchPatternsText = ref((props.config.git?.base_branch_patterns || []).join(', '))
 const components = ref<ComponentStatus[]>([])
 const connections = ref<IntegrationConnection[]>([])
 const knowledgeBases = ref<KnowledgeBase[]>([])
@@ -695,14 +699,20 @@ async function saveCodeHostComponent() {
       .split(/[,，\n]/)
       .map((s) => s.trim())
       .filter(Boolean)
+    const baseBranchPatterns = baseBranchPatternsText.value
+      .split(/[,，\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean)
     const updated = await api.updateComponentConfig('code_host', {
       git: {
         author_aliases: aliases,
         auto_reconcile_rebase: draft.value.git.auto_reconcile_rebase,
+        base_branch_patterns: baseBranchPatterns,
       },
     })
     draft.value = cloneConfig(updated)
     aliasesText.value = (updated.git?.author_aliases || []).join(', ')
+    baseBranchPatternsText.value = (updated.git?.base_branch_patterns || []).join(', ')
     emit('updated', updated)
     await loadComponentStatuses()
     msg.value = '本地 Git 提交与 Rebase 归并规则已保存并热生效。'
@@ -1726,6 +1736,15 @@ async function copySnippet(text: string, label: string) {
               <span>任务切换状态时自动触发 AI 提炼</span>
             </label>
           </div>
+          <label class="field">
+            <span>自定义 AI 提炼模板（可选，留空使用内置 4 段结构）</span>
+            <textarea
+              v-model="draft.progress_digest.template"
+              rows="4"
+              :disabled="!draft.progress_digest.enabled"
+              placeholder="留空则按默认「阶段进展 / 关键改动与设计决策 / 当前状态与下一步 / 溯源索引」输出；可自定义章节结构与语言要求"
+            />
+          </label>
         </div>
 
         <div class="muted" style="font-size: 12px">
@@ -1994,6 +2013,10 @@ async function copySnippet(text: string, label: string) {
             <label class="field">
               <span>你的 Git 提交作者别名（逗号分隔，用于自动筛选你的提交记录）</span>
               <input v-model="aliasesText" placeholder="例如：alice, alice@example.com" />
+            </label>
+            <label class="field">
+              <span>额外基线 / 公共分支排除规则（可选，逗号分隔，支持 * 通配；用于跳过非个人特性分支自动关联）</span>
+              <input v-model="baseBranchPatternsText" placeholder="默认已排除 main / master / develop / release-*，可按需补充如 r-*, *-master" />
             </label>
             <label class="row" style="cursor: pointer">
               <input v-model="draft.git.auto_reconcile_rebase" type="checkbox" style="width: auto" />

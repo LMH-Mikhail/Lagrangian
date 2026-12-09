@@ -11,7 +11,13 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
-func buildBotRunnerTools(b domain.BotInstance, allowWrite bool) []components.ToolDefinition {
+func buildBotRunnerTools(b domain.BotInstance, allowWrite, enableAutoPickup bool) []components.ToolDefinition {
+	diagActions := []string{"preflight", "check_runner", "fix_runner"}
+	diagDesc := "自主执行诊断与运维：执行前预检（preflight）、Runner 健康检查（check_runner）、自动修复 Runner（fix_runner）。"
+	if enableAutoPickup {
+		diagActions = append(diagActions, "list_pickup_rules", "evaluate_pickup_rules")
+		diagDesc = "自主执行诊断与运维：执行前预检（preflight）、Runner 健康检查（check_runner）、自动修复 Runner（fix_runner）、只读查询自动接单规则（list_pickup_rules）、手动评估自动接单规则（evaluate_pickup_rules）。"
+	}
 	tools := []components.ToolDefinition{
 		{
 			Name:        "list_workflow_templates",
@@ -54,11 +60,11 @@ func buildBotRunnerTools(b domain.BotInstance, allowWrite bool) []components.Too
 		},
 		{
 			Name:        "preflight_and_runner_health",
-			Description: "自主执行诊断与运维：执行前预检（preflight）、Runner 健康检查（check_runner）、自动修复 Runner（fix_runner）、只读查询自动接单规则（list_pickup_rules）、手动评估自动接单规则（evaluate_pickup_rules）。",
+			Description: diagDesc,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":         map[string]any{"type": "string", "enum": []string{"preflight", "check_runner", "fix_runner", "list_pickup_rules", "evaluate_pickup_rules"}, "description": "诊断或运维动作"},
+					"action":         map[string]any{"type": "string", "enum": diagActions, "description": "诊断或运维动作"},
 					"runner_id":      map[string]any{"type": "string", "description": "可选 Runner ID，留空自动选用第一个启用 Runner"},
 					"probe_model":    map[string]any{"type": "boolean", "description": "check_runner 时是否探测模型连通性，默认 false"},
 					"fix_action":     map[string]any{"type": "string", "description": "fix_runner 时的修复动作 ID（来自 check_runner 返回的 fix_action）"},

@@ -116,7 +116,7 @@ func (g *Gateway) ToolCatalog(allowWrite bool) []ToolSpec {
 		},
 		{
 			Name:        "lagrangian_list_knowledge_docs",
-			Description: "列出指定知识库内的文档路径与标题（支持按目录前缀过滤，写新文档前可用于查看既有目录结构、Rule 规范与总索引位置）",
+			Description: "列出指定知识库内的文档路径与标题（支持按目录前缀过滤，写入新文档前可用于了解目标库既有目录结构、规范模板与索引文档）",
 			InputSchema: objSchema(map[string]any{
 				"base_id": propStr("知识库 ID 或名称（如「开发知识库」「项目知识库」「售后知识库」「基础知识库」或仓库名）"),
 				"prefix":  propStr("可选：目录前缀过滤，例如 Rule/、00-索引/ 或产品线目录"),
@@ -268,8 +268,8 @@ func (g *Gateway) HandleRequest(ctx context.Context, req JSONRPCRequest) (JSONRP
 				"version": ServerVersion,
 			},
 			"instructions": "Lagrangian universal engineering workbench MCP gateway.\n" +
-				"Workflow 1 (记录任务进展): When the user asks to record task progress (e.g. 'Lagrangian记录一下进展'), first call lagrangian_list_tasks to identify the matching active task (ask the user if ambiguous), summarize what was accomplished, key design/debugging decisions, and next steps from the current session, then call lagrangian_add_progress (with step_key for idempotent updates of the same milestone).\n" +
-				"Workflow 2 (写入知识库): When writing to a knowledge base, first call lagrangian_list_knowledge_bases and lagrangian_list_knowledge_docs to inspect existing folders, Rule/*.md specs/templates, and 00-索引/*.md; read the relevant Rule doc and index before calling lagrangian_save_knowledge_doc, and update the index/README if the spec requires it.",
+				"Workflow 1 (Record task progress): When the user asks to record task progress, first call lagrangian_list_tasks to identify the matching active task (ask the user if ambiguous), summarize accomplishments, key design/debugging decisions, and next steps from the current session, then call lagrangian_add_progress (use step_key for idempotent updates of the same milestone).\n" +
+				"Workflow 2 (Write knowledge doc): Before writing to a knowledge base, call lagrangian_list_knowledge_bases and lagrangian_list_knowledge_docs to inspect the target knowledge base's existing directory structure, guidelines/templates, and index/README files; follow that knowledge base's own conventions and update its index or README if applicable.",
 		}
 	case "ping":
 		resp.Result = map[string]any{}

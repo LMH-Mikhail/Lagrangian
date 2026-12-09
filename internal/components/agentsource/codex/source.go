@@ -28,6 +28,14 @@ type Source struct {
 	redactSecrets bool
 }
 
+func init() {
+	agentsource.RegisterDriver(agentsource.DriverSpec{
+		Driver:      "codex",
+		DisplayName: "Codex",
+		Scan:        ScanThreads,
+	})
+}
+
 func New(id, name, baseDir string, redactSecrets bool) *Source {
 	if strings.TrimSpace(id) == "" {
 		id = "agent_source:codex"

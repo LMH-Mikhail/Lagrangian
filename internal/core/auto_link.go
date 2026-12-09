@@ -80,9 +80,10 @@ func isPlaceholderIssueKey(key string) bool {
 	return placeholderIssueKeyRe.MatchString(k)
 }
 
-// isPublicOrBaseBranch filters out shared/base/release branches that must never
-// be used for cross-repo branch spreading or MR auto-discovery.
-func isPublicOrBaseBranch(branch, repoDefault string) bool {
+// isPublicOrBaseBranch filters out universal shared/base/release branches plus
+// any optional L3 user-configured wildcard patterns (e.g. "r-*", "*-master")
+// that must never be used for cross-repo branch spreading or MR auto-discovery.
+func isPublicOrBaseBranch(branch, repoDefault string, extraPatterns ...string) bool {
 	b := strings.ToLower(strings.TrimSpace(branch))
 	if b == "" || b == "head" || b == "main" || b == "master" || b == "develop" || b == "dev" {
 		return true
@@ -90,17 +91,55 @@ func isPublicOrBaseBranch(branch, repoDefault string) bool {
 	if def := strings.ToLower(strings.TrimSpace(repoDefault)); def != "" && b == def {
 		return true
 	}
-	for _, pfx := range []string{"release/", "release-", "r-", "r/", "hotfix-base"} {
+	for _, pfx := range []string{"release/", "release-"} {
 		if strings.HasPrefix(b, pfx) {
 			return true
 		}
 	}
-	for _, sfx := range []string{"-master", "-main", "-dev", "-develop", "-release"} {
-		if strings.HasSuffix(b, sfx) {
+	for _, rawPat := range extraPatterns {
+		if matchBranchPattern(b, rawPat) {
 			return true
 		}
 	}
 	return false
+}
+
+// matchBranchPattern matches a lowercased branch name against a simple wildcard
+// pattern ("*" matches any sequence including "/").
+func matchBranchPattern(branchLower, rawPattern string) bool {
+	pat := strings.ToLower(strings.TrimSpace(rawPattern))
+	if pat == "" {
+		return false
+	}
+	if !strings.Contains(pat, "*") {
+		return branchLower == pat
+	}
+	parts := strings.Split(pat, "*")
+	cur := branchLower
+	if parts[0] != "" {
+		if !strings.HasPrefix(cur, parts[0]) {
+			return false
+		}
+		cur = cur[len(parts[0]):]
+	}
+	last := parts[len(parts)-1]
+	if last != "" {
+		if !strings.HasSuffix(cur, last) {
+			return false
+		}
+		cur = cur[:len(cur)-len(last)]
+	}
+	for _, mid := range parts[1 : len(parts)-1] {
+		if mid == "" {
+			continue
+		}
+		idx := strings.Index(cur, mid)
+		if idx < 0 {
+			return false
+		}
+		cur = cur[idx+len(mid):]
+	}
+	return true
 }
 
 // branchContainsIssueKey performs a boundary-safe case-insensitive match so
@@ -415,9 +454,10 @@ func (s *Service) syncAutoRunBacklinksToTask(ctx context.Context, run domain.Aut
 		}
 	}
 
+	basePatterns := s.Config().Git.BaseBranchPatterns
 	bindOne := func(repoName, repoPath, branchName string) {
 		br := strings.TrimSpace(branchName)
-		if br == "" || isPublicOrBaseBranch(br, "") {
+		if br == "" || isPublicOrBaseBranch(br, "", basePatterns...) {
 			return
 		}
 		rn := strings.TrimSpace(repoName)
@@ -574,7 +614,7 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 		if rn != "" {
 			taskRepoHints[rn] = true
 		}
-		if !isPublicOrBaseBranch(br, "") {
+		if !isPublicOrBaseBranch(br, "", cfg.Git.BaseBranchPatterns...) {
 			featureBranches[br] = true
 		}
 	}
@@ -682,7 +722,7 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 						return
 					}
 					for _, b := range branches {
-						if b.Name != brCopy || isPublicOrBaseBranch(b.Name, wCopy.Branch) {
+						if b.Name != brCopy || isPublicOrBaseBranch(b.Name, wCopy.Branch, cfg.Git.BaseBranchPatterns...) {
 							continue
 						}
 						if !matchesCodeHostIdentity(userCopy, connCopy.Username, authorAliases, b.AuthorEmail, b.AuthorName, b.CommitterEmail, b.CommitterName) {
@@ -780,7 +820,7 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 					continue
 				}
 				for _, b := range branches {
-					if isPublicOrBaseBranch(b.Name, w.Branch) {
+					if isPublicOrBaseBranch(b.Name, w.Branch, cfg.Git.BaseBranchPatterns...) {
 						continue
 					}
 					if !branchContainsIssueKey(b.Name, issueKey) {
@@ -898,8 +938,9 @@ func (s *Service) syncTaskRemoteCommits(
 			}
 		}
 	}
+	basePatterns := s.Config().Git.BaseBranchPatterns
 	for _, rb := range bindings {
-		if isPublicOrBaseBranch(rb.BranchName, "") {
+		if isPublicOrBaseBranch(rb.BranchName, "", basePatterns...) {
 			addBaseHint(rb.RepoName, rb.BranchName)
 			addBaseHint(rb.RepoPath, rb.BranchName)
 		}
@@ -924,7 +965,7 @@ func (s *Service) syncTaskRemoteCommits(
 
 	for _, rb := range bindings {
 		br := strings.TrimSpace(rb.BranchName)
-		if br == "" || isPublicOrBaseBranch(br, "") {
+		if br == "" || isPublicOrBaseBranch(br, "", basePatterns...) {
 			continue
 		}
 		var matchedRepo domain.WorkspaceRepo

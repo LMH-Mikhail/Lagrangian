@@ -322,7 +322,16 @@ func (s *Service) RefreshTaskAutoProgressDraft(ctx context.Context, taskID strin
 	})
 }
 
-func buildProgressDigestPrompt(task domain.Task, statusLabel string, b taskActivityBundle) string {
+const DefaultProgressDigestTemplate = `### 阶段进展
+（概括本阶段实际推进或完成了什么功能/修复）
+### 关键改动与设计决策
+（综合代码提交、AI 对话与 Agent 上报，提炼关键模块改动或设计取舍；若输入中无明确决策理由则仅概括关键实现，不要编造）
+### 当前状态与下一步
+（说明当前所处节点、阻塞点或下一步动作）
+### 溯源索引
+（用 1~3 行紧凑列出关键仓库/Commit 短 SHA、MR、工单编号或对话标题，方便回查）`
+
+func buildProgressDigestPrompt(task domain.Task, statusLabel string, b taskActivityBundle, customTemplate string) string {
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("任务名称：%s\n", task.Title))
 	if task.ProductLine != "" {
@@ -390,16 +399,12 @@ func buildProgressDigestPrompt(task domain.Task, statusLabel string, b taskActiv
 		sb.WriteString("\n")
 	}
 
-	sb.WriteString(`请严格基于上述事实，提炼一份精炼、可读、便于研发溯源的阶段进展记录（Markdown 格式，控制在 250~500 字内）。
-禁止逐条照搬提交列表或 MR/Jira 明细（这些在任务页其他区域已有展示），请按以下 4 个小节归纳：
-### 阶段进展
-（概括本阶段实际推进或完成了什么功能/修复）
-### 关键改动与设计决策
-（综合代码提交、AI 对话与 Agent 上报，提炼关键模块改动或设计取舍；若输入中无明确决策理由则仅概括关键实现，不要编造）
-### 当前状态与下一步
-（说明当前所处节点、阻塞点或下一步动作）
-### 溯源索引
-（用 1~3 行紧凑列出关键仓库/Commit 短 SHA、MR、Jira 编号或对话标题，方便回查）`)
+	tpl := strings.TrimSpace(customTemplate)
+	if tpl == "" {
+		tpl = DefaultProgressDigestTemplate
+	}
+	sb.WriteString("请严格基于上述事实，提炼一份精炼、可读、便于研发溯源的阶段进展记录（Markdown 格式，避免逐条照搬提交列表或工单/MR 明细），并按以下模板结构与语言风格输出：\n\n")
+	sb.WriteString(tpl)
 	return sb.String()
 }
 
@@ -407,7 +412,7 @@ func buildProgressDigestPrompt(task domain.Task, statusLabel string, b taskActiv
 // the given task on input.Date using the configured "digest" LLM route, with
 // automatic fallback to rule-based summary if the LLM is unavailable.
 func (s *Service) DigestTaskProgress(ctx context.Context, taskID string, in DigestTaskProgressInput) (DigestTaskProgressResult, error) {
-	store, _, err := s.requireStore()
+	store, cfg, err := s.requireStore()
 	if err != nil {
 		return DigestTaskProgressResult{}, err
 	}
@@ -448,12 +453,12 @@ func (s *Service) DigestTaskProgress(ctx context.Context, taskID string, in Dige
 	}
 
 	statusLabel := s.taskStatusLabel(detail.Task.Status)
-	prompt := buildProgressDigestPrompt(detail.Task, statusLabel, bundle)
+	prompt := buildProgressDigestPrompt(detail.Task, statusLabel, bundle, cfg.ProgressDigest.Template)
 
 	llmCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	aiOut, profile, llmErr := s.GenerateWithLLM(llmCtx, "digest", "", prompt, components.GenerateOptions{
-		System:      "你是严谨的研发工程进展提炼助手。只依据提供的真实提交、MR、工单、AI对话和Agent步骤归纳阶段进展，绝不编造未出现的事实或结论，输出精炼客观的中文 Markdown。",
+		System:      "你是严谨的研发工程进展提炼助手。只依据提供的真实提交、MR、工单、AI对话和Agent步骤归纳阶段进展，绝不编造未出现的事实或结论；严格遵循用户给定模板的结构与语言风格输出精炼客观的 Markdown。",
 		MaxTokens:   900,
 		Temperature: 0.25,
 	})

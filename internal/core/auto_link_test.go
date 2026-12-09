@@ -54,14 +54,21 @@ func TestAutoLinkGuards(t *testing.T) {
 			t.Fatalf("expected %q treated as real issue key", k)
 		}
 	}
-	for _, br := range []string{"main", "master", "develop", "release-5.3.0", "r-5.2.0-dev", "prod-master", "feature-dev"} {
+	for _, br := range []string{"main", "master", "develop", "dev", "release-5.3.0", "release/5.3"} {
 		if !isPublicOrBaseBranch(br, "master") {
-			t.Fatalf("expected %q filtered as public/base branch", br)
+			t.Fatalf("expected %q filtered as universal public/base branch", br)
 		}
 	}
-	for _, br := range []string{"feat/APP-000-database-details", "fix/PROJ-101-bug", "codex/APP-000-contract"} {
+	for _, br := range []string{"feat/APP-000-database-details", "fix/PROJ-101-bug", "codex/APP-000-contract", "r-101-review"} {
 		if isPublicOrBaseBranch(br, "master") {
-			t.Fatalf("expected %q recognized as feature branch", br)
+			t.Fatalf("expected %q recognized as feature branch under neutral defaults", br)
+		}
+	}
+	// Custom L3 BaseBranchPatterns cleanly filter team-specific naming conventions
+	extra := []string{"r-*", "*-master", "*-dev", "hotfix-base"}
+	for _, br := range []string{"r-5.2.0-dev", "prod-master", "feature-dev", "hotfix-base"} {
+		if !isPublicOrBaseBranch(br, "master", extra...) {
+			t.Fatalf("expected %q filtered when custom base_branch_patterns configured", br)
 		}
 	}
 	if !branchContainsIssueKey("fix/PROJ-15-timeout", "PROJ-15") {
@@ -384,9 +391,9 @@ func TestAutoLinkAllFourLoopsAndStrictSelfFilter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateTask t1: %v", err)
 	}
-	// Bind one feature branch on repo-a and one public branch r-5.2.0-adb-dev
+	// Bind one feature branch on repo-a and one public release branch
 	_, _ = svc.BindRepo(ctx, t1.ID, BindRepoInput{RepoName: "repo-a", RepoPath: "team/repo-a", BranchName: "feat/PROJ-000-multi"})
-	_, _ = svc.BindRepo(ctx, t1.ID, BindRepoInput{RepoName: "repo-a", RepoPath: "team/repo-a", BranchName: "r-5.2.0-adb-dev"})
+	_, _ = svc.BindRepo(ctx, t1.ID, BindRepoInput{RepoName: "repo-a", RepoPath: "team/repo-a", BranchName: "release-5.2.0"})
 	// Link a real issue PROJ-301 for Loop 4
 	_, _ = svc.LinkRemote(ctx, t1.ID, CreateRemoteLinkInput{
 		ConnectionID: jiraConn.ID,

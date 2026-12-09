@@ -547,11 +547,15 @@ func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText s
 	// 0.0 Capability help
 	if text == "/help" || text == "帮助" {
 		res.Intent = "help"
+		runnerHelp := "- **自主执行**：查模板/Runner/运行队列/分步与最终结果、单条或按工单批量入队（多仓/基线/串并发/定时）、编辑/启动/取消运行与批次、清理 Worktree、预检与 Runner 健康检查、待决策回复、管理工作流模板"
+		if s.Config().Components.Runner.EnableAutoPickup {
+			runnerHelp += "与自动接单规则"
+		}
 		res.ReplyMD = strings.Join([]string{
 			"**Lagrangian 机器人对话操作能力（全模块已打通）**",
 			"- **星轨总览**：查看全局态势快照（任务/阻塞/仓库/工作站/组件状态）",
 			"- **任务台账**：查任务/详情、新建/更新/归档/删除任务、记进展/删进展、绑仓库分支、扫描并绑定提交/Rebase 核对、手动绑定或解绑工单与 MR、一键同步工单状态与分支 MR",
-			"- **自主执行**：查模板/Runner/运行队列/分步与最终结果、单条或按工单批量入队（多仓/基线/串并发/定时）、编辑/启动/取消运行与批次、清理 Worktree、预检与 Runner 健康检查、待决策回复、管理工作流模板与自动接单规则",
+			runnerHelp,
 			"- **项目与代码**：查工作站与仓库、同步仓库源/扫描本地仓、搜索远端分支、配置默认基线分支、刷新远端分支、预览并确认切换/创建本地分支、管理仓库源与工作站目录配置",
 			"- **工单与 MR**：查工单列表与单条工单详情、管理本地跟进状态、查 MR/PR 与远端分支提交",
 			"- **知识库**：全文检索、查库/目录/读全文/双向链接、同步知识库、新建/覆写文档、挂载或删除知识库",

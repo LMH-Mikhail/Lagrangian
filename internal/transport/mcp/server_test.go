@@ -106,10 +106,10 @@ func TestMCPKnowledgeNameResolutionDocsAndProgressStepKey(t *testing.T) {
 	// 3. Save doc using repo directory name ("DevKnowledge") and read back
 	text, isErr = callMCPToolForTest(t, gw, true, "lagrangian_save_knowledge_doc", map[string]any{
 		"base_id": "DevKnowledge",
-		"path":    "QDM/2026-12-08-测试功能.md",
+		"path":    "ProductA/2026-12-08-测试功能.md",
 		"content": "# 测试功能\n完成联调",
 	})
-	if isErr || !strings.Contains(text, "QDM/2026-12-08-测试功能.md") {
+	if isErr || !strings.Contains(text, "ProductA/2026-12-08-测试功能.md") {
 		t.Fatalf("save doc failed: isErr=%v text=%s", isErr, text)
 	}
 

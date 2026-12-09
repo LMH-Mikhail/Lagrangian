@@ -29,8 +29,9 @@ type Config struct {
 // ProgressDigestConfig controls automatic task progress drafting and AI summarization.
 type ProgressDigestConfig struct {
 	Enabled        bool   `yaml:"enabled" json:"enabled"`
-	DailyTime      string `yaml:"daily_time" json:"daily_time"`             // "HH:MM" local time, e.g. "18:30"
-	OnStatusChange bool   `yaml:"on_status_change" json:"on_status_change"` // auto-trigger AI digest on task status change
+	DailyTime      string `yaml:"daily_time" json:"daily_time"`               // "HH:MM" local time, e.g. "18:30"
+	OnStatusChange bool   `yaml:"on_status_change" json:"on_status_change"`   // auto-trigger AI digest on task status change
+	Template       string `yaml:"template,omitempty" json:"template,omitempty"` // optional custom Markdown outline/instructions
 }
 
 func DefaultProgressDigestConfig() ProgressDigestConfig {
@@ -125,6 +126,7 @@ type WorkflowConfig struct {
 type GitConfig struct {
 	AuthorAliases       []string `yaml:"author_aliases" json:"author_aliases"`
 	AutoReconcileRebase bool     `yaml:"auto_reconcile_rebase" json:"auto_reconcile_rebase"`
+	BaseBranchPatterns  []string `yaml:"base_branch_patterns,omitempty" json:"base_branch_patterns,omitempty"`
 }
 
 // ComponentSlot is a generic declarative slot for pluggable components
@@ -186,6 +188,7 @@ func Default(layout paths.Layout) Config {
 		Git: GitConfig{
 			AuthorAliases:       []string{},
 			AutoReconcileRebase: true,
+			BaseBranchPatterns:  []string{},
 		},
 		Components: ComponentsConfig{
 			CodeHosts:      []ComponentSlot{},
@@ -293,6 +296,9 @@ func (c *Config) Normalize(layout paths.Layout) {
 	if c.Git.AuthorAliases == nil {
 		c.Git.AuthorAliases = []string{}
 	}
+	if c.Git.BaseBranchPatterns == nil {
+		c.Git.BaseBranchPatterns = []string{}
+	}
 	if c.Components.CodeHosts == nil {
 		c.Components.CodeHosts = []ComponentSlot{}
 	}
@@ -319,6 +325,7 @@ func (c *Config) Normalize(layout paths.Layout) {
 	if c.ProgressDigest.DailyTime == "" {
 		c.ProgressDigest.DailyTime = "18:30"
 	}
+	c.ProgressDigest.Template = strings.TrimSpace(c.ProgressDigest.Template)
 }
 
 func (c *Config) normalizeOrbit() {
