@@ -466,6 +466,43 @@ func (s *Store) ListProgress(ctx context.Context, taskID string) ([]domain.Progr
 	return out, rows.Err()
 }
 
+func (s *Store) GetProgress(ctx context.Context, taskID, progressID string) (domain.ProgressEntry, error) {
+	var p domain.ProgressEntry
+	var createdRaw, updatedRaw string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, task_id, title, body, occurred_on, source, dedup_key, evidence_fingerprint, created_at, updated_at
+		FROM task_progress
+		WHERE id = ? AND task_id = ?
+	`, progressID, taskID).Scan(&p.ID, &p.TaskID, &p.Title, &p.Body, &p.OccurredOn, &p.Source, &p.DedupKey, &p.EvidenceFingerprint, &createdRaw, &updatedRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.ProgressEntry{}, ErrNotFound
+	}
+	if err != nil {
+		return domain.ProgressEntry{}, err
+	}
+	p.CreatedAt = parseTime(createdRaw)
+	p.UpdatedAt = parseTime(updatedRaw)
+	return p, nil
+}
+
+func (s *Store) UpdateProgress(ctx context.Context, p domain.ProgressEntry) (domain.ProgressEntry, error) {
+	nowStr := p.UpdatedAt.UTC().Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE task_progress
+		SET title = ?, body = ?, occurred_on = ?, source = ?, dedup_key = ?, evidence_fingerprint = ?, updated_at = ?
+		WHERE id = ? AND task_id = ?
+	`, p.Title, p.Body, p.OccurredOn, p.Source, p.DedupKey, p.EvidenceFingerprint, nowStr, p.ID, p.TaskID)
+	if err != nil {
+		return domain.ProgressEntry{}, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return domain.ProgressEntry{}, ErrNotFound
+	}
+	_, _ = s.db.ExecContext(ctx, `UPDATE tasks SET updated_at = ? WHERE id = ?`, nowStr, p.TaskID)
+	return p, nil
+}
+
 func (s *Store) DeleteProgress(ctx context.Context, taskID, progressID string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM task_progress WHERE id = ? AND task_id = ?`, progressID, taskID)
 	if err != nil {
@@ -573,6 +610,34 @@ func (s *Store) GetAttachment(ctx context.Context, id string) (domain.Attachment
 	a.CreatedAt = parseTime(createdRaw)
 	a.DownloadURL = "/api/v1/attachments/" + a.ID
 	return a, filepath.Join(s.attachmentsDir, a.StorageRelPath), nil
+}
+
+func (s *Store) DeleteAttachment(ctx context.Context, taskID, attachmentID string) error {
+	var relPath string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT storage_rel_path FROM attachments WHERE id = ? AND task_id = ?
+	`, attachmentID, taskID).Scan(&relPath)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM attachments WHERE id = ? AND task_id = ?`, attachmentID, taskID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	if strings.TrimSpace(relPath) != "" {
+		var refCnt int
+		if qErr := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM attachments WHERE storage_rel_path = ?`, relPath).Scan(&refCnt); qErr == nil && refCnt == 0 {
+			_ = os.Remove(filepath.Join(s.attachmentsDir, relPath))
+		}
+	}
+	return nil
 }
 
 // --- Repo Bindings ---

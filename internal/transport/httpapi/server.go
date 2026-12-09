@@ -69,10 +69,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/tasks/{id}", s.auth(s.handleDeleteTask))
 
 	s.mux.HandleFunc("POST /api/v1/tasks/{id}/progress", s.auth(s.handleAddProgress))
+	s.mux.HandleFunc("PATCH /api/v1/tasks/{id}/progress/{pid}", s.auth(s.handleUpdateProgress))
 	s.mux.HandleFunc("POST /api/v1/tasks/{id}/progress/digest", s.auth(s.handleDigestTaskProgress))
 	s.mux.HandleFunc("DELETE /api/v1/tasks/{id}/progress/{pid}", s.auth(s.handleDeleteProgress))
 
 	s.mux.HandleFunc("POST /api/v1/tasks/{id}/attachments", s.auth(s.handleUploadAttachment))
+	s.mux.HandleFunc("DELETE /api/v1/tasks/{id}/attachments/{aid}", s.auth(s.handleDeleteAttachment))
 	s.mux.HandleFunc("GET /api/v1/attachments/{aid}", s.auth(s.handleDownloadAttachment))
 
 	s.mux.HandleFunc("POST /api/v1/tasks/{id}/repos", s.auth(s.handleBindRepo))
@@ -302,6 +304,20 @@ func (s *Server) handleDigestTaskProgress(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (s *Server) handleUpdateProgress(w http.ResponseWriter, r *http.Request) {
+	var in core.UpdateProgressInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	entry, err := s.svc.UpdateProgress(r.Context(), r.PathValue("id"), r.PathValue("pid"), in)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, entry)
+}
+
 func (s *Server) handleDeleteProgress(w http.ResponseWriter, r *http.Request) {
 	if err := s.svc.DeleteProgress(r.Context(), r.PathValue("id"), r.PathValue("pid")); err != nil {
 		handleServiceError(w, err)
@@ -338,6 +354,14 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusCreated, att)
+}
+
+func (s *Server) handleDeleteAttachment(w http.ResponseWriter, r *http.Request) {
+	if err := s.svc.DeleteAttachment(r.Context(), r.PathValue("id"), r.PathValue("aid")); err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
 func (s *Server) handleDownloadAttachment(w http.ResponseWriter, r *http.Request) {

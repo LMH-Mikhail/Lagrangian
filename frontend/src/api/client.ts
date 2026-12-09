@@ -206,6 +206,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  updateProgress: (
+    taskId: string,
+    progressId: string,
+    body: { title?: string; body?: string; occurred_on?: string },
+  ) =>
+    request<ProgressEntry>(`/api/v1/tasks/${taskId}/progress/${progressId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
   digestTaskProgress: (
     taskId: string,
     body?: { date?: string; force?: boolean; reason?: string },
@@ -228,6 +237,10 @@ export const api = {
       body: fd,
     })
   },
+  deleteAttachment: (taskId: string, attachmentId: string) =>
+    request<{ deleted: boolean }>(`/api/v1/tasks/${taskId}/attachments/${attachmentId}`, {
+      method: 'DELETE',
+    }),
 
   bindRepo: (
     taskId: string,

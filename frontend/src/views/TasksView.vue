@@ -13,6 +13,7 @@ import type {
   CommitCandidate,
   GitLabRemoteCommit,
   IntegrationConnection,
+  ProgressEntry,
   RunRepoTarget,
   Task,
   TaskAutoScope,
@@ -67,6 +68,10 @@ const taskMetaDraft = reactive({
 })
 const showProgressModal = ref(false)
 const savingProgress = ref(false)
+const editingProgressId = ref<string | null>(null)
+const editingProgressSource = ref<string>('')
+const existingEditAttachments = ref<Attachment[]>([])
+const removedAttachmentIds = ref<string[]>([])
 const showBindRepoModal = ref(false)
 const savingBindRepo = ref(false)
 
@@ -659,10 +664,49 @@ async function runAutoSyncAllTasks() {
 }
 
 function openProgressModal() {
-  if (!progressForm.occurred_on) {
-    progressForm.occurred_on = new Date().toISOString().slice(0, 10)
-  }
+  editingProgressId.value = null
+  editingProgressSource.value = ''
+  existingEditAttachments.value = []
+  removedAttachmentIds.value = []
+  pendingFiles.value = []
+  progressForm.title = ''
+  progressForm.body = ''
+  progressForm.occurred_on = new Date().toISOString().slice(0, 10)
   showProgressModal.value = true
+}
+
+function openEditProgressModal(p: ProgressEntry) {
+  editingProgressId.value = p.id
+  editingProgressSource.value = p.source || ''
+  progressForm.title = p.title || ''
+  progressForm.body = p.body || ''
+  progressForm.occurred_on = p.occurred_on || new Date().toISOString().slice(0, 10)
+  existingEditAttachments.value = [...(p.attachments || [])]
+  removedAttachmentIds.value = []
+  pendingFiles.value = []
+  showProgressModal.value = true
+}
+
+function closeProgressModal() {
+  showProgressModal.value = false
+  editingProgressId.value = null
+  editingProgressSource.value = ''
+  existingEditAttachments.value = []
+  removedAttachmentIds.value = []
+  pendingFiles.value = []
+}
+
+function toggleRemoveExistingAttachment(attId: string) {
+  const idx = removedAttachmentIds.value.indexOf(attId)
+  if (idx >= 0) {
+    removedAttachmentIds.value.splice(idx, 1)
+  } else {
+    removedAttachmentIds.value.push(attId)
+  }
+}
+
+function isAttachmentMarkedRemoved(attId: string): boolean {
+  return removedAttachmentIds.value.includes(attId)
 }
 
 function removePendingFile(idx: number) {
@@ -728,21 +772,37 @@ async function submitProgress() {
   }
   savingProgress.value = true
   errorMsg.value = ''
+  const taskId = detail.value.task.id
+  const editId = editingProgressId.value
   try {
-    const entry = await api.addProgress(detail.value.task.id, {
-      title: progressForm.title,
-      body: progressForm.body,
-      occurred_on: progressForm.occurred_on,
-    })
-    for (const f of pendingFiles.value) {
-      await api.uploadAttachment(detail.value.task.id, f, entry.id)
+    let targetProgressId: string
+    if (editId) {
+      await api.updateProgress(taskId, editId, {
+        title: progressForm.title,
+        body: progressForm.body,
+        occurred_on: progressForm.occurred_on,
+      })
+      for (const attId of removedAttachmentIds.value) {
+        await api.deleteAttachment(taskId, attId)
+      }
+      targetProgressId = editId
+    } else {
+      const entry = await api.addProgress(taskId, {
+        title: progressForm.title,
+        body: progressForm.body,
+        occurred_on: progressForm.occurred_on,
+      })
+      targetProgressId = entry.id
     }
+    for (const f of pendingFiles.value) {
+      await api.uploadAttachment(taskId, f, targetProgressId)
+    }
+    expandedProgressIds[targetProgressId] = true
     progressForm.title = ''
     progressForm.body = ''
-    pendingFiles.value = []
-    showProgressModal.value = false
-    noticeMsg.value = '工作进展已保存。'
-    await Promise.all([loadTasks(), loadDetail(detail.value.task.id)])
+    closeProgressModal()
+    noticeMsg.value = editId ? '工作进展已更新。' : '工作进展已保存。'
+    await Promise.all([loadTasks(), loadDetail(taskId)])
     emit('changed')
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '保存进展失败'
@@ -1416,6 +1476,14 @@ async function unlinkAgentThread(threadId: string) {
                 </button>
                 <button
                   type="button"
+                  class="ghost"
+                  style="padding: 3px 8px; font-size: 12px"
+                  @click.stop="openEditProgressModal(p)"
+                >
+                  编辑
+                </button>
+                <button
+                  type="button"
                   class="ghost danger"
                   style="padding: 3px 8px; font-size: 12px"
                   @click.stop="deleteProgress(p.id)"
@@ -1998,14 +2066,20 @@ async function unlinkAgentThread(threadId: string) {
     <div
       v-if="showProgressModal && detail"
       class="form-modal-backdrop"
-      @click.self="showProgressModal = false"
+      @click.self="closeProgressModal"
     >
       <div class="form-modal stack" @paste="onPasteProgress">
         <div class="row form-modal-head">
-          <strong>记录工作进展与证据附件</strong>
-          <button class="ghost" @click="showProgressModal = false">关闭</button>
+          <strong>{{ editingProgressId ? '编辑工作进展与证据附件' : '记录工作进展与证据附件' }}</strong>
+          <button class="ghost" @click="closeProgressModal">关闭</button>
         </div>
         <div class="form-modal-body stack" style="gap: 12px">
+          <div
+            v-if="editingProgressId && (editingProgressSource === 'auto_sync' || editingProgressSource === 'auto_digest')"
+            class="edit-auto-hint"
+          >
+            保存后该条进展将转为「手动」记录，后续自动同步或定时 AI 提炼不会覆盖你的修改。
+          </div>
           <div class="grid-2">
             <label class="field">
               <span>进展标题</span>
@@ -2020,14 +2094,37 @@ async function unlinkAgentThread(threadId: string) {
             <span>进展正文</span>
             <textarea
               v-model="progressForm.body"
-              rows="5"
+              rows="8"
               placeholder="记录进展正文，支持直接 Ctrl/Cmd+V 粘贴截图作为附件…"
             ></textarea>
           </label>
+          <div v-if="editingProgressId && existingEditAttachments.length" class="stack" style="gap: 6px">
+            <span class="muted" style="font-size: 12.5px">
+              已有附件（{{ existingEditAttachments.length - removedAttachmentIds.length }}/{{ existingEditAttachments.length }}）
+            </span>
+            <div class="row" style="flex-wrap: wrap; gap: 6px">
+              <span
+                v-for="a in existingEditAttachments"
+                :key="a.id"
+                class="badge"
+                :class="{ 'edit-att-removed': isAttachmentMarkedRemoved(a.id) }"
+              >
+                <span>{{ a.filename }}</span>
+                <button
+                  type="button"
+                  class="ghost"
+                  style="padding: 0 4px; font-size: 12px"
+                  @click="toggleRemoveExistingAttachment(a.id)"
+                >
+                  {{ isAttachmentMarkedRemoved(a.id) ? '撤销' : '×' }}
+                </button>
+              </span>
+            </div>
+          </div>
           <div class="stack" style="gap: 8px">
             <div class="row" style="gap: 10px; flex-wrap: wrap">
               <label class="file-btn">
-                选择附件（图片/HTML/文件）
+                {{ editingProgressId ? '追加新附件（图片/HTML/文件）' : '选择附件（图片/HTML/文件）' }}
                 <input type="file" multiple hidden @change="onFileSelect" />
               </label>
               <span v-if="pendingFiles.length" class="muted" style="font-size: 12.5px">
@@ -2050,9 +2147,9 @@ async function unlinkAgentThread(threadId: string) {
           </div>
         </div>
         <div class="row form-modal-foot">
-          <button class="ghost" @click="showProgressModal = false">取消</button>
+          <button class="ghost" @click="closeProgressModal">取消</button>
           <button class="primary" :disabled="savingProgress" @click="submitProgress">
-            {{ savingProgress ? '保存中…' : '保存进展' }}
+            {{ savingProgress ? '保存中…' : editingProgressId ? '保存修改' : '保存进展' }}
           </button>
         </div>
       </div>
@@ -2558,6 +2655,19 @@ async function unlinkAgentThread(threadId: string) {
   padding: 12px 22px;
   background: var(--bg-elevated);
   border-top: 1px solid var(--hairline);
+}
+.edit-auto-hint {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+.edit-att-removed {
+  opacity: 0.55;
+  text-decoration: line-through;
 }
 .html-viz-card {
   gap: 0;

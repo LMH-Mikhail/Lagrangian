@@ -831,6 +831,54 @@ func (s *Service) AddProgress(ctx context.Context, taskID string, in AddProgress
 	return store.CreateProgress(ctx, entry)
 }
 
+type UpdateProgressInput struct {
+	Title      *string `json:"title,omitempty"`
+	Body       *string `json:"body,omitempty"`
+	OccurredOn *string `json:"occurred_on,omitempty"`
+}
+
+func (s *Service) UpdateProgress(ctx context.Context, taskID, progressID string, in UpdateProgressInput) (domain.ProgressEntry, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return domain.ProgressEntry{}, err
+	}
+	existing, err := store.GetProgress(ctx, taskID, progressID)
+	if err != nil {
+		return domain.ProgressEntry{}, err
+	}
+	title := existing.Title
+	if in.Title != nil {
+		title = strings.TrimSpace(*in.Title)
+	}
+	body := existing.Body
+	if in.Body != nil {
+		body = strings.TrimSpace(*in.Body)
+	}
+	if title == "" {
+		if body == "" {
+			return domain.ProgressEntry{}, fmt.Errorf("%w: 进展标题或正文不能同时为空", ErrValidation)
+		}
+		firstLine := strings.SplitN(body, "\n", 2)[0]
+		title = truncateRunes(firstLine, 60)
+	}
+	occurredOn := existing.OccurredOn
+	if in.OccurredOn != nil {
+		if v := strings.TrimSpace(*in.OccurredOn); v != "" {
+			occurredOn = v
+		}
+	}
+	existing.Title = title
+	existing.Body = body
+	existing.OccurredOn = occurredOn
+	if existing.Source == "auto_sync" || existing.Source == "auto_digest" || strings.HasPrefix(existing.DedupKey, "auto:") {
+		existing.Source = "manual"
+		existing.DedupKey = ""
+		existing.EvidenceFingerprint = ""
+	}
+	existing.UpdatedAt = time.Now().UTC()
+	return store.UpdateProgress(ctx, existing)
+}
+
 func (s *Service) DeleteProgress(ctx context.Context, taskID, progressID string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -866,6 +914,14 @@ func (s *Service) GetAttachment(ctx context.Context, attachmentID string) (domai
 		return domain.Attachment{}, "", err
 	}
 	return store.GetAttachment(ctx, attachmentID)
+}
+
+func (s *Service) DeleteAttachment(ctx context.Context, taskID, attachmentID string) error {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return err
+	}
+	return store.DeleteAttachment(ctx, taskID, attachmentID)
 }
 
 // --- Repo Bindings & Commits ---
