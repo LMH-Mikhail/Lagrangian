@@ -190,7 +190,7 @@ function checkToneColor(status: string): string {
   if (status === 'ok') return 'var(--accent-emerald)'
   if (status === 'warn') return 'var(--accent-amber)'
   if (status === 'error') return 'var(--accent-rose)'
-  return 'var(--accent-sky)'
+  return 'var(--accent-primary)'
 }
 
 function checkStatusText(status: string): string {
@@ -467,7 +467,7 @@ async function deleteRunner(r: AgentRunner) {
                   runnerPermissionSummary(r).tone === 'warn'
                     ? 'var(--accent-amber)'
                     : runnerPermissionSummary(r).tone === 'ok'
-                      ? 'var(--accent-sky)'
+                      ? 'var(--accent-primary)'
                       : 'var(--text-secondary)',
               }"
             >
@@ -551,94 +551,103 @@ async function deleteRunner(r: AgentRunner) {
 
     <!-- Modal: Add / Edit Runner -->
     <div v-if="showRunnerModal" class="lg-modal-backdrop" @click.self="resetRunnerForm">
-      <div class="lg-modal-card">
+      <div class="lg-modal-card runner-modal-card">
         <div class="lg-modal-head">
           <h3>{{ editingRunnerId ? '编辑 AI 执行器' : '添加 AI 执行器' }}</h3>
           <button class="ghost" @click="resetRunnerForm">关闭</button>
         </div>
-        <div class="lg-modal-body">
-          <div class="form-grid">
-            <label class="field">
-              <span>执行器名称 *</span>
-              <input v-model="runnerForm.name" placeholder="例如：本机 Codex / 开发机 Claude Code" />
-            </label>
-            <label class="field">
-              <span>AI 工具类型</span>
-              <select
-                :value="runnerForm.driver"
-                @change="applyDriverPreset(($event.target as HTMLSelectElement).value)"
-              >
-                <option value="codex_cli">Codex CLI</option>
-                <option value="claude_code">Claude Code CLI</option>
-                <option value="generic_cli">通用命令行工具</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>运行位置</span>
-              <select v-model="runnerForm.execution_mode">
-                <option value="local_runner">服务端本机直接运行</option>
-                <option value="remote_worker">由个人开发机认领运行</option>
-              </select>
-            </label>
-            <label v-if="runnerForm.execution_mode === 'remote_worker'" class="field">
-              <span>指定开发机节点 ID *</span>
-              <input v-model="runnerForm.workstation_id" list="settings-ws-list" placeholder="ws:my-devbox" />
-              <datalist id="settings-ws-list">
-                <option v-for="w in workstations" :key="w.id" :value="w.id">{{ w.name }}</option>
-              </datalist>
-            </label>
-            <label class="field">
-              <span>单次任务超时（秒）</span>
-              <input v-model.number="runnerForm.timeout_sec" type="number" min="30" />
-            </label>
-            <label class="field">
-              <span>单执行器并发上限（留空或 0 跟随全局）</span>
-              <input
-                v-model="runnerForm.max_concurrent"
-                type="number"
-                min="0"
-                max="16"
-                :placeholder="`跟随全局（当前 ${runnerCfg.max_concurrent}）`"
-              />
-            </label>
-
-            <div v-if="runnerForm.driver === 'codex_cli'" class="field span-2">
-              <span>执行权限与网络策略</span>
-              <div class="tier-grid">
-                <button
-                  v-for="opt in CODEX_TIER_OPTIONS"
-                  :key="opt.id"
-                  type="button"
-                  class="tier-card"
-                  :class="{ active: codexTier === opt.id }"
-                  @click="selectCodexTier(opt.id)"
+        <div class="lg-modal-body runner-modal-body">
+          <div class="modal-section">
+            <span class="modal-section-title">基础配置</span>
+            <div class="form-grid">
+              <label class="field">
+                <span>执行器名称 *</span>
+                <input v-model="runnerForm.name" placeholder="例如：本机 Codex / 开发机 Claude Code" />
+              </label>
+              <label class="field">
+                <span>AI 工具类型</span>
+                <select
+                  :value="runnerForm.driver"
+                  @change="applyDriverPreset(($event.target as HTMLSelectElement).value)"
                 >
-                  <div class="tier-card-head">
-                    <strong>{{ opt.title }}</strong>
-                    <span class="tier-tag">{{ opt.tag }}</span>
-                  </div>
-                  <p class="tier-desc">{{ opt.desc }}</p>
-                </button>
-              </div>
-              <span v-if="codexTier === 'custom'" class="muted" style="font-size: 12px">
-                当前使用下方高级区中的自定义命令模板；点击上方任意策略卡可恢复为标准预设。
-              </span>
+                  <option value="codex_cli">Codex CLI</option>
+                  <option value="claude_code">Claude Code CLI</option>
+                  <option value="generic_cli">通用命令行工具</option>
+                </select>
+              </label>
             </div>
+            <div
+              class="form-grid"
+              :class="runnerForm.execution_mode === 'local_runner' ? 'form-grid-3' : ''"
+            >
+              <label class="field">
+                <span>运行位置</span>
+                <select v-model="runnerForm.execution_mode">
+                  <option value="local_runner">服务端本机直接运行</option>
+                  <option value="remote_worker">由个人开发机认领运行</option>
+                </select>
+              </label>
+              <label v-if="runnerForm.execution_mode === 'remote_worker'" class="field">
+                <span>指定开发机节点 ID *</span>
+                <input v-model="runnerForm.workstation_id" list="settings-ws-list" placeholder="ws:my-devbox" />
+                <datalist id="settings-ws-list">
+                  <option v-for="w in workstations" :key="w.id" :value="w.id">{{ w.name }}</option>
+                </datalist>
+              </label>
+              <label class="field">
+                <span>单次任务超时（秒）</span>
+                <input v-model.number="runnerForm.timeout_sec" type="number" min="30" />
+              </label>
+              <label class="field">
+                <span>单执行器并发上限</span>
+                <input
+                  v-model="runnerForm.max_concurrent"
+                  type="number"
+                  min="0"
+                  max="16"
+                  :placeholder="`留空或 0 跟随全局（当前 ${runnerCfg.max_concurrent}）`"
+                />
+              </label>
+            </div>
+          </div>
 
-            <div class="field span-2">
-              <details class="lg-disclosure" :open="runnerForm.driver !== 'codex_cli' || codexTier === 'custom'">
-                <summary>高级：查看或自定义原始启动命令模板</summary>
-                <div class="lg-disclosure-body" style="padding-top: 8px">
-                  <span class="muted" style="font-size: 12px">
-                    支持占位符：<code>{worktree}</code> <code>{repo}</code> <code>{prompt}</code> <code>{prompt_file}</code>
-                  </span>
-                  <input
-                    v-model="runnerForm.command_template"
-                    @input="onCustomTemplateInput"
-                  />
+          <div v-if="runnerForm.driver === 'codex_cli'" class="modal-section">
+            <span class="modal-section-title">执行权限与网络策略</span>
+            <div class="tier-grid">
+              <button
+                v-for="opt in CODEX_TIER_OPTIONS"
+                :key="opt.id"
+                type="button"
+                class="tier-card"
+                :class="{ active: codexTier === opt.id }"
+                @click="selectCodexTier(opt.id)"
+              >
+                <div class="tier-card-head">
+                  <strong class="tier-title">{{ opt.title }}</strong>
+                  <span class="tier-tag">{{ opt.tag }}</span>
                 </div>
-              </details>
+                <p class="tier-desc">{{ opt.desc }}</p>
+              </button>
             </div>
+            <span v-if="codexTier === 'custom'" class="muted" style="font-size: 12px">
+              当前使用下方高级区中的自定义命令模板；点击上方任意策略卡可恢复为标准预设。
+            </span>
+          </div>
+
+          <div class="modal-section">
+            <details class="lg-disclosure" :open="runnerForm.driver !== 'codex_cli' || codexTier === 'custom'">
+              <summary>高级：查看或自定义原始启动命令模板</summary>
+              <div class="lg-disclosure-body" style="padding-top: 10px; gap: 8px">
+                <span class="muted" style="font-size: 12px">
+                  支持占位符：<code>{worktree}</code> <code>{repo}</code> <code>{prompt}</code> <code>{prompt_file}</code>
+                </span>
+                <input
+                  v-model="runnerForm.command_template"
+                  class="cmd-template-input"
+                  @input="onCustomTemplateInput"
+                />
+              </div>
+            </details>
           </div>
         </div>
         <div class="lg-modal-foot">
@@ -716,58 +725,115 @@ async function deleteRunner(r: AgentRunner) {
   padding: 5px 10px;
   white-space: nowrap;
 }
+.runner-modal-card {
+  width: min(780px, 100%);
+}
+.runner-modal-body {
+  gap: 18px;
+}
+.modal-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.modal-section + .modal-section {
+  padding-top: 16px;
+  border-top: 1px solid var(--hairline);
+}
+.modal-section-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+}
 .tier-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
+  gap: 12px;
+  align-items: stretch;
 }
 .tier-card {
-  text-align: left;
-  padding: 10px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--hairline);
-  background: var(--bg-elevated);
-  cursor: pointer;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  transition: border-color 0.15s ease, background 0.15s ease;
+  align-items: stretch;
+  justify-content: flex-start;
+  text-align: left;
+  white-space: normal;
+  font-weight: 400;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  background: var(--bg-surface);
+  cursor: pointer;
+  gap: 8px;
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
 }
 .tier-card:hover {
-  border-color: var(--accent-sky);
+  border-color: var(--accent-primary);
+  background: var(--bg-elevated);
 }
 .tier-card.active {
-  border-color: var(--accent-sky);
-  background: color-mix(in srgb, var(--accent-sky) 10%, var(--bg-elevated));
+  border-color: var(--accent-primary);
+  background: var(--bg-active);
+  box-shadow: inset 0 0 0 1px var(--accent-primary);
 }
 .tier-card-head {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  flex-wrap: wrap;
-  font-size: 13px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  min-width: 0;
+}
+.tier-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text-primary);
 }
 .tier-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
   font-size: 11px;
-  color: var(--accent-sky);
+  font-weight: 500;
+  line-height: 1.3;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+.tier-card.active .tier-tag {
+  background: color-mix(in srgb, var(--accent-primary) 14%, transparent);
+  color: var(--accent-primary);
 }
 .tier-desc {
   margin: 0;
   font-size: 12px;
-  line-height: 1.45;
+  line-height: 1.55;
   color: var(--text-secondary);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.cmd-template-input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
 }
 .form-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px 18px;
+  gap: 12px 16px;
+}
+.form-grid-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 .field {
   display: flex;
   flex-direction: column;
   gap: 6px;
   font-size: 13px;
+  min-width: 0;
 }
 .field > span {
   color: var(--text-secondary);
@@ -787,6 +853,7 @@ async function deleteRunner(r: AgentRunner) {
 }
 @media (max-width: 820px) {
   .form-grid,
+  .form-grid-3,
   .tier-grid {
     grid-template-columns: 1fr;
   }
