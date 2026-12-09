@@ -2687,30 +2687,43 @@ function fmtTime(raw?: string): string {
                 <div
                   v-if="!editingRunId && enqIssueRefs.length > 1"
                   class="batch-split-box stack"
-                  style="gap: 8px"
                 >
-                  <label class="row" style="gap: 8px; cursor: pointer; align-items: center">
+                  <label class="batch-split-toggle">
                     <input v-model="splitByIssue" type="checkbox" style="width: auto" />
-                    <strong style="font-size: 13px">
+                    <strong>
                       按挂载工单拆分为 {{ enqIssueRefs.length }} 条独立自动执行任务（推荐：每工单独立分支与工作区）
                     </strong>
                   </label>
-                  <div
-                    v-if="splitByIssue"
-                    class="row"
-                    style="gap: 14px; flex-wrap: wrap; padding-left: 22px; align-items: center"
-                  >
-                    <span class="muted" style="font-size: 12px">批次执行方式：</span>
-                    <label class="row" style="gap: 5px; cursor: pointer; font-size: 12.5px">
-                      <input v-model="batchMode" type="radio" value="serial" style="width: auto" />
-                      <span>串行执行（默认，共用测试环境防冲突；挂起时等待、失败时自动继续下一条）</span>
-                    </label>
-                    <label class="row" style="gap: 5px; cursor: pointer; font-size: 12.5px">
-                      <input v-model="batchMode" type="radio" value="parallel" style="width: auto" />
-                      <span>并发执行（受执行器并发上限约束，适用于无共用环境任务）</span>
-                    </label>
+                  <div v-if="splitByIssue" class="batch-mode-section">
+                    <span class="batch-mode-label">批次执行方式</span>
+                    <div class="batch-mode-grid">
+                      <label class="batch-mode-option" :class="{ active: batchMode === 'serial' }">
+                        <input v-model="batchMode" type="radio" value="serial" />
+                        <div class="batch-mode-copy">
+                          <div class="batch-mode-head">
+                            <strong>串行执行</strong>
+                            <span class="batch-mode-tag">默认</span>
+                          </div>
+                          <span class="batch-mode-desc">
+                            共用测试环境防冲突；挂起时等待、失败时自动继续下一条
+                          </span>
+                        </div>
+                      </label>
+                      <label class="batch-mode-option" :class="{ active: batchMode === 'parallel' }">
+                        <input v-model="batchMode" type="radio" value="parallel" />
+                        <div class="batch-mode-copy">
+                          <div class="batch-mode-head">
+                            <strong>并发执行</strong>
+                            <span class="batch-mode-tag">按并发上限</span>
+                          </div>
+                          <span class="batch-mode-desc">
+                            受执行器并发上限约束，适用于无共用环境依赖的任务
+                          </span>
+                        </div>
+                      </label>
+                    </div>
                   </div>
-                  <span class="muted" style="font-size: 12px; padding-left: 22px; line-height: 1.45">
+                  <span class="muted batch-split-hint">
                     提交时只需编排 1 套单工单流程；支持在目标、需求说明和步骤中使用 <code>{issue_key}</code>、<code>{issue_title}</code>、<code>{issue_url}</code>，平台会自动为每条任务单独装配对应工单的正文、附件与单工单隔离边界。
                   </span>
                 </div>
@@ -4827,10 +4840,98 @@ function fmtTime(raw?: string): string {
   gap: 6px;
 }
 .batch-split-box {
-  padding: 10px 12px;
+  padding: 12px 14px;
+  gap: 10px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent-primary) 7%, var(--bg-panel));
+  border: 1px solid color-mix(in srgb, var(--accent-primary) 30%, var(--hairline));
+}
+.batch-split-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.batch-mode-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-left: 22px;
+}
+.batch-mode-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.batch-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.batch-mode-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
   border-radius: 8px;
-  background: color-mix(in srgb, var(--accent-primary) 8%, var(--bg-panel));
-  border: 1px solid color-mix(in srgb, var(--accent-primary) 35%, var(--hairline));
+  border: 1px solid var(--hairline);
+  background: var(--bg-panel);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+.batch-mode-option:hover {
+  border-color: var(--accent-primary);
+}
+.batch-mode-option.active {
+  border-color: var(--accent-primary);
+  background: var(--bg-active);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-primary) 50%, transparent);
+}
+.batch-mode-option input[type='radio'] {
+  width: auto;
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+.batch-mode-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.batch-mode-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--text-primary);
+}
+.batch-mode-tag {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+}
+.batch-mode-option.active .batch-mode-tag {
+  background: color-mix(in srgb, var(--accent-primary) 14%, transparent);
+  color: var(--accent-primary);
+}
+.batch-mode-desc {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+.batch-split-hint {
+  font-size: 12px;
+  padding-left: 22px;
+  line-height: 1.5;
+}
+@media (max-width: 720px) {
+  .batch-mode-grid {
+    grid-template-columns: 1fr;
+  }
 }
 .ctx-preview-excerpt {
   font-size: 12px;
