@@ -1430,7 +1430,7 @@ async function unlinkAgentThread(threadId: string) {
                 class="progress-body progress-md"
                 v-html="renderSafeMarkdown(p.body)"
               />
-              <div v-if="p.attachments?.length" class="stack" style="gap: 10px">
+              <div v-if="p.attachments?.length" class="progress-attachments stack" style="gap: 10px">
               <!-- Inline Live HTML Visualizations -->
               <div
                 v-for="a in p.attachments.filter((x) => isHtmlAttachment(x))"
@@ -2303,49 +2303,123 @@ async function unlinkAgentThread(threadId: string) {
   flex-shrink: 0;
 }
 .progress-title {
-  font-size: 13.5px;
-  line-height: 1.4;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.45;
+  letter-spacing: -0.01em;
 }
 .progress-body {
-  margin: 0;
+  margin: 4px 0 0 22px;
+  padding: 14px 18px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
   color: var(--text-secondary);
-  line-height: 1.65;
-  font-size: 13.5px;
+  line-height: 1.7;
+  font-size: 13px;
+}
+.progress-attachments {
+  margin-left: 22px;
 }
 .progress-md :deep(h1),
-.progress-md :deep(h2),
-.progress-md :deep(h3),
-.progress-md :deep(h4) {
-  margin: 10px 0 4px;
+.progress-md :deep(h2) {
+  margin: 16px 0 8px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.4;
+}
+.progress-md :deep(h3) {
+  margin: 14px 0 6px;
+  padding-left: 8px;
+  border-left: 2.5px solid var(--accent-primary);
   font-size: 13.5px;
   font-weight: 600;
   color: var(--text-primary);
+  line-height: 1.35;
 }
-.progress-md :deep(h3:first-child),
-.progress-md :deep(p:first-child) {
+.progress-md :deep(h4) {
+  margin: 12px 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.4;
+}
+.progress-md :deep(> :first-child) {
   margin-top: 0;
 }
+.progress-md :deep(> :last-child) {
+  margin-bottom: 0;
+}
 .progress-md :deep(p) {
-  margin: 6px 0;
+  margin: 8px 0;
+}
+.progress-md :deep(p + p) {
+  margin-top: 10px;
+}
+.progress-md :deep(strong) {
+  font-weight: 600;
+  color: var(--text-primary);
 }
 .progress-md :deep(ul),
 .progress-md :deep(ol) {
-  margin: 4px 0 6px;
-  padding-left: 18px;
+  margin: 6px 0 10px;
+  padding-left: 20px;
 }
 .progress-md :deep(li) {
-  margin: 2px 0;
+  margin: 5px 0;
+}
+.progress-md :deep(li > ul),
+.progress-md :deep(li > ol) {
+  margin: 4px 0 4px;
+  padding-left: 18px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+.progress-md :deep(li > ul li),
+.progress-md :deep(li > ol li) {
+  margin: 3px 0;
 }
 .progress-md :deep(code) {
+  font-family: var(--font-mono);
+  font-weight: 400;
+  font-size: 12px;
   padding: 1px 5px;
   border-radius: 4px;
-  background: var(--bg-subtle);
+  background: var(--code-inline-bg, var(--bg-subtle));
+  color: var(--text-code, var(--text-primary));
+}
+.progress-md :deep(pre) {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-code);
+  border: 1px solid var(--hairline);
+  overflow-x: auto;
+}
+.progress-md :deep(pre code) {
+  background: transparent;
+  padding: 0;
   font-size: 12px;
+  line-height: 1.55;
+}
+.progress-md :deep(a) {
+  color: var(--accent-link);
+  text-decoration: none;
+  word-break: break-all;
+}
+.progress-md :deep(a:hover) {
+  text-decoration: underline;
 }
 .progress-md :deep(blockquote) {
-  margin: 8px 0 0;
-  padding: 6px 10px;
-  border-left: 3px solid var(--border-subtle, var(--hairline));
+  margin: 10px 0 0;
+  padding: 6px 12px;
+  border-left: 3px solid var(--hairline-strong);
+  background: var(--bg-panel);
+  border-radius: 0 6px 6px 0;
   color: var(--text-muted);
   font-size: 12px;
 }
