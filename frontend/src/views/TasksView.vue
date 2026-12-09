@@ -90,7 +90,48 @@ watch(selectedId, () => {
 
 const collapsedHtmlPreviews = reactive<Record<string, boolean>>({})
 const collapsedMdPreviews = reactive<Record<string, boolean>>({})
+const expandedProgressIds = reactive<Record<string, boolean>>({})
+let lastProgressTaskId = ''
+let knownProgressIds = new Set<string>()
 const lightboxAttachment = ref<Attachment | null>(null)
+
+function isProgressExpanded(id: string): boolean {
+  return !!expandedProgressIds[id]
+}
+
+function toggleProgressItem(id: string) {
+  expandedProgressIds[id] = !expandedProgressIds[id]
+}
+
+const allVisibleProgressExpanded = computed(() => {
+  const list = visibleProgress.value
+  return list.length > 0 && list.every((p) => !!expandedProgressIds[p.id])
+})
+
+function toggleAllVisibleProgress() {
+  const expand = !allVisibleProgressExpanded.value
+  for (const p of visibleProgress.value) {
+    expandedProgressIds[p.id] = expand
+  }
+}
+
+function syncProgressExpandState(taskId: string, list: Array<{ id: string }>) {
+  if (taskId !== lastProgressTaskId) {
+    for (const k of Object.keys(expandedProgressIds)) {
+      delete expandedProgressIds[k]
+    }
+    if (list.length > 0) {
+      expandedProgressIds[list[0].id] = true
+    }
+    lastProgressTaskId = taskId
+    knownProgressIds = new Set(list.map((p) => p.id))
+    return
+  }
+  if (list.length > 0 && !knownProgressIds.has(list[0].id)) {
+    expandedProgressIds[list[0].id] = true
+  }
+  knownProgressIds = new Set(list.map((p) => p.id))
+}
 
 function isHtmlAttachment(a: Attachment): boolean {
   const mt = (a.mime_type || '').toLowerCase()
@@ -302,6 +343,7 @@ async function loadDetail(id: string) {
   errorMsg.value = ''
   try {
     detail.value = await api.getTaskDetail(id)
+    syncProgressExpandState(id, detail.value.progress || [])
     showCandidates.value = false
     // Background non-blocking refresh of bound issue states & branch MRs (60s throttle per task)
     const hasRemoteTargets =
@@ -1311,7 +1353,15 @@ async function unlinkAgentThread(threadId: string) {
         <div class="card stack">
           <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
             <strong>工作进展与证据附件 ({{ detail.progress.length }})</strong>
-            <div class="row" style="gap: 8px">
+            <div class="row" style="gap: 8px; flex-wrap: wrap">
+              <button
+                v-if="visibleProgress.length > 0"
+                type="button"
+                class="ghost"
+                @click="toggleAllVisibleProgress"
+              >
+                {{ allVisibleProgressExpanded ? '全部收起' : '全部展开' }}
+              </button>
               <button
                 type="button"
                 :disabled="digestingProgress"
@@ -1328,21 +1378,59 @@ async function unlinkAgentThread(threadId: string) {
             暂无进展记录。同步到新提交/MR/工单/AI 对话时将自动汇总当日草稿，也可点击「AI 提炼进展」立即总结或手动记录。
           </div>
 
-          <div v-for="p in visibleProgress" :key="p.id" class="progress-item stack">
-            <div class="row" style="justify-content: space-between; gap: 8px; flex-wrap: wrap">
-              <div class="row" style="gap: 6px; flex-wrap: wrap">
-                <strong>{{ p.title }}</strong>
+          <div
+            v-for="p in visibleProgress"
+            :key="p.id"
+            class="progress-item stack"
+            :class="{ collapsed: !isProgressExpanded(p.id) }"
+          >
+            <div
+              class="row progress-item-head"
+              role="button"
+              tabindex="0"
+              :aria-expanded="isProgressExpanded(p.id)"
+              @click="toggleProgressItem(p.id)"
+              @keydown.enter.prevent="toggleProgressItem(p.id)"
+              @keydown.space.prevent="toggleProgressItem(p.id)"
+            >
+              <div class="row progress-head-main">
+                <span class="progress-chevron">{{ isProgressExpanded(p.id) ? '▾' : '▸' }}</span>
+                <strong class="progress-title">{{ p.title }}</strong>
                 <span class="badge">{{ p.occurred_on }}</span>
                 <span class="badge" :class="progressSourceClass(p.source)">{{ progressSourceLabel(p.source) }}</span>
+                <span
+                  v-if="!isProgressExpanded(p.id) && p.attachments?.length"
+                  class="badge"
+                >
+                  附件 {{ p.attachments.length }}
+                </span>
               </div>
-              <button class="ghost danger" @click="deleteProgress(p.id)">删除</button>
+              <div class="row" style="gap: 4px; flex-shrink: 0">
+                <button
+                  type="button"
+                  class="ghost"
+                  style="padding: 3px 8px; font-size: 12px"
+                  @click.stop="toggleProgressItem(p.id)"
+                >
+                  {{ isProgressExpanded(p.id) ? '收起' : '展开' }}
+                </button>
+                <button
+                  type="button"
+                  class="ghost danger"
+                  style="padding: 3px 8px; font-size: 12px"
+                  @click.stop="deleteProgress(p.id)"
+                >
+                  删除
+                </button>
+              </div>
             </div>
-            <div
-              v-if="p.body"
-              class="progress-body progress-md"
-              v-html="renderSafeMarkdown(p.body)"
-            />
-            <div v-if="p.attachments?.length" class="stack" style="gap: 10px">
+            <template v-if="isProgressExpanded(p.id)">
+              <div
+                v-if="p.body"
+                class="progress-body progress-md"
+                v-html="renderSafeMarkdown(p.body)"
+              />
+              <div v-if="p.attachments?.length" class="stack" style="gap: 10px">
               <!-- Inline Live HTML Visualizations -->
               <div
                 v-for="a in p.attachments.filter((x) => isHtmlAttachment(x))"
@@ -1457,6 +1545,7 @@ async function unlinkAgentThread(threadId: string) {
                 </template>
               </div>
             </div>
+            </template>
           </div>
 
           <div v-if="detail.progress.length > DEFAULT_SECTION_LIMIT" class="load-more-bar row">
@@ -2181,6 +2270,41 @@ async function unlinkAgentThread(threadId: string) {
 .progress-item {
   border-top: 1px solid var(--hairline);
   padding-top: 14px;
+}
+.progress-item.collapsed {
+  padding-top: 10px;
+}
+.progress-item-head {
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  user-select: none;
+  border-radius: 8px;
+  padding: 4px 6px;
+  margin: -4px -6px;
+  transition: background 0.14s ease;
+}
+.progress-item-head:hover {
+  background: var(--bg-subtle);
+}
+.progress-head-main {
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+  flex: 1;
+}
+.progress-chevron {
+  width: 14px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.progress-title {
+  font-size: 13.5px;
+  line-height: 1.4;
 }
 .progress-body {
   margin: 0;
