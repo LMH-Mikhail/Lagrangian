@@ -1314,6 +1314,9 @@ function presetBadgeSummary(key: string): string {
                 <div class="row" style="gap: 4px; align-items: center; min-width: 0">
                   <span class="node-step" :class="{ off: !ln.step.enabled }">{{ ln.index + 1 }}</span>
                   <span v-if="stepExtraTag(ln.step)" class="kind-badge">{{ stepExtraTag(ln.step) }}</span>
+                  <span v-if="ln.step.require_env_lock" class="kind-badge env-lock-mini" :title="ln.step.env_lock_key ? `环境锁：${ln.step.env_lock_key}` : '环境锁：复用任务目标环境'">
+                    {{ ln.step.env_lock_key ? `锁:${ln.step.env_lock_key}` : '环境锁' }}
+                  </span>
                   <span v-if="stepOutSummary(ln.step)" class="kind-badge branch-mini">{{ stepOutSummary(ln.step) }}</span>
                 </div>
                 <div class="row" style="gap: 2px; flex-shrink: 0">
@@ -1441,6 +1444,26 @@ function presetBadgeSummary(key: string): string {
             </button>
           </div>
         </template>
+
+        <!-- Step-Level Environment Mutual Exclusion Lock -->
+        <div class="env-lock-config-box">
+          <div class="env-lock-config-head">
+            <label class="env-lock-toggle">
+              <input v-model="selectedStep.require_env_lock" type="checkbox" style="width: auto" />
+              <strong>需要环境锁（进入本步前按环境排队互斥，步毕释锁）</strong>
+            </label>
+            <span class="muted" style="font-size: 11.5px">
+              前置无锁步骤可与同环境其他任务并发；单次会话模式会自动在本步边界分段加锁。
+            </span>
+          </div>
+          <label v-if="selectedStep.require_env_lock" class="field" style="margin-top: 8px">
+            <span>环境锁标识（可选，留空自动复用任务级「目标环境」，支持 <code>{env}</code> 占位符）</span>
+            <input
+              v-model="selectedStep.env_lock_key"
+              placeholder="留空复用任务目标环境，或填写固定标识如 staging-a"
+            />
+          </label>
+        </div>
 
         <!-- Directed Routing: Parallel Fan-out / Conditional Branching / Multi-Step Loop -->
         <div class="edge-editor-box stack" style="gap: 8px">
@@ -2049,6 +2072,33 @@ function presetBadgeSummary(key: string): string {
 .kind-badge.branch-mini {
   background: var(--bg-active);
   color: var(--accent-primary);
+}
+.kind-badge.env-lock-mini {
+  background: color-mix(in srgb, var(--accent-amber) 18%, transparent);
+  color: var(--accent-amber);
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.env-lock-config-box {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+}
+.env-lock-config-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.env-lock-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--text-primary);
 }
 .mini-icon-btn {
   padding: 1px 4px;

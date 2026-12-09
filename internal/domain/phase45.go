@@ -17,6 +17,8 @@ type WorkflowStep struct {
 	MaxRetries     int      `json:"max_retries,omitempty"`
 	TimeoutSec     int      `json:"timeout_sec,omitempty"`
 	DeliveryPolicy string   `json:"delivery_policy,omitempty"`
+	RequireEnvLock bool     `json:"require_env_lock,omitempty"`
+	EnvLockKey     string   `json:"env_lock_key,omitempty"`
 	Enabled        bool     `json:"enabled"`
 }
 
@@ -123,6 +125,7 @@ type RunContract struct {
 	BatchID            string            `json:"batch_id,omitempty"`
 	BatchTitle         string            `json:"batch_title,omitempty"`
 	BatchMode          string            `json:"batch_mode,omitempty"` // "serial" | "parallel"
+	TargetEnv          string            `json:"target_env,omitempty"` // optional target environment key for step-level env locks
 	Goal               string            `json:"goal"`
 	Description        string            `json:"description,omitempty"`
 	AcceptanceCriteria string            `json:"acceptance_criteria"`
@@ -357,4 +360,21 @@ func BuiltinWorkflowTemplates() []WorkflowTemplate {
 			Enabled:        true,
 		},
 	}
+}
+
+type EnvLockWaiter struct {
+	RunID     string    `json:"run_id"`
+	Stage     string    `json:"stage,omitempty"`
+	WaitingAt time.Time `json:"waiting_at"`
+}
+
+type EnvLockRecord struct {
+	EnvKey          string          `json:"env_key"`
+	HolderRunID     string          `json:"holder_run_id"`
+	HolderStage     string          `json:"holder_stage,omitempty"`
+	HolderStatus    string          `json:"holder_status,omitempty"`
+	HolderTaskTitle string          `json:"holder_task_title,omitempty"`
+	AcquiredAt      time.Time       `json:"acquired_at"`
+	UpdatedAt       time.Time       `json:"updated_at"`
+	Waiters         []EnvLockWaiter `json:"waiters,omitempty"`
 }

@@ -295,7 +295,7 @@ func buildGraphSOPSection(steps []domain.WorkflowStep, edges []domain.WorkflowEd
 
 // executeCustomGraph executes a directed workflow graph in per_step mode with
 // true parallel fan-out & join, conditional/AI branch routing, and bounded multi-step loops.
-func executeCustomGraph(runCtx context.Context, timeoutSec int, c domain.RunContract, opts ExecuteOptions) ExecuteOutcome {
+func executeCustomGraph(parentCtx context.Context, budget *execBudget, timeoutSec int, c domain.RunContract, opts ExecuteOptions) ExecuteOutcome {
 	stageKeys := CustomStepStageKeys(c.Steps)
 	outcome := ExecuteOutcome{
 		Status:       "running",
@@ -362,9 +362,9 @@ func executeCustomGraph(runCtx context.Context, timeoutSec int, c domain.RunCont
 		stateMu.Lock()
 		defer stateMu.Unlock()
 		outcome.Status = "failed"
-		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		if budget.Exhausted(parentCtx.Err()) {
 			outcome.ErrorMsg = fmt.Sprintf("执行超时（上限 %ds）：%s", timeoutSec, summary)
-		} else if errors.Is(runCtx.Err(), context.Canceled) {
+		} else if errors.Is(parentCtx.Err(), context.Canceled) {
 			outcome.Status = "canceled"
 			outcome.ErrorMsg = "任务已手动取消"
 		} else {
@@ -373,13 +373,15 @@ func executeCustomGraph(runCtx context.Context, timeoutSec int, c domain.RunCont
 		return outcome
 	}
 
-	ws := initWorkspaceSet(runCtx, opts, c)
+	prepCtx, stopPrep := budget.Start(parentCtx, 0)
+	ws := initWorkspaceSet(prepCtx, opts, c)
 	defer ws.cleanupTemp()
 	workDir := ws.RootDir
 
 	if c.WorkspaceMode == "worktree" && len(ws.Repos) > 0 {
-		branch, wtPath, _, werr := ws.prepareWorktrees(runCtx, opts, outcome.WorkBranch)
+		branch, wtPath, _, werr := ws.prepareWorktrees(prepCtx, opts, outcome.WorkBranch)
 		if werr != nil {
+			stopPrep()
 			return failRun(0, werr.Error(), werr.Error())
 		}
 		outcome.WorkBranch = branch
@@ -390,11 +392,16 @@ func executeCustomGraph(runCtx context.Context, timeoutSec int, c domain.RunCont
 			opts.OnWorkspaceReady(branch, wtPath, outcome.RepoResults)
 		}
 	}
+	wsDesc := ws.describeForPrompt(prepCtx)
+	stopPrep()
 
 	var contextDoc strings.Builder
 	contextDoc.WriteString("# 自定义工作流执行上下文\n")
 	contextDoc.WriteString("- 场景模板: " + opts.Template.Name + " (" + opts.Template.ID + ")\n")
 	contextDoc.WriteString("- 工作区模式: " + c.WorkspaceMode + "\n")
+	if strings.TrimSpace(c.TargetEnv) != "" {
+		contextDoc.WriteString("- 目标环境: " + strings.TrimSpace(c.TargetEnv) + "\n")
+	}
 	if strings.TrimSpace(c.Goal) != "" {
 		contextDoc.WriteString("- 任务目标: " + c.Goal + "\n")
 	}
@@ -410,7 +417,7 @@ func executeCustomGraph(runCtx context.Context, timeoutSec int, c domain.RunCont
 	if opts.ExtraContext != "" {
 		contextDoc.WriteString("\n" + opts.ExtraContext + "\n")
 	}
-	contextDoc.WriteString(ws.describeForPrompt(runCtx))
+	contextDoc.WriteString(wsDesc)
 	if resolvedBlock := formatResolvedDecisions(opts.ResolvedDecisions); resolvedBlock != "" {
 		contextDoc.WriteString(resolvedBlock + "\n")
 	}
@@ -612,7 +619,7 @@ func executeCustomGraph(runCtx context.Context, timeoutSec int, c domain.RunCont
 		ambiguous     bool
 	}
 
-	runSingleNode := func(stepID string) nodeExecResult {
+	runSingleNode := func(stepID string) (res nodeExecResult) {
 		step := stepMap[stepID]
 		sIdx := stepIdxMap[stepID]
 		stateMu.Lock()
@@ -624,14 +631,30 @@ func executeCustomGraph(runCtx context.Context, timeoutSec int, c domain.RunCont
 		stStart := time.Now().UTC()
 		emitAt(stageIdx, "running", "执行中…", "", &stStart, nil)
 
-		stepCtx := runCtx
-		var stepCancel context.CancelFunc
-		if step.TimeoutSec > 0 {
-			stepCtx, stepCancel = context.WithTimeout(runCtx, time.Duration(step.TimeoutSec)*time.Second)
+		res = nodeExecResult{
+			stepID:     stepID,
+			stageIdx:   stageIdx,
+			stageTitle: stageTitle,
 		}
-		if stepCancel != nil {
-			defer stepCancel()
+
+		envKey := ResolveStepEnvLockKey(step, c.TargetEnv)
+		releaseLock, lerr := acquireStepEnvLock(parentCtx, opts, envKey, stageTitle, func(waitMsg string) {
+			emitAt(stageIdx, "running", waitMsg, "", &stStart, nil)
+		})
+		if lerr != nil {
+			res.aborted = true
+			res.abortSummary = "等待环境锁中断: " + lerr.Error()
+			res.abortLog = readTranscript()
+			return res
 		}
+		defer func() { releaseLock(res.pendingDec != nil) }()
+
+		if envKey != "" {
+			emitAt(stageIdx, "running", fmt.Sprintf("已获取环境锁：%s，执行中…", envKey), "", &stStart, nil)
+		}
+
+		stepCtx, stopStep := budget.Start(parentCtx, step.TimeoutSec)
+		defer stopStep()
 
 		outs := outEdges[stepID]
 		hasFailEdge := false
@@ -648,12 +671,6 @@ func executeCustomGraph(runCtx context.Context, timeoutSec int, c domain.RunCont
 		onFailure := strings.ToLower(strings.TrimSpace(step.OnFailure))
 		if onFailure == "" {
 			onFailure = "abort"
-		}
-
-		res := nodeExecResult{
-			stepID:     stepID,
-			stageIdx:   stageIdx,
-			stageTitle: stageTitle,
 		}
 
 		handleFail := func(summary, logText string) nodeExecResult {
@@ -714,7 +731,7 @@ func executeCustomGraph(runCtx context.Context, timeoutSec int, c domain.RunCont
 			if err != nil {
 				return handleFail("AI 执行失败: "+err.Error(), out)
 			}
-			if dec, needsDec := detectDecisionFromOutput(runCtx, opts, stageTitle, out); needsDec {
+			if dec, needsDec := detectDecisionFromOutput(stepCtx, opts, stageTitle, out); needsDec {
 				stateMu.Lock()
 				lcSnap := make(map[string]int, len(loopCounts))
 				for k, v := range loopCounts {
@@ -912,7 +929,7 @@ func executeCustomGraph(runCtx context.Context, timeoutSec int, c domain.RunCont
 
 	// Wave-based graph execution loop
 	for len(pending) > 0 {
-		if runCtx.Err() != nil {
+		if parentCtx.Err() != nil || budget.Exhausted(nil) {
 			return failRun(0, "执行上下文已取消或超时", readTranscript())
 		}
 
@@ -1096,7 +1113,9 @@ func executeCustomGraph(runCtx context.Context, timeoutSec int, c domain.RunCont
 	}
 
 	if c.WorkspaceMode == "worktree" && len(ws.Repos) > 0 {
-		syncBr, syncSHA, syncDiff := ws.syncRepoStates(runCtx)
+		syncCtx, stopSync := budget.Start(parentCtx, 0)
+		syncBr, syncSHA, syncDiff := ws.syncRepoStates(syncCtx)
+		stopSync()
 		if syncBr != "" {
 			outcome.WorkBranch = syncBr
 		}

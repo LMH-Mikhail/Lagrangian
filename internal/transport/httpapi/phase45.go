@@ -47,6 +47,10 @@ func (s *Server) registerPhase45Routes() {
 	s.mux.HandleFunc("POST /api/v1/runner/decisions/{id}/answer", s.auth(s.handleAnswerAutoRunDecision))
 	s.mux.HandleFunc("POST /api/v1/runner/decisions/flush-deferred", s.auth(s.handleFlushDeferredDecisions))
 
+	// Step-Level Environment Mutual Exclusion Locks
+	s.mux.HandleFunc("GET /api/v1/runner/env-locks", s.auth(s.handleListEnvLocks))
+	s.mux.HandleFunc("DELETE /api/v1/runner/env-locks/{key}", s.auth(s.handleForceReleaseEnvLock))
+
 	// Remote Worker Protocol (used by lagrangian-agent --worker)
 	s.mux.HandleFunc("POST /api/v1/runner/claim", s.auth(s.handleClaimRemoteRun))
 	s.mux.HandleFunc("POST /api/v1/runner/runs/{id}/report", s.auth(s.handleReportRemoteRun))
@@ -524,4 +528,26 @@ func (s *Server) handleEvaluateAutoPickupRules(w http.ResponseWriter, r *http.Re
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"enqueued": count})
+}
+
+func (s *Server) handleListEnvLocks(w http.ResponseWriter, r *http.Request) {
+	locks, err := s.svc.ListEnvLocks(r.Context())
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"locks": locks})
+}
+
+func (s *Server) handleForceReleaseEnvLock(w http.ResponseWriter, r *http.Request) {
+	key := strings.TrimSpace(r.PathValue("key"))
+	if key == "" {
+		key = strings.TrimSpace(r.URL.Query().Get("key"))
+	}
+	released, err := s.svc.ForceReleaseEnvLock(r.Context(), key)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"released": released, "env_key": key})
 }

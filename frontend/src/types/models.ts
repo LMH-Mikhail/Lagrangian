@@ -801,6 +801,8 @@ export interface WorkflowStep {
   max_retries?: number
   timeout_sec?: number
   delivery_policy?: string
+  require_env_lock?: boolean
+  env_lock_key?: string
   enabled: boolean
 }
 
@@ -885,6 +887,23 @@ export interface RunPreflightResult {
   items: RunnerCheckItem[]
 }
 
+export interface EnvLockWaiter {
+  run_id: string
+  stage?: string
+  waiting_at: string
+}
+
+export interface EnvLockRecord {
+  env_key: string
+  holder_run_id: string
+  holder_stage?: string
+  holder_status?: string
+  holder_task_title?: string
+  acquired_at: string
+  updated_at: string
+  waiters?: EnvLockWaiter[]
+}
+
 export interface RunIssueRef {
   connection_id?: string
   key: string
@@ -920,6 +939,7 @@ export interface RunContract {
   batch_id?: string
   batch_title?: string
   batch_mode?: 'serial' | 'parallel' | string
+  target_env?: string
   goal: string
   description?: string
   acceptance_criteria: string

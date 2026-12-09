@@ -713,6 +713,15 @@ func (s *Service) prepareAutoRunSpec(ctx context.Context, store *storage.Store, 
 		contract.StepExecutionMode = normalizeStepExecutionMode(contract.StepExecutionMode)
 	}
 
+	contract.TargetEnv = strings.TrimSpace(contract.TargetEnv)
+	if len(contract.Steps) > 0 {
+		for _, st := range contract.Steps {
+			if st.Enabled && st.RequireEnvLock && runner.ResolveStepEnvLockKey(st, contract.TargetEnv) == "" {
+				return domain.AutoRun{}, nil, fmt.Errorf("%w: 步骤「%s」开启了环境锁，请填写该步骤的环境锁标识或在任务中指定「目标环境」", ErrValidation, st.Name)
+			}
+		}
+	}
+
 	schedMode := normalizeScheduleMode(in.ScheduleMode)
 	schedWindow := strings.TrimSpace(in.ScheduleWindow)
 	if schedMode == "window" && schedWindow == "" {
@@ -840,8 +849,11 @@ func (s *Service) CancelAutoRun(ctx context.Context, runID string) (domain.AutoR
 		r.FinishedAt = &now
 		return nil
 	})
-	if err == nil && s.schedulerCtx != nil {
-		go s.dispatchLocalAutoRuns(s.schedulerCtx, time.Now())
+	if err == nil {
+		_ = s.ReleaseEnvLocksByRun(context.Background(), strings.TrimSpace(runID))
+		if s.schedulerCtx != nil {
+			go s.dispatchLocalAutoRuns(s.schedulerCtx, time.Now())
+		}
 	}
 	return updated, err
 }
@@ -977,6 +989,12 @@ func (s *Service) ExecuteAutoRunNow(ctx context.Context, runID string) (domain.A
 		},
 		OnDetectDecision: func(rctx context.Context, stageName, tail string) (*domain.PendingDecisionPrompt, bool) {
 			return s.detectPendingDecisionWithLLM(rctx, stageName, tail)
+		},
+		EnvLocks: &runner.EnvLockCallbacks{
+			Acquire: s.AcquireEnvLock,
+			Release: func(rctx context.Context, envKey, runID string) {
+				_ = s.ReleaseEnvLock(rctx, envKey, runID)
+			},
 		},
 	})
 
@@ -1188,6 +1206,7 @@ func (s *Service) finalizeAutoRun(ctx context.Context, runID string, out runner.
 	}
 
 	fin := time.Now().UTC()
+	_ = s.ReleaseEnvLocksByRun(context.Background(), runID)
 	updated, err := store.UpdateAutoRun(ctx, runID, func(r *domain.AutoRun) error {
 		r.Status = out.Status
 		r.CurrentStage = out.CurrentStage
@@ -2068,6 +2087,8 @@ func normalizeWorkflowSteps(in []domain.WorkflowStep) ([]domain.WorkflowStep, er
 			MaxRetries:     retries,
 			TimeoutSec:     timeout,
 			DeliveryPolicy: policy,
+			RequireEnvLock: st.RequireEnvLock,
+			EnvLockKey:     strings.TrimSpace(st.EnvLockKey),
 			Enabled:        st.Enabled,
 		})
 	}
@@ -2211,6 +2232,7 @@ func (s *Service) AnswerAutoRunDecision(ctx context.Context, codeOrID, answer, a
 			r.FinishedAt = &fin
 			return nil
 		})
+		_ = s.ReleaseEnvLocksByRun(context.Background(), dec.RunID)
 		detail, _ := store.GetAutoRunDetail(ctx, dec.RunID)
 		return updatedDec, detail, nil
 	}

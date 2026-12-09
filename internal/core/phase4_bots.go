@@ -1065,6 +1065,9 @@ func (s *Service) StartBackgroundWorkers(ctx context.Context) {
 
 	s.syncAIBotHubAsync()
 	go s.WarmCLIProfiles(ctx)
+	if cleaned := s.CleanupStaleEnvLocks(ctx); cleaned > 0 {
+		log.Printf("[runner/env-lock] cleaned %d stale environment lock(s) on startup", cleaned)
+	}
 
 	go func() {
 		outboxTicker := time.NewTicker(10 * time.Second)

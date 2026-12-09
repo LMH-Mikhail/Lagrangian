@@ -67,6 +67,7 @@ type Service struct {
 	cronExecuted      map[string]bool
 	runCancels        map[string]context.CancelFunc
 	runnerDispatchMu  sync.Mutex
+	envLockCoord      *envLockCoordinator
 	autoLinkMu        sync.Mutex
 	autoLinkRunning   bool
 	codeHostUserCache map[string]cachedCodeHostUser

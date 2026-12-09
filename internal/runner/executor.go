@@ -43,6 +43,7 @@ type ExecuteOptions struct {
 	OnWorkspaceReady  WorkspaceReadyFunc
 	OnReview          ReviewFunc
 	OnDetectDecision  DetectDecisionFunc
+	EnvLocks          *EnvLockCallbacks
 }
 
 type ExecuteOutcome struct {
@@ -335,9 +336,6 @@ func Execute(ctx context.Context, opts ExecuteOptions) ExecuteOutcome {
 	if timeoutSec <= 0 {
 		timeoutSec = 1800
 	}
-	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
-	defer cancel()
-
 	// Materialize staged attachments into an isolated temp directory outside the git worktree
 	var stagedDir string
 	if len(opts.StagedFiles) > 0 {
@@ -359,8 +357,27 @@ func Execute(ctx context.Context, opts ExecuteOptions) ExecuteOutcome {
 	}
 
 	if len(c.Steps) > 0 {
-		return cleanupStaged(executeCustomSteps(runCtx, timeoutSec, c, opts))
+		if strings.TrimSpace(c.TargetEnv) != "" {
+			clonedSteps := make([]domain.WorkflowStep, len(c.Steps))
+			for i, st := range c.Steps {
+				st.Prompt = ReplaceEnvPlaceholders(st.Prompt, c.TargetEnv)
+				if len(st.Commands) > 0 {
+					cmds := make([]string, len(st.Commands))
+					for j, cmd := range st.Commands {
+						cmds[j] = ReplaceEnvPlaceholders(cmd, c.TargetEnv)
+					}
+					st.Commands = cmds
+				}
+				clonedSteps[i] = st
+			}
+			c.Steps = clonedSteps
+		}
+		budget := newExecBudget(timeoutSec)
+		return cleanupStaged(executeCustomSteps(ctx, budget, timeoutSec, c, opts))
 	}
+
+	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+	defer cancel()
 
 	stages := c.Stages
 	if len(stages) == 0 {
@@ -675,12 +692,12 @@ func Execute(ctx context.Context, opts ExecuteOptions) ExecuteOutcome {
 	return cleanupStaged(outcome)
 }
 
-func executeCustomSteps(runCtx context.Context, timeoutSec int, c domain.RunContract, opts ExecuteOptions) ExecuteOutcome {
+func executeCustomSteps(parentCtx context.Context, budget *execBudget, timeoutSec int, c domain.RunContract, opts ExecuteOptions) ExecuteOutcome {
 	if strings.EqualFold(strings.TrimSpace(c.StepExecutionMode), "single_session") {
-		return executeCustomSingleSession(runCtx, timeoutSec, c, opts)
+		return executeCustomSingleSession(parentCtx, budget, timeoutSec, c, opts)
 	}
 	if len(c.Edges) > 0 {
-		return executeCustomGraph(runCtx, timeoutSec, c, opts)
+		return executeCustomGraph(parentCtx, budget, timeoutSec, c, opts)
 	}
 	stageKeys := CustomStepStageKeys(c.Steps)
 	outcome := ExecuteOutcome{
@@ -725,9 +742,9 @@ func executeCustomSteps(runCtx context.Context, timeoutSec int, c domain.RunCont
 		now := time.Now().UTC()
 		emit(idx, "failed", summary, logText, nil, &now)
 		outcome.Status = "failed"
-		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		if budget.Exhausted(parentCtx.Err()) {
 			outcome.ErrorMsg = fmt.Sprintf("执行超时（上限 %ds）：%s", timeoutSec, summary)
-		} else if errors.Is(runCtx.Err(), context.Canceled) {
+		} else if errors.Is(parentCtx.Err(), context.Canceled) {
 			outcome.Status = "canceled"
 			outcome.ErrorMsg = "任务已手动取消"
 		} else {
@@ -736,14 +753,16 @@ func executeCustomSteps(runCtx context.Context, timeoutSec int, c domain.RunCont
 		return outcome
 	}
 
-	ws := initWorkspaceSet(runCtx, opts, c)
+	prepCtx, stopPrep := budget.Start(parentCtx, 0)
+	ws := initWorkspaceSet(prepCtx, opts, c)
 	defer ws.cleanupTemp()
 	workDir := ws.RootDir
 
 	// Prepare or reuse isolated worktree(s) automatically when template runs in worktree mode
 	if c.WorkspaceMode == "worktree" && len(ws.Repos) > 0 {
-		branch, wtPath, _, werr := ws.prepareWorktrees(runCtx, opts, outcome.WorkBranch)
+		branch, wtPath, _, werr := ws.prepareWorktrees(prepCtx, opts, outcome.WorkBranch)
 		if werr != nil {
+			stopPrep()
 			return failRun(0, werr.Error(), werr.Error())
 		}
 		outcome.WorkBranch = branch
@@ -754,11 +773,16 @@ func executeCustomSteps(runCtx context.Context, timeoutSec int, c domain.RunCont
 			opts.OnWorkspaceReady(branch, wtPath, outcome.RepoResults)
 		}
 	}
+	wsDesc := ws.describeForPrompt(prepCtx)
+	stopPrep()
 
 	var contextDoc strings.Builder
 	contextDoc.WriteString("# 自定义工作流执行上下文\n")
 	contextDoc.WriteString("- 场景模板: " + opts.Template.Name + " (" + opts.Template.ID + ")\n")
 	contextDoc.WriteString("- 工作区模式: " + c.WorkspaceMode + "\n")
+	if strings.TrimSpace(c.TargetEnv) != "" {
+		contextDoc.WriteString("- 目标环境: " + strings.TrimSpace(c.TargetEnv) + "\n")
+	}
 	if strings.TrimSpace(c.Goal) != "" {
 		contextDoc.WriteString("- 任务目标: " + c.Goal + "\n")
 	}
@@ -774,7 +798,7 @@ func executeCustomSteps(runCtx context.Context, timeoutSec int, c domain.RunCont
 	if opts.ExtraContext != "" {
 		contextDoc.WriteString("\n" + opts.ExtraContext + "\n")
 	}
-	contextDoc.WriteString(ws.describeForPrompt(runCtx))
+	contextDoc.WriteString(wsDesc)
 
 	if resolvedBlock := formatResolvedDecisions(opts.ResolvedDecisions); resolvedBlock != "" {
 		contextDoc.WriteString(resolvedBlock + "\n")
@@ -801,7 +825,7 @@ func executeCustomSteps(runCtx context.Context, timeoutSec int, c domain.RunCont
 			outcome.Stages[i].Status = "passed"
 			continue
 		}
-		if runCtx.Err() != nil {
+		if parentCtx.Err() != nil || budget.Exhausted(nil) {
 			return failRun(i, "执行上下文已取消或超时", stepTranscript.String())
 		}
 		stageTitle := stageKeys[i]
@@ -811,95 +835,173 @@ func executeCustomSteps(runCtx context.Context, timeoutSec int, c domain.RunCont
 			continue
 		}
 
-		stStart := time.Now().UTC()
-		emit(i, "running", "执行中…", "", &stStart, nil)
+		earlyOut := func() *ExecuteOutcome {
+			stStart := time.Now().UTC()
+			envKey := ResolveStepEnvLockKey(step, c.TargetEnv)
+			emit(i, "running", "执行中…", "", &stStart, nil)
 
-		stepCtx := runCtx
-		var stepCancel context.CancelFunc
-		if step.TimeoutSec > 0 {
-			stepCtx, stepCancel = context.WithTimeout(runCtx, time.Duration(step.TimeoutSec)*time.Second)
-		}
-
-		onFailure := strings.ToLower(strings.TrimSpace(step.OnFailure))
-		if onFailure == "" {
-			onFailure = "abort"
-		}
-
-		handleStepFailure := func(summary, logText string) (abort bool) {
-			appendTranscript(stageTitle, "FAILED", summary+"\n"+logText)
-			if onFailure == "continue" {
-				hadSoftFailure = true
-				now := time.Now().UTC()
-				emit(i, "failed", summary+"（已记录并继续下一步）", logText, &stStart, &now)
-				return false
-			}
-			return true
-		}
-
-		switch strings.ToLower(strings.TrimSpace(step.Kind)) {
-		case "agent_prompt":
-			var promptBuf strings.Builder
-			if strings.TrimSpace(c.PromptTemplate) != "" {
-				promptBuf.WriteString(strings.TrimSpace(c.PromptTemplate) + "\n\n")
-			}
-			promptBuf.WriteString(contextDoc.String() + "\n")
-			if stepTranscript.Len() > 0 {
-				promptBuf.WriteString("# 前序步骤执行结果\n" + truncateText(stepTranscript.String(), 8000) + "\n")
-			}
-			promptBuf.WriteString(fmt.Sprintf("[当前步骤：%s]\n", stageTitle))
-			if strings.TrimSpace(step.Prompt) != "" {
-				promptBuf.WriteString(strings.TrimSpace(step.Prompt))
-			} else {
-				promptBuf.WriteString("请结合上下文和前序步骤输出完成本步骤，并输出清晰简明的中文结论。")
-			}
-			promptBuf.WriteString("\n" + decisionProtocolPrompt)
-			out, err := invokeAgentCLIStream(stepCtx, opts.Runner, workDir, promptBuf.String(), func(live string) {
-				emit(i, "running", fmt.Sprintf("AI 执行中（实时日志 %d 字符）…", len([]rune(live))), truncateTail(live, 12000), &stStart, nil)
+			releaseLock, lerr := acquireStepEnvLock(parentCtx, opts, envKey, stageTitle, func(waitMsg string) {
+				emit(i, "running", waitMsg, "", &stStart, nil)
 			})
-			if stepCancel != nil {
-				stepCancel()
+			if lerr != nil {
+				out := failRun(i, "等待环境锁中断: "+lerr.Error(), stepTranscript.String())
+				return &out
 			}
-			if err != nil {
-				if handleStepFailure("AI 执行失败: "+err.Error(), out) {
-					return failRun(i, "AI 执行失败: "+err.Error(), out)
+			keepLock := false
+			defer func() { releaseLock(keepLock) }()
+
+			if envKey != "" {
+				emit(i, "running", fmt.Sprintf("已获取环境锁：%s，执行中…", envKey), "", &stStart, nil)
+			}
+
+			stepCtx, stopStep := budget.Start(parentCtx, step.TimeoutSec)
+			defer stopStep()
+
+			onFailure := strings.ToLower(strings.TrimSpace(step.OnFailure))
+			if onFailure == "" {
+				onFailure = "abort"
+			}
+
+			handleStepFailure := func(summary, logText string) (abort bool) {
+				appendTranscript(stageTitle, "FAILED", summary+"\n"+logText)
+				if onFailure == "continue" {
+					hadSoftFailure = true
+					now := time.Now().UTC()
+					emit(i, "failed", summary+"（已记录并继续下一步）", logText, &stStart, &now)
+					return false
 				}
-				continue
+				return true
 			}
-			if dec, needsDec := detectDecisionFromOutput(runCtx, opts, stageTitle, out); needsDec {
-				dec.StageSeq = i
-				dec.StageName = stageTitle
-				dec.Transcript = stepTranscript.String()
+
+			switch strings.ToLower(strings.TrimSpace(step.Kind)) {
+			case "agent_prompt":
+				var promptBuf strings.Builder
+				if strings.TrimSpace(c.PromptTemplate) != "" {
+					promptBuf.WriteString(strings.TrimSpace(c.PromptTemplate) + "\n\n")
+				}
+				promptBuf.WriteString(contextDoc.String() + "\n")
+				if stepTranscript.Len() > 0 {
+					promptBuf.WriteString("# 前序步骤执行结果\n" + truncateText(stepTranscript.String(), 8000) + "\n")
+				}
+				promptBuf.WriteString(fmt.Sprintf("[当前步骤：%s]\n", stageTitle))
+				if strings.TrimSpace(step.Prompt) != "" {
+					promptBuf.WriteString(strings.TrimSpace(step.Prompt))
+				} else {
+					promptBuf.WriteString("请结合上下文和前序步骤输出完成本步骤，并输出清晰简明的中文结论。")
+				}
+				promptBuf.WriteString("\n" + decisionProtocolPrompt)
+				out, err := invokeAgentCLIStream(stepCtx, opts.Runner, workDir, promptBuf.String(), func(live string) {
+					emit(i, "running", fmt.Sprintf("AI 执行中（实时日志 %d 字符）…", len([]rune(live))), truncateTail(live, 12000), &stStart, nil)
+				})
+				if err != nil {
+					if handleStepFailure("AI 执行失败: "+err.Error(), out) {
+						res := failRun(i, "AI 执行失败: "+err.Error(), out)
+						return &res
+					}
+					return nil
+				}
+				if dec, needsDec := detectDecisionFromOutput(stepCtx, opts, stageTitle, out); needsDec {
+					keepLock = true
+					dec.StageSeq = i
+					dec.StageName = stageTitle
+					dec.Transcript = stepTranscript.String()
+					now := time.Now().UTC()
+					emit(i, "waiting_input", "等待人工决策："+truncateLine(dec.Question, 60), out, &stStart, &now)
+					outcome.Status = "waiting_input"
+					outcome.OutputMD = strings.TrimSpace(out)
+					outcome.PendingDecision = dec
+					return &outcome
+				}
+				trimmedOut := strings.TrimSpace(out)
+				outcome.OutputMD = trimmedOut
+				// Optional attached verification commands on an agent_prompt step
+				if len(step.Commands) > 0 {
+					var cmdLog strings.Builder
+					cmdLog.WriteString(trimmedOut + "\n\n--- 附加校验命令 ---\n")
+					maxRetries := 0
+					if onFailure == "retry_with_agent" {
+						maxRetries = step.MaxRetries
+						if maxRetries <= 0 {
+							maxRetries = 1
+						}
+					}
+					passed := false
+					var failedCmd, failedOut string
+					for round := 0; round <= maxRetries; round++ {
+						allOK := true
+						for _, cmdStr := range step.Commands {
+							cOut, cErr := runShellCommand(stepCtx, workDir, cmdStr)
+							cmdLog.WriteString(fmt.Sprintf("$ %s\n%s\n", cmdStr, truncateText(cOut, 3000)))
+							if cErr != nil {
+								allOK = false
+								failedCmd = cmdStr
+								failedOut = cOut
+								break
+							}
+						}
+						if allOK {
+							passed = true
+							break
+						}
+						if round >= maxRetries {
+							break
+						}
+						outcome.FixRoundsUsed++
+						retryPrompt := fmt.Sprintf("%s\n\n[步骤 %s 附加命令失败，第 %d/%d 轮重试]\n命令 `%s` 返回失败：\n```\n%s\n```\n请根据报错调整后继续完成该步骤。",
+							promptBuf.String(), stageTitle, round+1, maxRetries, failedCmd, truncateText(failedOut, 3000))
+						rOut, rErr := invokeAgentCLI(stepCtx, opts.Runner, workDir, retryPrompt)
+						cmdLog.WriteString(fmt.Sprintf("\n--- AI 重试第 %d 轮 ---\n%s\n", round+1, truncateText(rOut, 2000)))
+						if rErr != nil {
+							failedOut = rErr.Error() + "\n" + rOut
+							break
+						}
+						outcome.OutputMD = strings.TrimSpace(rOut)
+					}
+					if !passed {
+						if handleStepFailure("附加校验命令失败: "+failedCmd, cmdLog.String()) {
+							res := failRun(i, "附加校验命令失败: "+failedCmd, cmdLog.String())
+							return &res
+						}
+						return nil
+					}
+					appendTranscript(stageTitle, "PASSED", cmdLog.String())
+					now := time.Now().UTC()
+					emit(i, "passed", fmt.Sprintf("AI 执行及 %d 条附加命令全部通过", len(step.Commands)), cmdLog.String(), &stStart, &now)
+					return nil
+				}
+				appendTranscript(stageTitle, "PASSED", trimmedOut)
 				now := time.Now().UTC()
-				emit(i, "waiting_input", "等待人工决策："+truncateLine(dec.Question, 60), out, &stStart, &now)
-				outcome.Status = "waiting_input"
-				outcome.OutputMD = strings.TrimSpace(out)
-				outcome.PendingDecision = dec
-				return outcome
-			}
-			trimmedOut := strings.TrimSpace(out)
-			outcome.OutputMD = trimmedOut
-			// Optional attached verification commands on an agent_prompt step
-			if len(step.Commands) > 0 {
-				var cmdLog strings.Builder
-				cmdLog.WriteString(trimmedOut + "\n\n--- 附加校验命令 ---\n")
-				maxRetries := 0
+				emit(i, "passed", fmt.Sprintf("AI 执行完成（输出 %d 字符）", len([]rune(trimmedOut))), trimmedOut, &stStart, &now)
+
+			case "shell_cmd":
+				cmds := step.Commands
+				if len(cmds) == 0 && len(c.VerifyCommands) > 0 {
+					cmds = c.VerifyCommands
+				}
+				if len(cmds) == 0 {
+					now := time.Now().UTC()
+					emit(i, "skipped", "未配置 Shell 命令，跳过", "", &stStart, &now)
+					return nil
+				}
+				maxRounds := 0
 				if onFailure == "retry_with_agent" {
-					maxRetries = step.MaxRetries
-					if maxRetries <= 0 {
-						maxRetries = 1
+					maxRounds = step.MaxRetries
+					if maxRounds <= 0 {
+						maxRounds = 1
 					}
 				}
+				var cmdLog strings.Builder
 				passed := false
-				var failedCmd, failedOut string
-				for round := 0; round <= maxRetries; round++ {
+				var lastFailedCmd, lastFailedOut string
+				for round := 0; round <= maxRounds; round++ {
 					allOK := true
-					for _, cmdStr := range step.Commands {
-						cOut, cErr := runShellCommand(stepCtx, workDir, cmdStr)
-						cmdLog.WriteString(fmt.Sprintf("$ %s\n%s\n", cmdStr, truncateText(cOut, 3000)))
-						if cErr != nil {
+					for _, cmdStr := range cmds {
+						out, err := runShellCommand(stepCtx, workDir, cmdStr)
+						cmdLog.WriteString(fmt.Sprintf("$ %s\n%s\n", cmdStr, truncateText(out, 3000)))
+						if err != nil {
 							allOK = false
-							failedCmd = cmdStr
-							failedOut = cOut
+							lastFailedCmd = cmdStr
+							lastFailedOut = out
 							break
 						}
 					}
@@ -907,218 +1009,138 @@ func executeCustomSteps(runCtx context.Context, timeoutSec int, c domain.RunCont
 						passed = true
 						break
 					}
-					if round >= maxRetries {
+					if round >= maxRounds {
 						break
 					}
 					outcome.FixRoundsUsed++
-					retryPrompt := fmt.Sprintf("%s\n\n[步骤 %s 附加命令失败，第 %d/%d 轮重试]\n命令 `%s` 返回失败：\n```\n%s\n```\n请根据报错调整后继续完成该步骤。",
-						promptBuf.String(), stageTitle, round+1, maxRetries, failedCmd, truncateText(failedOut, 3000))
-					rOut, rErr := invokeAgentCLI(stepCtx, opts.Runner, workDir, retryPrompt)
-					cmdLog.WriteString(fmt.Sprintf("\n--- AI 重试第 %d 轮 ---\n%s\n", round+1, truncateText(rOut, 2000)))
-					if rErr != nil {
-						failedOut = rErr.Error() + "\n" + rOut
+					fixPrompt := fmt.Sprintf("%s\n\n%s\n\n[步骤 %s 自动诊断与修复 %d/%d]\n命令 `%s` 执行失败，输出如下：\n```\n%s\n```\n请分析原因并尝试修复或给出排查结果。",
+						c.PromptTemplate, contextDoc.String(), stageTitle, round+1, maxRounds, lastFailedCmd, truncateText(lastFailedOut, 4000))
+					fixOut, fixErr := invokeAgentCLI(stepCtx, opts.Runner, workDir, fixPrompt)
+					cmdLog.WriteString(fmt.Sprintf("\n--- AI 重试修复第 %d 轮 ---\n%s\n", round+1, truncateText(fixOut, 2000)))
+					if fixErr != nil {
+						lastFailedOut = fixErr.Error() + "\n" + fixOut
 						break
 					}
-					outcome.OutputMD = strings.TrimSpace(rOut)
+					if c.WorkspaceMode == "worktree" && len(ws.Repos) > 0 {
+						scOK, scSum, df, dl, db := ws.evaluateScopeGuard(stepCtx, c)
+						outcome.DiffFiles, outcome.DiffLines, outcome.DiffSummary, lastDiffBody = df, dl, scSum, db
+						outcome.RepoResults = ws.toRepoTargets()
+						if !scOK {
+							res := failRun(i, "自动修复触发范围守卫越界拦截："+scSum, cmdLog.String())
+							return &res
+						}
+					}
 				}
 				if !passed {
-					if handleStepFailure("附加校验命令失败: "+failedCmd, cmdLog.String()) {
-						return failRun(i, "附加校验命令失败: "+failedCmd, cmdLog.String())
+					failMsg := fmt.Sprintf("命令失败：%s", lastFailedCmd)
+					if handleStepFailure(failMsg, cmdLog.String()) {
+						res := failRun(i, failMsg, cmdLog.String())
+						return &res
 					}
-					continue
+					return nil
 				}
 				appendTranscript(stageTitle, "PASSED", cmdLog.String())
 				now := time.Now().UTC()
-				emit(i, "passed", fmt.Sprintf("AI 执行及 %d 条附加命令全部通过", len(step.Commands)), cmdLog.String(), &stStart, &now)
-				continue
-			}
-			appendTranscript(stageTitle, "PASSED", trimmedOut)
-			now := time.Now().UTC()
-			emit(i, "passed", fmt.Sprintf("AI 执行完成（输出 %d 字符）", len([]rune(trimmedOut))), trimmedOut, &stStart, &now)
+				emit(i, "passed", fmt.Sprintf("全部 %d 条命令执行通过", len(cmds)), cmdLog.String(), &stStart, &now)
 
-		case "shell_cmd":
-			cmds := step.Commands
-			if len(cmds) == 0 && len(c.VerifyCommands) > 0 {
-				cmds = c.VerifyCommands
-			}
-			if len(cmds) == 0 {
-				if stepCancel != nil {
-					stepCancel()
+			case "llm_review":
+				if opts.OnReview == nil {
+					outcome.ReviewPassed = true
+					now := time.Now().UTC()
+					emit(i, "skipped", "未注入大模型审校器，跳过", "", &stStart, &now)
+					return nil
 				}
-				now := time.Now().UTC()
-				emit(i, "skipped", "未配置 Shell 命令，跳过", "", &stStart, &now)
-				continue
-			}
-			maxRounds := 0
-			if onFailure == "retry_with_agent" {
-				maxRounds = step.MaxRetries
-				if maxRounds <= 0 {
-					maxRounds = 1
-				}
-			}
-			var cmdLog strings.Builder
-			passed := false
-			var lastFailedCmd, lastFailedOut string
-			for round := 0; round <= maxRounds; round++ {
-				allOK := true
-				for _, cmdStr := range cmds {
-					out, err := runShellCommand(stepCtx, workDir, cmdStr)
-					cmdLog.WriteString(fmt.Sprintf("$ %s\n%s\n", cmdStr, truncateText(out, 3000)))
-					if err != nil {
-						allOK = false
-						lastFailedCmd = cmdStr
-						lastFailedOut = out
-						break
+				reviewContract := c
+				if strings.TrimSpace(step.Prompt) != "" {
+					if strings.TrimSpace(reviewContract.AcceptanceCriteria) != "" {
+						reviewContract.AcceptanceCriteria += "\n\n[审校/汇总要求]\n" + strings.TrimSpace(step.Prompt)
+					} else {
+						reviewContract.AcceptanceCriteria = strings.TrimSpace(step.Prompt)
 					}
 				}
-				if allOK {
-					passed = true
-					break
+				reviewInput := stepTranscript.String()
+				if strings.TrimSpace(reviewInput) == "" {
+					reviewInput = outcome.OutputMD
 				}
-				if round >= maxRounds {
-					break
+				revOK, revMD := opts.OnReview(stepCtx, reviewContract, outcome.DiffSummary, lastDiffBody, reviewInput)
+				outcome.ReviewPassed = revOK
+				outcome.ReviewMD = revMD
+				if strings.TrimSpace(outcome.OutputMD) == "" && strings.TrimSpace(revMD) != "" {
+					outcome.OutputMD = revMD
 				}
-				outcome.FixRoundsUsed++
-				fixPrompt := fmt.Sprintf("%s\n\n%s\n\n[步骤 %s 自动诊断与修复 %d/%d]\n命令 `%s` 执行失败，输出如下：\n```\n%s\n```\n请分析原因并尝试修复或给出排查结果。",
-					c.PromptTemplate, contextDoc.String(), stageTitle, round+1, maxRounds, lastFailedCmd, truncateText(lastFailedOut, 4000))
-				fixOut, fixErr := invokeAgentCLI(stepCtx, opts.Runner, workDir, fixPrompt)
-				cmdLog.WriteString(fmt.Sprintf("\n--- AI 重试修复第 %d 轮 ---\n%s\n", round+1, truncateText(fixOut, 2000)))
-				if fixErr != nil {
-					lastFailedOut = fixErr.Error() + "\n" + fixOut
-					break
-				}
-				if c.WorkspaceMode == "worktree" && len(ws.Repos) > 0 {
-					scOK, scSum, df, dl, db := ws.evaluateScopeGuard(stepCtx, c)
-					outcome.DiffFiles, outcome.DiffLines, outcome.DiffSummary, lastDiffBody = df, dl, scSum, db
-					outcome.RepoResults = ws.toRepoTargets()
-					if !scOK {
-						if stepCancel != nil {
-							stepCancel()
-						}
-						return failRun(i, "自动修复触发范围守卫越界拦截："+scSum, cmdLog.String())
+				appendTranscript(stageTitle, func() string {
+					if revOK {
+						return "PASSED"
 					}
-				}
-			}
-			if stepCancel != nil {
-				stepCancel()
-			}
-			if !passed {
-				failMsg := fmt.Sprintf("命令失败：%s", lastFailedCmd)
-				if handleStepFailure(failMsg, cmdLog.String()) {
-					return failRun(i, failMsg, cmdLog.String())
-				}
-				continue
-			}
-			appendTranscript(stageTitle, "PASSED", cmdLog.String())
-			now := time.Now().UTC()
-			emit(i, "passed", fmt.Sprintf("全部 %d 条命令执行通过", len(cmds)), cmdLog.String(), &stStart, &now)
-
-		case "llm_review":
-			if opts.OnReview == nil {
-				if stepCancel != nil {
-					stepCancel()
-				}
-				outcome.ReviewPassed = true
+					return "NEEDS_REVIEW"
+				}(), revMD)
 				now := time.Now().UTC()
-				emit(i, "skipped", "未注入大模型审校器，跳过", "", &stStart, &now)
-				continue
-			}
-			reviewContract := c
-			if strings.TrimSpace(step.Prompt) != "" {
-				if strings.TrimSpace(reviewContract.AcceptanceCriteria) != "" {
-					reviewContract.AcceptanceCriteria += "\n\n[审校/汇总要求]\n" + strings.TrimSpace(step.Prompt)
-				} else {
-					reviewContract.AcceptanceCriteria = strings.TrimSpace(step.Prompt)
-				}
-			}
-			reviewInput := stepTranscript.String()
-			if strings.TrimSpace(reviewInput) == "" {
-				reviewInput = outcome.OutputMD
-			}
-			revOK, revMD := opts.OnReview(stepCtx, reviewContract, outcome.DiffSummary, lastDiffBody, reviewInput)
-			if stepCancel != nil {
-				stepCancel()
-			}
-			outcome.ReviewPassed = revOK
-			outcome.ReviewMD = revMD
-			if strings.TrimSpace(outcome.OutputMD) == "" && strings.TrimSpace(revMD) != "" {
-				outcome.OutputMD = revMD
-			}
-			appendTranscript(stageTitle, func() string {
 				if revOK {
-					return "PASSED"
+					emit(i, "passed", "大模型汇总/审校通过", revMD, &stStart, &now)
+				} else if onFailure == "abort" {
+					res := failRun(i, "大模型审校未通过", revMD)
+					return &res
+				} else {
+					hadSoftFailure = true
+					emit(i, "failed", "大模型审校标记需人工复核", revMD, &stStart, &now)
 				}
-				return "NEEDS_REVIEW"
-			}(), revMD)
-			now := time.Now().UTC()
-			if revOK {
-				emit(i, "passed", "大模型汇总/审校通过", revMD, &stStart, &now)
-			} else if onFailure == "abort" {
-				return failRun(i, "大模型审校未通过", revMD)
-			} else {
-				hadSoftFailure = true
-				emit(i, "failed", "大模型审校标记需人工复核", revMD, &stStart, &now)
-			}
 
-		case "scope_guard":
-			ok, summary, diffFiles, diffLines, diffBody := ws.evaluateScopeGuard(stepCtx, c)
-			if stepCancel != nil {
-				stepCancel()
-			}
-			outcome.DiffFiles = diffFiles
-			outcome.DiffLines = diffLines
-			outcome.DiffSummary = summary
-			outcome.RepoResults = ws.toRepoTargets()
-			lastDiffBody = diffBody
-			if !ok {
-				if handleStepFailure("范围守卫拦截："+summary, diffBody) {
-					return failRun(i, "范围守卫拦截："+summary, diffBody)
+			case "scope_guard":
+				ok, summary, diffFiles, diffLines, diffBody := ws.evaluateScopeGuard(stepCtx, c)
+				outcome.DiffFiles = diffFiles
+				outcome.DiffLines = diffLines
+				outcome.DiffSummary = summary
+				outcome.RepoResults = ws.toRepoTargets()
+				lastDiffBody = diffBody
+				if !ok {
+					if handleStepFailure("范围守卫拦截："+summary, diffBody) {
+						res := failRun(i, "范围守卫拦截："+summary, diffBody)
+						return &res
+					}
+					return nil
 				}
-				continue
-			}
-			appendTranscript(stageTitle, "PASSED", summary)
-			now := time.Now().UTC()
-			emit(i, "passed", summary, diffBody, &stStart, &now)
-
-		case "deliver":
-			if c.WorkspaceMode == "readonly" {
-				if stepCancel != nil {
-					stepCancel()
-				}
+				appendTranscript(stageTitle, "PASSED", summary)
 				now := time.Now().UTC()
-				emit(i, "passed", "只读执行结论已归档（零代码改动）", "", &stStart, &now)
-				continue
-			}
-			policy := strings.TrimSpace(step.DeliveryPolicy)
-			if policy == "" {
-				policy = strings.TrimSpace(opts.Run.DeliveryPolicy)
-			}
-			if policy == "" {
-				policy = opts.Template.DeliveryPolicy
-			}
-			primarySHA, deliverLog, derr := ws.deliverChanges(stepCtx, opts.Template.ID, c.Goal, policy, outcome.ReviewPassed, outcome.ReviewMD)
-			if stepCancel != nil {
-				stepCancel()
-			}
-			if derr != nil {
-				return failRun(i, derr.Error(), deliverLog)
-			}
-			outcome.CommitSHA = primarySHA
-			outcome.RepoResults = ws.toRepoTargets()
-			now := time.Now().UTC()
-			emit(i, "passed", deliverLog, deliverLog, &stStart, &now)
+				emit(i, "passed", summary, diffBody, &stStart, &now)
 
-		default:
-			if stepCancel != nil {
-				stepCancel()
+			case "deliver":
+				if c.WorkspaceMode == "readonly" {
+					now := time.Now().UTC()
+					emit(i, "passed", "只读执行结论已归档（零代码改动）", "", &stStart, &now)
+					return nil
+				}
+				policy := strings.TrimSpace(step.DeliveryPolicy)
+				if policy == "" {
+					policy = strings.TrimSpace(opts.Run.DeliveryPolicy)
+				}
+				if policy == "" {
+					policy = opts.Template.DeliveryPolicy
+				}
+				primarySHA, deliverLog, derr := ws.deliverChanges(stepCtx, opts.Template.ID, c.Goal, policy, outcome.ReviewPassed, outcome.ReviewMD)
+				if derr != nil {
+					res := failRun(i, derr.Error(), deliverLog)
+					return &res
+				}
+				outcome.CommitSHA = primarySHA
+				outcome.RepoResults = ws.toRepoTargets()
+				now := time.Now().UTC()
+				emit(i, "passed", deliverLog, deliverLog, &stStart, &now)
+
+			default:
+				now := time.Now().UTC()
+				emit(i, "skipped", fmt.Sprintf("未识别的步骤类型 %q，跳过", step.Kind), "", &stStart, &now)
 			}
-			now := time.Now().UTC()
-			emit(i, "skipped", fmt.Sprintf("未识别的步骤类型 %q，跳过", step.Kind), "", &stStart, &now)
+			return nil
+		}()
+		if earlyOut != nil {
+			return *earlyOut
 		}
 	}
 
 	if c.WorkspaceMode == "worktree" && len(ws.Repos) > 0 {
-		syncBr, syncSHA, syncDiff := ws.syncRepoStates(runCtx)
+		syncCtx, stopSync := budget.Start(parentCtx, 0)
+		syncBr, syncSHA, syncDiff := ws.syncRepoStates(syncCtx)
+		stopSync()
 		if syncBr != "" {
 			outcome.WorkBranch = syncBr
 		}
@@ -1143,10 +1165,12 @@ func executeCustomSteps(runCtx context.Context, timeoutSec int, c domain.RunCont
 	return outcome
 }
 
-// executeCustomSingleSession compiles all enabled custom workflow steps into a
-// single ordered SOP prompt executed inside one continuous AI session, then
-// runs any explicit post-session gates (scope_guard / llm_review / deliver).
-func executeCustomSingleSession(runCtx context.Context, timeoutSec int, c domain.RunContract, opts ExecuteOptions) ExecuteOutcome {
+// executeCustomSingleSession compiles enabled custom workflow steps into a
+// continuous AI session (or contiguous segments split at step-level environment
+// lock boundaries so unlocked prefix/suffix steps run concurrently while locked
+// steps acquire/release their environment lock strictly), then runs any
+// explicit post-session gates (scope_guard / llm_review / deliver).
+func executeCustomSingleSession(parentCtx context.Context, budget *execBudget, timeoutSec int, c domain.RunContract, opts ExecuteOptions) ExecuteOutcome {
 	stageKeys := CustomStepStageKeysForMode(c.Steps, "single_session")
 	outcome := ExecuteOutcome{
 		Status:       "running",
@@ -1190,9 +1214,9 @@ func executeCustomSingleSession(runCtx context.Context, timeoutSec int, c domain
 		now := time.Now().UTC()
 		emit(idx, "failed", summary, logText, nil, &now)
 		outcome.Status = "failed"
-		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		if budget.Exhausted(parentCtx.Err()) {
 			outcome.ErrorMsg = fmt.Sprintf("执行超时（上限 %ds）：%s", timeoutSec, summary)
-		} else if errors.Is(runCtx.Err(), context.Canceled) {
+		} else if errors.Is(parentCtx.Err(), context.Canceled) {
 			outcome.Status = "canceled"
 			outcome.ErrorMsg = "任务已手动取消"
 		} else {
@@ -1201,12 +1225,14 @@ func executeCustomSingleSession(runCtx context.Context, timeoutSec int, c domain
 		return outcome
 	}
 
-	ws := initWorkspaceSet(runCtx, opts, c)
+	prepCtx, stopPrep := budget.Start(parentCtx, 0)
+	ws := initWorkspaceSet(prepCtx, opts, c)
 	defer ws.cleanupTemp()
 	workDir := ws.RootDir
 	if c.WorkspaceMode == "worktree" && len(ws.Repos) > 0 {
-		branch, wtPath, _, werr := ws.prepareWorktrees(runCtx, opts, outcome.WorkBranch)
+		branch, wtPath, _, werr := ws.prepareWorktrees(prepCtx, opts, outcome.WorkBranch)
 		if werr != nil {
+			stopPrep()
 			return failRun(0, werr.Error(), werr.Error())
 		}
 		outcome.WorkBranch = branch
@@ -1217,178 +1243,396 @@ func executeCustomSingleSession(runCtx context.Context, timeoutSec int, c domain
 			opts.OnWorkspaceReady(branch, wtPath, outcome.RepoResults)
 		}
 	}
+	stopPrep()
 
-	var sop strings.Builder
-	if strings.TrimSpace(c.PromptTemplate) != "" {
-		sop.WriteString(strings.TrimSpace(c.PromptTemplate) + "\n\n")
-	}
-	sop.WriteString("# 工作流执行上下文\n")
-	sop.WriteString("- 模板: " + opts.Template.Name + " (" + opts.Template.ID + ")\n")
-	sop.WriteString("- 工作区模式: " + c.WorkspaceMode + "\n")
-	if strings.TrimSpace(c.Goal) != "" {
-		sop.WriteString("- 任务目标: " + c.Goal + "\n")
-	}
-	if strings.TrimSpace(c.AcceptanceCriteria) != "" {
-		sop.WriteString("- 验收标准: " + c.AcceptanceCriteria + "\n")
-	}
-	if opts.ExtraContext != "" {
-		sop.WriteString("\n" + opts.ExtraContext + "\n")
-	}
-	sop.WriteString(ws.describeForPrompt(runCtx))
-
-	if strings.TrimSpace(opts.ResumeTranscript) != "" {
-		sop.WriteString("\n# 挂起前已执行的进展快照（请基于以下已完成工作继续推进，勿重复已完成操作）\n")
-		sop.WriteString(truncateText(strings.TrimSpace(opts.ResumeTranscript), 8000) + "\n")
-	}
-
-	if resolvedBlock := formatResolvedDecisions(opts.ResolvedDecisions); resolvedBlock != "" {
-		sop.WriteString(resolvedBlock + "\n")
+	buildBaseContext := func(wsCtx context.Context) string {
+		var base strings.Builder
+		if strings.TrimSpace(c.PromptTemplate) != "" {
+			base.WriteString(strings.TrimSpace(c.PromptTemplate) + "\n\n")
+		}
+		base.WriteString("# 工作流执行上下文\n")
+		base.WriteString("- 模板: " + opts.Template.Name + " (" + opts.Template.ID + ")\n")
+		base.WriteString("- 工作区模式: " + c.WorkspaceMode + "\n")
+		if strings.TrimSpace(c.TargetEnv) != "" {
+			base.WriteString("- 目标环境: " + strings.TrimSpace(c.TargetEnv) + "\n")
+		}
+		if strings.TrimSpace(c.Goal) != "" {
+			base.WriteString("- 任务目标: " + c.Goal + "\n")
+		}
+		if strings.TrimSpace(c.AcceptanceCriteria) != "" {
+			base.WriteString("- 验收标准: " + c.AcceptanceCriteria + "\n")
+		}
+		if opts.ExtraContext != "" {
+			base.WriteString("\n" + opts.ExtraContext + "\n")
+		}
+		base.WriteString(ws.describeForPrompt(wsCtx))
+		if resolvedBlock := formatResolvedDecisions(opts.ResolvedDecisions); resolvedBlock != "" {
+			base.WriteString(resolvedBlock + "\n")
+		}
+		return base.String()
 	}
 
 	execSteps, postSteps := singleSessionStepPartitions(c.Steps)
-	stepNum := len(execSteps)
-	if len(c.Edges) > 0 {
-		graphSOP, ps, n := buildGraphSOPSection(c.Steps, c.Edges)
-		sop.WriteString(graphSOP)
-		postSteps = ps
-		stepNum = n
-	} else {
-		sop.WriteString("\n# 请在本次会话中严格按以下流程步骤依次连续执行，并在最终结果中逐项汇报每一步的执行结果\n")
-		for idx, st := range execSteps {
-			sop.WriteString(fmt.Sprintf("\n## 步骤 %d：%s\n", idx+1, st.Name))
-			if strings.TrimSpace(st.Prompt) != "" {
-				sop.WriteString(strings.TrimSpace(st.Prompt) + "\n")
-			}
-			if len(st.Commands) > 0 {
-				sop.WriteString("需执行的命令：\n```bash\n" + strings.Join(st.Commands, "\n") + "\n```\n")
-			}
-			if st.OnFailure == "continue" {
-				sop.WriteString("（本步若出现异常，记录事实后继续执行后续步骤，不要中途放弃。）\n")
-			}
-		}
-	}
-	if stepNum > 0 {
-		sop.WriteString("\n" + stepProgressProtocolPrompt)
-	}
-	sop.WriteString("\n" + decisionProtocolPrompt)
-
 	execCount := len(execSteps)
 	if execCount == 0 {
 		execCount = 1
 	}
 
-	stStart := time.Now().UTC()
-	activeIdx := 0
-	stepStartTimes := make([]*time.Time, execCount)
-	stepStartTimes[0] = &stStart
-	emit(0, "running", "正在执行中…", "", &stStart, nil)
+	segments, hasEnvLock := partitionSingleSessionSegments(execSteps, c.TargetEnv)
+	if !hasEnvLock || opts.EnvLocks == nil {
+		// Original unified single-session path (zero overhead when no env locks are used)
+		segCtx, stopSeg := budget.Start(parentCtx, 0)
+		defer stopSeg()
 
-	out, err := invokeAgentCLIStream(runCtx, opts.Runner, workDir, sop.String(), func(live string) {
-		nowTick := time.Now().UTC()
-		prog := parseStepMarkers(live, execCount)
-		liveTail := truncateTail(live, 12000)
-
-		// Update any steps explicitly completed via [[STEP_DONE:k:status]]
-		for k, doneRes := range prog.Done {
-			idx := k - 1
-			if idx < 0 || idx >= execCount {
-				continue
-			}
-			stStartRef := stepStartTimes[idx]
-			if stStartRef == nil {
-				tCopy := nowTick
-				stepStartTimes[idx] = &tCopy
-				stStartRef = &tCopy
-			}
-			sum := doneRes.Summary
-			if sum == "" {
-				sum = "已完成"
-			}
-			if outcome.Stages[idx].Status != doneRes.Status || outcome.Stages[idx].Summary != sum {
-				emit(idx, doneRes.Status, sum, "", stStartRef, &nowTick)
-			}
+		var sop strings.Builder
+		sop.WriteString(buildBaseContext(segCtx))
+		if strings.TrimSpace(opts.ResumeTranscript) != "" {
+			sop.WriteString("\n# 挂起前已执行的进展快照（请基于以下已完成工作继续推进，勿重复已完成操作）\n")
+			sop.WriteString(truncateText(strings.TrimSpace(opts.ResumeTranscript), 8000) + "\n")
 		}
-
-		// Advance active step index when [[STEP_START:k]] or [[STEP_DONE:k]] moves forward
-		if prog.CurrentActive >= 1 && prog.CurrentActive <= execCount {
-			nextIdx := prog.CurrentActive - 1
-			for prev := 0; prev < nextIdx; prev++ {
-				if outcome.Stages[prev].Status == "running" || outcome.Stages[prev].Status == "pending" {
-					pStart := stepStartTimes[prev]
-					if pStart == nil {
-						tCopy := nowTick
-						stepStartTimes[prev] = &tCopy
-						pStart = &tCopy
-					}
-					emit(prev, "passed", "已完成，已进入后续步骤", "", pStart, &nowTick)
+		stepNum := len(execSteps)
+		if len(c.Edges) > 0 {
+			graphSOP, ps, n := buildGraphSOPSection(c.Steps, c.Edges)
+			sop.WriteString(graphSOP)
+			postSteps = ps
+			stepNum = n
+		} else {
+			sop.WriteString("\n# 请在本次会话中严格按以下流程步骤依次连续执行，并在最终结果中逐项汇报每一步的执行结果\n")
+			for idx, st := range execSteps {
+				sop.WriteString(fmt.Sprintf("\n## 步骤 %d：%s\n", idx+1, st.Name))
+				if strings.TrimSpace(st.Prompt) != "" {
+					sop.WriteString(strings.TrimSpace(st.Prompt) + "\n")
+				}
+				if len(st.Commands) > 0 {
+					sop.WriteString("需执行的命令：\n```bash\n" + strings.Join(st.Commands, "\n") + "\n```\n")
+				}
+				if st.OnFailure == "continue" {
+					sop.WriteString("（本步若出现异常，记录事实后继续执行后续步骤，不要中途放弃。）\n")
 				}
 			}
-			activeIdx = nextIdx
 		}
-		if stepStartTimes[activeIdx] == nil {
-			tCopy := nowTick
-			stepStartTimes[activeIdx] = &tCopy
+		if stepNum > 0 {
+			sop.WriteString("\n" + stepProgressProtocolPrompt)
 		}
-		if outcome.Stages[activeIdx].Status != "passed" && outcome.Stages[activeIdx].Status != "failed" && outcome.Stages[activeIdx].Status != "skipped" {
-			emit(activeIdx, "running", fmt.Sprintf("执行中（实时日志 %d 字符）…", len([]rune(live))), liveTail, stepStartTimes[activeIdx], nil)
-		}
-	})
-	if err != nil {
-		return failRun(activeIdx, "单次会话执行失败: "+err.Error(), out)
-	}
-	if dec, needsDec := detectDecisionFromOutput(runCtx, opts, stageKeys[activeIdx], out); needsDec {
-		dec.StageSeq = activeIdx
-		dec.StageName = stageKeys[activeIdx]
-		dec.Transcript = truncateText(stripStepMarkers(strings.TrimSpace(out)), 8000)
-		now := time.Now().UTC()
-		emit(activeIdx, "waiting_input", "等待人工决策："+truncateLine(dec.Question, 60), stripStepMarkers(out), stepStartTimes[activeIdx], &now)
-		outcome.Status = "waiting_input"
-		outcome.OutputMD = stripStepMarkers(strings.TrimSpace(out))
-		outcome.PendingDecision = dec
-		return outcome
-	}
+		sop.WriteString("\n" + decisionProtocolPrompt)
 
-	finalProg := parseStepMarkers(out, execCount)
-	outcome.OutputMD = stripStepMarkers(strings.TrimSpace(out))
-	extracted := extractStepSectionsFromMarkdown(outcome.OutputMD, execCount)
-	now := time.Now().UTC()
-	for i := 0; i < execCount; i++ {
-		k := i + 1
-		stStatus := "passed"
-		stSummary := ""
-		stLog := ""
-		if doneRes, ok := finalProg.Done[k]; ok {
-			stStatus = doneRes.Status
-			stSummary = doneRes.Summary
+		stStart := time.Now().UTC()
+		activeIdx := 0
+		stepStartTimes := make([]*time.Time, execCount)
+		stepStartTimes[0] = &stStart
+		emit(0, "running", "正在执行中…", "", &stStart, nil)
+
+		out, err := invokeAgentCLIStream(segCtx, opts.Runner, workDir, sop.String(), func(live string) {
+			nowTick := time.Now().UTC()
+			prog := parseStepMarkers(live, execCount)
+			liveTail := truncateTail(live, 12000)
+
+			for k, doneRes := range prog.Done {
+				idx := k - 1
+				if idx < 0 || idx >= execCount {
+					continue
+				}
+				stStartRef := stepStartTimes[idx]
+				if stStartRef == nil {
+					tCopy := nowTick
+					stepStartTimes[idx] = &tCopy
+					stStartRef = &tCopy
+				}
+				sum := doneRes.Summary
+				if sum == "" {
+					sum = "已完成"
+				}
+				if outcome.Stages[idx].Status != doneRes.Status || outcome.Stages[idx].Summary != sum {
+					emit(idx, doneRes.Status, sum, "", stStartRef, &nowTick)
+				}
+			}
+
+			if prog.CurrentActive >= 1 && prog.CurrentActive <= execCount {
+				nextIdx := prog.CurrentActive - 1
+				for prev := 0; prev < nextIdx; prev++ {
+					if outcome.Stages[prev].Status == "running" || outcome.Stages[prev].Status == "pending" {
+						pStart := stepStartTimes[prev]
+						if pStart == nil {
+							tCopy := nowTick
+							stepStartTimes[prev] = &tCopy
+							pStart = &tCopy
+						}
+						emit(prev, "passed", "已完成，已进入后续步骤", "", pStart, &nowTick)
+					}
+				}
+				activeIdx = nextIdx
+			}
+			if stepStartTimes[activeIdx] == nil {
+				tCopy := nowTick
+				stepStartTimes[activeIdx] = &tCopy
+			}
+			if outcome.Stages[activeIdx].Status != "passed" && outcome.Stages[activeIdx].Status != "failed" && outcome.Stages[activeIdx].Status != "skipped" {
+				emit(activeIdx, "running", fmt.Sprintf("执行中（实时日志 %d 字符）…", len([]rune(live))), liveTail, stepStartTimes[activeIdx], nil)
+			}
+		})
+		stopSeg()
+		if err != nil {
+			return failRun(activeIdx, "单次会话执行失败: "+err.Error(), out)
 		}
-		if sec, ok := extracted[k]; ok {
+		if dec, needsDec := detectDecisionFromOutput(parentCtx, opts, stageKeys[activeIdx], out); needsDec {
+			dec.StageSeq = activeIdx
+			dec.StageName = stageKeys[activeIdx]
+			dec.Transcript = truncateText(stripStepMarkers(strings.TrimSpace(out)), 8000)
+			now := time.Now().UTC()
+			emit(activeIdx, "waiting_input", "等待人工决策："+truncateLine(dec.Question, 60), stripStepMarkers(out), stepStartTimes[activeIdx], &now)
+			outcome.Status = "waiting_input"
+			outcome.OutputMD = stripStepMarkers(strings.TrimSpace(out))
+			outcome.PendingDecision = dec
+			return outcome
+		}
+
+		finalProg := parseStepMarkers(out, execCount)
+		outcome.OutputMD = stripStepMarkers(strings.TrimSpace(out))
+		extracted := extractStepSectionsFromMarkdown(outcome.OutputMD, execCount)
+		now := time.Now().UTC()
+		for i := 0; i < execCount; i++ {
+			k := i + 1
+			stStatus := "passed"
+			stSummary := ""
+			stLog := ""
+			if doneRes, ok := finalProg.Done[k]; ok {
+				stStatus = doneRes.Status
+				stSummary = doneRes.Summary
+			}
+			if sec, ok := extracted[k]; ok {
+				if stSummary == "" {
+					stSummary = sec.Summary
+				}
+				if sec.Body != "" {
+					stLog = sec.Body
+				}
+			}
 			if stSummary == "" {
-				stSummary = sec.Summary
+				if execCount == 1 {
+					stSummary = firstSubstantiveSummaryLine(outcome.OutputMD, 120)
+				}
+				if stSummary == "" {
+					stSummary = "已完成"
+				}
 			}
-			if sec.Body != "" {
-				stLog = sec.Body
+			if stLog == "" {
+				if i == execCount-1 && outcome.OutputMD != "" {
+					stLog = outcome.OutputMD
+				} else {
+					stLog = stSummary
+				}
+			}
+			sStart := stepStartTimes[i]
+			if sStart == nil {
+				sStart = &stStart
+			}
+			emit(i, stStatus, stSummary, stLog, sStart, &now)
+		}
+	} else {
+		// Segmented single-session path: split strictly at environment lock boundaries
+		var segTranscript strings.Builder
+		if strings.TrimSpace(opts.ResumeTranscript) != "" {
+			segTranscript.WriteString(strings.TrimSpace(opts.ResumeTranscript) + "\n\n")
+		}
+		var allOutputs []string
+		stepStartTimes := make([]*time.Time, execCount)
+
+		for _, seg := range segments {
+			segEndIdx := seg.StartIdx + len(seg.Steps)
+			if opts.ResumeFromSeq > 0 && segEndIdx <= opts.ResumeFromSeq {
+				for idx := seg.StartIdx; idx < segEndIdx; idx++ {
+					outcome.Stages[idx].Status = "passed"
+				}
+				continue
+			}
+
+			segFirstIdx := seg.StartIdx
+			segSteps := seg.Steps
+			if opts.ResumeFromSeq > seg.StartIdx {
+				for idx := seg.StartIdx; idx < opts.ResumeFromSeq && idx < segEndIdx; idx++ {
+					outcome.Stages[idx].Status = "passed"
+				}
+				offset := opts.ResumeFromSeq - seg.StartIdx
+				segFirstIdx = opts.ResumeFromSeq
+				segSteps = seg.Steps[offset:]
+			}
+			if len(segSteps) == 0 {
+				continue
+			}
+
+			earlyOut := func() *ExecuteOutcome {
+				if parentCtx.Err() != nil || budget.Exhausted(nil) {
+					res := failRun(segFirstIdx, "执行上下文已取消或超时", segTranscript.String())
+					return &res
+				}
+				segStart := time.Now().UTC()
+				stepStartTimes[segFirstIdx] = &segStart
+				emit(segFirstIdx, "running", "正在执行中…", "", &segStart, nil)
+
+				releaseLock, lerr := acquireStepEnvLock(parentCtx, opts, seg.EnvKey, stageKeys[segFirstIdx], func(waitMsg string) {
+					emit(segFirstIdx, "running", waitMsg, "", &segStart, nil)
+				})
+				if lerr != nil {
+					res := failRun(segFirstIdx, "等待环境锁中断: "+lerr.Error(), segTranscript.String())
+					return &res
+				}
+				keepLock := false
+				defer func() { releaseLock(keepLock) }()
+
+				if seg.EnvKey != "" {
+					emit(segFirstIdx, "running", fmt.Sprintf("已获取环境锁：%s，执行中…", seg.EnvKey), "", &segStart, nil)
+				}
+
+				segCtx, stopSeg := budget.Start(parentCtx, 0)
+				defer stopSeg()
+
+				var sop strings.Builder
+				sop.WriteString(buildBaseContext(segCtx))
+				if segTranscript.Len() > 0 {
+					sop.WriteString("\n# 前序阶段已完成进展快照（请基于当前工作区与以下结论继续推进，勿重复已完成步骤）\n")
+					sop.WriteString(truncateText(strings.TrimSpace(segTranscript.String()), 8000) + "\n")
+				}
+				if seg.EnvKey != "" {
+					sop.WriteString(fmt.Sprintf("\n# 本分段已独占环境锁：%s\n请仅完成以下本分段步骤并尽快输出清晰结果，完成后平台会自动释放该环境锁供其他排队任务使用。\n", seg.EnvKey))
+				}
+				sop.WriteString("\n# 请在本次会话中严格按以下流程步骤依次连续执行，并在最终结果中逐项汇报每一步的执行结果\n")
+				for j, st := range segSteps {
+					stepNumber := segFirstIdx + j + 1
+					sop.WriteString(fmt.Sprintf("\n## 步骤 %d：%s\n", stepNumber, st.Name))
+					if strings.TrimSpace(st.Prompt) != "" {
+						sop.WriteString(strings.TrimSpace(st.Prompt) + "\n")
+					}
+					if len(st.Commands) > 0 {
+						sop.WriteString("需执行的命令：\n```bash\n" + strings.Join(st.Commands, "\n") + "\n```\n")
+					}
+					if st.OnFailure == "continue" {
+						sop.WriteString("（本步若出现异常，记录事实后继续执行后续步骤，不要中途放弃。）\n")
+					}
+				}
+				sop.WriteString("\n" + stepProgressProtocolPrompt)
+				sop.WriteString("\n" + decisionProtocolPrompt)
+
+				activeIdx := segFirstIdx
+				out, err := invokeAgentCLIStream(segCtx, opts.Runner, workDir, sop.String(), func(live string) {
+					nowTick := time.Now().UTC()
+					prog := parseStepMarkers(live, execCount)
+					liveTail := truncateTail(live, 12000)
+
+					for k, doneRes := range prog.Done {
+						idx := k - 1
+						if idx < segFirstIdx || idx >= segEndIdx {
+							continue
+						}
+						stStartRef := stepStartTimes[idx]
+						if stStartRef == nil {
+							tCopy := nowTick
+							stepStartTimes[idx] = &tCopy
+							stStartRef = &tCopy
+						}
+						sum := doneRes.Summary
+						if sum == "" {
+							sum = "已完成"
+						}
+						if outcome.Stages[idx].Status != doneRes.Status || outcome.Stages[idx].Summary != sum {
+							emit(idx, doneRes.Status, sum, "", stStartRef, &nowTick)
+						}
+					}
+
+					if prog.CurrentActive >= segFirstIdx+1 && prog.CurrentActive <= segEndIdx {
+						nextIdx := prog.CurrentActive - 1
+						for prev := segFirstIdx; prev < nextIdx; prev++ {
+							if outcome.Stages[prev].Status == "running" || outcome.Stages[prev].Status == "pending" {
+								pStart := stepStartTimes[prev]
+								if pStart == nil {
+									tCopy := nowTick
+									stepStartTimes[prev] = &tCopy
+									pStart = &tCopy
+								}
+								emit(prev, "passed", "已完成，已进入后续步骤", "", pStart, &nowTick)
+							}
+						}
+						activeIdx = nextIdx
+					}
+					if stepStartTimes[activeIdx] == nil {
+						tCopy := nowTick
+						stepStartTimes[activeIdx] = &tCopy
+					}
+					if outcome.Stages[activeIdx].Status != "passed" && outcome.Stages[activeIdx].Status != "failed" && outcome.Stages[activeIdx].Status != "skipped" {
+						emit(activeIdx, "running", fmt.Sprintf("执行中（实时日志 %d 字符）…", len([]rune(live))), liveTail, stepStartTimes[activeIdx], nil)
+					}
+				})
+				if err != nil {
+					res := failRun(activeIdx, "单次会话分段执行失败: "+err.Error(), out)
+					return &res
+				}
+				if dec, needsDec := detectDecisionFromOutput(segCtx, opts, stageKeys[activeIdx], out); needsDec {
+					keepLock = true
+					cleanedOut := stripStepMarkers(strings.TrimSpace(out))
+					dec.StageSeq = activeIdx
+					dec.StageName = stageKeys[activeIdx]
+					combinedSnap := strings.TrimSpace(segTranscript.String() + "\n" + cleanedOut)
+					dec.Transcript = truncateText(combinedSnap, 8000)
+					now := time.Now().UTC()
+					emit(activeIdx, "waiting_input", "等待人工决策："+truncateLine(dec.Question, 60), cleanedOut, stepStartTimes[activeIdx], &now)
+					outcome.Status = "waiting_input"
+					outcome.OutputMD = cleanedOut
+					outcome.PendingDecision = dec
+					return &outcome
+				}
+
+				cleaned := stripStepMarkers(strings.TrimSpace(out))
+				finalProg := parseStepMarkers(out, execCount)
+				extracted := extractStepSectionsFromMarkdown(cleaned, execCount)
+				now := time.Now().UTC()
+				for idx := segFirstIdx; idx < segEndIdx; idx++ {
+					k := idx + 1
+					stStatus := "passed"
+					stSummary := ""
+					stLog := ""
+					if doneRes, ok := finalProg.Done[k]; ok {
+						stStatus = doneRes.Status
+						stSummary = doneRes.Summary
+					}
+					if sec, ok := extracted[k]; ok {
+						if stSummary == "" {
+							stSummary = sec.Summary
+						}
+						if sec.Body != "" {
+							stLog = sec.Body
+						}
+					}
+					if stSummary == "" {
+						if len(segSteps) == 1 {
+							stSummary = firstSubstantiveSummaryLine(cleaned, 120)
+						}
+						if stSummary == "" {
+							stSummary = "已完成"
+						}
+					}
+					if stLog == "" {
+						if idx == segEndIdx-1 && cleaned != "" {
+							stLog = cleaned
+						} else {
+							stLog = stSummary
+						}
+					}
+					sStart := stepStartTimes[idx]
+					if sStart == nil {
+						sStart = &segStart
+					}
+					emit(idx, stStatus, stSummary, stLog, sStart, &now)
+				}
+				if cleaned != "" {
+					allOutputs = append(allOutputs, cleaned)
+					segTranscript.WriteString(fmt.Sprintf("## 分段 [%s .. %s]\n%s\n\n", stageKeys[segFirstIdx], stageKeys[segEndIdx-1], truncateText(cleaned, 4000)))
+				}
+				return nil
+			}()
+			if earlyOut != nil {
+				return *earlyOut
 			}
 		}
-		if stSummary == "" {
-			if execCount == 1 {
-				stSummary = firstSubstantiveSummaryLine(outcome.OutputMD, 120)
-			}
-			if stSummary == "" {
-				stSummary = "已完成"
-			}
-		}
-		if stLog == "" {
-			if i == execCount-1 && outcome.OutputMD != "" {
-				stLog = outcome.OutputMD
-			} else {
-				stLog = stSummary
-			}
-		}
-		sStart := stepStartTimes[i]
-		if sStart == nil {
-			sStart = &stStart
-		}
-		emit(i, stStatus, stSummary, stLog, sStart, &now)
+		outcome.OutputMD = strings.Join(allOutputs, "\n\n---\n\n")
 	}
 
 	var lastDiffBody string
@@ -1397,9 +1641,11 @@ func executeCustomSingleSession(runCtx context.Context, timeoutSec int, c domain
 		stageIdx := execCount + idxOffset
 		pStart := time.Now().UTC()
 		emit(stageIdx, "running", "执行中…", "", &pStart, nil)
+		postCtx, stopPost := budget.Start(parentCtx, st.TimeoutSec)
 		switch strings.ToLower(strings.TrimSpace(st.Kind)) {
 		case "scope_guard":
-			ok, summary, df, dl, db := ws.evaluateScopeGuard(runCtx, c)
+			ok, summary, df, dl, db := ws.evaluateScopeGuard(postCtx, c)
+			stopPost()
 			outcome.DiffFiles, outcome.DiffLines, outcome.DiffSummary, lastDiffBody = df, dl, summary, db
 			outcome.RepoResults = ws.toRepoTargets()
 			if !ok {
@@ -1415,6 +1661,7 @@ func executeCustomSingleSession(runCtx context.Context, timeoutSec int, c domain
 			emit(stageIdx, "passed", summary, db, &pStart, &fin)
 		case "llm_review":
 			if opts.OnReview == nil {
+				stopPost()
 				outcome.ReviewPassed = true
 				fin := time.Now().UTC()
 				emit(stageIdx, "skipped", "未注入大模型审校器，跳过", "", &pStart, &fin)
@@ -1424,7 +1671,8 @@ func executeCustomSingleSession(runCtx context.Context, timeoutSec int, c domain
 			if strings.TrimSpace(st.Prompt) != "" {
 				rc.AcceptanceCriteria = strings.TrimSpace(rc.AcceptanceCriteria + "\n\n" + st.Prompt)
 			}
-			revOK, revMD := opts.OnReview(runCtx, rc, outcome.DiffSummary, lastDiffBody, outcome.OutputMD)
+			revOK, revMD := opts.OnReview(postCtx, rc, outcome.DiffSummary, lastDiffBody, outcome.OutputMD)
+			stopPost()
 			outcome.ReviewPassed = revOK
 			outcome.ReviewMD = revMD
 			fin := time.Now().UTC()
@@ -1436,6 +1684,7 @@ func executeCustomSingleSession(runCtx context.Context, timeoutSec int, c domain
 			}
 		case "deliver":
 			if c.WorkspaceMode == "readonly" {
+				stopPost()
 				fin := time.Now().UTC()
 				emit(stageIdx, "passed", "只读执行结论已归档（零代码改动）", "", &pStart, &fin)
 				continue
@@ -1447,7 +1696,8 @@ func executeCustomSingleSession(runCtx context.Context, timeoutSec int, c domain
 			if policy == "" {
 				policy = opts.Template.DeliveryPolicy
 			}
-			primarySHA, deliverLog, derr := ws.deliverChanges(runCtx, opts.Template.ID, c.Goal, policy, outcome.ReviewPassed, outcome.ReviewMD)
+			primarySHA, deliverLog, derr := ws.deliverChanges(postCtx, opts.Template.ID, c.Goal, policy, outcome.ReviewPassed, outcome.ReviewMD)
+			stopPost()
 			if derr != nil {
 				return failRun(stageIdx, derr.Error(), deliverLog)
 			}
@@ -1455,11 +1705,15 @@ func executeCustomSingleSession(runCtx context.Context, timeoutSec int, c domain
 			outcome.RepoResults = ws.toRepoTargets()
 			fin := time.Now().UTC()
 			emit(stageIdx, "passed", deliverLog, deliverLog, &pStart, &fin)
+		default:
+			stopPost()
 		}
 	}
 
 	if c.WorkspaceMode == "worktree" && len(ws.Repos) > 0 {
-		syncBr, syncSHA, syncDiff := ws.syncRepoStates(runCtx)
+		syncCtx, stopSync := budget.Start(parentCtx, 0)
+		syncBr, syncSHA, syncDiff := ws.syncRepoStates(syncCtx)
+		stopSync()
 		if syncBr != "" {
 			outcome.WorkBranch = syncBr
 		}

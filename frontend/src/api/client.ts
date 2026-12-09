@@ -17,6 +17,7 @@ import type {
   CommitLink,
   ComponentStatus,
   ConnectionTestResult,
+  EnvLockRecord,
   GitLabMR,
   GitLabProject,
   GitLabRemoteCommit,
@@ -972,6 +973,13 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ force }),
     }),
+  listEnvLocks: () =>
+    request<{ locks: EnvLockRecord[] }>('/api/v1/runner/env-locks'),
+  forceReleaseEnvLock: (envKey: string) =>
+    request<{ released: boolean; env_key: string }>(
+      `/api/v1/runner/env-locks/${encodeURIComponent(envKey)}`,
+      { method: 'DELETE' },
+    ),
 
   // --- Workspace Git Repository Catalog & Branch Management ---
   listRepoSources: () => request<{ sources: RepoSource[] }>('/api/v1/repos/sources'),

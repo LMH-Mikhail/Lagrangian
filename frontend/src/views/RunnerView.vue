@@ -16,6 +16,7 @@ import type {
   AutoRun,
   AutoRunDecision,
   AutoRunDetail,
+  EnvLockRecord,
   IntegrationConnection,
   IssueDetail,
   KnowledgeBase,
@@ -72,6 +73,8 @@ const issueTrackerConns = ref<IntegrationConnection[]>([])
 const knowledgeBases = ref<KnowledgeBase[]>([])
 const runs = ref<AutoRun[]>([])
 const openDecisions = ref<AutoRunDecision[]>([])
+const envLocks = ref<EnvLockRecord[]>([])
+const releasingEnvLockKey = ref('')
 const decisionDrafts = ref<Record<string, string>>({})
 const decisionBusyId = ref('')
 const flushingDecisions = ref(false)
@@ -173,6 +176,7 @@ const enq = ref({
   schedule_window: '23:00-07:00',
   scheduled_at: '',
   goal: '',
+  target_env: '',
   description: '',
   acceptance_criteria: '',
   reference_anchors: '',
@@ -512,6 +516,7 @@ function openFreshEnqueueForm() {
   editingRunStatus.value = ''
   enq.value.template_id = ''
   enq.value.goal = ''
+  enq.value.target_env = ''
   enq.value.description = ''
   enq.value.acceptance_criteria = ''
   enq.value.reference_anchors = ''
@@ -770,6 +775,7 @@ function populateEnqueueFromRun(detail: AutoRunDetail) {
     schedule_window: r.schedule_window || '23:00-07:00',
     scheduled_at: toDateTimeLocalInput(r.scheduled_at),
     goal: c?.goal || r.task_title || '',
+    target_env: c?.target_env || '',
     description: c?.description || '',
     acceptance_criteria: c?.acceptance_criteria || '',
     reference_anchors: (c?.reference_anchors || []).join('\n'),
@@ -846,6 +852,8 @@ function populateEnqueueFromRun(detail: AutoRunDetail) {
     max_retries: st.max_retries || 0,
     timeout_sec: st.timeout_sec || 0,
     delivery_policy: st.delivery_policy || '',
+    require_env_lock: Boolean(st.require_env_lock),
+    env_lock_key: st.env_lock_key || '',
     enabled: st.enabled !== false,
   }))
   enqFlow.value = {
@@ -905,6 +913,8 @@ function applyPublicTemplateToEnqueue(tplId: string) {
     max_retries: st.max_retries || 0,
     timeout_sec: st.timeout_sec || 0,
     delivery_policy: st.delivery_policy || '',
+    require_env_lock: Boolean(st.require_env_lock),
+    env_lock_key: st.env_lock_key || '',
     enabled: st.enabled !== false,
   }))
   enqFlow.value = {
@@ -939,9 +949,20 @@ function buildNormalizedSteps(steps: WorkflowStep[]): WorkflowStep[] {
     max_retries: Number(st.max_retries) || 0,
     timeout_sec: Number(st.timeout_sec) || 0,
     delivery_policy: st.delivery_policy || '',
+    require_env_lock: Boolean(st.require_env_lock),
+    env_lock_key: (st.env_lock_key || '').trim(),
     enabled: st.enabled !== false,
   }))
 }
+
+const enqNeedsTargetEnv = computed(() => {
+  if (enqFlowMode.value !== 'custom') return false
+  return enqFlow.value.steps.some((st) => {
+    if (!st.enabled || !st.require_env_lock) return false
+    const k = (st.env_lock_key || '').trim()
+    return !k || k.includes('{env}') || k.includes('{target_env}')
+  })
+})
 
 async function saveCurrentFlowAsTemplate() {
   const name = saveTplDraft.value.name.trim()
@@ -1029,12 +1050,14 @@ async function loadAll() {
 
 async function loadRuns(silent: boolean) {
   try {
-    const [res, decRes] = await Promise.all([
+    const [res, decRes, lockRes] = await Promise.all([
       api.listAutoRuns({ status: statusFilter.value || undefined, limit: 80 }),
       api.listRunnerDecisions({ status: 'open', limit: 50 }),
+      api.listEnvLocks().catch(() => ({ locks: [] as EnvLockRecord[] })),
     ])
     runs.value = res.runs || []
     openDecisions.value = decRes.decisions || []
+    envLocks.value = lockRes.locks || []
     if (selectedRunId.value) {
       await selectRun(selectedRunId.value, silent)
     } else if (runs.value.length > 0 && !silent) {
@@ -1044,6 +1067,28 @@ async function loadRuns(silent: boolean) {
     if (!silent) {
       error.value = err instanceof Error ? err.message : '加载执行队列失败'
     }
+  }
+}
+
+async function forceReleaseEnvLock(lock: EnvLockRecord) {
+  const ok = await askConfirm({
+    title: '强制释放环境锁',
+    message: `确认强制释放环境锁「${lock.env_key}」（当前持有者：${lock.holder_run_id}）？若原任务仍在测试机部署或验证，强制释放可能导致后续排队任务提前进入该环境。`,
+    confirmText: '确认强制释放',
+    danger: true,
+  })
+  if (!ok) return
+  releasingEnvLockKey.value = lock.env_key
+  error.value = ''
+  notice.value = ''
+  try {
+    await api.forceReleaseEnvLock(lock.env_key)
+    notice.value = `已强制释放环境锁「${lock.env_key}」，排队任务将自动继续获取。`
+    await loadRuns(false)
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '强制释放环境锁失败'
+  } finally {
+    releasingEnvLockKey.value = ''
   }
 }
 
@@ -1170,6 +1215,10 @@ async function submitEnqueue() {
     error.value = '请至少启用 1 个执行阶段'
     return
   }
+  if (enqNeedsTargetEnv.value && !enq.value.target_env.trim()) {
+    error.value = '当前流程包含需要环境锁的步骤，请填写「目标环境」（如测试机 IP 或环境标识）'
+    return
+  }
   enqueueBusy.value = true
   error.value = ''
   notice.value = ''
@@ -1195,6 +1244,7 @@ async function submitEnqueue() {
       delivery_policy: f.delivery_policy || 'local_branch_only',
       contract: {
         goal: enq.value.goal.trim(),
+        target_env: enq.value.target_env.trim(),
         description: enq.value.description.trim(),
         acceptance_criteria: enq.value.acceptance_criteria.trim(),
         reference_anchors: splitLines(enq.value.reference_anchors),
@@ -2626,6 +2676,16 @@ function fmtTime(raw?: string): string {
                   placeholder="明确怎么算完成（用于自动核验与独立审校）"
                 />
               </label>
+
+              <label class="field span-2">
+                <span>
+                  目标环境{{ enqNeedsTargetEnv ? ' *（当前流程含环境锁步骤，必填）' : '（可选，供步骤级环境锁按环境排队互斥）' }}
+                </span>
+                <input
+                  v-model="enq.target_env"
+                  placeholder="例如：staging-a 或 192.168.10.20（步骤 Prompt 中也可用 {env} 引用）"
+                />
+              </label>
             </div>
 
             <!-- Context Mounting Box (100% L1 Generic: External Issues / Knowledge Docs / Attachments) -->
@@ -2985,6 +3045,53 @@ function fmtTime(raw?: string): string {
         </div>
       </div>
 
+      <!-- Active Step-Level Environment Locks Bar -->
+      <div v-if="envLocks.length > 0" class="card env-lock-bar stack" style="gap: 8px">
+        <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+          <div class="row" style="gap: 8px; align-items: center">
+            <strong style="font-size: 13.5px">活跃环境锁（{{ envLocks.length }}）</strong>
+            <span class="muted" style="font-size: 12px">
+              同一目标环境的带锁步骤按 FIFO 顺序互斥执行；前置无锁步骤可并发。
+            </span>
+          </div>
+        </div>
+        <div v-for="lk in envLocks" :key="lk.env_key" class="env-lock-row">
+          <div class="row" style="gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; flex: 1">
+            <span class="badge env-lock-badge">{{ lk.env_key }}</span>
+            <strong style="font-size: 13px">{{ lk.holder_task_title || lk.holder_run_id }}</strong>
+            <span class="muted" style="font-size: 12px">
+              持有者 <code>{{ lk.holder_run_id }}</code>
+              <template v-if="lk.holder_stage"> · {{ lk.holder_stage }}</template>
+            </span>
+            <span class="pill" :class="lk.holder_status === 'waiting_input' ? 'st-warn' : 'st-run'">
+              {{ lk.holder_status === 'waiting_input' ? '挂起持有' : '执行持有中' }}
+            </span>
+            <span v-if="lk.waiters && lk.waiters.length > 0" class="badge">
+              排队等待 {{ lk.waiters.length }} 条
+            </span>
+          </div>
+          <div class="row" style="gap: 6px; flex-shrink: 0">
+            <button
+              type="button"
+              class="ghost"
+              style="padding: 3px 8px; font-size: 12px"
+              @click="selectRun(lk.holder_run_id)"
+            >
+              定位任务
+            </button>
+            <button
+              type="button"
+              class="ghost danger"
+              style="padding: 3px 8px; font-size: 12px"
+              :disabled="releasingEnvLockKey === lk.env_key"
+              @click="forceReleaseEnvLock(lk)"
+            >
+              {{ releasingEnvLockKey === lk.env_key ? '释放中…' : '强制释放' }}
+            </button>
+          </div>
+        </div>
+      </div>
+
       <!-- Pending Human-in-the-Loop Decisions Inbox -->
       <div v-if="openDecisions.length > 0" class="card decision-inbox stack" style="gap: 12px">
         <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 10px">
@@ -3302,6 +3409,12 @@ function fmtTime(raw?: string): string {
                   :title="`批次标识：${selectedDetail.run.contract.batch_id}`"
                 >
                   拆分子任务 · {{ selectedDetail.run.contract.batch_mode === 'parallel' ? '并发' : '串行' }}
+                </span>
+                <span
+                  v-if="selectedDetail.run.contract?.target_env"
+                  class="badge env-lock-badge"
+                >
+                  目标环境：{{ selectedDetail.run.contract.target_env }}
                 </span>
                 <span v-if="selectedDetail.run.task_title">关联任务：{{ selectedDetail.run.task_title }}</span>
                 <span>RunID <code>{{ selectedDetail.run.id }}</code></span>
@@ -5299,6 +5412,25 @@ function fmtTime(raw?: string): string {
   white-space: pre-wrap;
   word-break: break-all;
   color: var(--text-code);
+}
+.env-lock-bar {
+  padding: 12px 16px;
+  border-left: 3px solid var(--accent-amber);
+}
+.env-lock-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+}
+.env-lock-badge {
+  background: color-mix(in srgb, var(--accent-amber) 16%, transparent);
+  color: var(--accent-amber);
 }
 @media (max-width: 960px) {
   .form-grid,

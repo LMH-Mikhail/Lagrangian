@@ -962,3 +962,198 @@ func scanAutoRunDecision(row mcpRowScanner) (domain.AutoRunDecision, error) {
 	d.UpdatedAt = parseTime(updatedRaw)
 	return d, nil
 }
+
+// --- Runner Environment Locks ---
+
+func NormalizeEnvLockKey(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
+func (s *Store) TryAcquireEnvLock(ctx context.Context, envKey, runID, stage string) (bool, domain.EnvLockRecord, error) {
+	key := NormalizeEnvLockKey(envKey)
+	runID = strings.TrimSpace(runID)
+	stage = strings.TrimSpace(stage)
+	if key == "" || runID == "" {
+		return false, domain.EnvLockRecord{}, fmt.Errorf("env_key and run_id are required")
+	}
+	now := time.Now().UTC()
+	nowStr := now.Format(time.RFC3339Nano)
+
+	res, err := s.db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO runner_env_locks (env_key, holder_run_id, holder_stage, acquired_at, updated_at)
+		VALUES (?, ?, ?, ?, ?)
+	`, key, runID, stage, nowStr, nowStr)
+	if err != nil {
+		return false, domain.EnvLockRecord{}, err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		rec, gerr := s.GetEnvLock(ctx, key)
+		if gerr != nil {
+			return true, domain.EnvLockRecord{
+				EnvKey:      key,
+				HolderRunID: runID,
+				HolderStage: stage,
+				AcquiredAt:  now,
+				UpdatedAt:   now,
+			}, nil
+		}
+		return true, rec, nil
+	}
+
+	// Re-entrant acquisition by the same run_id (e.g. resuming after waiting_human)
+	res, err = s.db.ExecContext(ctx, `
+		UPDATE runner_env_locks
+		SET holder_stage = ?, updated_at = ?
+		WHERE env_key = ? AND holder_run_id = ?
+	`, stage, nowStr, key, runID)
+	if err != nil {
+		return false, domain.EnvLockRecord{}, err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		rec, gerr := s.GetEnvLock(ctx, key)
+		if gerr != nil {
+			return true, domain.EnvLockRecord{
+				EnvKey:      key,
+				HolderRunID: runID,
+				HolderStage: stage,
+				AcquiredAt:  now,
+				UpdatedAt:   now,
+			}, nil
+		}
+		return true, rec, nil
+	}
+
+	cur, gerr := s.GetEnvLock(ctx, key)
+	if gerr != nil {
+		if errors.Is(gerr, ErrNotFound) {
+			return false, domain.EnvLockRecord{}, nil
+		}
+		return false, domain.EnvLockRecord{}, gerr
+	}
+	return false, cur, nil
+}
+
+func (s *Store) GetEnvLock(ctx context.Context, envKey string) (domain.EnvLockRecord, error) {
+	key := NormalizeEnvLockKey(envKey)
+	if key == "" {
+		return domain.EnvLockRecord{}, ErrNotFound
+	}
+	row := s.db.QueryRowContext(ctx, `
+		SELECT l.env_key, l.holder_run_id, l.holder_stage, l.acquired_at, l.updated_at,
+		       COALESCE(r.status, ''), COALESCE(t.title, ''), COALESCE(r.contract_json, '{}')
+		FROM runner_env_locks l
+		LEFT JOIN auto_runs r ON r.id = l.holder_run_id
+		LEFT JOIN tasks t ON t.id = r.task_id
+		WHERE l.env_key = ?
+	`, key)
+	rec, err := scanEnvLockRecord(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.EnvLockRecord{}, ErrNotFound
+	}
+	return rec, err
+}
+
+func (s *Store) ListEnvLocks(ctx context.Context) ([]domain.EnvLockRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT l.env_key, l.holder_run_id, l.holder_stage, l.acquired_at, l.updated_at,
+		       COALESCE(r.status, ''), COALESCE(t.title, ''), COALESCE(r.contract_json, '{}')
+		FROM runner_env_locks l
+		LEFT JOIN auto_runs r ON r.id = l.holder_run_id
+		LEFT JOIN tasks t ON t.id = r.task_id
+		ORDER BY l.acquired_at ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.EnvLockRecord, 0)
+	for rows.Next() {
+		rec, err := scanEnvLockRecord(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ReleaseEnvLock(ctx context.Context, envKey, runID string) (bool, error) {
+	key := NormalizeEnvLockKey(envKey)
+	if key == "" {
+		return false, nil
+	}
+	var (
+		res sql.Result
+		err error
+	)
+	if strings.TrimSpace(runID) == "" {
+		res, err = s.db.ExecContext(ctx, `DELETE FROM runner_env_locks WHERE env_key = ?`, key)
+	} else {
+		res, err = s.db.ExecContext(ctx, `DELETE FROM runner_env_locks WHERE env_key = ? AND holder_run_id = ?`, key, strings.TrimSpace(runID))
+	}
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func (s *Store) ReleaseEnvLocksByRun(ctx context.Context, runID string) ([]string, error) {
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT env_key FROM runner_env_locks WHERE holder_run_id = ?`, runID)
+	if err != nil {
+		return nil, err
+	}
+	var keys []string
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err == nil && k != "" {
+			keys = append(keys, k)
+		}
+	}
+	_ = rows.Close()
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM runner_env_locks WHERE holder_run_id = ?`, runID); err != nil {
+		return nil, err
+	}
+	return keys, nil
+}
+
+func (s *Store) CleanupStaleEnvLocks(ctx context.Context) (int, error) {
+	res, err := s.db.ExecContext(ctx, `
+		DELETE FROM runner_env_locks
+		WHERE holder_run_id NOT IN (
+			SELECT id FROM auto_runs WHERE status = 'waiting_input'
+		)
+	`)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+func scanEnvLockRecord(row mcpRowScanner) (domain.EnvLockRecord, error) {
+	var rec domain.EnvLockRecord
+	var acquiredRaw, updatedRaw, contractRaw string
+	if err := row.Scan(
+		&rec.EnvKey, &rec.HolderRunID, &rec.HolderStage, &acquiredRaw, &updatedRaw,
+		&rec.HolderStatus, &rec.HolderTaskTitle, &contractRaw,
+	); err != nil {
+		return domain.EnvLockRecord{}, err
+	}
+	rec.AcquiredAt = parseTime(acquiredRaw)
+	rec.UpdatedAt = parseTime(updatedRaw)
+	if rec.HolderTaskTitle == "" && strings.TrimSpace(contractRaw) != "" {
+		var c domain.RunContract
+		if json.Unmarshal([]byte(contractRaw), &c) == nil {
+			rec.HolderTaskTitle = strings.TrimSpace(c.Goal)
+		}
+	}
+	return rec, nil
+}
