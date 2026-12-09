@@ -357,18 +357,23 @@ func (s *Server) handleDownloadAttachment(w http.ResponseWriter, r *http.Request
 		strings.HasSuffix(lowerName, ".htm")
 	isSVG := strings.HasPrefix(strings.ToLower(mimeType), "image/svg+xml") ||
 		strings.HasSuffix(lowerName, ".svg")
+	isMarkdown := strings.HasPrefix(strings.ToLower(mimeType), "text/markdown") ||
+		strings.HasSuffix(lowerName, ".md") ||
+		strings.HasSuffix(lowerName, ".markdown")
 
 	if isHTML {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	} else if isSVG {
 		w.Header().Set("Content-Type", "image/svg+xml")
+	} else if isMarkdown {
+		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	} else if mimeType != "" {
 		w.Header().Set("Content-Type", mimeType)
 	}
 
 	forceDownload := r.URL.Query().Get("download") == "1" || r.URL.Query().Get("download") == "true"
 	disposition := "attachment"
-	if !forceDownload && (isHTML || isSVG ||
+	if !forceDownload && (isHTML || isSVG || isMarkdown ||
 		strings.HasPrefix(strings.ToLower(mimeType), "image/") ||
 		strings.ToLower(mimeType) == "application/pdf" ||
 		strings.HasPrefix(strings.ToLower(mimeType), "text/plain") ||

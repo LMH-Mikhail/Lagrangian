@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { api, attachmentAccessURL } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
+import MarkdownAttachmentPreview from '../components/MarkdownAttachmentPreview.vue'
 import { askConfirm } from '../utils/confirm'
 import { renderSafeMarkdown } from '../utils/markdown'
 import type {
@@ -88,12 +89,19 @@ watch(selectedId, () => {
 })
 
 const collapsedHtmlPreviews = reactive<Record<string, boolean>>({})
+const collapsedMdPreviews = reactive<Record<string, boolean>>({})
 const lightboxAttachment = ref<Attachment | null>(null)
 
 function isHtmlAttachment(a: Attachment): boolean {
   const mt = (a.mime_type || '').toLowerCase()
   const fn = (a.filename || '').toLowerCase()
   return mt.includes('text/html') || fn.endsWith('.html') || fn.endsWith('.htm')
+}
+
+function isMarkdownAttachment(a: Attachment): boolean {
+  const mt = (a.mime_type || '').toLowerCase()
+  const fn = (a.filename || '').toLowerCase()
+  return mt.includes('text/markdown') || fn.endsWith('.md') || fn.endsWith('.markdown')
 }
 
 function isImageAttachment(a: Attachment): boolean {
@@ -110,6 +118,10 @@ function isPdfAttachment(a: Attachment): boolean {
 
 function toggleHtmlPreview(attId: string) {
   collapsedHtmlPreviews[attId] = !collapsedHtmlPreviews[attId]
+}
+
+function toggleMdPreview(attId: string) {
+  collapsedMdPreviews[attId] = !collapsedMdPreviews[attId]
 }
 
 function priorityLabel(p: string): string {
@@ -1376,14 +1388,48 @@ async function unlinkAgentThread(threadId: string) {
                 />
               </div>
 
+              <!-- Inline Markdown Previews -->
+              <div
+                v-for="a in p.attachments.filter((x) => isMarkdownAttachment(x))"
+                :key="a.id"
+                class="html-viz-card stack"
+              >
+                <div class="row html-viz-bar">
+                  <div class="row" style="gap: 8px; min-width: 0">
+                    <span class="badge" style="color: var(--accent-cyan, var(--accent-primary))">Markdown 文档</span>
+                    <strong class="viz-filename">{{ a.filename }}</strong>
+                  </div>
+                  <div class="row" style="gap: 6px; flex-wrap: wrap">
+                    <button class="ghost" style="padding: 3px 8px; font-size: 12px" @click="toggleMdPreview(a.id)">
+                      {{ collapsedMdPreviews[a.id] ? '展开预览' : '收起预览' }}
+                    </button>
+                    <button class="ghost" style="padding: 3px 8px; font-size: 12px" @click="lightboxAttachment = a">
+                      放大查看
+                    </button>
+                    <a
+                      :href="attachmentAccessURL(a.download_url, true)"
+                      :download="a.filename"
+                      class="viz-link-btn"
+                    >
+                      下载
+                    </a>
+                  </div>
+                </div>
+                <MarkdownAttachmentPreview
+                  v-if="!collapsedMdPreviews[a.id]"
+                  :attachment="a"
+                  mode="inline"
+                />
+              </div>
+
               <!-- Image & Other Attachments -->
               <div
-                v-if="p.attachments.some((x) => !isHtmlAttachment(x))"
+                v-if="p.attachments.some((x) => !isHtmlAttachment(x) && !isMarkdownAttachment(x))"
                 class="row"
                 style="flex-wrap: wrap; gap: 8px"
               >
                 <template
-                  v-for="a in p.attachments.filter((x) => !isHtmlAttachment(x))"
+                  v-for="a in p.attachments.filter((x) => !isHtmlAttachment(x) && !isMarkdownAttachment(x))"
                   :key="a.id"
                 >
                   <button
@@ -1958,7 +2004,7 @@ async function unlinkAgentThread(threadId: string) {
       </div>
     </div>
 
-    <!-- Fullscreen Lightbox Modal for HTML / Image / PDF Attachments -->
+    <!-- Fullscreen Lightbox Modal for HTML / Markdown / Image / PDF Attachments -->
     <div
       v-if="lightboxAttachment"
       class="viz-modal-backdrop"
@@ -1971,15 +2017,18 @@ async function unlinkAgentThread(threadId: string) {
               {{
                 isHtmlAttachment(lightboxAttachment)
                   ? 'HTML 可视化'
-                  : isImageAttachment(lightboxAttachment)
-                    ? '图片预览'
-                    : '文档预览'
+                  : isMarkdownAttachment(lightboxAttachment)
+                    ? 'Markdown 预览'
+                    : isImageAttachment(lightboxAttachment)
+                      ? '图片预览'
+                      : '文档预览'
               }}
             </span>
             <strong class="viz-filename">{{ lightboxAttachment.filename }}</strong>
           </div>
           <div class="row" style="gap: 8px">
             <a
+              v-if="!isMarkdownAttachment(lightboxAttachment)"
               :href="attachmentAccessURL(lightboxAttachment.download_url)"
               target="_blank"
               rel="noopener"
@@ -1997,13 +2046,21 @@ async function unlinkAgentThread(threadId: string) {
             <button @click="lightboxAttachment = null">关闭</button>
           </div>
         </div>
-        <div class="viz-modal-body">
+        <div
+          class="viz-modal-body"
+          :class="{ 'viz-modal-body-md': isMarkdownAttachment(lightboxAttachment) }"
+        >
           <iframe
             v-if="isHtmlAttachment(lightboxAttachment)"
             class="viz-modal-iframe"
             :src="attachmentAccessURL(lightboxAttachment.download_url)"
             :title="lightboxAttachment.filename"
             sandbox="allow-scripts allow-popups"
+          />
+          <MarkdownAttachmentPreview
+            v-else-if="isMarkdownAttachment(lightboxAttachment)"
+            :attachment="lightboxAttachment"
+            mode="modal"
           />
           <iframe
             v-else-if="isPdfAttachment(lightboxAttachment)"
@@ -2326,6 +2383,11 @@ async function unlinkAgentThread(threadId: string) {
   justify-content: center;
   background: var(--bg-canvas);
   overflow: auto;
+}
+.viz-modal-body-md {
+  align-items: stretch;
+  justify-content: flex-start;
+  overflow: hidden;
 }
 .viz-modal-iframe {
   width: 100%;
