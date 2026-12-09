@@ -1781,7 +1781,7 @@ func invokeAgentCLIStream(ctx context.Context, runner domain.AgentRunner, workDi
 	if tpl == "" {
 		switch runner.Driver {
 		case "codex_cli":
-			tpl = "codex exec --sandbox workspace-write -c sandbox_workspace_write.network_access=true -C {worktree} \"{prompt}\""
+			tpl = CodexCmdWorkspaceNet
 		case "claude_code":
 			tpl = "claude -p \"{prompt}\""
 		default:

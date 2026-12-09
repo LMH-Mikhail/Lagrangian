@@ -14,9 +14,9 @@ import (
 )
 
 const (
-	CodexCmdWorkspaceOnly = `codex exec --sandbox workspace-write -C {worktree} "{prompt}"`
-	CodexCmdWorkspaceNet  = `codex exec --sandbox workspace-write -c sandbox_workspace_write.network_access=true -C {worktree} "{prompt}"`
-	CodexCmdFullAccess    = `codex exec --sandbox danger-full-access -C {worktree} "{prompt}"`
+	CodexCmdWorkspaceOnly = `codex exec --sandbox workspace-write -c approval_policy=never -C {worktree} "{prompt}"`
+	CodexCmdWorkspaceNet  = `codex exec --sandbox workspace-write -c approval_policy=never -c sandbox_workspace_write.network_access=true -C {worktree} "{prompt}"`
+	CodexCmdFullAccess    = `codex exec --sandbox danger-full-access -c approval_policy=never -C {worktree} "{prompt}"`
 )
 
 // DriverCheckItem represents a single diagnostic or preflight check produced by

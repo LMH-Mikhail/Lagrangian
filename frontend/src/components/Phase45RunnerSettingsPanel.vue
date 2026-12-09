@@ -12,10 +12,10 @@ import type {
 } from '../types/models'
 
 const CODEX_PRESETS = {
-  workspace_only: 'codex exec --sandbox workspace-write -C {worktree} "{prompt}"',
+  workspace_only: 'codex exec --sandbox workspace-write -c approval_policy=never -C {worktree} "{prompt}"',
   workspace_net:
-    'codex exec --sandbox workspace-write -c sandbox_workspace_write.network_access=true -C {worktree} "{prompt}"',
-  full_access: 'codex exec --sandbox danger-full-access -C {worktree} "{prompt}"',
+    'codex exec --sandbox workspace-write -c approval_policy=never -c sandbox_workspace_write.network_access=true -C {worktree} "{prompt}"',
+  full_access: 'codex exec --sandbox danger-full-access -c approval_policy=never -C {worktree} "{prompt}"',
 } as const
 
 type CodexPermissionTier = 'workspace_only' | 'workspace_net' | 'full_access' | 'custom'
