@@ -1819,7 +1819,7 @@ async function unlinkAgentThread(threadId: string) {
               <div class="auto-scope-info stack">
                 <strong class="auto-scope-title">外部工单自动归集与联动规则（专项范围）</strong>
                 <span class="muted auto-scope-desc">
-                  后台每 5 分钟扫描指派给本人的未关闭工单（自动忽略 PROJ-000 等占位号），命中后自动归入本任务。
+                  后台每 5 分钟扫描指派给本人的未关闭工单，命中后自动归入本任务。
                 </span>
               </div>
               <label
@@ -2490,7 +2490,7 @@ async function unlinkAgentThread(threadId: string) {
 }
 .auto-scope-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 16px;
 }
