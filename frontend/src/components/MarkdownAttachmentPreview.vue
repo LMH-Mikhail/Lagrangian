@@ -381,24 +381,37 @@ onUnmounted(() => {
   gap: 2px;
 }
 .toc-item {
+  display: block;
+  width: 100%;
   position: relative;
   text-align: left;
+  justify-content: flex-start;
   background: transparent;
   border: none;
   border-radius: 6px;
   padding: 5px 8px;
-  font-size: 12px;
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.4;
   color: var(--text-secondary);
   cursor: pointer;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease;
 }
 .toc-item.toc-depth-1 {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.toc-item.toc-depth-2 {
+  font-size: 12.5px;
   font-weight: 500;
+  color: var(--text-secondary);
 }
 .toc-item.toc-depth-3 {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-muted);
 }
 .toc-item:hover {
@@ -409,6 +422,16 @@ onUnmounted(() => {
   background: var(--bg-active);
   color: var(--accent-primary);
   font-weight: 600;
+}
+.toc-item.active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 5px;
+  bottom: 5px;
+  width: 2.5px;
+  border-radius: 2px;
+  background: var(--accent-primary);
 }
 
 /* Frontmatter Properties Card */
