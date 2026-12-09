@@ -510,8 +510,7 @@ watch(
   () => props.initialKbId,
   async (nextId) => {
     if (nextId && bases.value.some((b) => b.id === nextId) && selectedKBId.value !== nextId) {
-      selectedKBId.value = nextId
-      await Promise.all([loadDocs(nextId), loadGraph(nextId)])
+      await selectKB(nextId)
     }
   },
 )
@@ -569,6 +568,21 @@ async function loadGraph(kbId: string) {
   }
 }
 
+function pickDefaultDoc(list: KnowledgeDoc[]): KnowledgeDoc | null {
+  if (list.length === 0) return null
+  const isReadmeName = (name: string) => /^readme(\.(md|markdown|txt))?$/i.test(name)
+  const rootReadme = list.find((d) => {
+    const p = d.rel_path.replace(/^\/+/, '')
+    return !p.includes('/') && isReadmeName(p)
+  })
+  if (rootReadme) return rootReadme
+  const nestedReadmes = list
+    .filter((d) => isReadmeName(d.rel_path.split('/').pop() || ''))
+    .sort((a, b) => a.rel_path.length - b.rel_path.length)
+  if (nestedReadmes.length > 0) return nestedReadmes[0]
+  return list[0]
+}
+
 async function loadDocs(kbId: string) {
   if (!kbId) return
   errMsg.value = ''
@@ -576,7 +590,10 @@ async function loadDocs(kbId: string) {
     const res = await api.listKnowledgeDocs(kbId)
     docs.value = res.docs
     if (docs.value.length > 0 && !activeDoc.value) {
-      await openDoc(kbId, docs.value[0].rel_path, false)
+      const target = pickDefaultDoc(docs.value)
+      if (target) {
+        await openDoc(kbId, target.rel_path, false)
+      }
     }
   } catch (err) {
     errMsg.value = err instanceof Error ? err.message : '加载文档目录失败'
