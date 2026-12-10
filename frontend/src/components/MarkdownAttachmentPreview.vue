@@ -36,6 +36,7 @@ const mermaidPanX = ref(0)
 const mermaidPanY = ref(0)
 const mermaidFitZoom = ref(1)
 const mermaidDragging = ref(false)
+let mermaidNaturalHeight = 540
 let mermaidDragStartX = 0
 let mermaidDragStartY = 0
 let mermaidDragOriginX = 0
@@ -110,6 +111,7 @@ function openMermaidLightbox(diagramEl: HTMLElement) {
   const rect = svgEl.getBoundingClientRect()
   const natW = vb && vb.width > 0 ? vb.width : rect.width || 960
   const natH = vb && vb.height > 0 ? vb.height : rect.height || 540
+  mermaidNaturalHeight = natH
   clone.removeAttribute('width')
   clone.removeAttribute('height')
   clone.style.width = `${natW}px`
@@ -123,8 +125,17 @@ function openMermaidLightbox(diagramEl: HTMLElement) {
   mermaidFitZoom.value = Math.round(fit * 100) / 100
   mermaidZoom.value = mermaidFitZoom.value
   mermaidPanX.value = 0
-  mermaidPanY.value = 0
+  mermaidPanY.value = initialMermaidPanY(mermaidZoom.value)
   mermaidLightboxOpen.value = true
+}
+
+function initialMermaidPanY(zoom: number): number {
+  const stageH = Math.max(300, window.innerHeight - 64)
+  const scaledH = (mermaidNaturalHeight + 48) * zoom
+  if (scaledH > stageH - 24) {
+    return Math.round((scaledH - stageH) / 2 + 16)
+  }
+  return 0
 }
 
 function closeMermaidLightbox() {
@@ -140,20 +151,33 @@ function zoomMermaidBy(delta: number) {
 function resetMermaidFit() {
   mermaidZoom.value = mermaidFitZoom.value
   mermaidPanX.value = 0
-  mermaidPanY.value = 0
+  mermaidPanY.value = initialMermaidPanY(mermaidZoom.value)
 }
 
 function setMermaidActualSize() {
   mermaidZoom.value = 1
   mermaidPanX.value = 0
-  mermaidPanY.value = 0
+  mermaidPanY.value = initialMermaidPanY(1)
 }
 
 function onMermaidWheel(e: WheelEvent) {
   e.preventDefault()
-  const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12
-  const next = Math.round(mermaidZoom.value * factor * 100) / 100
-  mermaidZoom.value = Math.min(4.5, Math.max(0.25, next))
+  e.stopPropagation()
+  if (e.ctrlKey || e.metaKey) {
+    const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12
+    const next = Math.round(mermaidZoom.value * factor * 100) / 100
+    mermaidZoom.value = Math.min(4.5, Math.max(0.25, next))
+    return
+  }
+  const unit = e.deltaMode === 1 ? 24 : e.deltaMode === 2 ? 300 : 1
+  const dx = e.deltaX * unit
+  const dy = e.deltaY * unit
+  if (e.shiftKey && dx === 0) {
+    mermaidPanX.value -= dy
+  } else {
+    mermaidPanX.value -= dx
+    mermaidPanY.value -= dy
+  }
 }
 
 function onMermaidPointerDown(e: PointerEvent) {
@@ -281,10 +305,10 @@ onUnmounted(() => {
       <div
         v-if="mermaidLightboxOpen"
         class="mermaid-lightbox"
-        @click.self="closeMermaidLightbox"
+        @click.stop
       >
         <div class="mermaid-lightbox-bar">
-          <span class="mermaid-lightbox-title">流程图放大预览 · 支持滚轮缩放与拖拽平移</span>
+          <span class="mermaid-lightbox-title">流程图放大预览 · 滚轮上下滚动 · 拖拽平移 · Ctrl/⌘+滚轮缩放</span>
           <div class="row" style="gap: 6px">
             <button type="button" class="ghost" title="缩小" @click="zoomMermaidBy(-0.2)">−</button>
             <span class="mermaid-zoom-pct">{{ Math.round(mermaidZoom * 100) }}%</span>
@@ -302,7 +326,6 @@ onUnmounted(() => {
           @pointermove="onMermaidPointerMove"
           @pointerup="onMermaidPointerUp"
           @pointercancel="onMermaidPointerUp"
-          @click.self="closeMermaidLightbox"
         >
           <div
             class="mermaid-lightbox-canvas"

@@ -48,6 +48,7 @@ func (s *Server) registerPhase2Routes() {
 	s.mux.HandleFunc("GET /api/v1/knowledge/bases/{id}/graph", s.auth(s.handleKnowledgeGraph))
 	s.mux.HandleFunc("GET /api/v1/knowledge/bases/{id}/doc", s.auth(s.handleReadKnowledgeDoc))
 	s.mux.HandleFunc("PUT /api/v1/knowledge/bases/{id}/doc", s.auth(s.handleSaveKnowledgeDoc))
+	s.mux.HandleFunc("DELETE /api/v1/knowledge/bases/{id}/doc", s.auth(s.handleDeleteKnowledgeDoc))
 	s.mux.HandleFunc("GET /api/v1/knowledge/search", s.auth(s.handleSearchKnowledge))
 }
 
@@ -376,6 +377,19 @@ func (s *Server) handleSaveKnowledgeDoc(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, doc)
+}
+
+func (s *Server) handleDeleteKnowledgeDoc(w http.ResponseWriter, r *http.Request) {
+	relPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if relPath == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "path 不能为空")
+		return
+	}
+	if err := s.svc.DeleteKnowledgeDoc(r.Context(), r.PathValue("id"), relPath); err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "path": relPath})
 }
 
 func (s *Server) handleSearchKnowledge(w http.ResponseWriter, r *http.Request) {

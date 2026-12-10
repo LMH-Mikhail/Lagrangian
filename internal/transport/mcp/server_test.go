@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -88,10 +89,10 @@ func TestMCPKnowledgeNameResolutionDocsAndProgressStepKey(t *testing.T) {
 		t.Fatalf("CreateKnowledgeBase: %v", err)
 	}
 
-	// 1. ToolCatalog includes all 15 tools when allowWrite=true
+	// 1. ToolCatalog includes all 18 tools when allowWrite=true
 	tools := gw.ToolCatalog(true)
-	if len(tools) != 15 {
-		t.Fatalf("expected 15 MCP tools when allowWrite=true, got %d", len(tools))
+	if len(tools) != 18 {
+		t.Fatalf("expected 18 MCP tools when allowWrite=true, got %d", len(tools))
 	}
 
 	// 2. List docs using Chinese KB name + prefix filter
@@ -152,5 +153,84 @@ func TestMCPKnowledgeNameResolutionDocsAndProgressStepKey(t *testing.T) {
 	}
 	if len(detail.Progress) != 1 || detail.Progress[0].Source != "mcp" || detail.Progress[0].Title != "完成接口联调（已通过测试）" {
 		t.Fatalf("expected 1 idempotent mcp progress entry, got %+v", detail.Progress)
+	}
+
+	// 6. MCP lagrangian_upload_task_attachment supports UTF-8 content bound to progress_id and base64 binary
+	progressID := detail.Progress[0].ID
+	text, isErr = callMCPToolForTest(t, gw, true, "lagrangian_upload_task_attachment", map[string]any{
+		"task_id":     task.ID,
+		"progress_id": progressID,
+		"filename":    "target_architecture.md",
+		"content":     "# 目标架构\n核心分层设计",
+	})
+	if isErr || !strings.Contains(text, "target_architecture.md") {
+		t.Fatalf("upload text attachment failed: isErr=%v text=%s", isErr, text)
+	}
+	var mdAtt struct {
+		ID         string `json:"id"`
+		ProgressID string `json:"progress_id"`
+		MimeType   string `json:"mime_type"`
+	}
+	if err := json.Unmarshal([]byte(text), &mdAtt); err != nil {
+		t.Fatalf("unmarshal mdAtt: %v", err)
+	}
+	if mdAtt.ID == "" || mdAtt.ProgressID != progressID || !strings.Contains(mdAtt.MimeType, "text/markdown") {
+		t.Fatalf("unexpected md attachment metadata: %+v", mdAtt)
+	}
+
+	binPayload := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
+	text, isErr = callMCPToolForTest(t, gw, true, "lagrangian_upload_task_attachment", map[string]any{
+		"task_id":        task.ID,
+		"filename":       "preview.png",
+		"content_base64": base64.StdEncoding.EncodeToString(binPayload),
+	})
+	if isErr || !strings.Contains(text, "preview.png") {
+		t.Fatalf("upload base64 attachment failed: isErr=%v text=%s", isErr, text)
+	}
+	var pngAtt struct {
+		ID       string `json:"id"`
+		MimeType string `json:"mime_type"`
+	}
+	if err := json.Unmarshal([]byte(text), &pngAtt); err != nil {
+		t.Fatalf("unmarshal pngAtt: %v", err)
+	}
+	_, pngPath, err := svc.GetAttachment(ctx, pngAtt.ID)
+	if err != nil {
+		t.Fatalf("GetAttachment: %v", err)
+	}
+	gotBytes, err := os.ReadFile(pngPath)
+	if err != nil || string(gotBytes) != string(binPayload) {
+		t.Fatalf("uploaded binary mismatch: err=%v len=%d", err, len(gotBytes))
+	}
+
+	// Delete one attachment via MCP
+	text, isErr = callMCPToolForTest(t, gw, true, "lagrangian_delete_task_attachment", map[string]any{
+		"task_id":       task.ID,
+		"attachment_id": pngAtt.ID,
+	})
+	if isErr || !strings.Contains(text, `"deleted": true`) {
+		t.Fatalf("delete attachment failed: isErr=%v text=%s", isErr, text)
+	}
+	detail, err = svc.GetTaskDetail(ctx, task.ID)
+	if err != nil || len(detail.Attachments) != 1 || detail.Attachments[0].ID != mdAtt.ID {
+		t.Fatalf("expected 1 remaining attachment, err=%v got=%+v", err, detail.Attachments)
+	}
+
+	// 7. MCP lagrangian_delete_knowledge_doc deletes file from disk and removes from doc list & FTS5 search
+	text, isErr = callMCPToolForTest(t, gw, true, "lagrangian_delete_knowledge_doc", map[string]any{
+		"base_id": "DevKnowledge",
+		"path":    "ProductA/2026-12-08-测试功能.md",
+	})
+	if isErr || !strings.Contains(text, `"deleted": true`) {
+		t.Fatalf("delete knowledge doc failed: isErr=%v text=%s", isErr, text)
+	}
+	if _, err := os.Stat(filepath.Join(kbDir, "ProductA", "2026-12-08-测试功能.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected knowledge doc file deleted on disk, stat err=%v", err)
+	}
+	text, isErr = callMCPToolForTest(t, gw, false, "lagrangian_list_knowledge_docs", map[string]any{
+		"base_id": "DevKnowledge",
+	})
+	if isErr || strings.Contains(text, "ProductA/2026-12-08-测试功能.md") {
+		t.Fatalf("expected deleted doc absent from list, text=%s", text)
 	}
 }

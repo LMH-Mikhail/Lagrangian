@@ -275,6 +275,152 @@ func WriteAndPushRemoteGit(
 	}, nil
 }
 
+// DeleteAndPushRemoteGit deletes an existing document in a writable remote_git KB,
+// commits the removal, safely rebases on newer remote commits, and pushes back.
+func DeleteAndPushRemoteGit(
+	ctx context.Context,
+	kb domain.KnowledgeBase,
+	relPath, secret, authorName, authorEmail string,
+) (RemotePushResult, error) {
+	if kb.SourceType != "remote_git" {
+		return RemotePushResult{}, errors.New("仅适用于 remote_git 知识库")
+	}
+	if kb.ReadOnly {
+		return RemotePushResult{}, errors.New("当前远端知识库为只读模式，不允许删除或推送")
+	}
+
+	unlock := lockKB(kb.ID)
+	defer unlock()
+
+	gitDir := filepath.Join(kb.MirrorDir, ".git")
+	if _, err := os.Stat(gitDir); errors.Is(err, os.ErrNotExist) {
+		if _, err := syncRemoteGitLocked(ctx, kb, secret); err != nil {
+			return RemotePushResult{}, err
+		}
+	}
+
+	env, cleanup, err := gitAuthEnv(secret)
+	if err != nil {
+		return RemotePushResult{}, err
+	}
+	defer cleanup()
+
+	if _, err := os.Stat(filepath.Join(gitDir, "shallow")); err == nil {
+		_, _ = runGitEnv(ctx, env, "-C", kb.MirrorDir, "fetch", "--unshallow", "origin")
+	}
+
+	branch := strings.TrimSpace(kb.Branch)
+	if branch == "" {
+		if bOut, err := runGitEnv(ctx, env, "-C", kb.MirrorDir, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+			b := strings.TrimSpace(bOut)
+			if b != "" && b != "HEAD" {
+				branch = b
+			}
+		}
+	}
+	if branch == "" {
+		branch = "main"
+	}
+
+	preSHAOut, err := runGitEnv(ctx, env, "-C", kb.MirrorDir, "rev-parse", "HEAD")
+	if err != nil {
+		return RemotePushResult{}, fmt.Errorf("读取镜像仓库 HEAD 失败: %w", err)
+	}
+	preSHA := strings.TrimSpace(preSHAOut)
+
+	remoteRef := "origin/" + branch
+	if _, err := runGitEnv(ctx, env, "-C", kb.MirrorDir, "fetch", "origin", "+refs/heads/"+branch+":refs/remotes/origin/"+branch); err != nil {
+		return RemotePushResult{}, fmt.Errorf("拉取远端分支 %s 失败: %w", branch, err)
+	}
+
+	pulledRemote := false
+	baseSHA := preSHA
+	behindOut, err := runGitEnv(ctx, env, "-C", kb.MirrorDir, "rev-list", "--count", preSHA+".."+remoteRef)
+	if err == nil && strings.TrimSpace(behindOut) != "0" && strings.TrimSpace(behindOut) != "" {
+		if _, ffErr := runGitEnv(ctx, env, "-C", kb.MirrorDir, "merge", "--ff-only", remoteRef); ffErr == nil {
+			pulledRemote = true
+			if curOut, shaErr := runGitEnv(ctx, env, "-C", kb.MirrorDir, "rev-parse", "HEAD"); shaErr == nil {
+				baseSHA = strings.TrimSpace(curOut)
+			}
+		}
+	}
+
+	cleanRel, err := DeleteDoc(kb, relPath)
+	if err != nil {
+		if pulledRemote {
+			_, _ = runGitEnv(ctx, env, "-C", kb.MirrorDir, "reset", "--hard", preSHA)
+		}
+		return RemotePushResult{}, err
+	}
+
+	statusOut, err := runGitEnv(ctx, env, "-C", kb.MirrorDir, "status", "--porcelain", "--", cleanRel)
+	if err != nil {
+		_, _ = runGitEnv(ctx, env, "-C", kb.MirrorDir, "reset", "--hard", preSHA)
+		return RemotePushResult{}, fmt.Errorf("检查仓库变更状态失败: %w", err)
+	}
+	if strings.TrimSpace(statusOut) == "" {
+		return RemotePushResult{
+			Doc:          storage.IndexedDoc{Doc: domain.KnowledgeDoc{KBID: kb.ID, RelPath: cleanRel}},
+			CommitSHA:    baseSHA,
+			PulledRemote: pulledRemote,
+		}, nil
+	}
+
+	if _, err := runGitEnv(ctx, env, "-C", kb.MirrorDir, "add", "-A", "--", cleanRel); err != nil {
+		_, _ = runGitEnv(ctx, env, "-C", kb.MirrorDir, "reset", "--hard", preSHA)
+		return RemotePushResult{}, fmt.Errorf("暂存文档删除失败: %w", err)
+	}
+
+	name := strings.TrimSpace(authorName)
+	if name == "" {
+		name = "Lagrangian"
+	}
+	email := strings.TrimSpace(authorEmail)
+	if email == "" {
+		email = "lagrangian@local"
+	}
+	commitMsg := fmt.Sprintf("docs(kb): delete %s", cleanRel)
+	if _, err := runGitEnv(ctx, env,
+		"-C", kb.MirrorDir,
+		"-c", "user.name="+name,
+		"-c", "user.email="+email,
+		"commit", "-m", commitMsg, "--", cleanRel,
+	); err != nil {
+		_, _ = runGitEnv(ctx, env, "-C", kb.MirrorDir, "reset", "--hard", preSHA)
+		return RemotePushResult{}, fmt.Errorf("提交文档删除失败: %w", err)
+	}
+
+	behindAfterOut, err := runGitEnv(ctx, env, "-C", kb.MirrorDir, "rev-list", "--count", baseSHA+".."+remoteRef)
+	if err == nil && strings.TrimSpace(behindAfterOut) != "0" && strings.TrimSpace(behindAfterOut) != "" {
+		pulledRemote = true
+		if _, rbErr := runGitEnv(ctx, env,
+			"-C", kb.MirrorDir,
+			"-c", "user.name="+name,
+			"-c", "user.email="+email,
+			"rebase", remoteRef,
+		); rbErr != nil {
+			_, _ = runGitEnv(ctx, env, "-C", kb.MirrorDir, "rebase", "--abort")
+			_, _ = runGitEnv(ctx, env, "-C", kb.MirrorDir, "reset", "--hard", preSHA)
+			return RemotePushResult{}, errors.New("远端仓库存在同一文件的内容冲突，已自动中止变基并回滚本地改动，请先同步远端最新版本后再删除")
+		}
+	}
+
+	if _, pushErr := runGitEnv(ctx, env, "-C", kb.MirrorDir, "push", "origin", "HEAD:refs/heads/"+branch); pushErr != nil {
+		_, _ = runGitEnv(ctx, env, "-C", kb.MirrorDir, "reset", "--hard", preSHA)
+		return RemotePushResult{}, fmt.Errorf("推送删除至远端仓库失败，已回滚本地镜像（请检查写入权限或先同步远端最新提交）: %w", pushErr)
+	}
+
+	newSHAOut, err := runGitEnv(ctx, env, "-C", kb.MirrorDir, "rev-parse", "HEAD")
+	if err != nil {
+		return RemotePushResult{}, err
+	}
+	return RemotePushResult{
+		Doc:          storage.IndexedDoc{Doc: domain.KnowledgeDoc{KBID: kb.ID, RelPath: cleanRel}},
+		CommitSHA:    strings.TrimSpace(newSHAOut),
+		PulledRemote: pulledRemote,
+	}, nil
+}
+
 // ScanDocs walks rootDir and extracts indexable Markdown/text documents.
 func ScanDocs(kbID, rootDir string) ([]storage.IndexedDoc, error) {
 	info, err := os.Stat(rootDir)
@@ -356,6 +502,32 @@ func WriteDoc(kb domain.KnowledgeBase, relPath, content string) (storage.Indexed
 		return storage.IndexedDoc{}, err
 	}
 	return BuildIndexedDoc(kb.ID, cleanRel, content), nil
+}
+
+// DeleteDoc removes an existing Markdown/text document inside any non-readonly knowledge base.
+func DeleteDoc(kb domain.KnowledgeBase, relPath string) (string, error) {
+	if kb.ReadOnly {
+		return "", errors.New("当前知识库为只读模式，不允许删除文件")
+	}
+	full, cleanRel, err := safeJoin(RootDir(kb), relPath)
+	if err != nil {
+		return "", err
+	}
+	ext := strings.ToLower(filepath.Ext(cleanRel))
+	if !allowedExts[ext] {
+		return "", errors.New("仅允许删除 .md / .markdown / .txt 文档")
+	}
+	info, err := os.Stat(full)
+	if err != nil {
+		return "", err
+	}
+	if info.IsDir() {
+		return "", errors.New("目标路径为目录，不能作为文档删除")
+	}
+	if err := os.Remove(full); err != nil {
+		return "", err
+	}
+	return cleanRel, nil
 }
 
 func BuildIndexedDoc(kbID, relPath, content string) storage.IndexedDoc {

@@ -7,11 +7,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -199,6 +202,28 @@ func (g *Gateway) ToolCatalog(allowWrite bool) []ToolSpec {
 			}, []string{"task_id", "title"}),
 		},
 		{
+			Name:        "lagrangian_upload_task_attachment",
+			Description: "为指定任务或某条工作进展上传附件（支持 Markdown/文本文件直接传 content，或图片/PDF/二进制文件传 content_base64；需启用 allow_write）",
+			Write:       true,
+			InputSchema: objSchema(map[string]any{
+				"task_id":        propStr("任务 ID"),
+				"filename":       propStr("附件文件名（含扩展名，例如 architecture.md、screenshot.png）"),
+				"content":        propStr("UTF-8 文本文件内容（与 content_base64 二选一；适用于 .md/.txt/.json/.yaml/.log 等文本文件）"),
+				"content_base64": propStr("Base64 编码的二进制文件内容（与 content 二选一；适用于图片、PDF 或其他二进制文件）"),
+				"progress_id":    propStr("可选：关联到指定工作进展条目 ID（可取自 lagrangian_add_progress 返回的 id；留空则作为任务级附件）"),
+				"mime_type":      propStr("可选：MIME 类型（留空时按文件名扩展名自动推断，例如 .md 自动设为 text/markdown）"),
+			}, []string{"task_id", "filename"}),
+		},
+		{
+			Name:        "lagrangian_delete_task_attachment",
+			Description: "删除指定任务下的某条附件（需启用 allow_write）",
+			Write:       true,
+			InputSchema: objSchema(map[string]any{
+				"task_id":       propStr("任务 ID"),
+				"attachment_id": propStr("附件 ID（可通过 lagrangian_get_task 获取）"),
+			}, []string{"task_id", "attachment_id"}),
+		},
+		{
 			Name:        "lagrangian_digest_task_progress",
 			Description: "触发服务端基于任务近期提交、MR/工单、AI 对话与 Agent 步骤记录，由 AI 提炼并更新当日阶段进展（需启用 allow_write）",
 			Write:       true,
@@ -217,6 +242,15 @@ func (g *Gateway) ToolCatalog(allowWrite bool) []ToolSpec {
 				"path":    propStr("文档相对路径（必须以 .md 结尾）"),
 				"content": propStr("Markdown 全文内容"),
 			}, []string{"base_id", "path", "content"}),
+		},
+		{
+			Name:        "lagrangian_delete_knowledge_doc",
+			Description: "从可写知识库中删除一篇已存在的 Markdown/文本文档（远端 Git 知识库将自动提交删除并安全推送，同时更新检索索引；需启用 allow_write）",
+			Write:       true,
+			InputSchema: objSchema(map[string]any{
+				"base_id": propStr("知识库 ID 或名称"),
+				"path":    propStr("要删除的文档相对路径（必须以 .md / .markdown / .txt 结尾）"),
+			}, []string{"base_id", "path"}),
 		},
 		{
 			Name:        "lagrangian_link_agent_thread",
@@ -268,8 +302,8 @@ func (g *Gateway) HandleRequest(ctx context.Context, req JSONRPCRequest) (JSONRP
 				"version": ServerVersion,
 			},
 			"instructions": "Lagrangian universal engineering workbench MCP gateway.\n" +
-				"Workflow 1 (Record task progress): When the user asks to record task progress, first call lagrangian_list_tasks to identify the matching active task (ask the user if ambiguous), summarize accomplishments, key design/debugging decisions, and next steps from the current session, then call lagrangian_add_progress (use step_key for idempotent updates of the same milestone).\n" +
-				"Workflow 2 (Write knowledge doc): Before writing to a knowledge base, call lagrangian_list_knowledge_bases and lagrangian_list_knowledge_docs to inspect the target knowledge base's existing directory structure, guidelines/templates, and index/README files; follow that knowledge base's own conventions and update its index or README if applicable.",
+				"Workflow 1 (Record task progress & attachments): When the user asks to record task progress, first call lagrangian_list_tasks to identify the matching active task (ask the user if ambiguous), summarize accomplishments, key design/debugging decisions, and next steps from the current session, then call lagrangian_add_progress (use step_key for idempotent updates of the same milestone). When the user wants a design doc, report, log, or screenshot attached to a task or progress entry instead of published to a knowledge base, call lagrangian_upload_task_attachment (pass progress_id from lagrangian_add_progress when binding to a specific progress entry; use content for UTF-8 text/Markdown or content_base64 for binary files).\n" +
+				"Workflow 2 (Manage knowledge docs): Before writing to a knowledge base, call lagrangian_list_knowledge_bases and lagrangian_list_knowledge_docs to inspect the target knowledge base's existing directory structure, guidelines/templates, and index/README files; follow that knowledge base's own conventions and update its index or README if applicable. Use lagrangian_delete_knowledge_doc only when explicitly removing a draft or obsolete document (and update any index/README references accordingly).",
 		}
 	case "ping":
 		resp.Result = map[string]any{}
@@ -541,6 +575,56 @@ func (g *Gateway) callTool(ctx context.Context, name string, args map[string]any
 			Source:     "mcp",
 			DedupKey:   dedupKey,
 		})
+	case "lagrangian_upload_task_attachment":
+		if !allowWrite {
+			return nil, errWriteDenied
+		}
+		taskID := argStr(args, "task_id")
+		filename := filepath.Base(argStr(args, "filename"))
+		if taskID == "" || filename == "" || filename == "." || filename == "/" {
+			return nil, errors.New("task_id 和 filename 不能为空")
+		}
+		rawText, hasText := args["content"].(string)
+		rawB64, hasB64 := args["content_base64"].(string)
+		hasText = hasText && rawText != ""
+		hasB64 = hasB64 && strings.TrimSpace(rawB64) != ""
+		if hasText && hasB64 {
+			return nil, errors.New("content 与 content_base64 不能同时传入，请二选一")
+		}
+		var payload []byte
+		if hasB64 {
+			decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rawB64))
+			if err != nil {
+				return nil, fmt.Errorf("content_base64 解码失败: %w", err)
+			}
+			payload = decoded
+		} else if _, ok := args["content"].(string); ok {
+			payload = []byte(rawText)
+		} else {
+			return nil, errors.New("必须提供 content 或 content_base64")
+		}
+		const maxAttachmentBytes = 16 << 20
+		if len(payload) > maxAttachmentBytes {
+			return nil, fmt.Errorf("附件体积超过限制（最大 %d MB）", maxAttachmentBytes>>20)
+		}
+		mimeType := argStr(args, "mime_type")
+		if mimeType == "" {
+			mimeType = inferAttachmentMime(filename)
+		}
+		return g.svc.UploadAttachment(ctx, taskID, argStr(args, "progress_id"), filename, mimeType, bytes.NewReader(payload))
+	case "lagrangian_delete_task_attachment":
+		if !allowWrite {
+			return nil, errWriteDenied
+		}
+		taskID := argStr(args, "task_id")
+		attachmentID := argStr(args, "attachment_id")
+		if taskID == "" || attachmentID == "" {
+			return nil, errors.New("task_id 和 attachment_id 不能为空")
+		}
+		if err := g.svc.DeleteAttachment(ctx, taskID, attachmentID); err != nil {
+			return nil, err
+		}
+		return map[string]any{"deleted": true, "task_id": taskID, "attachment_id": attachmentID}, nil
 	case "lagrangian_digest_task_progress":
 		if !allowWrite {
 			return nil, errWriteDenied
@@ -573,6 +657,23 @@ func (g *Gateway) callTool(ctx context.Context, name string, args map[string]any
 			return nil, err
 		}
 		return g.svc.SaveKnowledgeDoc(ctx, baseID, relPath, content)
+	case "lagrangian_delete_knowledge_doc":
+		if !allowWrite {
+			return nil, errWriteDenied
+		}
+		kbRef := argStr(args, "base_id")
+		relPath := argStr(args, "path")
+		if kbRef == "" || relPath == "" {
+			return nil, errors.New("base_id 和 path 不能为空")
+		}
+		baseID, err := g.resolveKnowledgeBaseID(ctx, kbRef)
+		if err != nil {
+			return nil, err
+		}
+		if err := g.svc.DeleteKnowledgeDoc(ctx, baseID, relPath); err != nil {
+			return nil, err
+		}
+		return map[string]any{"deleted": true, "base_id": baseID, "path": relPath}, nil
 	case "lagrangian_link_agent_thread":
 		if !allowWrite {
 			return nil, errWriteDenied
@@ -706,7 +807,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	body, err := io.ReadAll(io.LimitReader(r.Body, 20<<20))
 	if err != nil {
 		writeRPCError(w, http.StatusBadRequest, -32700, "read body failed")
 		return
@@ -770,7 +871,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // the embedded local core.Service.
 func (g *Gateway) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) error {
 	scanner := bufio.NewScanner(in)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), 20*1024*1024)
 	enc := json.NewEncoder(out)
 
 	for scanner.Scan() {
@@ -807,7 +908,7 @@ func ServeStdioProxy(ctx context.Context, serverURL, token string, in io.Reader,
 	}
 	client := &http.Client{Timeout: 45 * time.Second}
 	scanner := bufio.NewScanner(in)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), 20*1024*1024)
 
 	for scanner.Scan() {
 		if ctx.Err() != nil {
@@ -921,4 +1022,24 @@ func argInt(args map[string]any, key string, fallback int) int {
 		return int(v)
 	}
 	return fallback
+}
+
+func inferAttachmentMime(filename string) string {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(filename)))
+	switch ext {
+	case ".md", ".markdown":
+		return "text/markdown; charset=utf-8"
+	case ".txt", ".log":
+		return "text/plain; charset=utf-8"
+	case ".yaml", ".yml":
+		return "application/yaml"
+	case ".json":
+		return "application/json"
+	}
+	if ext != "" {
+		if m := mime.TypeByExtension(ext); m != "" {
+			return m
+		}
+	}
+	return "application/octet-stream"
 }

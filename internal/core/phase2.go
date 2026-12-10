@@ -1428,6 +1428,53 @@ func (s *Service) SaveKnowledgeDoc(ctx context.Context, kbID, relPath, content s
 	return domain.KnowledgeDocContent{Doc: indexed.Doc, Content: content}, nil
 }
 
+func (s *Service) DeleteKnowledgeDoc(ctx context.Context, kbID, relPath string) error {
+	store, cfg, err := s.requireStore()
+	if err != nil {
+		return err
+	}
+	kb, err := store.GetKnowledgeBase(ctx, kbID)
+	if err != nil {
+		return err
+	}
+	if kb.ReadOnly {
+		return fmt.Errorf("%w: 当前知识库为只读模式，不允许删除", ErrValidation)
+	}
+
+	if kb.SourceType == "remote_git" {
+		sec, _ := s.resolveSecret(kb.SecretRef)
+		authorName, authorEmail := resolveGitAuthor(cfg.Git.AuthorAliases)
+		res, err := knowledge.DeleteAndPushRemoteGit(ctx, kb, relPath, sec, authorName, authorEmail)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return fmt.Errorf("%w: 文档不存在", storage.ErrNotFound)
+			}
+			return fmt.Errorf("%w: %v", ErrValidation, err)
+		}
+		nowStr := time.Now().UTC().Format(time.RFC3339)
+		if res.PulledRemote {
+			if docs, scanErr := knowledge.ScanDocs(kb.ID, knowledge.RootDir(kb)); scanErr == nil {
+				_ = store.ReplaceKnowledgeDocs(ctx, kb.ID, docs)
+			}
+		} else {
+			if err := store.DeleteKnowledgeDoc(ctx, kb.ID, res.Doc.Doc.RelPath); err != nil {
+				return err
+			}
+		}
+		_ = store.UpdateKnowledgeBaseSync(ctx, kb.ID, res.CommitSHA, nowStr, "")
+		return nil
+	}
+
+	cleanRel, err := knowledge.DeleteDoc(kb, relPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("%w: 文档不存在", storage.ErrNotFound)
+		}
+		return fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+	return store.DeleteKnowledgeDoc(ctx, kb.ID, cleanRel)
+}
+
 func resolveGitAuthor(aliases []string) (name, email string) {
 	for _, a := range aliases {
 		t := strings.TrimSpace(a)

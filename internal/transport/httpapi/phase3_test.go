@@ -962,8 +962,8 @@ func TestPhase3_GitCommitSync_MCPClientTokens_PatchBaseDir(t *testing.T) {
 		} `json:"result"`
 	}
 	_ = json.Unmarshal(rwListRR.Body.Bytes(), &rwResp)
-	if len(rwResp.Result.Tools) != 15 {
-		t.Fatalf("expected 15 tools after granting write, got %d", len(rwResp.Result.Tools))
+	if len(rwResp.Result.Tools) != 18 {
+		t.Fatalf("expected 18 tools after granting write, got %d", len(rwResp.Result.Tools))
 	}
 
 	// Rotate token -> old token returns 401, new token returns 200

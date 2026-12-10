@@ -506,6 +506,30 @@ func (s *Store) UpsertKnowledgeDoc(ctx context.Context, item IndexedDoc) error {
 	return tx.Commit()
 }
 
+// DeleteKnowledgeDoc removes a single document and its FTS5 index row.
+func (s *Store) DeleteKnowledgeDoc(ctx context.Context, kbID, relPath string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var existingID string
+	err = tx.QueryRowContext(ctx, `SELECT id FROM knowledge_docs WHERE kb_id = ? AND rel_path = ?`, kbID, relPath).Scan(&existingID)
+	if err == nil && existingID != "" {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM knowledge_fts WHERE doc_id = ?`, existingID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM knowledge_docs WHERE id = ?`, existingID); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM knowledge_fts WHERE kb_id = ? AND rel_path = ?`, kbID, relPath); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) ListKnowledgeDocs(ctx context.Context, kbID string) ([]domain.KnowledgeDoc, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, kb_id, rel_path, title, content_sha256, size_bytes, updated_at
