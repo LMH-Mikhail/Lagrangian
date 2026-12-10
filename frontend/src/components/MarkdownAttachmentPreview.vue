@@ -163,21 +163,9 @@ function setMermaidActualSize() {
 function onMermaidWheel(e: WheelEvent) {
   e.preventDefault()
   e.stopPropagation()
-  if (e.ctrlKey || e.metaKey) {
-    const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12
-    const next = Math.round(mermaidZoom.value * factor * 100) / 100
-    mermaidZoom.value = Math.min(4.5, Math.max(0.25, next))
-    return
-  }
-  const unit = e.deltaMode === 1 ? 24 : e.deltaMode === 2 ? 300 : 1
-  const dx = e.deltaX * unit
-  const dy = e.deltaY * unit
-  if (e.shiftKey && dx === 0) {
-    mermaidPanX.value -= dy
-  } else {
-    mermaidPanX.value -= dx
-    mermaidPanY.value -= dy
-  }
+  const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12
+  const next = Math.round(mermaidZoom.value * factor * 100) / 100
+  mermaidZoom.value = Math.min(4.5, Math.max(0.25, next))
 }
 
 function onMermaidPointerDown(e: PointerEvent) {
@@ -308,7 +296,7 @@ onUnmounted(() => {
         @click.stop
       >
         <div class="mermaid-lightbox-bar">
-          <span class="mermaid-lightbox-title">流程图放大预览 · 滚轮上下滚动 · 拖拽平移 · Ctrl/⌘+滚轮缩放</span>
+          <span class="mermaid-lightbox-title">流程图放大预览 · 滚轮缩放 · 鼠标左键拖拽平移</span>
           <div class="row" style="gap: 6px">
             <button type="button" class="ghost" title="缩小" @click="zoomMermaidBy(-0.2)">−</button>
             <span class="mermaid-zoom-pct">{{ Math.round(mermaidZoom * 100) }}%</span>

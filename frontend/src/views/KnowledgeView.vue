@@ -158,20 +158,8 @@ function setMermaidActualSize() {
 function onMermaidWheel(ev: WheelEvent) {
   ev.preventDefault()
   ev.stopPropagation()
-  if (ev.ctrlKey || ev.metaKey) {
-    const factor = ev.deltaY < 0 ? 1.12 : 0.89
-    mermaidZoom.value = Math.round(Math.max(0.3, Math.min(4.5, mermaidZoom.value * factor)) * 100) / 100
-    return
-  }
-  const unit = ev.deltaMode === 1 ? 24 : ev.deltaMode === 2 ? 300 : 1
-  const dx = ev.deltaX * unit
-  const dy = ev.deltaY * unit
-  if (ev.shiftKey && dx === 0) {
-    mermaidPanX.value -= dy
-  } else {
-    mermaidPanX.value -= dx
-    mermaidPanY.value -= dy
-  }
+  const factor = ev.deltaY < 0 ? 1.12 : 0.89
+  mermaidZoom.value = Math.round(Math.max(0.3, Math.min(4.5, mermaidZoom.value * factor)) * 100) / 100
 }
 
 function onMermaidPointerDown(ev: PointerEvent) {
@@ -1179,7 +1167,7 @@ function clearSearch() {
       @click.stop
     >
       <div class="mermaid-lightbox-bar">
-        <span class="mermaid-lightbox-title">流程图放大预览 · 滚轮上下滚动 · 拖拽平移 · Ctrl/⌘+滚轮缩放</span>
+        <span class="mermaid-lightbox-title">流程图放大预览 · 滚轮缩放 · 鼠标左键拖拽平移</span>
         <div class="row" style="gap: 6px">
           <button type="button" class="ghost" @click="zoomMermaidBy(-0.25)">−</button>
           <span class="mermaid-zoom-pct">{{ Math.round(mermaidZoom * 100) }}%</span>
