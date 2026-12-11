@@ -2836,7 +2836,7 @@ async function copySnippet(text: string, label: string) {
 <style scoped>
 .settings-layout {
   display: grid;
-  grid-template-columns: 248px 1fr;
+  grid-template-columns: 248px minmax(0, 1fr);
   gap: 24px;
   align-items: start;
 }

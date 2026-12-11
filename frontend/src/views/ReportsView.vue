@@ -964,7 +964,7 @@ async function copyMarkdown() {
 <style scoped>
 .reports-layout {
   display: grid;
-  grid-template-columns: 330px 1fr;
+  grid-template-columns: 330px minmax(0, 1fr);
   gap: 14px;
   align-items: start;
 }

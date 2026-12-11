@@ -329,6 +329,7 @@ input[type='radio'] {
 
 /* Tonal Surface */
 .card {
+  min-width: 0;
   background: var(--bg-panel);
   border: var(--card-border);
   box-shadow: var(--card-shadow);

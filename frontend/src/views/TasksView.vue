@@ -2285,9 +2285,12 @@ async function unlinkAgentThread(threadId: string) {
 <style scoped>
 .tasks-layout {
   display: grid;
-  grid-template-columns: 350px 1fr;
+  grid-template-columns: 350px minmax(0, 1fr);
   gap: 24px;
   align-items: start;
+}
+.detail-col {
+  min-width: 0;
 }
 .list-col {
   position: sticky;
@@ -2415,6 +2418,9 @@ async function unlinkAgentThread(threadId: string) {
   color: var(--text-secondary);
   line-height: 1.7;
   font-size: 13px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .progress-attachments {
   margin-left: 22px;
@@ -2488,6 +2494,7 @@ async function unlinkAgentThread(threadId: string) {
   border-radius: 4px;
   background: var(--code-inline-bg, var(--bg-subtle));
   color: var(--text-code, var(--text-primary));
+  overflow-wrap: anywhere;
 }
 .progress-md :deep(pre) {
   margin: 8px 0;
@@ -2495,6 +2502,7 @@ async function unlinkAgentThread(threadId: string) {
   border-radius: 8px;
   background: var(--bg-code);
   border: 1px solid var(--hairline);
+  max-width: 100%;
   overflow-x: auto;
 }
 .progress-md :deep(pre code) {
@@ -2502,6 +2510,26 @@ async function unlinkAgentThread(threadId: string) {
   padding: 0;
   font-size: 12px;
   line-height: 1.55;
+  overflow-wrap: normal;
+}
+.progress-md :deep(table) {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  margin: 8px 0;
+  font-size: 12.5px;
+}
+.progress-md :deep(th),
+.progress-md :deep(td) {
+  border: 1px solid var(--hairline);
+  padding: 5px 10px;
+  text-align: left;
+}
+.progress-md :deep(th) {
+  background: var(--prose-table-head-bg);
+  color: var(--text-primary);
+  font-weight: 600;
 }
 .progress-md :deep(a) {
   color: var(--accent-link);
@@ -2574,6 +2602,7 @@ async function unlinkAgentThread(threadId: string) {
   line-height: 1.6;
   color: var(--text-secondary);
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .form-modal-backdrop {
   position: fixed;

@@ -782,7 +782,7 @@ function formatTime(ts?: string): string {
 }
 .agents-layout {
   display: grid;
-  grid-template-columns: 360px 1fr;
+  grid-template-columns: 360px minmax(0, 1fr);
   gap: 14px;
   align-items: start;
 }
