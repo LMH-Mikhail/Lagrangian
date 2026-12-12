@@ -88,17 +88,16 @@ func (s *Service) collectTaskActivity(ctx context.Context, store *storage.Store,
 			}
 		}
 		for _, rl := range detail.RemoteLinks {
-			dSync := localDateOfRFC3339("", rl.SyncedAt)
 			dCre := localDateOfRFC3339("", rl.CreatedAt)
-			if matchDate(dSync) || matchDate(dCre) {
+			dChg := localDateOfRFC3339("", rl.StateChangedAt)
+			if matchDate(dCre) || matchDate(dChg) {
 				b.RemoteLinks = append(b.RemoteLinks, rl)
 			}
 		}
 		for _, th := range detail.AgentThreads {
 			dUpd := localDateOfRFC3339("", th.UpdatedAt)
 			dStart := localDateOfRFC3339("", th.StartedAt)
-			dSync := localDateOfRFC3339("", th.SyncedAt)
-			if matchDate(dUpd) || matchDate(dStart) || matchDate(dSync) {
+			if matchDate(dUpd) || matchDate(dStart) {
 				b.Threads = append(b.Threads, th)
 			}
 		}

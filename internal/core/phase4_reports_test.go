@@ -219,18 +219,50 @@ func TestGenerateReportExcludesArchivedTaskRemoteLinksWithoutPeriodActivity(t *t
 		t.Fatalf("CreateCommitLink cur: %v", err)
 	}
 	if _, err := store.UpsertRemoteLink(ctx, domain.RemoteLink{
-		ID:           "rl-cur-1",
-		TaskID:       curTask.ID,
-		ConnectionID: conn.ID,
-		RemoteKind:   "issue",
-		RemoteKey:    "CUR-101",
-		Title:        "本周活跃工单",
-		RemoteState:  "解决中",
-		CreatedAt:    oldTime,
-		SyncedAt:     time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC),
+		ID:             "rl-cur-1",
+		TaskID:         curTask.ID,
+		ConnectionID:   conn.ID,
+		RemoteKind:     "issue",
+		RemoteKey:      "CUR-101",
+		Title:          "本周活跃工单",
+		RemoteState:    "解决中",
+		CreatedAt:      oldTime,
+		StateChangedAt: time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC),
+		SyncedAt:       time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC),
 	}); err != nil {
 		t.Fatalf("UpsertRemoteLink cur: %v", err)
 	}
+	// Historical unchanged remote link on the same active task (only SyncedAt refreshed during period)
+	if _, err := store.UpsertRemoteLink(ctx, domain.RemoteLink{
+		ID:           "rl-cur-old-unchanged",
+		TaskID:       curTask.ID,
+		ConnectionID: conn.ID,
+		RemoteKind:   "issue",
+		RemoteKey:    "OLD-UNCHANGED-88",
+		Title:        "上月已完成未变更历史工单",
+		RemoteState:  "关闭",
+		CreatedAt:    oldTime,
+		SyncedAt:     time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC),
+	}); err != nil {
+		t.Fatalf("UpsertRemoteLink cur old unchanged: %v", err)
+	}
+
+	// Unarchived task touched during period (updated_at in range) but with ZERO progress/commits/remote changes
+	idleTask, err := svc.CreateTask(ctx, CreateTaskInput{Title: "本周无进展仅触碰任务", Status: "in_review"})
+	if err != nil {
+		t.Fatalf("CreateTask idle: %v", err)
+	}
+	_, _ = store.UpsertRemoteLink(ctx, domain.RemoteLink{
+		ID:           "rl-idle-old",
+		TaskID:       idleTask.ID,
+		ConnectionID: conn.ID,
+		RemoteKind:   "merge_request",
+		RemoteKey:    "repo/idle!12",
+		Title:        "上月已合入 MR",
+		RemoteState:  "merged",
+		CreatedAt:    oldTime,
+		SyncedAt:     time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC),
+	})
 
 	snap, err := svc.GenerateReport(ctx, GenerateReportInput{
 		PeriodStart: "2026-11-30",
@@ -242,6 +274,12 @@ func TestGenerateReportExcludesArchivedTaskRemoteLinksWithoutPeriodActivity(t *t
 	}
 	if strings.Contains(snap.RenderedMD, "OLD-99") || strings.Contains(snap.RenderedMD, "归档历史项目") {
 		t.Fatalf("archived inactive task remote link leaked into report: %s", snap.RenderedMD)
+	}
+	if strings.Contains(snap.RenderedMD, "OLD-UNCHANGED-88") {
+		t.Fatalf("historical unchanged remote link on active task leaked into report: %s", snap.RenderedMD)
+	}
+	if strings.Contains(snap.RenderedMD, "本周无进展仅触碰任务") || strings.Contains(snap.RenderedMD, "repo/idle!12") {
+		t.Fatalf("idle unarchived task without period activity leaked into report: %s", snap.RenderedMD)
 	}
 	if !strings.Contains(snap.RenderedMD, "CUR-101") {
 		t.Fatalf("expected active period task remote link CUR-101 in report, got: %s", snap.RenderedMD)

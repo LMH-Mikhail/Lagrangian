@@ -309,3 +309,101 @@ func TestUpdateProgressDetachesAutoAndDeletesAttachments(t *testing.T) {
 		t.Fatalf("expected attachment file to be unlinked when last reference deleted, err=%v", err)
 	}
 }
+
+func TestProgressDigestIgnoresUnchangedRemoteLinkAndThreadSync(t *testing.T) {
+	ctx := context.Background()
+	svc := setupAutoLinkTestService(t)
+	store, _, err := svc.requireStore()
+	if err != nil {
+		t.Fatalf("requireStore: %v", err)
+	}
+
+	conn, err := store.CreateConnection(ctx, domain.IntegrationConnection{
+		ID:       "conn-sync-1",
+		Kind:     "code_host",
+		Driver:   "gitlab",
+		Name:     "Test-GitLab",
+		BaseURL:  "http://gitlab.local",
+		AuthType: "pat",
+		Enabled:  true,
+	})
+	if err != nil {
+		t.Fatalf("CreateConnection: %v", err)
+	}
+
+	task, err := svc.CreateTask(ctx, CreateTaskInput{Title: "已完成待验收任务", Status: "in_review"})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	oldTime := time.Now().AddDate(0, 0, -10).UTC()
+	now := time.Now().UTC()
+	today := time.Now().Format("2006-01-02")
+
+	// Insert an old merged MR and then poll-sync it today with identical state/title
+	if _, err := store.UpsertRemoteLink(ctx, domain.RemoteLink{
+		ID:           "rl-old-mr",
+		TaskID:       task.ID,
+		ConnectionID: conn.ID,
+		RemoteKind:   "merge_request",
+		RemoteKey:    "team/repo!10",
+		Title:        "feat: historical MR",
+		RemoteState:  "merged",
+		CreatedAt:    oldTime,
+		SyncedAt:     oldTime,
+	}); err != nil {
+		t.Fatalf("UpsertRemoteLink initial: %v", err)
+	}
+	polled, err := store.UpsertRemoteLink(ctx, domain.RemoteLink{
+		ID:           "rl-old-mr",
+		TaskID:       task.ID,
+		ConnectionID: conn.ID,
+		RemoteKind:   "merge_request",
+		RemoteKey:    "team/repo!10",
+		Title:        "feat: historical MR",
+		RemoteState:  "merged",
+		CreatedAt:    oldTime,
+		SyncedAt:     now,
+	})
+	if err != nil {
+		t.Fatalf("UpsertRemoteLink poll: %v", err)
+	}
+	if polled.StateChangedAt.Format("2006-01-02") != oldTime.Format("2006-01-02") {
+		t.Fatalf("unchanged poll must preserve old StateChangedAt, got %v vs %v", polled.StateChangedAt, oldTime)
+	}
+
+	// Daily cron digest must skip because no real activity happened today
+	res, err := svc.DigestTaskProgress(ctx, task.ID, DigestTaskProgressInput{Date: today, Reason: "daily_cron"})
+	if err != nil {
+		t.Fatalf("DigestTaskProgress: %v", err)
+	}
+	if !res.Skipped {
+		t.Fatalf("expected daily_cron digest to skip when only synced_at changed, got %+v", res)
+	}
+
+	// Real state transition today updates StateChangedAt and triggers digest
+	changed, err := store.UpsertRemoteLink(ctx, domain.RemoteLink{
+		ID:           "rl-old-mr",
+		TaskID:       task.ID,
+		ConnectionID: conn.ID,
+		RemoteKind:   "merge_request",
+		RemoteKey:    "team/repo!10",
+		Title:        "feat: historical MR",
+		RemoteState:  "closed",
+		CreatedAt:    oldTime,
+		SyncedAt:     now,
+	})
+	if err != nil {
+		t.Fatalf("UpsertRemoteLink state change: %v", err)
+	}
+	if localDateOfRFC3339("", changed.StateChangedAt) != today {
+		t.Fatalf("expected StateChangedAt updated to today %s on state change, got %v", today, changed.StateChangedAt)
+	}
+	res2, err := svc.DigestTaskProgress(ctx, task.ID, DigestTaskProgressInput{Date: today, Reason: "daily_cron"})
+	if err != nil {
+		t.Fatalf("DigestTaskProgress after real change: %v", err)
+	}
+	if res2.Skipped || res2.Progress == nil {
+		t.Fatalf("expected digest to run after real remote_state change, got %+v", res2)
+	}
+}

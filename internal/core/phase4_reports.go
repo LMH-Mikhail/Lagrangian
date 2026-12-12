@@ -315,38 +315,43 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 		}
 		var inPeriodCommits []domain.CommitLink
 		for _, c := range detail.Commits {
-			cDate := extractDatePrefix(c.CommittedAt)
-			if cDate == "" {
-				cDate = c.CreatedAt.Format("2006-01-02")
+			if strings.TrimSpace(c.SupersededBy) != "" {
+				continue
 			}
+			cDate := localDateOfRFC3339(c.CommittedAt, c.CreatedAt)
 			if dateInRange(cDate, startDate, endDate) {
 				inPeriodCommits = append(inPeriodCommits, c)
 			}
 		}
-		taskActiveInPeriod := len(inPeriodProg) > 0 || len(inPeriodCommits) > 0
-
-		if srcSet["tasks"] {
-			taskUpdated := dateInRange(t.UpdatedAt.Format("2006-01-02"), startDate, endDate)
-			if len(inPeriodProg) > 0 || (taskUpdated && !t.Archived) {
-				evidence.TasksCount++
-				evidence.ProgressCount += len(inPeriodProg)
-				evidence.KnownTaskTitles = append(evidence.KnownTaskTitles, t.Title)
-				line := fmt.Sprintf("- **[%s] %s**（优先级：%s）", t.Status, t.Title, t.Priority)
-				if t.Blocker != "" {
-					line += fmt.Sprintf("\n  - 阻塞：%s", t.Blocker)
-				}
-				if t.NextAction != "" {
-					line += fmt.Sprintf("\n  - 下一步：%s", t.NextAction)
-				}
-				for _, p := range inPeriodProg {
-					body := strings.ReplaceAll(strings.TrimSpace(p.Body), "\n", " ")
-					if len([]rune(body)) > 160 {
-						body = string([]rune(body)[:160]) + "…"
-					}
-					line += fmt.Sprintf("\n  - [%s] %s：%s", p.OccurredOn, p.Title, body)
-				}
-				taskLines = append(taskLines, line)
+		var inPeriodRemoteLinks []domain.RemoteLink
+		for _, rl := range detail.RemoteLinks {
+			dCre := localDateOfRFC3339("", rl.CreatedAt)
+			dChg := localDateOfRFC3339("", rl.StateChangedAt)
+			if dateInRange(dCre, startDate, endDate) || dateInRange(dChg, startDate, endDate) {
+				inPeriodRemoteLinks = append(inPeriodRemoteLinks, rl)
 			}
+		}
+		taskActiveInPeriod := len(inPeriodProg) > 0 || len(inPeriodCommits) > 0 || len(inPeriodRemoteLinks) > 0
+
+		if srcSet["tasks"] && taskActiveInPeriod {
+			evidence.TasksCount++
+			evidence.ProgressCount += len(inPeriodProg)
+			evidence.KnownTaskTitles = append(evidence.KnownTaskTitles, t.Title)
+			line := fmt.Sprintf("- **[%s] %s**（优先级：%s）", t.Status, t.Title, t.Priority)
+			if t.Blocker != "" {
+				line += fmt.Sprintf("\n  - 阻塞：%s", t.Blocker)
+			}
+			if t.NextAction != "" {
+				line += fmt.Sprintf("\n  - 下一步：%s", t.NextAction)
+			}
+			for _, p := range inPeriodProg {
+				body := strings.ReplaceAll(strings.TrimSpace(p.Body), "\n", " ")
+				if len([]rune(body)) > 160 {
+					body = string([]rune(body)[:160]) + "…"
+				}
+				line += fmt.Sprintf("\n  - [%s] %s：%s", p.OccurredOn, p.Title, body)
+			}
+			taskLines = append(taskLines, line)
 		}
 
 		if srcSet["commits"] {
@@ -367,13 +372,7 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 		}
 
 		if srcSet["remote_links"] {
-			if t.Archived && !taskActiveInPeriod {
-				continue
-			}
-			for _, rl := range detail.RemoteLinks {
-				if !taskActiveInPeriod && !dateInRange(rl.CreatedAt.Format("2006-01-02"), startDate, endDate) {
-					continue
-				}
+			for _, rl := range inPeriodRemoteLinks {
 				if seenRemoteKeys[rl.RemoteKey] {
 					continue
 				}
@@ -390,7 +389,7 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 		threads, _ := store.ListAgentThreads(ctx, storage.AgentThreadFilter{Limit: 100})
 		var lines []string
 		for _, th := range threads {
-			uDate := th.UpdatedAt.Format("2006-01-02")
+			uDate := localDateOfRFC3339("", th.UpdatedAt)
 			if !dateInRange(uDate, startDate, endDate) {
 				continue
 			}
@@ -413,7 +412,7 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 		for _, kb := range kbs {
 			docs, _ := store.ListKnowledgeDocs(ctx, kb.ID)
 			for _, doc := range docs {
-				if !dateInRange(doc.UpdatedAt.Format("2006-01-02"), startDate, endDate) {
+				if !dateInRange(localDateOfRFC3339("", doc.UpdatedAt), startDate, endDate) {
 					continue
 				}
 				evidence.KnowledgeCount++
@@ -879,14 +878,6 @@ func dateInRange(d, start, end string) bool {
 	}
 	d = d[:10]
 	return d >= start && d <= end
-}
-
-func extractDatePrefix(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if len(raw) >= 10 && raw[4] == '-' && raw[7] == '-' {
-		return raw[:10]
-	}
-	return ""
 }
 
 // stripOuterMarkdownFence removes a single outer ```markdown / ```md / ``` code

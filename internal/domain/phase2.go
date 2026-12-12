@@ -31,9 +31,10 @@ type RemoteLink struct {
 	Title         string    `json:"title"`
 	RemoteState   string    `json:"remote_state"`
 	StateCategory string    `json:"state_category,omitempty"` // normalized: "todo" | "in_progress" | "done"
-	WebURL        string    `json:"web_url"`
-	SyncedAt      time.Time `json:"synced_at"`
-	CreatedAt     time.Time `json:"created_at"`
+	WebURL         string    `json:"web_url"`
+	SyncedAt       time.Time `json:"synced_at"`
+	StateChangedAt time.Time `json:"state_changed_at,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 // IssueFollowup records local-only tracking state (paused / pending_retest / verified)

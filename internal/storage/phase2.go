@@ -131,24 +131,39 @@ func scanConnection(row rowScanner) (domain.IntegrationConnection, error) {
 // --- Remote Links ---
 
 func (s *Store) UpsertRemoteLink(ctx context.Context, l domain.RemoteLink) (domain.RemoteLink, error) {
+	syncedStr := l.SyncedAt.UTC().Format(time.RFC3339Nano)
+	createdStr := l.CreatedAt.UTC().Format(time.RFC3339Nano)
+	insertChangedStr := createdStr
+	explicitChangedStr := ""
+	if !l.StateChangedAt.IsZero() {
+		explicitChangedStr = l.StateChangedAt.UTC().Format(time.RFC3339Nano)
+		insertChangedStr = explicitChangedStr
+	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO remote_links (
-			id, task_id, connection_id, remote_kind, remote_key, title, remote_state, state_category, web_url, synced_at, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			id, task_id, connection_id, remote_kind, remote_key, title, remote_state, state_category, web_url, synced_at, state_changed_at, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(task_id, connection_id, remote_kind, remote_key) DO UPDATE SET
 			title = excluded.title,
 			remote_state = excluded.remote_state,
 			state_category = CASE WHEN excluded.state_category != '' THEN excluded.state_category ELSE remote_links.state_category END,
 			web_url = excluded.web_url,
-			synced_at = excluded.synced_at
+			synced_at = excluded.synced_at,
+			state_changed_at = CASE
+				WHEN ? != '' THEN ?
+				WHEN remote_links.remote_state != excluded.remote_state OR remote_links.title != excluded.title THEN excluded.synced_at
+				WHEN remote_links.state_changed_at = '' THEN remote_links.created_at
+				ELSE remote_links.state_changed_at
+			END
 	`, l.ID, l.TaskID, l.ConnectionID, l.RemoteKind, l.RemoteKey, l.Title, l.RemoteState, l.StateCategory, l.WebURL,
-		l.SyncedAt.UTC().Format(time.RFC3339Nano), l.CreatedAt.UTC().Format(time.RFC3339Nano))
+		syncedStr, insertChangedStr, createdStr,
+		explicitChangedStr, explicitChangedStr)
 	if err != nil {
 		return domain.RemoteLink{}, err
 	}
 	// Reload canonical ID in case of conflict update.
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, task_id, connection_id, remote_kind, remote_key, title, remote_state, state_category, web_url, synced_at, created_at
+		SELECT id, task_id, connection_id, remote_kind, remote_key, title, remote_state, state_category, web_url, synced_at, state_changed_at, created_at
 		FROM remote_links WHERE task_id = ? AND connection_id = ? AND remote_kind = ? AND remote_key = ?
 	`, l.TaskID, l.ConnectionID, l.RemoteKind, l.RemoteKey)
 	return scanRemoteLink(row)
@@ -156,7 +171,7 @@ func (s *Store) UpsertRemoteLink(ctx context.Context, l domain.RemoteLink) (doma
 
 func (s *Store) ListRemoteLinks(ctx context.Context, taskID string) ([]domain.RemoteLink, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, task_id, connection_id, remote_kind, remote_key, title, remote_state, state_category, web_url, synced_at, created_at
+		SELECT id, task_id, connection_id, remote_kind, remote_key, title, remote_state, state_category, web_url, synced_at, state_changed_at, created_at
 		FROM remote_links WHERE task_id = ? ORDER BY created_at DESC
 	`, taskID)
 	if err != nil {
@@ -177,7 +192,7 @@ func (s *Store) ListRemoteLinks(ctx context.Context, taskID string) ([]domain.Re
 
 func (s *Store) ListAllRemoteLinks(ctx context.Context) ([]domain.RemoteLink, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, task_id, connection_id, remote_kind, remote_key, title, remote_state, state_category, web_url, synced_at, created_at
+		SELECT id, task_id, connection_id, remote_kind, remote_key, title, remote_state, state_category, web_url, synced_at, state_changed_at, created_at
 		FROM remote_links ORDER BY created_at DESC
 	`)
 	if err != nil {
@@ -214,16 +229,25 @@ func (s *Store) UpdateRemoteLinkStateByKey(ctx context.Context, connID, remoteKi
 	if strings.TrimSpace(connID) == "" || strings.TrimSpace(remoteKey) == "" {
 		return 0, nil
 	}
+	t := strings.TrimSpace(title)
+	st := strings.TrimSpace(remoteState)
+	cat := strings.TrimSpace(stateCategory)
+	u := strings.TrimSpace(webURL)
+	syncedStr := syncedAt.UTC().Format(time.RFC3339Nano)
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE remote_links
-		SET title = COALESCE(NULLIF(?, ''), title),
+		SET state_changed_at = CASE
+		        WHEN (? != '' AND remote_state != ?) OR (? != '' AND title != ?) THEN ?
+		        WHEN state_changed_at = '' THEN created_at
+		        ELSE state_changed_at
+		    END,
+		    title = COALESCE(NULLIF(?, ''), title),
 		    remote_state = COALESCE(NULLIF(?, ''), remote_state),
 		    state_category = COALESCE(NULLIF(?, ''), state_category),
 		    web_url = COALESCE(NULLIF(?, ''), web_url),
 		    synced_at = ?
 		WHERE connection_id = ? AND remote_kind = ? AND UPPER(remote_key) = UPPER(?)
-	`, strings.TrimSpace(title), strings.TrimSpace(remoteState), strings.TrimSpace(stateCategory), strings.TrimSpace(webURL),
-		syncedAt.UTC().Format(time.RFC3339Nano),
+	`, st, st, t, t, syncedStr, t, st, cat, u, syncedStr,
 		strings.TrimSpace(connID), strings.TrimSpace(remoteKind), strings.TrimSpace(remoteKey))
 	if err != nil {
 		return 0, err
@@ -234,14 +258,19 @@ func (s *Store) UpdateRemoteLinkStateByKey(ctx context.Context, connID, remoteKi
 
 func scanRemoteLink(row rowScanner) (domain.RemoteLink, error) {
 	var l domain.RemoteLink
-	var syncedRaw, createdRaw string
+	var syncedRaw, changedRaw, createdRaw string
 	err := row.Scan(&l.ID, &l.TaskID, &l.ConnectionID, &l.RemoteKind, &l.RemoteKey,
-		&l.Title, &l.RemoteState, &l.StateCategory, &l.WebURL, &syncedRaw, &createdRaw)
+		&l.Title, &l.RemoteState, &l.StateCategory, &l.WebURL, &syncedRaw, &changedRaw, &createdRaw)
 	if err != nil {
 		return domain.RemoteLink{}, err
 	}
 	l.SyncedAt = parseTime(syncedRaw)
 	l.CreatedAt = parseTime(createdRaw)
+	if strings.TrimSpace(changedRaw) != "" {
+		l.StateChangedAt = parseTime(changedRaw)
+	} else {
+		l.StateChangedAt = l.CreatedAt
+	}
 	return l, nil
 }
 
