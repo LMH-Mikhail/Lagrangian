@@ -372,6 +372,26 @@ func TestProgressDigestIgnoresUnchangedRemoteLinkAndThreadSync(t *testing.T) {
 		t.Fatalf("unchanged poll must preserve old StateChangedAt, got %v vs %v", polled.StateChangedAt, oldTime)
 	}
 
+	// Upsert with empty RemoteState (as auto_link does when re-linking issues from auto_runs)
+	// must NOT wipe remote_state or bump StateChangedAt.
+	emptyStateUpsert, err := store.UpsertRemoteLink(ctx, domain.RemoteLink{
+		ID:           "rl-old-mr-dup",
+		TaskID:       task.ID,
+		ConnectionID: conn.ID,
+		RemoteKind:   "merge_request",
+		RemoteKey:    "team/repo!10",
+		Title:        "feat: historical MR",
+		RemoteState:  "",
+		CreatedAt:    now,
+		SyncedAt:     now,
+	})
+	if err != nil {
+		t.Fatalf("UpsertRemoteLink empty state: %v", err)
+	}
+	if emptyStateUpsert.RemoteState != "merged" || emptyStateUpsert.StateChangedAt.Format("2006-01-02") != oldTime.Format("2006-01-02") {
+		t.Fatalf("empty RemoteState upsert clobbered state or StateChangedAt: %+v", emptyStateUpsert)
+	}
+
 	// Daily cron digest must skip because no real activity happened today
 	res, err := svc.DigestTaskProgress(ctx, task.ID, DigestTaskProgressInput{Date: today, Reason: "daily_cron"})
 	if err != nil {

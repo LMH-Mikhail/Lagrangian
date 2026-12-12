@@ -247,6 +247,29 @@ func TestGenerateReportExcludesArchivedTaskRemoteLinksWithoutPeriodActivity(t *t
 		t.Fatalf("UpsertRemoteLink cur old unchanged: %v", err)
 	}
 
+	// Historical MR explicitly referenced in active task's in-period progress (!1952)
+	if _, err := store.UpsertRemoteLink(ctx, domain.RemoteLink{
+		ID:           "rl-cur-cross-ref",
+		TaskID:       curTask.ID,
+		ConnectionID: conn.ID,
+		RemoteKind:   "merge_request",
+		RemoteKey:    "team/web!1952",
+		Title:        "fix: 跨期引用 MR",
+		RemoteState:  "merged",
+		CreatedAt:    oldTime,
+		SyncedAt:     time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC),
+	}); err != nil {
+		t.Fatalf("UpsertRemoteLink cur cross-ref: %v", err)
+	}
+	if _, err := svc.AddProgress(ctx, curTask.ID, AddProgressInput{
+		Title:      "更新 MR !1952 说明",
+		Body:       "已完善 MR !1952 的修改说明并确认通过校验",
+		OccurredOn: "2026-12-03",
+		Source:     "mcp",
+	}); err != nil {
+		t.Fatalf("AddProgress cur: %v", err)
+	}
+
 	// Unarchived task touched during period (updated_at in range) but with ZERO progress/commits/remote changes
 	idleTask, err := svc.CreateTask(ctx, CreateTaskInput{Title: "本周无进展仅触碰任务", Status: "in_review"})
 	if err != nil {
@@ -263,6 +286,15 @@ func TestGenerateReportExcludesArchivedTaskRemoteLinksWithoutPeriodActivity(t *t
 		CreatedAt:    oldTime,
 		SyncedAt:     time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC),
 	})
+
+	// Unarchived blocked task with ZERO activity this week -> must appear ONLY under 持续阻塞项, not inflate TasksCount
+	if _, err := svc.CreateTask(ctx, CreateTaskInput{
+		Title:   "持续受阻项目",
+		Status:  "blocked",
+		Blocker: "外部测试环境停滞",
+	}); err != nil {
+		t.Fatalf("CreateTask blocked: %v", err)
+	}
 
 	snap, err := svc.GenerateReport(ctx, GenerateReportInput{
 		PeriodStart: "2026-11-30",
@@ -283,6 +315,15 @@ func TestGenerateReportExcludesArchivedTaskRemoteLinksWithoutPeriodActivity(t *t
 	}
 	if !strings.Contains(snap.RenderedMD, "CUR-101") {
 		t.Fatalf("expected active period task remote link CUR-101 in report, got: %s", snap.RenderedMD)
+	}
+	if !strings.Contains(snap.RenderedMD, "team/web!1952") || !strings.Contains(snap.RenderedMD, "跨周期引用") {
+		t.Fatalf("expected cross-period referenced MR team/web!1952 in report, got: %s", snap.RenderedMD)
+	}
+	if !strings.Contains(snap.RenderedMD, "持续阻塞项") || !strings.Contains(snap.RenderedMD, "外部测试环境停滞") {
+		t.Fatalf("expected ongoing blocked task under 持续阻塞项, got: %s", snap.RenderedMD)
+	}
+	if snap.Evidence.TasksCount != 1 {
+		t.Fatalf("expected only 1 active task counted in evidence, got %d", snap.Evidence.TasksCount)
 	}
 }
 

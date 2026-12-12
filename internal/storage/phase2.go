@@ -144,14 +144,16 @@ func (s *Store) UpsertRemoteLink(ctx context.Context, l domain.RemoteLink) (doma
 			id, task_id, connection_id, remote_kind, remote_key, title, remote_state, state_category, web_url, synced_at, state_changed_at, created_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(task_id, connection_id, remote_kind, remote_key) DO UPDATE SET
-			title = excluded.title,
-			remote_state = excluded.remote_state,
+			title = CASE WHEN excluded.title != '' THEN excluded.title ELSE remote_links.title END,
+			remote_state = CASE WHEN excluded.remote_state != '' THEN excluded.remote_state ELSE remote_links.remote_state END,
 			state_category = CASE WHEN excluded.state_category != '' THEN excluded.state_category ELSE remote_links.state_category END,
-			web_url = excluded.web_url,
+			web_url = CASE WHEN excluded.web_url != '' THEN excluded.web_url ELSE remote_links.web_url END,
 			synced_at = excluded.synced_at,
 			state_changed_at = CASE
 				WHEN ? != '' THEN ?
-				WHEN remote_links.remote_state != excluded.remote_state OR remote_links.title != excluded.title THEN excluded.synced_at
+				WHEN (excluded.remote_state != '' AND remote_links.remote_state != excluded.remote_state)
+				  OR (excluded.title != '' AND remote_links.title != excluded.title)
+				THEN excluded.synced_at
 				WHEN remote_links.state_changed_at = '' THEN remote_links.created_at
 				ELSE remote_links.state_changed_at
 			END

@@ -298,9 +298,10 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 	}
 
 	allTasks, _ := store.ListTasks(ctx, storage.TaskFilter{IncludeArchived: true})
-	var taskLines, commitLines, remoteLines []string
+	var taskLines, blockedIdleLines, commitLines, remoteLines, linkedThreadLines []string
 	seenSHAs := map[string]bool{}
 	seenRemoteKeys := map[string]bool{}
+	seenLinkedThreadIDs := map[string]bool{}
 
 	for _, t := range allTasks {
 		detail, err := s.GetTaskDetail(ctx, t.ID)
@@ -324,34 +325,49 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 			}
 		}
 		var inPeriodRemoteLinks []domain.RemoteLink
+		inPeriodRLKeys := map[string]bool{}
 		for _, rl := range detail.RemoteLinks {
 			dCre := localDateOfRFC3339("", rl.CreatedAt)
 			dChg := localDateOfRFC3339("", rl.StateChangedAt)
 			if dateInRange(dCre, startDate, endDate) || dateInRange(dChg, startDate, endDate) {
 				inPeriodRemoteLinks = append(inPeriodRemoteLinks, rl)
+				inPeriodRLKeys[strings.ToUpper(rl.RemoteKey)] = true
 			}
 		}
 		taskActiveInPeriod := len(inPeriodProg) > 0 || len(inPeriodCommits) > 0 || len(inPeriodRemoteLinks) > 0
 
-		if srcSet["tasks"] && taskActiveInPeriod {
-			evidence.TasksCount++
-			evidence.ProgressCount += len(inPeriodProg)
-			evidence.KnownTaskTitles = append(evidence.KnownTaskTitles, t.Title)
-			line := fmt.Sprintf("- **[%s] %s**（优先级：%s）", t.Status, t.Title, t.Priority)
-			if t.Blocker != "" {
-				line += fmt.Sprintf("\n  - 阻塞：%s", t.Blocker)
-			}
-			if t.NextAction != "" {
-				line += fmt.Sprintf("\n  - 下一步：%s", t.NextAction)
-			}
-			for _, p := range inPeriodProg {
-				body := strings.ReplaceAll(strings.TrimSpace(p.Body), "\n", " ")
-				if len([]rune(body)) > 160 {
-					body = string([]rune(body)[:160]) + "…"
+		if srcSet["tasks"] {
+			if taskActiveInPeriod {
+				evidence.TasksCount++
+				evidence.ProgressCount += len(inPeriodProg)
+				evidence.KnownTaskTitles = append(evidence.KnownTaskTitles, t.Title)
+				line := fmt.Sprintf("- **[%s] %s**（优先级：%s）", t.Status, t.Title, t.Priority)
+				if t.Blocker != "" {
+					line += fmt.Sprintf("\n  - 阻塞：%s", t.Blocker)
 				}
-				line += fmt.Sprintf("\n  - [%s] %s：%s", p.OccurredOn, p.Title, body)
+				if t.NextAction != "" {
+					line += fmt.Sprintf("\n  - 登记下一步（若与本周期最新进展冲突，以最新进展为准）：%s", t.NextAction)
+				}
+				for _, p := range inPeriodProg {
+					body := strings.ReplaceAll(strings.TrimSpace(p.Body), "\n", " ")
+					maxRunes := 450
+					if p.Source == "mcp" || p.Source == "manual" {
+						maxRunes = 700
+					}
+					if len([]rune(body)) > maxRunes {
+						body = string([]rune(body)[:maxRunes]) + "…"
+					}
+					line += fmt.Sprintf("\n  - [%s][%s] %s：%s", p.OccurredOn, p.Source, p.Title, body)
+				}
+				taskLines = append(taskLines, line)
+			} else if !t.Archived && (t.Status == "blocked" || strings.TrimSpace(t.Blocker) != "") {
+				evidence.KnownTaskTitles = append(evidence.KnownTaskTitles, t.Title)
+				blk := strings.TrimSpace(t.Blocker)
+				if blk == "" {
+					blk = "任务当前处于阻塞状态"
+				}
+				blockedIdleLines = append(blockedIdleLines, fmt.Sprintf("- **[%s] %s** — 阻塞：%s", t.Status, t.Title, blk))
 			}
-			taskLines = append(taskLines, line)
 		}
 
 		if srcSet["commits"] {
@@ -382,27 +398,66 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 				remoteLines = append(remoteLines, fmt.Sprintf("- [%s] `%s` %s（状态：%s · 关联任务：%s）",
 					rl.RemoteKind, rl.RemoteKey, rl.Title, rl.RemoteState, t.Title))
 			}
+			// Include current live status of cross-period remote links explicitly
+			// referenced by this task's in-period progress or commits.
+			if taskActiveInPeriod && (len(inPeriodProg) > 0 || len(inPeriodCommits) > 0) {
+				refCorpus := buildTaskPeriodRefCorpus(inPeriodProg, inPeriodCommits)
+				for _, rl := range detail.RemoteLinks {
+					if inPeriodRLKeys[strings.ToUpper(rl.RemoteKey)] || seenRemoteKeys[rl.RemoteKey] {
+						continue
+					}
+					if !remoteLinkReferencedInText(rl.RemoteKey, refCorpus) {
+						continue
+					}
+					seenRemoteKeys[rl.RemoteKey] = true
+					evidence.RemoteLinksCount++
+					evidence.KnownRemoteKeys = append(evidence.KnownRemoteKeys, rl.RemoteKey)
+					remoteLines = append(remoteLines, fmt.Sprintf("- [%s] `%s` %s（跨周期引用 · 当前最新状态：%s · 关联任务：%s）",
+						rl.RemoteKind, rl.RemoteKey, rl.Title, rl.RemoteState, t.Title))
+				}
+			}
+		}
+
+		if srcSet["agent_threads"] && !t.Archived {
+			for _, th := range detail.AgentThreads {
+				if th.Ignored || seenLinkedThreadIDs[th.ID] {
+					continue
+				}
+				uDate := localDateOfRFC3339("", th.UpdatedAt)
+				if !dateInRange(uDate, startDate, endDate) {
+					continue
+				}
+				seenLinkedThreadIDs[th.ID] = true
+				evidence.AgentThreadsCount++
+				snippet := buildReportThreadSnippet(ctx, store, th, startDate, endDate)
+				linkedThreadLines = append(linkedThreadLines, fmt.Sprintf("- [%s · 关联任务：%s] **%s**（消息 %d）：%s",
+					th.Source, t.Title, th.Title, th.MessageCount, snippet))
+			}
 		}
 	}
 
 	if srcSet["agent_threads"] {
-		threads, _ := store.ListAgentThreads(ctx, storage.AgentThreadFilter{Limit: 100})
-		var lines []string
-		for _, th := range threads {
-			uDate := localDateOfRFC3339("", th.UpdatedAt)
-			if !dateInRange(uDate, startDate, endDate) {
-				continue
+		if len(linkedThreadLines) > 0 {
+			sections["agent_threads"] = strings.Join(linkedThreadLines, "\n")
+		} else {
+			threads, _ := store.ListAgentThreads(ctx, storage.AgentThreadFilter{Limit: 100})
+			var lines []string
+			for _, th := range threads {
+				if th.Ignored || th.MessageCount < 4 {
+					continue
+				}
+				uDate := localDateOfRFC3339("", th.UpdatedAt)
+				if !dateInRange(uDate, startDate, endDate) {
+					continue
+				}
+				evidence.AgentThreadsCount++
+				snippet := buildReportThreadSnippet(ctx, store, th, startDate, endDate)
+				lines = append(lines, fmt.Sprintf("- [%s/%s] **%s**（消息 %d）：%s",
+					th.Source, th.WorkstationName, th.Title, th.MessageCount, snippet))
 			}
-			evidence.AgentThreadsCount++
-			sum := strings.ReplaceAll(strings.TrimSpace(th.Summary), "\n", " ")
-			if len([]rune(sum)) > 140 {
-				sum = string([]rune(sum)[:140]) + "…"
+			if len(lines) > 0 {
+				sections["agent_threads"] = strings.Join(lines, "\n")
 			}
-			lines = append(lines, fmt.Sprintf("- [%s/%s] **%s**（消息 %d）：%s",
-				th.Source, th.WorkstationName, th.Title, th.MessageCount, sum))
-		}
-		if len(lines) > 0 {
-			sections["agent_threads"] = strings.Join(lines, "\n")
 		}
 	}
 
@@ -424,8 +479,15 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 		}
 	}
 
-	if len(taskLines) > 0 {
-		sections["tasks"] = strings.Join(taskLines, "\n")
+	if len(taskLines) > 0 || len(blockedIdleLines) > 0 {
+		var parts []string
+		if len(taskLines) > 0 {
+			parts = append(parts, strings.Join(taskLines, "\n"))
+		}
+		if len(blockedIdleLines) > 0 {
+			parts = append(parts, "### 持续阻塞项（本周期无新增代码或进展，仅作「工作问题/阻塞」参考，严禁写入「本周完成工作」）\n"+strings.Join(blockedIdleLines, "\n"))
+		}
+		sections["tasks"] = strings.Join(parts, "\n\n")
 	}
 	if len(commitLines) > 0 {
 		sections["commits"] = strings.Join(commitLines, "\n")
@@ -711,7 +773,8 @@ func buildReportSynthesisPrompt(isCustomTemplate bool, rawTpl, title, startDate,
 			"严格约束：\n"+
 			"1. 严格保留模板中的固定抬头、章节结构、标题格式、编号样式与行文语气，禁止改写为默认卡片式结构或增删固定抬头内容。\n"+
 			"2. 所有动态内容必须完全来源于下方【本周期事实证据】，严禁编造任何未出现在证据中的项目、版本号、提交哈希、工单号、量化数字或现场验收结论；严格区分「本地测试通过」「已提交/已合并」与「已完成现场验证」。\n"+
-			"3. 严格执行模板中标注的可选章节与裁剪规则（如无阻断时省略问题小节、无对应进展时省略专项并顺延编号）；输出最终正文时不要残留模板注释、编写说明或未替换占位符，也不要在整篇输出外层包裹 ```markdown 代码块。\n\n"+
+			"3. 严格执行模板中标注的可选章节与裁剪规则（如无阻断时省略问题小节、无对应进展时省略专项并顺延编号）；输出最终正文时不要残留模板注释、编写说明或未替换占位符，也不要在整篇输出外层包裹 ```markdown 代码块。\n"+
+			"4. 若任务的静态「登记下一步」与本周期最新日期的进展或最新 MR/工单状态存在冲突，以最新日期的进展和最新状态为准；「持续阻塞项」小节仅用于填写工作问题/阻塞，严禁将其描述为本周完成工作。\n\n"+
 			"--- 目标输出模板 ---\n%s\n\n"+
 			"--- 本周期事实证据（%s ~ %s） ---\n%s",
 		tplSpec, startDate, endDate, evidenceMD)
@@ -910,4 +973,104 @@ func stripOuterMarkdownFence(raw string) string {
 		return strings.TrimSpace(strings.Join(lines[1:len(lines)-1], "\n"))
 	}
 	return trimmed
+}
+
+func buildTaskPeriodRefCorpus(progs []domain.ProgressEntry, commits []domain.CommitLink) string {
+	var b strings.Builder
+	for _, p := range progs {
+		b.WriteString(p.Title)
+		b.WriteByte('\n')
+		b.WriteString(p.Body)
+		b.WriteByte('\n')
+	}
+	for _, c := range commits {
+		b.WriteString(c.Title)
+		b.WriteByte('\n')
+		b.WriteString(c.BranchName)
+		b.WriteByte('\n')
+	}
+	return strings.ToUpper(b.String())
+}
+
+func remoteLinkReferencedInText(remoteKey, upperCorpus string) bool {
+	key := strings.ToUpper(strings.TrimSpace(remoteKey))
+	if key == "" || upperCorpus == "" {
+		return false
+	}
+	if strings.Contains(upperCorpus, key) {
+		return true
+	}
+	// Match MR/PR short reference (!1952 or #42) with boundary check so !19 doesn't match !1952.
+	for _, sep := range []string{"!", "#"} {
+		if idx := strings.LastIndex(key, sep); idx >= 0 && idx+1 < len(key) {
+			shortRef := key[idx:] // e.g. "!1952"
+			searchFrom := 0
+			for {
+				pos := strings.Index(upperCorpus[searchFrom:], shortRef)
+				if pos < 0 {
+					break
+				}
+				end := searchFrom + pos + len(shortRef)
+				if end >= len(upperCorpus) || upperCorpus[end] < '0' || upperCorpus[end] > '9' {
+					return true
+				}
+				searchFrom = searchFrom + pos + len(shortRef)
+			}
+		}
+	}
+	return false
+}
+
+func buildReportThreadSnippet(ctx context.Context, store *storage.Store, th domain.AgentThread, startDate, endDate string) string {
+	sum := strings.ReplaceAll(strings.TrimSpace(th.Summary), "\n", " ")
+	if len([]rune(sum)) > 360 {
+		sum = string([]rune(sum)[:360]) + "…"
+	}
+	td, err := store.GetAgentThreadDetail(ctx, th.ID)
+	if err != nil || len(td.Messages) == 0 {
+		return sum
+	}
+	// Find latest substantive assistant message (preferring messages inside the report period).
+	latestInPeriod := ""
+	latestOverall := ""
+	for i := len(td.Messages) - 1; i >= 0; i-- {
+		m := td.Messages[i]
+		if strings.ToLower(strings.TrimSpace(m.Role)) != "assistant" {
+			continue
+		}
+		txt := strings.ReplaceAll(strings.TrimSpace(m.Content), "\n", " ")
+		if len([]rune(txt)) < 16 {
+			continue
+		}
+		if latestOverall == "" {
+			latestOverall = txt
+		}
+		mDate := localDateOfRFC3339("", m.OccurredAt)
+		if dateInRange(mDate, startDate, endDate) {
+			latestInPeriod = txt
+			break
+		}
+	}
+	tail := latestInPeriod
+	if tail == "" {
+		tail = latestOverall
+	}
+	if tail == "" {
+		return sum
+	}
+	if len([]rune(tail)) > 420 {
+		tail = string([]rune(tail)[:420]) + "…"
+	}
+	if sum == "" {
+		return "最新结论：" + tail
+	}
+	// Avoid duplicating identical text already present in summary.
+	tailPrefix := tail
+	if len([]rune(tailPrefix)) > 40 {
+		tailPrefix = string([]rune(tailPrefix)[:40])
+	}
+	if strings.Contains(sum, tailPrefix) {
+		return sum
+	}
+	return sum + " ｜ 最新结论：" + tail
 }
