@@ -423,15 +423,14 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 				if th.Ignored || seenLinkedThreadIDs[th.ID] {
 					continue
 				}
-				uDate := localDateOfRFC3339("", th.UpdatedAt)
-				if !dateInRange(uDate, startDate, endDate) {
+				snippet, activeDays, ok := extractThreadPeriodHighlights(ctx, store, th, startDate, endDate, 6, 300, 1600)
+				if !ok {
 					continue
 				}
 				seenLinkedThreadIDs[th.ID] = true
 				evidence.AgentThreadsCount++
-				snippet := buildReportThreadSnippet(ctx, store, th, startDate, endDate)
-				linkedThreadLines = append(linkedThreadLines, fmt.Sprintf("- [%s · 关联任务：%s] **%s**（消息 %d）：%s",
-					th.Source, t.Title, th.Title, th.MessageCount, snippet))
+				linkedThreadLines = append(linkedThreadLines, fmt.Sprintf("- [%s · 关联任务：%s] **%s**（消息 %d · 区间活跃 %d 天）：%s",
+					th.Source, t.Title, th.Title, th.MessageCount, activeDays, snippet))
 			}
 		}
 	}
@@ -446,14 +445,13 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 				if th.Ignored || th.MessageCount < 4 {
 					continue
 				}
-				uDate := localDateOfRFC3339("", th.UpdatedAt)
-				if !dateInRange(uDate, startDate, endDate) {
+				snippet, activeDays, ok := extractThreadPeriodHighlights(ctx, store, th, startDate, endDate, 4, 260, 900)
+				if !ok {
 					continue
 				}
 				evidence.AgentThreadsCount++
-				snippet := buildReportThreadSnippet(ctx, store, th, startDate, endDate)
-				lines = append(lines, fmt.Sprintf("- [%s/%s] **%s**（消息 %d）：%s",
-					th.Source, th.WorkstationName, th.Title, th.MessageCount, snippet))
+				lines = append(lines, fmt.Sprintf("- [%s/%s] **%s**（消息 %d · 区间活跃 %d 天）：%s",
+					th.Source, th.WorkstationName, th.Title, th.MessageCount, activeDays, snippet))
 			}
 			if len(lines) > 0 {
 				sections["agent_threads"] = strings.Join(lines, "\n")
@@ -1019,58 +1017,4 @@ func remoteLinkReferencedInText(remoteKey, upperCorpus string) bool {
 		}
 	}
 	return false
-}
-
-func buildReportThreadSnippet(ctx context.Context, store *storage.Store, th domain.AgentThread, startDate, endDate string) string {
-	sum := strings.ReplaceAll(strings.TrimSpace(th.Summary), "\n", " ")
-	if len([]rune(sum)) > 360 {
-		sum = string([]rune(sum)[:360]) + "…"
-	}
-	td, err := store.GetAgentThreadDetail(ctx, th.ID)
-	if err != nil || len(td.Messages) == 0 {
-		return sum
-	}
-	// Find latest substantive assistant message (preferring messages inside the report period).
-	latestInPeriod := ""
-	latestOverall := ""
-	for i := len(td.Messages) - 1; i >= 0; i-- {
-		m := td.Messages[i]
-		if strings.ToLower(strings.TrimSpace(m.Role)) != "assistant" {
-			continue
-		}
-		txt := strings.ReplaceAll(strings.TrimSpace(m.Content), "\n", " ")
-		if len([]rune(txt)) < 16 {
-			continue
-		}
-		if latestOverall == "" {
-			latestOverall = txt
-		}
-		mDate := localDateOfRFC3339("", m.OccurredAt)
-		if dateInRange(mDate, startDate, endDate) {
-			latestInPeriod = txt
-			break
-		}
-	}
-	tail := latestInPeriod
-	if tail == "" {
-		tail = latestOverall
-	}
-	if tail == "" {
-		return sum
-	}
-	if len([]rune(tail)) > 420 {
-		tail = string([]rune(tail)[:420]) + "…"
-	}
-	if sum == "" {
-		return "最新结论：" + tail
-	}
-	// Avoid duplicating identical text already present in summary.
-	tailPrefix := tail
-	if len([]rune(tailPrefix)) > 40 {
-		tailPrefix = string([]rune(tailPrefix)[:40])
-	}
-	if strings.Contains(sum, tailPrefix) {
-		return sum
-	}
-	return sum + " ｜ 最新结论：" + tail
 }

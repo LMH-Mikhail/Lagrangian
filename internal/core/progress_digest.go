@@ -67,13 +67,152 @@ func localDateOfRFC3339(raw string, fallback time.Time) string {
 	return ""
 }
 
+func threadOverlapsRange(th domain.AgentThread, startDate, endDate string) bool {
+	startD := localDateOfRFC3339("", th.StartedAt)
+	updD := localDateOfRFC3339("", th.UpdatedAt)
+	if startD != "" && updD != "" {
+		return startD <= endDate && updD >= startDate
+	}
+	if updD != "" {
+		return dateInRange(updD, startDate, endDate)
+	}
+	if startD != "" {
+		return dateInRange(startD, startDate, endDate)
+	}
+	return false
+}
+
+func scoreAssistantMilestone(text string) int {
+	rLen := len([]rune(text))
+	if rLen < 40 {
+		return 0
+	}
+	score := 0
+	if rLen >= 120 {
+		score += 2
+	}
+	if rLen >= 260 {
+		score += 2
+	}
+	for _, marker := range []string{
+		"###", "**", "完成", "已合入", "已关闭", "已修复", "修复", "通过", "阻塞", "根因",
+		"排查", "验证", "排期", "批次", "用例", "回归", "结论", "MR", "PR", "commit", "!",
+	} {
+		if strings.Contains(text, marker) {
+			score += 2
+		}
+	}
+	return score
+}
+
+// extractThreadPeriodHighlights inspects stored messages in th and extracts
+// per-day substantive assistant conclusions falling inside [startDate, endDate].
+// Returns (formattedHighlights, activeDays, matchedInRange).
+func extractThreadPeriodHighlights(
+	ctx context.Context,
+	store *storage.Store,
+	th domain.AgentThread,
+	startDate, endDate string,
+	maxDays, maxRunesPerReply, maxTotalRunes int,
+) (string, int, bool) {
+	if !threadOverlapsRange(th, startDate, endDate) {
+		return "", 0, false
+	}
+	td, err := store.GetAgentThreadDetail(ctx, th.ID)
+	if err != nil || len(td.Messages) == 0 {
+		// Fallback when thread only has summary metadata and no message rows.
+		updD := localDateOfRFC3339("", th.UpdatedAt)
+		startD := localDateOfRFC3339("", th.StartedAt)
+		if !dateInRange(updD, startDate, endDate) && !dateInRange(startD, startDate, endDate) {
+			return "", 0, false
+		}
+		sum := strings.ReplaceAll(strings.TrimSpace(th.Summary), "\n", " ")
+		if sum == "" {
+			return "", 0, true
+		}
+		return truncateRunes(sum, maxTotalRunes), 1, true
+	}
+
+	byDay := map[string][]string{}
+	anyMsgInRange := false
+	for _, m := range td.Messages {
+		mDate := localDateOfRFC3339("", m.OccurredAt)
+		if !dateInRange(mDate, startDate, endDate) {
+			continue
+		}
+		anyMsgInRange = true
+		if strings.ToLower(strings.TrimSpace(m.Role)) != "assistant" {
+			continue
+		}
+		txt := strings.ReplaceAll(strings.TrimSpace(m.Content), "\n", " ")
+		if len([]rune(txt)) < 24 {
+			continue
+		}
+		byDay[mDate] = append(byDay[mDate], txt)
+	}
+	if !anyMsgInRange {
+		return "", 0, false
+	}
+	if len(byDay) == 0 {
+		sum := strings.ReplaceAll(strings.TrimSpace(th.Summary), "\n", " ")
+		return truncateRunes(sum, maxTotalRunes), 1, true
+	}
+
+	days := make([]string, 0, len(byDay))
+	for d := range byDay {
+		days = append(days, d)
+	}
+	sort.Strings(days)
+	activeDays := len(days)
+	if maxDays > 0 && len(days) > maxDays {
+		days = days[len(days)-maxDays:]
+	}
+
+	var parts []string
+	for _, d := range days {
+		msgs := byDay[d]
+		lastIdx := len(msgs) - 1
+		picked := make([]string, 0, 2)
+		if len(msgs) >= 4 {
+			bestIdx := -1
+			bestScore := 0
+			for i := 0; i < lastIdx; i++ {
+				sc := scoreAssistantMilestone(msgs[i])
+				if sc > bestScore {
+					bestScore = sc
+					bestIdx = i
+				}
+			}
+			if bestIdx >= 0 && bestScore >= 6 {
+				picked = append(picked, truncateRunes(msgs[bestIdx], maxRunesPerReply))
+			}
+		}
+		picked = append(picked, truncateRunes(msgs[lastIdx], maxRunesPerReply))
+		if len(picked) == 2 && picked[0] == picked[1] {
+			picked = picked[:1]
+		}
+		for _, p := range picked {
+			parts = append(parts, fmt.Sprintf("[%s] %s", d, p))
+		}
+	}
+
+	joined := strings.Join(parts, " ｜ ")
+	if maxTotalRunes > 0 {
+		joined = truncateRunes(joined, maxTotalRunes)
+	}
+	return joined, activeDays, true
+}
+
 func (s *Service) collectTaskActivity(ctx context.Context, store *storage.Store, detail domain.TaskDetail, date string, allowRecentFallback bool) taskActivityBundle {
 	date = strings.TrimSpace(date)
 	if date == "" {
 		date = time.Now().Format("2006-01-02")
 	}
 
-	collectForWindow := func(matchDate func(d string) bool) taskActivityBundle {
+	collectForWindow := func(winStart, winEnd string) taskActivityBundle {
+		matchDate := func(d string) bool {
+			return dateInRange(d, winStart, winEnd)
+		}
 		b := taskActivityBundle{
 			Date:           date,
 			ThreadSnippets: map[string]string{},
@@ -95,10 +234,16 @@ func (s *Service) collectTaskActivity(ctx context.Context, store *storage.Store,
 			}
 		}
 		for _, th := range detail.AgentThreads {
-			dUpd := localDateOfRFC3339("", th.UpdatedAt)
-			dStart := localDateOfRFC3339("", th.StartedAt)
-			if matchDate(dUpd) || matchDate(dStart) {
-				b.Threads = append(b.Threads, th)
+			if th.Ignored || !threadOverlapsRange(th, winStart, winEnd) {
+				continue
+			}
+			snippet, _, ok := extractThreadPeriodHighlights(ctx, store, th, winStart, winEnd, 3, 360, 900)
+			if !ok {
+				continue
+			}
+			b.Threads = append(b.Threads, th)
+			if snippet != "" {
+				b.ThreadSnippets[th.ID] = snippet
 			}
 		}
 		for _, p := range detail.Progress {
@@ -109,44 +254,16 @@ func (s *Service) collectTaskActivity(ctx context.Context, store *storage.Store,
 		return b
 	}
 
-	bundle := collectForWindow(func(d string) bool { return d == date })
+	bundle := collectForWindow(date, date)
 	if !bundle.HasSignals() && allowRecentFallback {
 		refDate, err := time.ParseInLocation("2006-01-02", date, time.Local)
 		if err != nil {
 			refDate = time.Now()
 		}
 		minDate := refDate.AddDate(0, 0, -7).Format("2006-01-02")
-		bundle = collectForWindow(func(d string) bool { return d != "" && d >= minDate && d <= date })
+		bundle = collectForWindow(minDate, date)
 		if bundle.HasSignals() {
 			bundle.RecentFallback = true
-		}
-	}
-
-	// Enrich up to 2 updated threads with concise tail snippets when Summary is short
-	for i, th := range bundle.Threads {
-		if i >= 2 {
-			break
-		}
-		if len([]rune(strings.TrimSpace(th.Summary))) >= 60 {
-			bundle.ThreadSnippets[th.ID] = truncateRunes(strings.TrimSpace(th.Summary), 360)
-			continue
-		}
-		if td, err := store.GetAgentThreadDetail(ctx, th.ID); err == nil && len(td.Messages) > 0 {
-			start := len(td.Messages) - 4
-			if start < 0 {
-				start = 0
-			}
-			var parts []string
-			for _, m := range td.Messages[start:] {
-				txt := strings.TrimSpace(m.Content)
-				if txt == "" {
-					continue
-				}
-				parts = append(parts, fmt.Sprintf("[%s] %s", m.Role, truncateRunes(txt, 180)))
-			}
-			if len(parts) > 0 {
-				bundle.ThreadSnippets[th.ID] = truncateRunes(strings.Join(parts, " | "), 420)
-			}
 		}
 	}
 

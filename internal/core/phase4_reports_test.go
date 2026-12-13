@@ -407,3 +407,88 @@ func TestStartAndCancelReportGenerationJob(t *testing.T) {
 		t.Fatalf("canceled report job should not persist a snapshot: before=%d after=%d", len(snapsBefore), len(snapsAfter))
 	}
 }
+
+func TestGenerateReportExtractsMultiDayHighlightsFromLongRunningThread(t *testing.T) {
+	ctx := context.Background()
+	svc := setupAutoLinkTestService(t)
+	store, _, err := svc.requireStore()
+	if err != nil {
+		t.Fatalf("requireStore: %v", err)
+	}
+
+	task, err := svc.CreateTask(ctx, CreateTaskInput{Title: "长期主线任务", Status: "in_progress"})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	// Long-running thread started Dec 1 and updated Dec 14 (outside report period 12-07..12-12),
+	// with substantive assistant conclusions across Dec 10 and Dec 11 inside the report period.
+	d10 := time.Date(2026, 12, 10, 10, 0, 0, 0, time.Local)
+	d11 := time.Date(2026, 12, 11, 16, 0, 0, 0, time.Local)
+	d14 := time.Date(2026, 12, 14, 9, 0, 0, 0, time.Local)
+	if err := store.UpsertWorkstation(ctx, domain.WorkstationNode{
+		ID:        "ws-local",
+		Name:      "Local",
+		CreatedAt: d10,
+	}); err != nil {
+		t.Fatalf("UpsertWorkstation: %v", err)
+	}
+	th, _, _, err := store.UpsertAgentThreadWithEvidence(ctx, domain.AgentThread{
+		ID:            "th-long-1",
+		WorkstationID: "ws-local",
+		Source:        "antigravity",
+		ExternalID:    "ext-long-1",
+		Title:         "长期研发主线会话",
+		Summary:       "旧摘要仅包含最初开题说明",
+		MessageCount:  6,
+		StartedAt:     time.Date(2026, 12, 1, 9, 0, 0, 0, time.Local),
+		UpdatedAt:     d14,
+		SyncedAt:      d14,
+	}, nil, []domain.AgentMessage{
+		{ID: "m1", ThreadID: "th-long-1", Seq: 1, Role: "assistant", Content: "2026-12-10 完成第1批夜间回归复测并完成环境资源全量清理，全部用例通过验证。", OccurredAt: d10},
+		{ID: "m2", ThreadID: "th-long-1", Seq: 2, Role: "assistant", Content: "2026-12-11 新增 99 条双存储正式测试用例并修复 5 项联调代码缺陷，完成镜像滚动更新。", OccurredAt: d11},
+		{ID: "m3", ThreadID: "th-long-1", Seq: 3, Role: "assistant", Content: "2026-12-14 下周一新需求评审启动，尚未进入本周期范围。", OccurredAt: d14},
+	})
+	if err != nil {
+		t.Fatalf("UpsertAgentThreadWithEvidence: %v", err)
+	}
+	if err := svc.LinkTaskAgentThread(ctx, task.ID, th.ID); err != nil {
+		t.Fatalf("LinkTaskAgentThread: %v", err)
+	}
+
+	// Unlinked noise thread inside period must be ignored when task-linked threads exist
+	if _, _, _, err := store.UpsertAgentThreadWithEvidence(ctx, domain.AgentThread{
+		ID:            "th-noise-1",
+		WorkstationID: "ws-local",
+		Source:        "codex",
+		ExternalID:    "ext-noise-1",
+		Title:         "个人杂项提问",
+		Summary:       "与工程交付无关的个人问题",
+		MessageCount:  2,
+		StartedAt:     d11,
+		UpdatedAt:     d11,
+		SyncedAt:      d11,
+	}, nil, []domain.AgentMessage{
+		{ID: "mn1", ThreadID: "th-noise-1", Seq: 1, Role: "assistant", Content: "与项目完全无关的回答内容占位文本。", OccurredAt: d11},
+	}); err != nil {
+		t.Fatalf("UpsertAgentThreadWithEvidence noise: %v", err)
+	}
+
+	snap, err := svc.GenerateReport(ctx, GenerateReportInput{
+		PeriodStart: "2026-12-07",
+		PeriodEnd:   "2026-12-12",
+		Sources:     []string{"tasks", "agent_threads"},
+	})
+	if err != nil {
+		t.Fatalf("GenerateReport: %v", err)
+	}
+	if !strings.Contains(snap.RenderedMD, "完成第1批夜间回归复测") || !strings.Contains(snap.RenderedMD, "新增 99 条双存储正式测试用例") {
+		t.Fatalf("expected multi-day highlights from 12-10 and 12-11 in report, got:\n%s", snap.RenderedMD)
+	}
+	if strings.Contains(snap.RenderedMD, "下周一新需求评审启动") {
+		t.Fatalf("out-of-period 12-14 message leaked into 12-07..12-12 report:\n%s", snap.RenderedMD)
+	}
+	if strings.Contains(snap.RenderedMD, "个人杂项提问") {
+		t.Fatalf("unlinked noise thread leaked into report:\n%s", snap.RenderedMD)
+	}
+}
