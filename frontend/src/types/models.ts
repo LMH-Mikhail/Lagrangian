@@ -241,8 +241,8 @@ export interface TaskDetail {
 
 export interface IntegrationConnection {
   id: string
-  kind: 'code_host' | 'issue_tracker' | string
-  driver: 'gitlab' | 'github' | 'jira' | string
+  kind: 'code_host' | 'issue_tracker' | 'agent_orchestrator' | string
+  driver: 'gitlab' | 'github' | 'jira' | 'multica' | string
   name: string
   base_url: string
   auth_type: 'pat' | 'basic' | 'oauth_password' | string
@@ -902,6 +902,44 @@ export interface EnvLockRecord {
   acquired_at: string
   updated_at: string
   waiters?: EnvLockWaiter[]
+}
+
+export interface ExternalRun {
+  id: string
+  connection_id: string
+  provider: string
+  workspace_name?: string
+  external_issue_id?: string
+  external_key?: string
+  external_run_id: string
+  parent_key?: string
+  project_name?: string
+  agent_name?: string
+  title: string
+  issue_status?: string
+  run_status: 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled' | string
+  started_at?: string
+  completed_at?: string
+  duration_sec: number
+  result_summary?: string
+  error_message?: string
+  web_url?: string
+  task_id?: string
+  task_title?: string
+  link_source?: '' | 'auto' | 'manual' | string
+  synced_at: string
+  created_at: string
+  updated_at: string
+}
+
+export interface ExternalRunSyncResult {
+  connection_id?: string
+  connections: number
+  fetched: number
+  upserted: number
+  auto_linked: number
+  errors?: string[]
+  synced_at: string
 }
 
 export interface RunIssueRef {

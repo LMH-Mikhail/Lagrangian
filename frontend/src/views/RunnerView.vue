@@ -17,6 +17,7 @@ import type {
   AutoRunDecision,
   AutoRunDetail,
   EnvLockRecord,
+  ExternalRun,
   IntegrationConnection,
   IssueDetail,
   KnowledgeBase,
@@ -72,6 +73,12 @@ const workspaceRepos = ref<WorkspaceRepo[]>([])
 const issueTrackerConns = ref<IntegrationConnection[]>([])
 const knowledgeBases = ref<KnowledgeBase[]>([])
 const runs = ref<AutoRun[]>([])
+const externalRuns = ref<ExternalRun[]>([])
+const orchestratorConns = ref<IntegrationConnection[]>([])
+const sourceFilter = ref<'all' | 'local' | 'external'>('all')
+const selectedExternalRunId = ref('')
+const syncingExternal = ref(false)
+const linkingExternalId = ref('')
 const openDecisions = ref<AutoRunDecision[]>([])
 const envLocks = ref<EnvLockRecord[]>([])
 const releasingEnvLockKey = ref('')
@@ -1014,13 +1021,14 @@ async function loadAll() {
   loading.value = true
   error.value = ''
   try {
-    const [tRes, tplRes, rRes, llmRes, wrRes, connRes, kbRes] = await Promise.all([
+    const [tRes, tplRes, rRes, llmRes, wrRes, connRes, orchRes, kbRes] = await Promise.all([
       api.listTasks({ include_archived: false }),
       api.listWorkflowTemplates(),
       api.listAgentRunners(),
       api.listLLMProfiles(),
       api.listWorkspaceRepos().catch(() => ({ repos: [] as WorkspaceRepo[] })),
       api.listConnections('issue_tracker').catch(() => ({ connections: [] as IntegrationConnection[] })),
+      api.listConnections('agent_orchestrator').catch(() => ({ connections: [] as IntegrationConnection[] })),
       api.listKnowledgeBases().catch(() => ({ knowledge_bases: [] as KnowledgeBase[] })),
     ])
     tasks.value = tRes.tasks || []
@@ -1029,6 +1037,7 @@ async function loadAll() {
     llmProfiles.value = llmRes.profiles || []
     workspaceRepos.value = wrRes.repos || []
     issueTrackerConns.value = connRes.connections || []
+    orchestratorConns.value = orchRes.connections || []
     knowledgeBases.value = kbRes.knowledge_bases || []
     if (!issueConnIdInput.value) {
       const firstIssueConn = issueTrackerConns.value.find((c) => c.enabled)
@@ -1050,24 +1059,116 @@ async function loadAll() {
 
 async function loadRuns(silent: boolean) {
   try {
-    const [res, decRes, lockRes] = await Promise.all([
+    const extStatusParam =
+      statusFilter.value && ['queued', 'running', 'succeeded', 'failed', 'canceled'].includes(statusFilter.value)
+        ? statusFilter.value
+        : undefined
+    const [res, extRes, decRes, lockRes] = await Promise.all([
       api.listAutoRuns({ status: statusFilter.value || undefined, limit: 80 }),
+      api
+        .listExternalRuns({
+          status: extStatusParam,
+          limit: 120,
+        })
+        .catch(() => ({ runs: [] as ExternalRun[] })),
       api.listRunnerDecisions({ status: 'open', limit: 50 }),
       api.listEnvLocks().catch(() => ({ locks: [] as EnvLockRecord[] })),
     ])
     runs.value = res.runs || []
+    externalRuns.value =
+      statusFilter.value && !extStatusParam ? [] : extRes.runs || []
     openDecisions.value = decRes.decisions || []
     envLocks.value = lockRes.locks || []
+    if (selectedExternalRunId.value) {
+      if (!externalRuns.value.some((x) => x.id === selectedExternalRunId.value)) {
+        selectedExternalRunId.value = ''
+      }
+    }
     if (selectedRunId.value) {
       await selectRun(selectedRunId.value, silent)
-    } else if (runs.value.length > 0 && !silent) {
-      await selectRun(runs.value[0].id, true)
+    } else if (!selectedExternalRunId.value && !silent) {
+      const firstEntry = groupedRunQueue.value[0]
+      if (firstEntry) {
+        if (firstEntry.kind === 'external') {
+          selectExternalRun(firstEntry.extRun.id)
+        } else if (firstEntry.kind === 'single') {
+          await selectRun(firstEntry.run.id, true)
+        } else if (firstEntry.runs.length > 0) {
+          await selectRun(firstEntry.runs[0].id, true)
+        }
+      }
     }
   } catch (err) {
     if (!silent) {
       error.value = err instanceof Error ? err.message : '加载执行队列失败'
     }
   }
+}
+
+const hasEnabledOrchestrator = computed(() => orchestratorConns.value.some((c) => c.enabled))
+const totalRunsCount = computed(() => runs.value.length + externalRuns.value.length)
+const selectedExternalRun = computed<ExternalRun | null>(
+  () => externalRuns.value.find((r) => r.id === selectedExternalRunId.value) || null,
+)
+
+function selectExternalRun(id: string) {
+  selectedExternalRunId.value = id
+  selectedRunId.value = ''
+  selectedDetail.value = null
+}
+
+async function syncExternalRunsNow() {
+  syncingExternal.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const res = await api.syncExternalRuns()
+    if (res.errors && res.errors.length > 0) {
+      error.value = `同步外部执行记录部分失败：${res.errors.join('；')}`
+    } else {
+      notice.value = `已同步 ${res.upserted} 条外部执行记录（自动关联任务 ${res.auto_linked} 条）。`
+    }
+    await loadRuns(false)
+    emit('changed')
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '同步外部执行记录失败'
+  } finally {
+    syncingExternal.value = false
+  }
+}
+
+async function onChangeExternalRunTask(run: ExternalRun, taskId: string) {
+  linkingExternalId.value = run.id
+  error.value = ''
+  try {
+    const updated = await api.linkExternalRunTask(run.id, taskId)
+    externalRuns.value = externalRuns.value.map((item) => (item.id === updated.id ? updated : item))
+    notice.value = taskId
+      ? `已将 ${run.external_key || run.title} 绑定到任务「${updated.task_title || taskId}」。`
+      : `已解除 ${run.external_key || run.title} 的任务绑定（仍会进入工作报告）。`
+    emit('changed')
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '更新任务关联失败'
+  } finally {
+    linkingExternalId.value = ''
+  }
+}
+
+function fmtDurationSec(sec?: number): string {
+  if (!sec || sec <= 0) return '-'
+  if (sec < 60) return `${sec}s`
+  const m = Math.floor(sec / 60)
+  const s = sec % 60
+  if (m < 60) return s > 0 ? `${m}m ${s}s` : `${m}m`
+  const h = Math.floor(m / 60)
+  const rm = m % 60
+  return `${h}h ${rm}m`
+}
+
+function externalProviderLabel(provider?: string): string {
+  const p = (provider || '').toLowerCase()
+  if (p === 'multica') return 'Multica'
+  return provider || '外部执行'
 }
 
 async function forceReleaseEnvLock(lock: EnvLockRecord) {
@@ -1164,6 +1265,7 @@ async function flushDeferredNow() {
 }
 
 async function selectRun(id: string, silent = false) {
+  selectedExternalRunId.value = ''
   const switched = selectedRunId.value !== id
   selectedRunId.value = id
   if (switched) {
@@ -1847,6 +1949,12 @@ type QueueEntry =
   | {
       kind: 'single'
       run: AutoRun
+      sortTime: number
+    }
+  | {
+      kind: 'external'
+      extRun: ExternalRun
+      sortTime: number
     }
 
 function resolveBatchTitle(list: AutoRun[]): string {
@@ -1995,53 +2103,74 @@ function countBatchRuns(list: AutoRun[]): BatchCounts {
 
 const groupedRunQueue = computed<QueueEntry[]>(() => {
   const entries: QueueEntry[] = []
-  const batchMap = new Map<string, Extract<QueueEntry, { kind: 'batch' }>>()
-  for (const r of runs.value) {
-    const bid = (r.contract?.batch_id || '').trim()
-    if (!bid) {
-      entries.push({ kind: 'single', run: r })
-      continue
-    }
-    let grp = batchMap.get(bid)
-    if (!grp) {
-      grp = {
-        kind: 'batch',
-        batchId: bid,
-        title: '',
-        mode: r.contract?.batch_mode === 'parallel' ? 'parallel' : 'serial',
-        runs: [],
-        queuedCount: 0,
-        isActive: false,
-        counts: {
-          succeeded: 0,
-          running: 0,
-          waiting: 0,
-          failed: 0,
-          needsReview: 0,
-          queued: 0,
-          canceled: 0,
-          total: 0,
-        },
-        statusLabel: '',
-        statusClass: 'st-muted',
-        summaryText: '',
-        createdAt: r.created_at,
+  const parseTs = (raw?: string): number => {
+    if (!raw) return 0
+    const ms = Date.parse(raw)
+    return Number.isNaN(ms) ? 0 : ms
+  }
+  if (sourceFilter.value !== 'external') {
+    const batchMap = new Map<string, Extract<QueueEntry, { kind: 'batch' }>>()
+    for (const r of runs.value) {
+      const bid = (r.contract?.batch_id || '').trim()
+      if (!bid) {
+        entries.push({ kind: 'single', run: r, sortTime: parseTs(r.started_at || r.created_at) })
+        continue
       }
-      batchMap.set(bid, grp)
-      entries.push(grp)
+      let grp = batchMap.get(bid)
+      if (!grp) {
+        grp = {
+          kind: 'batch',
+          batchId: bid,
+          title: '',
+          mode: r.contract?.batch_mode === 'parallel' ? 'parallel' : 'serial',
+          runs: [],
+          queuedCount: 0,
+          isActive: false,
+          counts: {
+            succeeded: 0,
+            running: 0,
+            waiting: 0,
+            failed: 0,
+            needsReview: 0,
+            queued: 0,
+            canceled: 0,
+            total: 0,
+          },
+          statusLabel: '',
+          statusClass: 'st-muted',
+          summaryText: '',
+          createdAt: r.created_at,
+        }
+        batchMap.set(bid, grp)
+        entries.push(grp)
+      }
+      grp.runs.push(r)
+      if (r.status === 'queued') grp.queuedCount++
     }
-    grp.runs.push(r)
-    if (r.status === 'queued') grp.queuedCount++
+    for (const grp of batchMap.values()) {
+      grp.title = resolveBatchTitle(grp.runs)
+      grp.counts = countBatchRuns(grp.runs)
+      grp.isActive = grp.counts.running > 0 || grp.counts.waiting > 0 || grp.counts.queued > 0
+      const agg = aggregateBatchStatus(grp.runs)
+      grp.statusLabel = agg.label
+      grp.statusClass = agg.cssClass
+      grp.summaryText = summarizeBatchRuns(grp.runs, grp.mode)
+    }
   }
-  for (const grp of batchMap.values()) {
-    grp.title = resolveBatchTitle(grp.runs)
-    grp.counts = countBatchRuns(grp.runs)
-    grp.isActive = grp.counts.running > 0 || grp.counts.waiting > 0 || grp.counts.queued > 0
-    const agg = aggregateBatchStatus(grp.runs)
-    grp.statusLabel = agg.label
-    grp.statusClass = agg.cssClass
-    grp.summaryText = summarizeBatchRuns(grp.runs, grp.mode)
+  if (sourceFilter.value !== 'local') {
+    for (const er of externalRuns.value) {
+      entries.push({
+        kind: 'external',
+        extRun: er,
+        sortTime: parseTs(er.started_at || er.completed_at || er.synced_at || er.created_at),
+      })
+    }
   }
+  const entryTs = (e: QueueEntry): number => {
+    if (e.kind === 'batch') return parseTs(e.createdAt)
+    return e.sortTime
+  }
+  entries.sort((a, b) => entryTs(b) - entryTs(a))
   return entries
 })
 
@@ -2443,7 +2572,7 @@ function fmtTime(raw?: string): string {
         <h2 style="margin: 0">自动执行</h2>
         <div class="seg-tabs">
           <button class="seg-tab" :class="{ active: subTab === 'runs' }" @click="subTab = 'runs'">
-            执行记录（{{ runs.length }}）
+            执行记录（{{ totalRunsCount }}）
           </button>
           <button class="seg-tab" :class="{ active: subTab === 'templates' }" @click="subTab = 'templates'">
             执行模板（{{ templates.length }}）
@@ -2457,6 +2586,14 @@ function fmtTime(raw?: string): string {
           @click="openFreshEnqueueForm"
         >
           + 提交任务
+        </button>
+        <button
+          v-if="subTab === 'runs' && hasEnabledOrchestrator"
+          class="ghost"
+          :disabled="syncingExternal"
+          @click="syncExternalRunsNow"
+        >
+          {{ syncingExternal ? '同步中…' : '同步外部记录' }}
         </button>
         <button class="ghost" @click="emit('open-settings')">
           配置 AI 执行器（{{ runners.length }}）
@@ -3171,32 +3308,73 @@ function fmtTime(raw?: string): string {
 
       <!-- Queue + Detail Split -->
       <div class="split-grid">
-        <!-- Left: Runs Queue (with Batch Grouping) -->
+        <!-- Left: Runs Queue (with Batch Grouping + External Orchestrator Runs) -->
         <div class="card queue-card">
-          <div class="row queue-header">
-            <strong>执行记录队列</strong>
-            <select v-model="statusFilter" @change="loadRuns(false)" style="width: 124px">
-              <option value="">全部状态</option>
-              <option value="queued">排队中</option>
-              <option value="running">执行中</option>
-              <option value="waiting_input">待人工决策</option>
-              <option value="succeeded">已通过</option>
-              <option value="needs_review">待人工复核</option>
-              <option value="failed">已熔断</option>
-              <option value="canceled">已取消</option>
-            </select>
+          <div class="queue-header-wrap">
+            <div class="row queue-header">
+              <strong>执行记录队列</strong>
+              <select v-model="statusFilter" @change="loadRuns(false)" style="width: 118px">
+                <option value="">全部状态</option>
+                <option value="queued">排队中</option>
+                <option value="running">执行中</option>
+                <option value="waiting_input">待人工决策</option>
+                <option value="succeeded">已通过</option>
+                <option value="needs_review">待人工复核</option>
+                <option value="failed">已熔断</option>
+                <option value="canceled">已取消</option>
+              </select>
+            </div>
+            <div v-if="externalRuns.length > 0 || hasEnabledOrchestrator" class="source-filter-bar">
+              <button
+                type="button"
+                class="source-filter-btn"
+                :class="{ active: sourceFilter === 'all' }"
+                @click="sourceFilter = 'all'"
+              >
+                全部 ({{ totalRunsCount }})
+              </button>
+              <button
+                type="button"
+                class="source-filter-btn"
+                :class="{ active: sourceFilter === 'local' }"
+                @click="sourceFilter = 'local'"
+              >
+                本机 ({{ runs.length }})
+              </button>
+              <button
+                type="button"
+                class="source-filter-btn"
+                :class="{ active: sourceFilter === 'external' }"
+                @click="sourceFilter = 'external'"
+              >
+                Multica ({{ externalRuns.length }})
+              </button>
+            </div>
           </div>
 
           <div
-            v-if="runs.length === 0"
+            v-if="groupedRunQueue.length === 0"
             class="muted"
             style="padding: 28px 8px; text-align: center; font-size: 13px; text-wrap: balance"
           >
-            暂无执行记录，点击「+ 提交任务」发起
+            {{
+              sourceFilter === 'external'
+                ? '暂无外部执行记录，可在「设置 → 自动执行引擎」接入 Multica 或点击「同步外部记录」'
+                : '暂无执行记录，点击「+ 提交任务」发起'
+            }}
           </div>
 
           <div v-else class="queue-list">
-            <template v-for="entry in groupedRunQueue" :key="entry.kind === 'batch' ? 'b:' + entry.batchId : entry.run.id">
+            <template
+              v-for="entry in groupedRunQueue"
+              :key="
+                entry.kind === 'batch'
+                  ? 'b:' + entry.batchId
+                  : entry.kind === 'external'
+                    ? 'ext:' + entry.extRun.id
+                    : entry.run.id
+              "
+            >
               <!-- Parent Task Group Card (Split Sub-Runs) -->
               <div
                 v-if="entry.kind === 'batch'"
@@ -3301,6 +3479,44 @@ function fmtTime(raw?: string): string {
                 </div>
               </div>
 
+              <!-- External Orchestrator Run Card (Multica) -->
+              <div
+                v-else-if="entry.kind === 'external'"
+                class="run-item run-item-standalone run-item-external"
+                :class="{ active: entry.extRun.id === selectedExternalRunId }"
+                :title="`${entry.extRun.external_key ? entry.extRun.external_key + ' ' : ''}${entry.extRun.title}`"
+                @click="selectExternalRun(entry.extRun.id)"
+              >
+                <div class="run-item-head">
+                  <div class="run-title-wrap">
+                    <span class="status-dot" :class="statusDotClass(entry.extRun.run_status)" />
+                    <span class="ext-provider-tag">{{ externalProviderLabel(entry.extRun.provider) }}</span>
+                    <span v-if="entry.extRun.external_key" class="child-key-tag">{{ entry.extRun.external_key }}</span>
+                  </div>
+                  <span class="pill queue-pill" :class="statusClass(entry.extRun.run_status)">
+                    {{ statusLabel(entry.extRun.run_status) }}
+                  </span>
+                </div>
+                <div class="ext-run-title">{{ entry.extRun.title }}</div>
+                <div class="run-item-meta muted">
+                  <span class="run-meta-trunc">
+                    {{
+                      entry.extRun.task_title ||
+                      entry.extRun.agent_name ||
+                      entry.extRun.project_name ||
+                      entry.extRun.workspace_name ||
+                      '外部执行'
+                    }}
+                  </span>
+                  <span v-if="entry.extRun.duration_sec > 0" class="badge badge-mini">
+                    {{ fmtDurationSec(entry.extRun.duration_sec) }}
+                  </span>
+                  <span class="run-meta-time">
+                    {{ fmtTime(entry.extRun.started_at || entry.extRun.completed_at || entry.extRun.synced_at) }}
+                  </span>
+                </div>
+              </div>
+
               <!-- Standalone Run Card -->
               <div
                 v-else
@@ -3338,7 +3554,119 @@ function fmtTime(raw?: string): string {
 
         <!-- Right: Selected Run Detail -->
         <div class="card stack detail-card">
-          <div v-if="!selectedDetail" class="muted" style="padding: 36px 0; text-align: center">
+          <template v-if="selectedExternalRun">
+            <div class="detail-header stack" style="gap: 10px">
+              <div class="detail-title-row">
+                <div class="detail-title-main">
+                  <span class="ext-provider-tag ext-provider-tag-lg">
+                    {{ externalProviderLabel(selectedExternalRun.provider) }}
+                  </span>
+                  <span v-if="selectedExternalRun.external_key" class="badge">
+                    {{ selectedExternalRun.external_key }}
+                  </span>
+                  <h3 class="detail-title">{{ selectedExternalRun.title }}</h3>
+                  <span class="pill" :class="statusClass(selectedExternalRun.run_status)">
+                    {{ statusLabel(selectedExternalRun.run_status) }}
+                  </span>
+                </div>
+                <div class="detail-actions">
+                  <a
+                    v-if="selectedExternalRun.web_url"
+                    :href="selectedExternalRun.web_url"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="ghost ext-open-link"
+                  >
+                    在 {{ externalProviderLabel(selectedExternalRun.provider) }} 打开 ↗
+                  </a>
+                  <button
+                    v-if="selectedExternalRun.task_id"
+                    class="ghost"
+                    @click="emit('open-task', selectedExternalRun.task_id)"
+                  >
+                    查看关联任务
+                  </button>
+                </div>
+              </div>
+
+              <div class="detail-submeta muted">
+                <span v-if="selectedExternalRun.workspace_name" class="badge">
+                  工作区：{{ selectedExternalRun.workspace_name }}
+                </span>
+                <span v-if="selectedExternalRun.project_name" class="badge">
+                  项目：{{ selectedExternalRun.project_name }}
+                </span>
+                <span v-if="selectedExternalRun.agent_name" class="badge">
+                  Agent：{{ selectedExternalRun.agent_name }}
+                </span>
+                <span v-if="selectedExternalRun.parent_key">
+                  父工单：<code>{{ selectedExternalRun.parent_key }}</code>
+                </span>
+                <span v-if="selectedExternalRun.issue_status">
+                  工单状态：{{ selectedExternalRun.issue_status }}
+                </span>
+                <span>RunID <code>{{ selectedExternalRun.external_run_id }}</code></span>
+              </div>
+
+              <!-- Task Binding Bar -->
+              <div class="ext-task-bind-bar">
+                <span class="muted" style="font-size: 12.5px; white-space: nowrap">
+                  关联 Lagrangian 任务：
+                </span>
+                <select
+                  :value="selectedExternalRun.task_id || ''"
+                  :disabled="linkingExternalId === selectedExternalRun.id"
+                  style="flex: 1; min-width: 220px"
+                  @change="onChangeExternalRunTask(selectedExternalRun, ($event.target as HTMLSelectElement).value)"
+                >
+                  <option value="">不绑定任务（仍作为个人自动化记录进入周报）</option>
+                  <option v-for="t in tasks" :key="t.id" :value="t.id">
+                    [{{ t.status }}] {{ t.title }}
+                  </option>
+                </select>
+                <span v-if="selectedExternalRun.task_id" class="badge">
+                  {{ selectedExternalRun.link_source === 'manual' ? '手动绑定' : '自动关联' }}
+                </span>
+              </div>
+            </div>
+
+            <div v-if="selectedExternalRun.error_message" class="error-banner">
+              执行异常：{{ selectedExternalRun.error_message }}
+            </div>
+
+            <div class="ext-kpi-grid">
+              <div class="ext-kpi-item">
+                <span class="muted">开始时间</span>
+                <strong>{{ fmtTime(selectedExternalRun.started_at) }}</strong>
+              </div>
+              <div class="ext-kpi-item">
+                <span class="muted">结束时间</span>
+                <strong>{{ fmtTime(selectedExternalRun.completed_at) }}</strong>
+              </div>
+              <div class="ext-kpi-item">
+                <span class="muted">执行耗时</span>
+                <strong>{{ fmtDurationSec(selectedExternalRun.duration_sec) }}</strong>
+              </div>
+              <div class="ext-kpi-item">
+                <span class="muted">最近同步</span>
+                <strong>{{ fmtTime(selectedExternalRun.synced_at) }}</strong>
+              </div>
+            </div>
+
+            <div class="stack" style="gap: 8px">
+              <strong style="font-size: 13.5px">执行结论摘要</strong>
+              <div
+                v-if="selectedExternalRun.result_summary"
+                class="ext-summary-md markdown-body"
+                v-html="renderMarkdown(selectedExternalRun.result_summary)"
+              />
+              <div v-else class="muted" style="font-size: 13px; padding: 12px 0">
+                该次执行暂无返回结论摘要。
+              </div>
+            </div>
+          </template>
+
+          <div v-else-if="!selectedDetail" class="muted" style="padding: 36px 0; text-align: center">
             请选择左侧一条执行记录查看阶段流水线与产物。
           </div>
 
@@ -4041,12 +4369,118 @@ function fmtTime(raw?: string): string {
   gap: 10px;
   padding: 14px 12px;
 }
-.queue-header {
-  justify-content: space-between;
+.queue-header-wrap {
+  display: flex;
+  flex-direction: column;
   gap: 8px;
   flex: 0 0 auto;
   padding: 0 2px 10px;
   border-bottom: 1px solid var(--hairline);
+}
+.queue-header {
+  justify-content: space-between;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+.source-filter-bar {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.source-filter-btn {
+  flex: 1 1 auto;
+  padding: 4px 8px;
+  font-size: 11.5px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.source-filter-btn.active {
+  background: var(--bg-active);
+  border-color: color-mix(in srgb, var(--accent-primary) 42%, var(--hairline));
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.ext-provider-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--accent-indigo, #6366f1) 16%, transparent);
+  color: var(--accent-indigo, #818cf8);
+  flex-shrink: 0;
+}
+.ext-provider-tag-lg {
+  font-size: 11.5px;
+  padding: 2px 8px;
+}
+.ext-run-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+.ext-task-bind-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+}
+.ext-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+}
+.ext-kpi-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  font-size: 12px;
+}
+.ext-kpi-item strong {
+  font-size: 13px;
+  color: var(--text-primary);
+}
+.ext-summary-md {
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  font-size: 13.5px;
+  line-height: 1.65;
+  overflow-x: auto;
+  word-break: break-word;
+}
+.ext-open-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  text-decoration: none;
+  border: 1px solid var(--hairline-strong);
+  color: var(--text-primary);
+}
+.ext-open-link:hover {
+  background: var(--bg-subtle);
 }
 .queue-list {
   flex: 1 1 auto;

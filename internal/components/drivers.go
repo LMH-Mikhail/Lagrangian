@@ -18,6 +18,7 @@ type DriverConfig struct {
 	AuthType string
 	Username string
 	Secret   string
+	Options  map[string]string
 }
 
 // OAuthSessionPayload is the driver-neutral serialized OAuth2 session stored in
@@ -85,10 +86,29 @@ func (s IssueTrackerDriverSpec) SupportsAuthType(authType string) bool {
 	return false
 }
 
+type OrchestratorDriverSpec struct {
+	Driver             string
+	SupportedAuthTypes []string
+	DefaultAuthType    string
+	NormalizeBaseURL   func(raw string) string
+	NewClient          func(cfg DriverConfig) AgentOrchestrator
+}
+
+func (s OrchestratorDriverSpec) SupportsAuthType(authType string) bool {
+	target := strings.ToLower(strings.TrimSpace(authType))
+	for _, a := range s.SupportedAuthTypes {
+		if strings.EqualFold(a, target) {
+			return true
+		}
+	}
+	return false
+}
+
 var (
 	driversMu           sync.RWMutex
 	codeHostDrivers     = map[string]CodeHostDriverSpec{}
 	issueTrackerDrivers = map[string]IssueTrackerDriverSpec{}
+	orchestratorDrivers = map[string]OrchestratorDriverSpec{}
 )
 
 func RegisterCodeHostDriver(spec CodeHostDriverSpec) {
@@ -113,6 +133,17 @@ func RegisterIssueTrackerDriver(spec IssueTrackerDriverSpec) {
 	driversMu.Unlock()
 }
 
+func RegisterOrchestratorDriver(spec OrchestratorDriverSpec) {
+	key := strings.ToLower(strings.TrimSpace(spec.Driver))
+	if key == "" {
+		return
+	}
+	spec.Driver = key
+	driversMu.Lock()
+	orchestratorDrivers[key] = spec
+	driversMu.Unlock()
+}
+
 func GetCodeHostDriver(driver string) (CodeHostDriverSpec, bool) {
 	driversMu.RLock()
 	defer driversMu.RUnlock()
@@ -124,6 +155,13 @@ func GetIssueTrackerDriver(driver string) (IssueTrackerDriverSpec, bool) {
 	driversMu.RLock()
 	defer driversMu.RUnlock()
 	spec, ok := issueTrackerDrivers[strings.ToLower(strings.TrimSpace(driver))]
+	return spec, ok
+}
+
+func GetOrchestratorDriver(driver string) (OrchestratorDriverSpec, bool) {
+	driversMu.RLock()
+	defer driversMu.RUnlock()
+	spec, ok := orchestratorDrivers[strings.ToLower(strings.TrimSpace(driver))]
 	return spec, ok
 }
 
@@ -149,6 +187,17 @@ func SupportedIssueTrackerDrivers() []string {
 	return out
 }
 
+func SupportedOrchestratorDrivers() []string {
+	driversMu.RLock()
+	defer driversMu.RUnlock()
+	out := make([]string, 0, len(orchestratorDrivers))
+	for k := range orchestratorDrivers {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func ValidateDriverAuth(kind, driver, authType string) error {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
 	case "code_host":
@@ -164,6 +213,15 @@ func ValidateDriverAuth(kind, driver, authType string) error {
 		spec, ok := GetIssueTrackerDriver(driver)
 		if !ok {
 			return fmt.Errorf("不支持的外部工单驱动 %q（支持：%s）", driver, strings.Join(SupportedIssueTrackerDrivers(), "/"))
+		}
+		if !spec.SupportsAuthType(authType) {
+			return fmt.Errorf("驱动 %s 仅支持认证方式：%s", spec.Driver, strings.Join(spec.SupportedAuthTypes, " / "))
+		}
+		return nil
+	case "agent_orchestrator":
+		spec, ok := GetOrchestratorDriver(driver)
+		if !ok {
+			return fmt.Errorf("不支持的外部编排平台驱动 %q（支持：%s）", driver, strings.Join(SupportedOrchestratorDrivers(), "/"))
 		}
 		if !spec.SupportsAuthType(authType) {
 			return fmt.Errorf("驱动 %s 仅支持认证方式：%s", spec.Driver, strings.Join(spec.SupportedAuthTypes, " / "))

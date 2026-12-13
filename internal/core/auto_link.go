@@ -1517,6 +1517,15 @@ func (s *Service) RunAutoLinkCycle(ctx context.Context) (AutoLinkCycleResult, er
 		out.Warnings = append(out.Warnings, tr.Warnings...)
 	}
 
+	// Loop 6: Sync external agent orchestrator runs (e.g. Multica) if any connections are enabled.
+	if ctx.Err() == nil {
+		if extRes, extErr := s.SyncExternalRuns(ctx, ""); extErr != nil {
+			out.Warnings = append(out.Warnings, fmt.Sprintf("外部执行记录同步失败: %v", extErr))
+		} else if len(extRes.Errors) > 0 {
+			out.Warnings = append(out.Warnings, extRes.Errors...)
+		}
+	}
+
 	log.Printf(
 		"[auto_link] elapsed=%s truncated=%v scanned=%d jira_triaged=%d bot_confirm=%d auto_enqueued=%d ar_issues=%d ar_branches=%d cross_repo=%d issue_branches=%d commits=%d(upgraded=%d) mrs=%d",
 		time.Since(startedAt).Round(time.Millisecond), ctx.Err() != nil,

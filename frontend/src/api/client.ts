@@ -18,6 +18,8 @@ import type {
   ComponentStatus,
   ConnectionTestResult,
   EnvLockRecord,
+  ExternalRun,
+  ExternalRunSyncResult,
   GitLabMR,
   GitLabProject,
   GitLabRemoteCommit,
@@ -980,6 +982,36 @@ export const api = {
       `/api/v1/runner/env-locks/${encodeURIComponent(envKey)}`,
       { method: 'DELETE' },
     ),
+  listExternalRuns: (params?: {
+    connection_id?: string
+    provider?: string
+    task_id?: string
+    status?: string
+    since?: string
+    until?: string
+    limit?: number
+  }) => {
+    const qs = new URLSearchParams()
+    if (params?.connection_id) qs.set('connection_id', params.connection_id)
+    if (params?.provider) qs.set('provider', params.provider)
+    if (params?.task_id) qs.set('task_id', params.task_id)
+    if (params?.status) qs.set('status', params.status)
+    if (params?.since) qs.set('since', params.since)
+    if (params?.until) qs.set('until', params.until)
+    if (params?.limit) qs.set('limit', String(params.limit))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{ runs: ExternalRun[] }>(`/api/v1/runner/external-runs${suffix}`)
+  },
+  syncExternalRuns: (connectionId?: string) =>
+    request<ExternalRunSyncResult>('/api/v1/runner/external-runs/sync', {
+      method: 'POST',
+      body: JSON.stringify(connectionId ? { connection_id: connectionId } : {}),
+    }),
+  linkExternalRunTask: (runId: string, taskId: string) =>
+    request<ExternalRun>(`/api/v1/runner/external-runs/${encodeURIComponent(runId)}/task`, {
+      method: 'PATCH',
+      body: JSON.stringify({ task_id: taskId }),
+    }),
 
   // --- Workspace Git Repository Catalog & Branch Management ---
   listRepoSources: () => request<{ sources: RepoSource[] }>('/api/v1/repos/sources'),

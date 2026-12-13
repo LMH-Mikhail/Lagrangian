@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/lagrangian-dev/lagrangian/internal/core"
+	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
 func (s *Server) registerPhase45Routes() {
@@ -50,6 +51,11 @@ func (s *Server) registerPhase45Routes() {
 	// Step-Level Environment Mutual Exclusion Locks
 	s.mux.HandleFunc("GET /api/v1/runner/env-locks", s.auth(s.handleListEnvLocks))
 	s.mux.HandleFunc("DELETE /api/v1/runner/env-locks/{key}", s.auth(s.handleForceReleaseEnvLock))
+
+	// External Agent Orchestrator Runs (e.g. Multica)
+	s.mux.HandleFunc("GET /api/v1/runner/external-runs", s.auth(s.handleListExternalRuns))
+	s.mux.HandleFunc("POST /api/v1/runner/external-runs/sync", s.auth(s.handleSyncExternalRuns))
+	s.mux.HandleFunc("PATCH /api/v1/runner/external-runs/{id}/task", s.auth(s.handleLinkExternalRunTask))
 
 	// Remote Worker Protocol (used by lagrangian-agent --worker)
 	s.mux.HandleFunc("POST /api/v1/runner/claim", s.auth(s.handleClaimRemoteRun))
@@ -550,4 +556,64 @@ func (s *Server) handleForceReleaseEnvLock(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"released": released, "env_key": key})
+}
+
+// --- External Agent Orchestrator Runs (e.g. Multica) ---
+
+func (s *Server) handleListExternalRuns(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit := 200
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	items, err := s.svc.ListExternalRuns(r.Context(), storage.ExternalRunFilter{
+		ConnectionID: q.Get("connection_id"),
+		Provider:     q.Get("provider"),
+		TaskID:       q.Get("task_id"),
+		Status:       q.Get("status"),
+		Since:        q.Get("since"),
+		Until:        q.Get("until"),
+		Limit:        limit,
+	})
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"runs": items})
+}
+
+func (s *Server) handleSyncExternalRuns(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ConnectionID string `json:"connection_id"`
+	}
+	if r.Body != nil {
+		_ = decodeJSON(r, &body)
+	}
+	if body.ConnectionID == "" {
+		body.ConnectionID = strings.TrimSpace(r.URL.Query().Get("connection_id"))
+	}
+	res, err := s.svc.SyncExternalRuns(r.Context(), body.ConnectionID)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleLinkExternalRunTask(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		TaskID string `json:"task_id"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	updated, err := s.svc.LinkExternalRunTask(r.Context(), r.PathValue("id"), body.TaskID)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
 }

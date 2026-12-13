@@ -19,8 +19,9 @@ const (
 	KindLLMProvider   Kind = "llm_provider"
 	KindKnowledgeBase Kind = "knowledge_base"
 	KindMCPGateway    Kind = "mcp_gateway"
-	KindAutoRunner    Kind = "auto_runner"
-	KindWorkspaceRepo Kind = "workspace_repo"
+	KindAutoRunner        Kind = "auto_runner"
+	KindWorkspaceRepo     Kind = "workspace_repo"
+	KindAgentOrchestrator Kind = "agent_orchestrator"
 )
 
 type HealthState string
@@ -268,4 +269,44 @@ type KnowledgeHit struct {
 	Path    string `json:"path"`
 	Title   string `json:"title"`
 	Snippet string `json:"snippet"`
+}
+
+// AgentOrchestrator abstracts external autonomous agent execution platforms
+// (e.g. Multica) whose issue/run records can be synced into Lagrangian.
+type AgentOrchestrator interface {
+	Component
+	TestConnection(ctx context.Context) (string, error)
+	SyncRuns(ctx context.Context, opts ExternalRunSyncOptions) ([]ExternalRunRecord, error)
+}
+
+type ExternalRunSyncOptions struct {
+	AppURL           string
+	Workspaces       []string
+	SyncCreatedByMe  bool
+	SyncAssignedToMe bool
+	AgentFilter      []string
+	ProjectFilter    []string
+	AutopilotFilter  []string
+	WindowDays       int
+	MaxIssuesPerWS   int
+}
+
+type ExternalRunRecord struct {
+	Provider        string
+	WorkspaceName   string
+	ExternalIssueID string
+	ExternalKey     string
+	ExternalRunID   string
+	ParentKey       string
+	ProjectName     string
+	AgentName       string
+	Title           string
+	IssueStatus     string
+	RunStatus       string // "queued" | "running" | "succeeded" | "failed" | "canceled"
+	StartedAt       string
+	CompletedAt     string
+	DurationSec     int
+	ResultSummary   string
+	ErrorMessage    string
+	WebURL          string
 }

@@ -6,6 +6,7 @@ import { askConfirm } from '../utils/confirm'
 import type {
   AgentRunner,
   AppConfig,
+  IntegrationConnection,
   RunnerCheckItem,
   RunnerHealthCheckResult,
   WorkstationSummary,
@@ -89,6 +90,28 @@ const errMsg = ref('')
 
 const runners = ref<AgentRunner[]>([])
 const workstations = ref<WorkstationSummary[]>([])
+const orchConns = ref<IntegrationConnection[]>([])
+const orchBusy = ref(false)
+const orchTestingId = ref('')
+const orchSyncingId = ref('')
+const showOrchModal = ref(false)
+const editingOrchId = ref('')
+const orchDraftTesting = ref(false)
+const orchDraftResult = ref<{ ok: boolean; text: string } | null>(null)
+const orchForm = ref({
+  name: '',
+  base_url: '',
+  app_url: '',
+  secret: '',
+  workspaces: '',
+  sync_created_by_me: true,
+  sync_assigned_to_me: true,
+  sync_window_days: 14,
+  agent_filter: '',
+  project_filter: '',
+  autopilot_filter: '',
+  enabled: true,
+})
 
 const healthMap = ref<Record<string, RunnerHealthCheckResult>>({})
 const checkingId = ref('')
@@ -139,12 +162,230 @@ onMounted(loadData)
 
 async function loadData() {
   try {
-    const [rRes, wsRes] = await Promise.all([api.listAgentRunners(), api.listWorkstations()])
+    const [rRes, wsRes, oRes] = await Promise.all([
+      api.listAgentRunners(),
+      api.listWorkstations(),
+      api.listConnections('agent_orchestrator').catch(() => ({ connections: [] as IntegrationConnection[] })),
+    ])
     runners.value = rRes.runners || []
     workstations.value = wsRes.workstations || []
+    orchConns.value = oRes.connections || []
   } catch (err) {
     errMsg.value = err instanceof Error ? err.message : '加载执行器列表失败'
   }
+}
+
+function openCreateOrch() {
+  editingOrchId.value = ''
+  orchDraftResult.value = null
+  orchForm.value = {
+    name: '',
+    base_url: '',
+    app_url: '',
+    secret: '',
+    workspaces: '',
+    sync_created_by_me: true,
+    sync_assigned_to_me: true,
+    sync_window_days: 14,
+    agent_filter: '',
+    project_filter: '',
+    autopilot_filter: '',
+    enabled: true,
+  }
+  showOrchModal.value = true
+}
+
+function openEditOrch(c: IntegrationConnection) {
+  editingOrchId.value = c.id
+  orchDraftResult.value = null
+  const opts = c.options || {}
+  orchForm.value = {
+    name: c.name,
+    base_url: c.base_url,
+    app_url: opts.app_url || '',
+    secret: '',
+    workspaces: opts.workspaces || '',
+    sync_created_by_me: opts.sync_created_by_me !== 'false',
+    sync_assigned_to_me: opts.sync_assigned_to_me !== 'false',
+    sync_window_days: Math.max(1, Number(opts.sync_window_days) || 14),
+    agent_filter: opts.agent_filter || '',
+    project_filter: opts.project_filter || '',
+    autopilot_filter: opts.autopilot_filter || '',
+    enabled: c.enabled,
+  }
+  showOrchModal.value = true
+}
+
+function closeOrchModal() {
+  showOrchModal.value = false
+  editingOrchId.value = ''
+  orchDraftResult.value = null
+}
+
+function buildOrchOptions(): Record<string, string> {
+  const opts: Record<string, string> = {
+    sync_created_by_me: orchForm.value.sync_created_by_me ? 'true' : 'false',
+    sync_assigned_to_me: orchForm.value.sync_assigned_to_me ? 'true' : 'false',
+    sync_window_days: String(Math.min(180, Math.max(1, Number(orchForm.value.sync_window_days) || 14))),
+  }
+  if (orchForm.value.app_url.trim()) opts.app_url = orchForm.value.app_url.trim()
+  if (orchForm.value.workspaces.trim()) opts.workspaces = orchForm.value.workspaces.trim()
+  if (orchForm.value.agent_filter.trim()) opts.agent_filter = orchForm.value.agent_filter.trim()
+  if (orchForm.value.project_filter.trim()) opts.project_filter = orchForm.value.project_filter.trim()
+  if (orchForm.value.autopilot_filter.trim()) opts.autopilot_filter = orchForm.value.autopilot_filter.trim()
+  return opts
+}
+
+async function testOrchDraft() {
+  if (!orchForm.value.base_url.trim()) {
+    orchDraftResult.value = { ok: false, text: '请先填写 Multica API 服务地址' }
+    return
+  }
+  orchDraftTesting.value = true
+  orchDraftResult.value = null
+  try {
+    const res = await api.testConnectionDraft({
+      connection_id: editingOrchId.value || undefined,
+      kind: 'agent_orchestrator',
+      driver: 'multica',
+      name: orchForm.value.name.trim() || 'Multica',
+      base_url: orchForm.value.base_url.trim(),
+      auth_type: 'pat',
+      secret: orchForm.value.secret.trim(),
+    })
+    orchDraftResult.value = res.ok
+      ? { ok: true, text: `连通成功：${res.identity || '已鉴权'}` }
+      : { ok: false, text: res.error || '连通性校验失败' }
+  } catch (err) {
+    orchDraftResult.value = { ok: false, text: err instanceof Error ? err.message : '测试失败' }
+  } finally {
+    orchDraftTesting.value = false
+  }
+}
+
+async function saveOrch() {
+  if (!orchForm.value.name.trim() || !orchForm.value.base_url.trim()) {
+    errMsg.value = '请填写连接名称与 API 服务地址'
+    return
+  }
+  if (!editingOrchId.value && !orchForm.value.secret.trim()) {
+    errMsg.value = '请填写 Multica Personal Access Token'
+    return
+  }
+  orchBusy.value = true
+  errMsg.value = ''
+  okMsg.value = ''
+  try {
+    const opts = buildOrchOptions()
+    let savedId = editingOrchId.value
+    if (editingOrchId.value) {
+      await api.updateConnection(editingOrchId.value, {
+        name: orchForm.value.name.trim(),
+        base_url: orchForm.value.base_url.trim(),
+        auth_type: 'pat',
+        secret: orchForm.value.secret.trim() || undefined,
+        options: opts,
+        enabled: orchForm.value.enabled,
+      })
+      okMsg.value = `已更新外部编排平台「${orchForm.value.name.trim()}」。`
+    } else {
+      const created = await api.createConnection({
+        kind: 'agent_orchestrator',
+        driver: 'multica',
+        name: orchForm.value.name.trim(),
+        base_url: orchForm.value.base_url.trim(),
+        auth_type: 'pat',
+        secret: orchForm.value.secret.trim(),
+        options: opts,
+        enabled: orchForm.value.enabled,
+      })
+      savedId = created.id
+      okMsg.value = `已接入外部编排平台「${created.name}」。`
+    }
+    closeOrchModal()
+    await loadData()
+    emit('changed')
+    if (savedId && orchForm.value.enabled) {
+      void syncOrchNow(savedId)
+    }
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : '保存外部编排平台连接失败'
+  } finally {
+    orchBusy.value = false
+  }
+}
+
+async function testOrchConn(c: IntegrationConnection) {
+  orchTestingId.value = c.id
+  errMsg.value = ''
+  okMsg.value = ''
+  try {
+    const res = await api.testConnection(c.id)
+    if (res.ok) {
+      okMsg.value = `「${c.name}」连通正常：${res.identity || '已鉴权'}`
+    } else {
+      errMsg.value = `「${c.name}」连通失败：${res.error || '未知错误'}`
+    }
+    await loadData()
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : '测试连接失败'
+  } finally {
+    orchTestingId.value = ''
+  }
+}
+
+async function syncOrchNow(connId: string) {
+  orchSyncingId.value = connId
+  errMsg.value = ''
+  try {
+    const res = await api.syncExternalRuns(connId)
+    if (res.errors && res.errors.length > 0) {
+      errMsg.value = `同步部分失败：${res.errors.join('；')}`
+    } else {
+      okMsg.value = `已同步 ${res.upserted} 条外部执行记录（自动关联任务 ${res.auto_linked} 条）。`
+    }
+    await loadData()
+    emit('changed')
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : '同步外部执行记录失败'
+  } finally {
+    orchSyncingId.value = ''
+  }
+}
+
+async function deleteOrchConn(c: IntegrationConnection) {
+  const ok = await askConfirm({
+    title: '删除外部编排平台连接',
+    message: `确认删除「${c.name}」？该连接已同步的外部执行记录也会一并清除。`,
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
+  errMsg.value = ''
+  okMsg.value = ''
+  try {
+    await api.deleteConnection(c.id)
+    okMsg.value = `已删除「${c.name}」。`
+    await loadData()
+    emit('changed')
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : '删除连接失败'
+  }
+}
+
+function orchFilterSummary(c: IntegrationConnection): string {
+  const opts = c.options || {}
+  const parts: string[] = []
+  if (opts.workspaces) parts.push(`工作区: ${opts.workspaces}`)
+  const scopes: string[] = []
+  if (opts.sync_created_by_me !== 'false') scopes.push('我创建的')
+  if (opts.sync_assigned_to_me !== 'false') scopes.push('指派给我的')
+  if (scopes.length > 0) parts.push(scopes.join(' + '))
+  if (opts.agent_filter) parts.push(`Agent: ${opts.agent_filter}`)
+  if (opts.project_filter) parts.push(`项目: ${opts.project_filter}`)
+  if (opts.autopilot_filter) parts.push(`Autopilot: ${opts.autopilot_filter}`)
+  parts.push(`近 ${opts.sync_window_days || '14'} 天`)
+  return parts.join(' · ')
 }
 
 async function checkRunner(r: AgentRunner, probeModel = false) {
@@ -538,7 +779,79 @@ async function deleteRunner(r: AgentRunner) {
       </div>
     </div>
 
-    <!-- 3. Collapsible Remote Worker Guide -->
+    <!-- 3. External Agent Orchestrator Connections (Multica) -->
+    <div class="sub-card stack" style="gap: 12px">
+      <div class="row" style="justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap">
+        <div>
+          <strong style="font-size: 14px">外部编排平台回流（Multica · {{ orchConns.length }}）</strong>
+          <div class="muted" style="font-size: 12px; margin-top: 2px">
+            定时拉取 Multica 上与个人相关的执行记录与结论，统一呈现在「自动执行 → 执行记录」并自动进入每日进展提炼与周报。
+          </div>
+        </div>
+        <button class="primary" @click="openCreateOrch">+ 接入 Multica</button>
+      </div>
+
+      <div v-if="orchConns.length === 0" class="muted" style="font-size: 13px; padding: 6px 0">
+        尚未接入外部编排平台。若夜间自动化任务运行在 Multica，可在此接入以补齐执行与周报记录。
+      </div>
+
+      <div v-for="c in orchConns" :key="c.id" class="conn-item stack" style="gap: 6px">
+        <div class="row" style="justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap">
+          <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+            <strong>{{ c.name }}</strong>
+            <span class="badge">{{ c.driver }}</span>
+            <span class="pill" :class="c.enabled ? (c.last_error ? 'st-err' : 'st-ok') : 'st-muted'">
+              {{ !c.enabled ? '已停用' : c.last_error ? '异常' : '已启用' }}
+            </span>
+          </div>
+          <div class="row" style="gap: 6px; flex-wrap: wrap">
+            <button
+              class="ghost"
+              :disabled="orchTestingId === c.id"
+              @click="testOrchConn(c)"
+            >
+              {{ orchTestingId === c.id ? '测试中…' : '测试连通' }}
+            </button>
+            <button
+              class="ghost"
+              :disabled="orchSyncingId === c.id"
+              @click="syncOrchNow(c.id)"
+            >
+              {{ orchSyncingId === c.id ? '同步中…' : '立即同步' }}
+            </button>
+            <button class="ghost" @click="openEditOrch(c)">编辑</button>
+            <button class="danger" @click="deleteOrchConn(c)">删除</button>
+          </div>
+        </div>
+        <div class="muted" style="font-size: 12px; display: flex; flex-wrap: wrap; gap: 6px 12px">
+          <span>API: <code>{{ c.base_url }}</code></span>
+          <span v-if="c.options?.app_url">Web: <code>{{ c.options.app_url }}</code></span>
+          <span>{{ orchFilterSummary(c) }}</span>
+        </div>
+        <div v-if="c.last_error" style="font-size: 12px; color: var(--accent-rose)">
+          最近错误：{{ c.last_error }}
+        </div>
+      </div>
+
+      <details class="lg-disclosure">
+        <summary>可选：为 Multica Agent 挂载 Lagrangian MCP（主动上传报告附件 / 进展）</summary>
+        <div class="lg-disclosure-body" style="gap: 8px">
+          <span class="muted" style="font-size: 12px">
+            服务端定时拉取已能兜底采集全部状态与结论；若需要 Multica 执行 Agent 主动上传离线测试报告附件或细粒度步骤，可在 Multica Agent 的 MCP 配置中加入：
+          </span>
+          <pre class="code-box">{
+  "mcpServers": {
+    "lagrangian": {
+      "command": "lagrangian-mcp",
+      "args": ["--server", "http://&lt;Lagrangian服务地址&gt;:19000", "--token", "&lt;MCP客户端令牌&gt;"]
+    }
+  }
+}</pre>
+        </div>
+      </details>
+    </div>
+
+    <!-- 4. Collapsible Remote Worker Guide -->
     <details class="lg-disclosure">
       <summary>在个人开发机上挂载远端执行节点（可选）</summary>
       <div class="lg-disclosure-body">
@@ -655,6 +968,112 @@ async function deleteRunner(r: AgentRunner) {
           <button class="primary" :disabled="runnerBusy" @click="saveRunner">
             {{ runnerBusy ? '保存中…' : editingRunnerId ? '保存修改' : '添加执行器' }}
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modal: Add / Edit Multica Orchestrator Connection -->
+    <div v-if="showOrchModal" class="lg-modal-backdrop" @click.self="closeOrchModal">
+      <div class="lg-modal-card runner-modal-card">
+        <div class="lg-modal-head">
+          <h3>{{ editingOrchId ? '编辑 Multica 连接' : '接入 Multica 外部编排平台' }}</h3>
+          <button class="ghost" @click="closeOrchModal">关闭</button>
+        </div>
+        <div class="lg-modal-body runner-modal-body">
+          <div class="modal-section">
+            <span class="modal-section-title">基础连接</span>
+            <div class="form-grid">
+              <label class="field">
+                <span>连接名称 *</span>
+                <input v-model="orchForm.name" placeholder="例如：团队 Multica" />
+              </label>
+              <label class="field">
+                <span>Personal Access Token {{ editingOrchId ? '（留空保持原凭据）' : '*' }}</span>
+                <input v-model="orchForm.secret" type="password" placeholder="粘贴 Multica PAT" />
+              </label>
+            </div>
+            <div class="form-grid">
+              <label class="field">
+                <span>Multica API 地址 *</span>
+                <input v-model="orchForm.base_url" placeholder="例如：http://host:8080" />
+              </label>
+              <label class="field">
+                <span>Multica Web 控制台地址（可选，用于外链跳转）</span>
+                <input v-model="orchForm.app_url" placeholder="例如：http://host:3000" />
+              </label>
+            </div>
+          </div>
+
+          <div class="modal-section">
+            <span class="modal-section-title">拉取范围与防噪音过滤</span>
+            <div class="row" style="gap: 18px; flex-wrap: wrap">
+              <label class="row" style="gap: 6px; font-size: 13px; cursor: pointer">
+                <input v-model="orchForm.sync_created_by_me" type="checkbox" style="width: auto" />
+                <span>同步我创建的任务</span>
+              </label>
+              <label class="row" style="gap: 6px; font-size: 13px; cursor: pointer">
+                <input v-model="orchForm.sync_assigned_to_me" type="checkbox" style="width: auto" />
+                <span>同步指派给我的任务</span>
+              </label>
+              <label class="row" style="gap: 6px; font-size: 13px; cursor: pointer">
+                <input v-model="orchForm.enabled" type="checkbox" style="width: auto" />
+                <span>启用后台自动同步</span>
+              </label>
+            </div>
+            <div class="form-grid">
+              <label class="field">
+                <span>工作区白名单（逗号分隔，留空同步全部可访问工作区）</span>
+                <input v-model="orchForm.workspaces" placeholder="例如：core, qa" />
+              </label>
+              <label class="field">
+                <span>回溯天数（默认 14 天）</span>
+                <input v-model.number="orchForm.sync_window_days" type="number" min="1" max="180" />
+              </label>
+            </div>
+            <details class="lg-disclosure">
+              <summary>高级可选白名单（按 Agent / 项目 / Autopilot 过滤）</summary>
+              <div class="lg-disclosure-body" style="padding-top: 10px; gap: 10px">
+                <label class="field">
+                  <span>Agent 名称白名单（逗号分隔，留空不限制）</span>
+                  <input v-model="orchForm.agent_filter" placeholder="例如：auto-test, nightly-runner" />
+                </label>
+                <div class="form-grid">
+                  <label class="field">
+                    <span>项目名称白名单（逗号分隔，留空不限制）</span>
+                    <input v-model="orchForm.project_filter" placeholder="可选" />
+                  </label>
+                  <label class="field">
+                    <span>Autopilot 名称白名单（逗号分隔，额外纳入该定时任务）</span>
+                    <input v-model="orchForm.autopilot_filter" placeholder="可选" />
+                  </label>
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <div
+            v-if="orchDraftResult"
+            :style="{
+              fontSize: '12.5px',
+              padding: '8px 12px',
+              borderRadius: '8px',
+              background: orchDraftResult.ok ? 'rgba(16, 185, 129, 0.12)' : 'rgba(244, 63, 94, 0.12)',
+              color: orchDraftResult.ok ? 'var(--accent-emerald)' : 'var(--accent-rose)',
+            }"
+          >
+            {{ orchDraftResult.text }}
+          </div>
+        </div>
+        <div class="lg-modal-foot" style="justify-content: space-between">
+          <button class="ghost" :disabled="orchDraftTesting" @click="testOrchDraft">
+            {{ orchDraftTesting ? '测试中…' : '测试连通' }}
+          </button>
+          <div class="row" style="gap: 8px">
+            <button class="ghost" @click="closeOrchModal">取消</button>
+            <button class="primary" :disabled="orchBusy" @click="saveOrch">
+              {{ orchBusy ? '保存中…' : editingOrchId ? '保存修改' : '保存并同步' }}
+            </button>
+          </div>
         </div>
       </div>
     </div>

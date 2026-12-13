@@ -22,8 +22,8 @@ import (
 
 type CreateConnectionInput struct {
 	ConnectionID string            `json:"connection_id,omitempty"` // optional: used by TestConnectionDraft when editing an existing connection
-	Kind         string            `json:"kind"`                    // "code_host" | "issue_tracker"
-	Driver       string            `json:"driver"`                  // "gitlab" | "jira"
+	Kind         string            `json:"kind"`                    // "code_host" | "issue_tracker" | "agent_orchestrator"
+	Driver       string            `json:"driver"`                  // "gitlab" | "github" | "jira" | "multica"
 	Name         string            `json:"name"`
 	BaseURL      string            `json:"base_url"`
 	AuthType     string            `json:"auth_type"` // "pat" | "basic" | "oauth_password"
@@ -59,6 +59,8 @@ func inferDriverKind(kind, driver string) (string, error) {
 			k = "code_host"
 		} else if _, ok := components.GetIssueTrackerDriver(d); ok {
 			k = "issue_tracker"
+		} else if _, ok := components.GetOrchestratorDriver(d); ok {
+			k = "agent_orchestrator"
 		}
 	}
 	switch k {
@@ -70,11 +72,16 @@ func inferDriverKind(kind, driver string) (string, error) {
 		if _, ok := components.GetIssueTrackerDriver(d); ok {
 			return k, nil
 		}
+	case "agent_orchestrator":
+		if _, ok := components.GetOrchestratorDriver(d); ok {
+			return k, nil
+		}
 	}
-	return "", fmt.Errorf("%w: 当前支持 code_host(%s) 与 issue_tracker(%s)",
+	return "", fmt.Errorf("%w: 当前支持 code_host(%s)、issue_tracker(%s) 与 agent_orchestrator(%s)",
 		ErrValidation,
 		strings.Join(components.SupportedCodeHostDrivers(), "/"),
-		strings.Join(components.SupportedIssueTrackerDrivers(), "/"))
+		strings.Join(components.SupportedIssueTrackerDrivers(), "/"),
+		strings.Join(components.SupportedOrchestratorDrivers(), "/"))
 }
 
 func normalizeDriverBaseURL(kind, driver, raw string) string {
@@ -86,6 +93,10 @@ func normalizeDriverBaseURL(kind, driver, raw string) string {
 		}
 	case "issue_tracker":
 		if spec, ok := components.GetIssueTrackerDriver(driver); ok && spec.NormalizeBaseURL != nil {
+			return spec.NormalizeBaseURL(u)
+		}
+	case "agent_orchestrator":
+		if spec, ok := components.GetOrchestratorDriver(driver); ok && spec.NormalizeBaseURL != nil {
 			return spec.NormalizeBaseURL(u)
 		}
 	}
@@ -190,6 +201,30 @@ func (s *Service) verifyConnectionDraft(
 			statuses, _ = tracker.ListStatuses(ctx)
 		}
 		return ident, rawSecret, statuses, nil
+
+	case "agent_orchestrator":
+		spec, ok := components.GetOrchestratorDriver(driver)
+		if !ok {
+			return "", "", nil, fmt.Errorf("不支持的外部编排平台驱动 %q", driver)
+		}
+		effectiveSec := rawSecret
+		if effectiveSec == "" && existingConn != nil {
+			effectiveSec, _ = s.resolveSecret(existingConn.SecretRef)
+		}
+		if effectiveSec == "" {
+			return "", "", nil, fmt.Errorf("请填写 %s Personal Access Token", driver)
+		}
+		orch := spec.NewClient(components.DriverConfig{
+			BaseURL:  baseURL,
+			AuthType: authType,
+			Username: username,
+			Secret:   effectiveSec,
+		})
+		ident, terr := orch.TestConnection(ctx)
+		if terr != nil {
+			return "", "", nil, terr
+		}
+		return ident, rawSecret, nil, nil
 	default:
 		return "", "", nil, fmt.Errorf("不支持的连接类型 %q", kind)
 	}
@@ -358,6 +393,9 @@ func (s *Service) DeleteConnection(ctx context.Context, id string) error {
 	if err := store.DeleteConnection(ctx, id); err != nil {
 		return err
 	}
+	if conn.Kind == "agent_orchestrator" {
+		_ = store.DeleteExternalRunsByConnection(ctx, id)
+	}
 	if conn.SecretRef != "" && s.secretStore != nil {
 		_ = s.secretStore.Delete(conn.SecretRef)
 	}
@@ -441,6 +479,13 @@ func (s *Service) TestConnection(ctx context.Context, id string) (ConnectionTest
 			testErr = terr
 		} else {
 			identity, testErr = tracker.TestConnection(ctx)
+		}
+	case "agent_orchestrator":
+		orch, oerr := s.buildOrchestrator(conn)
+		if oerr != nil {
+			testErr = oerr
+		} else {
+			identity, testErr = orch.TestConnection(ctx)
 		}
 	default:
 		testErr = fmt.Errorf("不支持的连接类型 %q", conn.Kind)

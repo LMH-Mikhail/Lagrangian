@@ -1,0 +1,782 @@
+// Package multica implements the components.AgentOrchestrator adapter for
+// Multica servers via its REST API, without hardcoding any organization
+// domains, workspace slugs, user accounts, or issue key prefixes.
+package multica
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/lagrangian-dev/lagrangian/internal/components"
+)
+
+type Config struct {
+	ID      string
+	Name    string
+	BaseURL string
+	Secret  string
+	Options map[string]string
+}
+
+type Client struct {
+	cfg  Config
+	http *http.Client
+}
+
+var _ components.AgentOrchestrator = (*Client)(nil)
+
+func init() {
+	components.RegisterOrchestratorDriver(components.OrchestratorDriverSpec{
+		Driver:             "multica",
+		SupportedAuthTypes: []string{"pat"},
+		DefaultAuthType:    "pat",
+		NormalizeBaseURL: func(raw string) string {
+			u := strings.TrimRight(strings.TrimSpace(raw), "/")
+			u = strings.TrimSuffix(u, "/api")
+			return u
+		},
+		NewClient: func(cfg components.DriverConfig) components.AgentOrchestrator {
+			return New(Config{
+				ID:      cfg.ID,
+				Name:    cfg.Name,
+				BaseURL: cfg.BaseURL,
+				Secret:  cfg.Secret,
+				Options: cfg.Options,
+			})
+		},
+	})
+}
+
+func New(cfg Config) *Client {
+	cfg.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	cfg.BaseURL = strings.TrimSuffix(cfg.BaseURL, "/api")
+	return &Client{
+		cfg:  cfg,
+		http: &http.Client{Timeout: 25 * time.Second},
+	}
+}
+
+func (c *Client) ID() string            { return c.cfg.ID }
+func (c *Client) Kind() components.Kind { return components.KindAgentOrchestrator }
+func (c *Client) Driver() string        { return "multica" }
+func (c *Client) Name() string          { return c.cfg.Name }
+
+func (c *Client) Health(ctx context.Context) components.Status {
+	who, err := c.TestConnection(ctx)
+	now := time.Now().UTC()
+	if err != nil {
+		return components.Status{
+			ID:        c.cfg.ID,
+			Kind:      components.KindAgentOrchestrator,
+			Driver:    "multica",
+			Name:      c.cfg.Name,
+			Enabled:   true,
+			State:     components.HealthDegraded,
+			Detail:    err.Error(),
+			CheckedAt: now,
+		}
+	}
+	return components.Status{
+		ID:        c.cfg.ID,
+		Kind:      components.KindAgentOrchestrator,
+		Driver:    "multica",
+		Name:      c.cfg.Name,
+		Enabled:   true,
+		State:     components.HealthReady,
+		Detail:    fmt.Sprintf("已连接 Multica (%s)", who),
+		CheckedAt: now,
+	}
+}
+
+type apiUser struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Email string `json:"email"`
+}
+
+type apiWorkspace struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Slug        string `json:"slug"`
+	IssuePrefix string `json:"issue_prefix"`
+}
+
+type apiAgent struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+type apiProject struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+type apiIssue struct {
+	ID             string `json:"id"`
+	WorkspaceID    string `json:"workspace_id"`
+	Identifier     string `json:"identifier"`
+	Title          string `json:"title"`
+	Status         string `json:"status"`
+	StatusName     string `json:"status_name"`
+	ParentIssueID  string `json:"parent_issue_id"`
+	ProjectID      string `json:"project_id"`
+	CreatorID      string `json:"creator_id"`
+	AssigneeID     string `json:"assignee_id"`
+	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at"`
+	LastActivityAt string `json:"last_activity_at"`
+}
+
+type apiTaskRun struct {
+	ID             string          `json:"id"`
+	IssueID        string          `json:"issue_id"`
+	AgentID        string          `json:"agent_id"`
+	Status         string          `json:"status"`
+	StartedAt      string          `json:"started_at"`
+	CompletedAt    string          `json:"completed_at"`
+	CreatedAt      string          `json:"created_at"`
+	Error          string          `json:"error"`
+	TriggerSummary string          `json:"trigger_summary"`
+	Result         json.RawMessage `json:"result"`
+}
+
+type apiComment struct {
+	ID         string `json:"id"`
+	AuthorType string `json:"author_type"`
+	AuthorID   string `json:"author_id"`
+	Content    string `json:"content"`
+	CreatedAt  string `json:"created_at"`
+}
+
+type apiAutopilot struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+}
+
+type apiAutopilotRun struct {
+	ID          string `json:"id"`
+	AutopilotID string `json:"autopilot_id"`
+	IssueID     string `json:"issue_id"`
+	Status      string `json:"status"`
+	TriggeredAt string `json:"triggered_at"`
+	CreatedAt   string `json:"created_at"`
+}
+
+// TestConnection verifies credentials against GET /api/me and GET /api/workspaces.
+func (c *Client) TestConnection(ctx context.Context) (string, error) {
+	var me apiUser
+	if err := c.getJSON(ctx, "/api/me", "", nil, &me); err != nil {
+		return "", err
+	}
+	var wss []apiWorkspace
+	if err := c.getJSON(ctx, "/api/workspaces", "", nil, &wss); err != nil {
+		return "", err
+	}
+	label := strings.TrimSpace(me.Name)
+	if label == "" {
+		label = strings.TrimSpace(me.Email)
+	}
+	if label == "" {
+		label = "authenticated"
+	}
+	if len(wss) > 0 {
+		names := make([]string, 0, len(wss))
+		for _, ws := range wss {
+			n := strings.TrimSpace(ws.Name)
+			if n == "" {
+				n = strings.TrimSpace(ws.Slug)
+			}
+			if n != "" {
+				names = append(names, n)
+			}
+		}
+		if len(names) > 0 {
+			return fmt.Sprintf("%s · 工作区: %s", label, strings.Join(names, ", ")), nil
+		}
+	}
+	return label, nil
+}
+
+// SyncRuns pulls execution runs matching the configured personal/filter scope
+// across target workspaces.
+func (c *Client) SyncRuns(ctx context.Context, opts components.ExternalRunSyncOptions) ([]components.ExternalRunRecord, error) {
+	var me apiUser
+	if err := c.getJSON(ctx, "/api/me", "", nil, &me); err != nil {
+		return nil, fmt.Errorf("multica /api/me: %w", err)
+	}
+	var allWorkspaces []apiWorkspace
+	if err := c.getJSON(ctx, "/api/workspaces", "", nil, &allWorkspaces); err != nil {
+		return nil, fmt.Errorf("multica /api/workspaces: %w", err)
+	}
+
+	workspaces := filterWorkspaces(allWorkspaces, opts.Workspaces)
+	if len(workspaces) == 0 {
+		return nil, nil
+	}
+
+	windowDays := opts.WindowDays
+	if windowDays <= 0 {
+		windowDays = 14
+	}
+	cutoff := time.Now().UTC().AddDate(0, 0, -windowDays)
+
+	maxIssues := opts.MaxIssuesPerWS
+	if maxIssues <= 0 {
+		maxIssues = 100
+	}
+
+	// Default to creator-owned issues if caller left all ownership/autopilot filters empty.
+	syncCreated := opts.SyncCreatedByMe
+	syncAssigned := opts.SyncAssignedToMe
+	if !syncCreated && !syncAssigned && len(opts.AutopilotFilter) == 0 {
+		syncCreated = true
+	}
+
+	appURL := strings.TrimRight(strings.TrimSpace(opts.AppURL), "/")
+	if appURL == "" && c.cfg.Options != nil {
+		appURL = strings.TrimRight(strings.TrimSpace(c.cfg.Options["app_url"]), "/")
+	}
+
+	var records []components.ExternalRunRecord
+	for _, ws := range workspaces {
+		wsRecords, err := c.syncWorkspace(ctx, ws, me.ID, appURL, syncCreated, syncAssigned, opts, cutoff, maxIssues)
+		if err != nil {
+			return nil, fmt.Errorf("multica workspace %s: %w", ws.Name, err)
+		}
+		records = append(records, wsRecords...)
+	}
+	return records, nil
+}
+
+func (c *Client) syncWorkspace(
+	ctx context.Context,
+	ws apiWorkspace,
+	userID, appURL string,
+	syncCreated, syncAssigned bool,
+	opts components.ExternalRunSyncOptions,
+	cutoff time.Time,
+	maxIssues int,
+) ([]components.ExternalRunRecord, error) {
+	agentNames := c.fetchAgentMap(ctx, ws.ID)
+	projectNames := c.fetchProjectMap(ctx, ws.ID)
+
+	issueMap := map[string]apiIssue{}
+	var issueOrder []string
+	addIssue := func(iss apiIssue) {
+		if iss.ID == "" {
+			return
+		}
+		if _, exists := issueMap[iss.ID]; !exists {
+			issueOrder = append(issueOrder, iss.ID)
+		}
+		issueMap[iss.ID] = iss
+	}
+
+	if syncCreated && userID != "" {
+		list, err := c.listIssues(ctx, ws.ID, url.Values{
+			"creator_id":     {userID},
+			"include_closed": {"true"},
+			"limit":          {strconv.Itoa(maxIssues)},
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, iss := range list {
+			addIssue(iss)
+		}
+	}
+
+	if syncAssigned && userID != "" {
+		list, err := c.listIssues(ctx, ws.ID, url.Values{
+			"assignee_id":    {userID},
+			"include_closed": {"true"},
+			"limit":          {strconv.Itoa(maxIssues)},
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, iss := range list {
+			addIssue(iss)
+		}
+	}
+
+	if len(opts.AutopilotFilter) > 0 {
+		if apIssues, err := c.fetchAutopilotIssues(ctx, ws.ID, opts.AutopilotFilter, cutoff); err == nil {
+			for _, iss := range apIssues {
+				addIssue(iss)
+			}
+		}
+	}
+
+	parentKeyCache := map[string]string{}
+	for _, iss := range issueMap {
+		if iss.ID != "" && iss.Identifier != "" {
+			parentKeyCache[iss.ID] = iss.Identifier
+		}
+	}
+
+	wsName := strings.TrimSpace(ws.Name)
+	if wsName == "" {
+		wsName = strings.TrimSpace(ws.Slug)
+	}
+	wsSlug := strings.TrimSpace(ws.Slug)
+	if wsSlug == "" {
+		wsSlug = ws.ID
+	}
+
+	var out []components.ExternalRunRecord
+	for _, issueID := range issueOrder {
+		iss := issueMap[issueID]
+		if !issueWithinWindow(iss, cutoff) {
+			continue
+		}
+		projectName := projectNames[iss.ProjectID]
+		if len(opts.ProjectFilter) > 0 && !matchesAnyToken(opts.ProjectFilter, projectName, iss.ProjectID) {
+			continue
+		}
+
+		runs, err := c.listIssueTaskRuns(ctx, ws.ID, iss.ID)
+		if err != nil || len(runs) == 0 {
+			continue
+		}
+
+		parentKey := ""
+		if strings.TrimSpace(iss.ParentIssueID) != "" {
+			if cached, ok := parentKeyCache[iss.ParentIssueID]; ok {
+				parentKey = cached
+			} else if parent, perr := c.getIssue(ctx, ws.ID, iss.ParentIssueID); perr == nil && parent.Identifier != "" {
+				parentKey = parent.Identifier
+				parentKeyCache[iss.ParentIssueID] = parentKey
+			}
+		}
+
+		var cachedAgentComment string
+		fetchedComments := false
+
+		for _, run := range runs {
+			if run.ID == "" {
+				continue
+			}
+			runTime := firstValidTime(run.CompletedAt, run.StartedAt, run.CreatedAt)
+			if !runTime.IsZero() && runTime.Before(cutoff) && !isActiveRunStatus(normalizeRunStatus(run.Status)) {
+				continue
+			}
+
+			agentName := strings.TrimSpace(agentNames[run.AgentID])
+			if agentName == "" {
+				agentName = strings.TrimSpace(run.AgentID)
+			}
+			if len(opts.AgentFilter) > 0 && !matchesAnyToken(opts.AgentFilter, agentName, run.AgentID) {
+				continue
+			}
+
+			summary := extractRunResultSummary(run.Result)
+			if summary == "" {
+				if !fetchedComments {
+					cachedAgentComment = c.fetchLatestAgentComment(ctx, ws.ID, iss.ID)
+					fetchedComments = true
+				}
+				summary = cachedAgentComment
+			}
+			summary = truncateRunes(strings.TrimSpace(summary), 2000)
+
+			startedAt := strings.TrimSpace(run.StartedAt)
+			if startedAt == "" {
+				startedAt = strings.TrimSpace(run.CreatedAt)
+			}
+			completedAt := strings.TrimSpace(run.CompletedAt)
+			durationSec := computeDurationSec(startedAt, completedAt)
+
+			webURL := ""
+			if appURL != "" && iss.ID != "" {
+				webURL = fmt.Sprintf("%s/%s/issues/%s", appURL, url.PathEscape(wsSlug), url.PathEscape(iss.ID))
+			}
+
+			issueStatus := strings.TrimSpace(iss.StatusName)
+			if issueStatus == "" {
+				issueStatus = strings.TrimSpace(iss.Status)
+			}
+
+			out = append(out, components.ExternalRunRecord{
+				Provider:        "multica",
+				WorkspaceName:   wsName,
+				ExternalIssueID: iss.ID,
+				ExternalKey:     strings.TrimSpace(iss.Identifier),
+				ExternalRunID:   run.ID,
+				ParentKey:       parentKey,
+				ProjectName:     projectName,
+				AgentName:       agentName,
+				Title:           strings.TrimSpace(iss.Title),
+				IssueStatus:     issueStatus,
+				RunStatus:       normalizeRunStatus(run.Status),
+				StartedAt:       startedAt,
+				CompletedAt:     completedAt,
+				DurationSec:     durationSec,
+				ResultSummary:   summary,
+				ErrorMessage:    truncateRunes(strings.TrimSpace(run.Error), 1000),
+				WebURL:          webURL,
+			})
+		}
+	}
+	return out, nil
+}
+
+func (c *Client) fetchAgentMap(ctx context.Context, workspaceID string) map[string]string {
+	out := map[string]string{}
+	raw, err := c.getRaw(ctx, "/api/agents", workspaceID, nil)
+	if err != nil {
+		return out
+	}
+	var list []apiAgent
+	if err := json.Unmarshal(raw, &list); err != nil {
+		var wrapped struct {
+			Agents []apiAgent `json:"agents"`
+		}
+		if json.Unmarshal(raw, &wrapped) == nil {
+			list = wrapped.Agents
+		}
+	}
+	for _, a := range list {
+		if a.ID != "" && a.Name != "" {
+			out[a.ID] = a.Name
+		}
+	}
+	return out
+}
+
+func (c *Client) fetchProjectMap(ctx context.Context, workspaceID string) map[string]string {
+	out := map[string]string{}
+	raw, err := c.getRaw(ctx, "/api/projects", workspaceID, nil)
+	if err != nil {
+		return out
+	}
+	var wrapped struct {
+		Projects []apiProject `json:"projects"`
+	}
+	if err := json.Unmarshal(raw, &wrapped); err == nil && len(wrapped.Projects) > 0 {
+		for _, p := range wrapped.Projects {
+			if p.ID != "" && p.Name != "" {
+				out[p.ID] = p.Name
+			}
+		}
+		return out
+	}
+	var list []apiProject
+	if json.Unmarshal(raw, &list) == nil {
+		for _, p := range list {
+			if p.ID != "" && p.Name != "" {
+				out[p.ID] = p.Name
+			}
+		}
+	}
+	return out
+}
+
+func (c *Client) listIssues(ctx context.Context, workspaceID string, query url.Values) ([]apiIssue, error) {
+	raw, err := c.getRaw(ctx, "/api/issues", workspaceID, query)
+	if err != nil {
+		return nil, err
+	}
+	var wrapped struct {
+		Issues []apiIssue `json:"issues"`
+	}
+	if err := json.Unmarshal(raw, &wrapped); err == nil && wrapped.Issues != nil {
+		return wrapped.Issues, nil
+	}
+	var list []apiIssue
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+func (c *Client) getIssue(ctx context.Context, workspaceID, issueID string) (apiIssue, error) {
+	var iss apiIssue
+	err := c.getJSON(ctx, "/api/issues/"+url.PathEscape(issueID), workspaceID, nil, &iss)
+	return iss, err
+}
+
+func (c *Client) listIssueTaskRuns(ctx context.Context, workspaceID, issueID string) ([]apiTaskRun, error) {
+	raw, err := c.getRaw(ctx, "/api/issues/"+url.PathEscape(issueID)+"/task-runs", workspaceID, nil)
+	if err != nil {
+		return nil, err
+	}
+	var list []apiTaskRun
+	if err := json.Unmarshal(raw, &list); err == nil {
+		return list, nil
+	}
+	var wrapped struct {
+		Runs  []apiTaskRun `json:"runs"`
+		Tasks []apiTaskRun `json:"tasks"`
+	}
+	if err := json.Unmarshal(raw, &wrapped); err != nil {
+		return nil, err
+	}
+	if len(wrapped.Runs) > 0 {
+		return wrapped.Runs, nil
+	}
+	return wrapped.Tasks, nil
+}
+
+func (c *Client) fetchLatestAgentComment(ctx context.Context, workspaceID, issueID string) string {
+	raw, err := c.getRaw(ctx, "/api/issues/"+url.PathEscape(issueID)+"/comments", workspaceID, nil)
+	if err != nil {
+		return ""
+	}
+	var comments []apiComment
+	if err := json.Unmarshal(raw, &comments); err != nil {
+		var wrapped struct {
+			Comments []apiComment `json:"comments"`
+		}
+		if json.Unmarshal(raw, &wrapped) == nil {
+			comments = wrapped.Comments
+		}
+	}
+	latest := ""
+	var latestTime time.Time
+	for _, cm := range comments {
+		if !strings.EqualFold(strings.TrimSpace(cm.AuthorType), "agent") {
+			continue
+		}
+		content := strings.TrimSpace(cm.Content)
+		if content == "" {
+			continue
+		}
+		t := firstValidTime(cm.CreatedAt)
+		if latest == "" || (!t.IsZero() && (latestTime.IsZero() || t.After(latestTime))) {
+			latest = content
+			latestTime = t
+		}
+	}
+	return latest
+}
+
+func (c *Client) fetchAutopilotIssues(ctx context.Context, workspaceID string, filter []string, cutoff time.Time) ([]apiIssue, error) {
+	raw, err := c.getRaw(ctx, "/api/autopilots", workspaceID, nil)
+	if err != nil {
+		return nil, err
+	}
+	var wrapped struct {
+		Autopilots []apiAutopilot `json:"autopilots"`
+	}
+	var list []apiAutopilot
+	if err := json.Unmarshal(raw, &wrapped); err == nil && wrapped.Autopilots != nil {
+		list = wrapped.Autopilots
+	} else {
+		_ = json.Unmarshal(raw, &list)
+	}
+
+	var out []apiIssue
+	seenIssue := map[string]bool{}
+	for _, ap := range list {
+		if !matchesAnyToken(filter, ap.Title, ap.ID) {
+			continue
+		}
+		rRaw, err := c.getRaw(ctx, "/api/autopilots/"+url.PathEscape(ap.ID)+"/runs", workspaceID, nil)
+		if err != nil {
+			continue
+		}
+		var rWrapped struct {
+			Runs []apiAutopilotRun `json:"runs"`
+		}
+		var runs []apiAutopilotRun
+		if err := json.Unmarshal(rRaw, &rWrapped); err == nil && rWrapped.Runs != nil {
+			runs = rWrapped.Runs
+		} else {
+			_ = json.Unmarshal(rRaw, &runs)
+		}
+		for _, r := range runs {
+			if r.IssueID == "" || seenIssue[r.IssueID] {
+				continue
+			}
+			rt := firstValidTime(r.TriggeredAt, r.CreatedAt)
+			if !rt.IsZero() && rt.Before(cutoff) {
+				continue
+			}
+			seenIssue[r.IssueID] = true
+			if iss, err := c.getIssue(ctx, workspaceID, r.IssueID); err == nil && iss.ID != "" {
+				out = append(out, iss)
+			}
+		}
+	}
+	return out, nil
+}
+
+func (c *Client) getJSON(ctx context.Context, path, workspaceID string, query url.Values, dst any) error {
+	raw, err := c.getRaw(ctx, path, workspaceID, query)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return fmt.Errorf("解析 Multica 响应失败 (%s): %w", path, err)
+	}
+	return nil
+}
+
+func (c *Client) getRaw(ctx context.Context, path, workspaceID string, query url.Values) ([]byte, error) {
+	if c.cfg.BaseURL == "" {
+		return nil, fmt.Errorf("Multica 服务地址不能为空")
+	}
+	fullURL := c.cfg.BaseURL + path
+	if len(query) > 0 {
+		fullURL += "?" + query.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	if tok := strings.TrimSpace(c.cfg.Secret); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	if ws := strings.TrimSpace(workspaceID); ws != "" {
+		req.Header.Set("X-Workspace-ID", ws)
+	}
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("请求 Multica 失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		snippet := strings.TrimSpace(string(body))
+		if len(snippet) > 240 {
+			snippet = snippet[:240]
+		}
+		return nil, fmt.Errorf("Multica API %s 返回 HTTP %d: %s", path, resp.StatusCode, snippet)
+	}
+	return body, nil
+}
+
+func filterWorkspaces(all []apiWorkspace, allow []string) []apiWorkspace {
+	if len(allow) == 0 {
+		return all
+	}
+	var out []apiWorkspace
+	for _, ws := range all {
+		if matchesAnyToken(allow, ws.Name, ws.Slug, ws.ID, ws.IssuePrefix) {
+			out = append(out, ws)
+		}
+	}
+	return out
+}
+
+func matchesAnyToken(filters []string, candidates ...string) bool {
+	if len(filters) == 0 {
+		return true
+	}
+	for _, f := range filters {
+		ft := strings.ToLower(strings.TrimSpace(f))
+		if ft == "" {
+			continue
+		}
+		for _, cand := range candidates {
+			ct := strings.ToLower(strings.TrimSpace(cand))
+			if ct == "" {
+				continue
+			}
+			if ct == ft || strings.Contains(ct, ft) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func normalizeRunStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "completed", "succeeded", "success", "done":
+		return "succeeded"
+	case "failed", "error", "timeout", "timed_out":
+		return "failed"
+	case "canceled", "cancelled", "aborted":
+		return "canceled"
+	case "running", "in_progress", "dispatched", "claimed", "executing":
+		return "running"
+	default:
+		return "queued"
+	}
+}
+
+func isActiveRunStatus(status string) bool {
+	return status == "running" || status == "queued"
+}
+
+func extractRunResultSummary(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var str string
+	if err := json.Unmarshal(raw, &str); err == nil {
+		return strings.TrimSpace(str)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err == nil {
+		for _, key := range []string{"output", "summary", "message", "text"} {
+			if v, ok := obj[key].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+	}
+	return ""
+}
+
+func firstValidTime(vals ...string) time.Time {
+	for _, raw := range vals {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05"} {
+			if t, err := time.Parse(layout, raw); err == nil {
+				return t.UTC()
+			}
+		}
+	}
+	return time.Time{}
+}
+
+func issueWithinWindow(iss apiIssue, cutoff time.Time) bool {
+	st := strings.ToLower(strings.TrimSpace(iss.Status))
+	if st == "in_progress" || st == "in_review" {
+		return true
+	}
+	t := firstValidTime(iss.LastActivityAt, iss.UpdatedAt, iss.CreatedAt)
+	if t.IsZero() {
+		return true
+	}
+	return !t.Before(cutoff)
+}
+
+func computeDurationSec(startedAt, completedAt string) int {
+	s := firstValidTime(startedAt)
+	e := firstValidTime(completedAt)
+	if s.IsZero() || e.IsZero() || e.Before(s) {
+		return 0
+	}
+	return int(e.Sub(s).Seconds())
+}
+
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
+}

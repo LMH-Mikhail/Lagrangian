@@ -32,6 +32,9 @@ const DefaultReportTemplate = `### 📊 {{title}}
 
 **五、知识库文档更新**
 {{knowledge}}
+
+**六、外部自动化执行记录**
+{{external_runs}}
 `
 
 type ReportConfigInput struct {
@@ -295,13 +298,38 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 		"remote_links":  "（本周期未启用或无工单/MR 关联记录）",
 		"agent_threads": "（本周期未启用或无 Agent 对话线索）",
 		"knowledge":     "（本周期未启用或无知识库更新）",
+		"external_runs": "（本周期无外部自动执行记录）",
 	}
 
 	allTasks, _ := store.ListTasks(ctx, storage.TaskFilter{IncludeArchived: true})
-	var taskLines, blockedIdleLines, commitLines, remoteLines, linkedThreadLines []string
+	var taskLines, blockedIdleLines, commitLines, remoteLines, linkedThreadLines, extRunLines []string
 	seenSHAs := map[string]bool{}
 	seenRemoteKeys := map[string]bool{}
 	seenLinkedThreadIDs := map[string]bool{}
+
+	// Collect in-period external agent runs (e.g. Multica) upfront so linked runs
+	// enrich their owning tasks and all personal runs enter the automation block.
+	extRunsByTask := map[string][]domain.ExternalRun{}
+	var inPeriodExtRuns []domain.ExternalRun
+	if allExtRuns, err := store.ListExternalRuns(ctx, storage.ExternalRunFilter{Limit: 300}); err == nil {
+		for _, er := range allExtRuns {
+			dStart := localDateOfRFC3339(er.StartedAt, er.CreatedAt)
+			dComp := localDateOfRFC3339(er.CompletedAt, time.Time{})
+			if !dateInRange(dStart, startDate, endDate) && (dComp == "" || !dateInRange(dComp, startDate, endDate)) {
+				continue
+			}
+			inPeriodExtRuns = append(inPeriodExtRuns, er)
+			if er.TaskID != "" {
+				extRunsByTask[er.TaskID] = append(extRunsByTask[er.TaskID], er)
+			}
+			if er.ExternalKey != "" {
+				evidence.KnownRemoteKeys = append(evidence.KnownRemoteKeys, er.ExternalKey)
+			}
+			if er.ParentKey != "" {
+				evidence.KnownRemoteKeys = append(evidence.KnownRemoteKeys, er.ParentKey)
+			}
+		}
+	}
 
 	for _, t := range allTasks {
 		detail, err := s.GetTaskDetail(ctx, t.ID)
@@ -334,7 +362,8 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 				inPeriodRLKeys[strings.ToUpper(rl.RemoteKey)] = true
 			}
 		}
-		taskActiveInPeriod := len(inPeriodProg) > 0 || len(inPeriodCommits) > 0 || len(inPeriodRemoteLinks) > 0
+		taskExtRuns := extRunsByTask[t.ID]
+		taskActiveInPeriod := len(inPeriodProg) > 0 || len(inPeriodCommits) > 0 || len(inPeriodRemoteLinks) > 0 || len(taskExtRuns) > 0
 
 		if srcSet["tasks"] {
 			if taskActiveInPeriod {
@@ -358,6 +387,23 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 						body = string([]rune(body)[:maxRunes]) + "…"
 					}
 					line += fmt.Sprintf("\n  - [%s][%s] %s：%s", p.OccurredOn, p.Source, p.Title, body)
+				}
+				for _, er := range taskExtRuns {
+					d := localDateOfRFC3339(er.StartedAt, er.CreatedAt)
+					dur := formatExternalRunDuration(er.DurationSec)
+					meta := externalRunStatusLabel(er.RunStatus)
+					if er.AgentName != "" {
+						meta += " · " + er.AgentName
+					}
+					if dur != "" {
+						meta += " · " + dur
+					}
+					summary := strings.ReplaceAll(strings.TrimSpace(er.ResultSummary), "\n", " ")
+					if summary == "" && er.ErrorMessage != "" {
+						summary = "失败：" + strings.ReplaceAll(strings.TrimSpace(er.ErrorMessage), "\n", " ")
+					}
+					summary = truncateRunes(summary, 360)
+					line += fmt.Sprintf("\n  - [%s][%s] `%s` %s（%s）：%s", d, er.Provider, er.ExternalKey, er.Title, meta, summary)
 				}
 				taskLines = append(taskLines, line)
 			} else if !t.Archived && (t.Status == "blocked" || strings.TrimSpace(t.Blocker) != "") {
@@ -493,10 +539,46 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 	if len(remoteLines) > 0 {
 		sections["remote_links"] = strings.Join(remoteLines, "\n")
 	}
+	if len(inPeriodExtRuns) > 0 {
+		for _, er := range inPeriodExtRuns {
+			d := localDateOfRFC3339(er.StartedAt, er.CreatedAt)
+			dur := formatExternalRunDuration(er.DurationSec)
+			meta := []string{externalRunStatusLabel(er.RunStatus)}
+			if er.AgentName != "" {
+				meta = append(meta, "Agent: "+er.AgentName)
+			}
+			if dur != "" {
+				meta = append(meta, "耗时: "+dur)
+			}
+			if er.TaskTitle != "" {
+				meta = append(meta, "关联任务: "+er.TaskTitle)
+			} else {
+				meta = append(meta, "未绑定任务")
+			}
+			keyLabel := er.ExternalKey
+			if keyLabel == "" {
+				keyLabel = er.ExternalRunID
+			}
+			summary := strings.ReplaceAll(strings.TrimSpace(er.ResultSummary), "\n", " ")
+			if summary == "" && er.ErrorMessage != "" {
+				summary = "失败：" + strings.ReplaceAll(strings.TrimSpace(er.ErrorMessage), "\n", " ")
+			}
+			summary = truncateRunes(summary, 360)
+			line := fmt.Sprintf("- [%s][%s] `%s` **%s**（%s）", d, strings.ToUpper(er.Provider), keyLabel, er.Title, strings.Join(meta, " · "))
+			if summary != "" {
+				line += "：" + summary
+			}
+			extRunLines = append(extRunLines, line)
+		}
+		sections["external_runs"] = strings.Join(extRunLines, "\n")
+	}
 
 	// Deterministic baseline template render
 	summaryText := fmt.Sprintf("任务 %d 项　｜　提交 %d 条　｜　外部工单/MR %d 项　｜　对话线索 %d 条",
 		evidence.TasksCount, evidence.CommitsCount, evidence.RemoteLinksCount, evidence.AgentThreadsCount)
+	if len(inPeriodExtRuns) > 0 {
+		summaryText += fmt.Sprintf("　｜　外部自动执行 %d 次", len(inPeriodExtRuns))
+	}
 	if evidence.KnowledgeCount > 0 {
 		summaryText += fmt.Sprintf("　｜　知识库 %d 篇", evidence.KnowledgeCount)
 	}
@@ -748,6 +830,7 @@ func renderReportTemplate(tpl, title, startDate, endDate, summaryText string, se
 	out = strings.ReplaceAll(out, "{{remote_links}}", sections["remote_links"])
 	out = strings.ReplaceAll(out, "{{agent_threads}}", sections["agent_threads"])
 	out = strings.ReplaceAll(out, "{{knowledge}}", sections["knowledge"])
+	out = strings.ReplaceAll(out, "{{external_runs}}", sections["external_runs"])
 	return out
 }
 

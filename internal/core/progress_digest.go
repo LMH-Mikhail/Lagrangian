@@ -42,11 +42,12 @@ type taskActivityBundle struct {
 	Threads        []domain.AgentThread
 	ThreadSnippets map[string]string
 	MCPSteps       []domain.ProgressEntry
+	ExternalRuns   []domain.ExternalRun
 	Fingerprint    string
 }
 
 func (b taskActivityBundle) HasSignals() bool {
-	return len(b.Commits) > 0 || len(b.RemoteLinks) > 0 || len(b.Threads) > 0 || len(b.MCPSteps) > 0
+	return len(b.Commits) > 0 || len(b.RemoteLinks) > 0 || len(b.Threads) > 0 || len(b.MCPSteps) > 0 || len(b.ExternalRuns) > 0
 }
 
 func localDateOfRFC3339(raw string, fallback time.Time) string {
@@ -251,6 +252,15 @@ func (s *Service) collectTaskActivity(ctx context.Context, store *storage.Store,
 				b.MCPSteps = append(b.MCPSteps, p)
 			}
 		}
+		if extRuns, err := store.ListExternalRuns(ctx, storage.ExternalRunFilter{TaskID: detail.Task.ID, Limit: 50}); err == nil {
+			for _, er := range extRuns {
+				dStart := localDateOfRFC3339(er.StartedAt, er.CreatedAt)
+				dComp := localDateOfRFC3339(er.CompletedAt, time.Time{})
+				if matchDate(dStart) || (dComp != "" && matchDate(dComp)) {
+					b.ExternalRuns = append(b.ExternalRuns, er)
+				}
+			}
+		}
 		return b
 	}
 
@@ -286,6 +296,9 @@ func computeTaskActivityFingerprint(taskStatus string, b taskActivityBundle) str
 	for _, m := range b.MCPSteps {
 		tokens = append(tokens, fmt.Sprintf("m:%s:%d", m.ID, m.UpdatedAt.Unix()))
 	}
+	for _, er := range b.ExternalRuns {
+		tokens = append(tokens, fmt.Sprintf("e:%s:%s:%s:%s", er.Provider, er.ExternalRunID, er.RunStatus, er.CompletedAt))
+	}
 	sort.Strings(tokens)
 	sum := sha256.Sum256([]byte(strings.Join(tokens, "\n")))
 	return hex.EncodeToString(sum[:8])
@@ -318,6 +331,9 @@ func buildRuleProgressSummary(task domain.Task, statusLabel string, b taskActivi
 	}
 	if len(b.MCPSteps) > 0 {
 		counts = append(counts, fmt.Sprintf("Agent 主动上报步骤 %d 条", len(b.MCPSteps)))
+	}
+	if len(b.ExternalRuns) > 0 {
+		counts = append(counts, fmt.Sprintf("外部自动执行 %d 次", len(b.ExternalRuns)))
 	}
 	sb.WriteString("- 本阶段捕获：" + strings.Join(counts, " · ") + "。\n")
 
@@ -359,6 +375,35 @@ func buildRuleProgressSummary(task domain.Task, statusLabel string, b taskActivi
 				break
 			}
 			sb.WriteString(fmt.Sprintf("- [%s] %s\n", th.Source, truncateRunes(th.Title, 80)))
+		}
+	}
+
+	if len(b.ExternalRuns) > 0 {
+		sb.WriteString("\n### 外部自动执行记录\n")
+		for i, er := range b.ExternalRuns {
+			if i >= 6 {
+				sb.WriteString(fmt.Sprintf("- …其余 %d 条外部执行见「自动执行」页\n", len(b.ExternalRuns)-6))
+				break
+			}
+			dur := formatExternalRunDuration(er.DurationSec)
+			meta := externalRunStatusLabel(er.RunStatus)
+			if er.AgentName != "" {
+				meta += " · " + er.AgentName
+			}
+			if dur != "" {
+				meta += " · " + dur
+			}
+			keyPart := er.ExternalKey
+			if keyPart == "" {
+				keyPart = er.ExternalRunID
+			}
+			line := fmt.Sprintf("- [%s] `%s`（%s）%s", strings.ToUpper(er.Provider), keyPart, meta, truncateRunes(er.Title, 80))
+			if er.ResultSummary != "" {
+				line += " — " + truncateRunes(strings.ReplaceAll(er.ResultSummary, "\n", " "), 140)
+			} else if er.ErrorMessage != "" {
+				line += " — 失败原因：" + truncateRunes(strings.ReplaceAll(er.ErrorMessage, "\n", " "), 120)
+			}
+			sb.WriteString(line + "\n")
 		}
 	}
 
@@ -509,6 +554,27 @@ func buildProgressDigestPrompt(task domain.Task, statusLabel string, b taskActiv
 			sb.WriteString(fmt.Sprintf("- [%s] %s", th.Source, truncateRunes(th.Title, 100)))
 			if sn := strings.TrimSpace(b.ThreadSnippets[th.ID]); sn != "" {
 				sb.WriteString(" | 摘要: " + sn)
+			}
+			sb.WriteString("\n")
+		}
+		sb.WriteString("\n")
+	}
+
+	if len(b.ExternalRuns) > 0 {
+		sb.WriteString("## 外部自动执行记录\n")
+		for i, er := range b.ExternalRuns {
+			if i >= 10 {
+				sb.WriteString(fmt.Sprintf("... 共 %d 条外部执行记录\n", len(b.ExternalRuns)))
+				break
+			}
+			dur := formatExternalRunDuration(er.DurationSec)
+			sb.WriteString(fmt.Sprintf("- [%s] key=%s status=%s agent=%s duration=%s title=%s",
+				er.Provider, er.ExternalKey, externalRunStatusLabel(er.RunStatus), er.AgentName, dur, truncateRunes(er.Title, 100)))
+			if er.ResultSummary != "" {
+				sb.WriteString(" | 结论: " + truncateRunes(strings.ReplaceAll(er.ResultSummary, "\n", " "), 320))
+			}
+			if er.ErrorMessage != "" {
+				sb.WriteString(" | 错误: " + truncateRunes(strings.ReplaceAll(er.ErrorMessage, "\n", " "), 200))
 			}
 			sb.WriteString("\n")
 		}
