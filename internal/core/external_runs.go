@@ -305,6 +305,17 @@ func extractMatchTokens(s string) map[string]bool {
 		if len([]rune(tok)) >= 2 && !isStopMatchToken(tok) {
 			out[tok] = true
 		}
+		// Split leading ASCII letter prefix from version digits (e.g. "App4.4.0" -> "app").
+		prefixEnd := 0
+		for prefixEnd < len(cur) && cur[prefixEnd] < 128 && unicode.IsLetter(cur[prefixEnd]) {
+			prefixEnd++
+		}
+		if prefixEnd >= 2 && prefixEnd < len(cur) && unicode.IsDigit(cur[prefixEnd]) {
+			prefix := strings.ToLower(string(cur[:prefixEnd]))
+			if !isStopMatchToken(prefix) {
+				out[prefix] = true
+			}
+		}
 		cur = cur[:0]
 	}
 	for _, r := range s {

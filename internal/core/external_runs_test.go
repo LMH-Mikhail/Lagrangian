@@ -205,3 +205,10 @@ func TestExternalRunsSyncLinkDigestAndReport(t *testing.T) {
 		t.Fatalf("expected report fact check to pass for external run keys, warnings=%v", snap.FactCheck.Warnings)
 	}
 }
+
+func TestExtractMatchTokensSplitsAlphaVersionPrefix(t *testing.T) {
+	toks := extractMatchTokens("Alpha4.4.0日志中心适配")
+	if !toks["alpha"] || !toks["日志"] || !toks["中心"] {
+		t.Fatalf("expected split prefix and CJK tokens, got %+v", toks)
+	}
+}
