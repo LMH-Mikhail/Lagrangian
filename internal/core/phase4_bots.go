@@ -1170,9 +1170,9 @@ func (s *Service) runCronTick(ctx context.Context, now time.Time) {
 	}
 	// Evaluate recurring Cron auto-run schedules (Autopilot)
 	s.EvaluateAutoRunSchedules(ctx, now, slotKey)
-	// Daily AI task progress digest at configured local HH:MM
+	// Daily AI task progress digest at configured local HH:MM (supports multiple times per day)
 	pdCfg := s.Config().ProgressDigest
-	if pdCfg.Enabled && strings.TrimSpace(pdCfg.DailyTime) != "" && now.Format("15:04") == strings.TrimSpace(pdCfg.DailyTime) {
+	if pdCfg.Enabled && pdCfg.MatchesTime(now.Format("15:04")) {
 		dedupeKey := "cron-progress-digest:" + slotKey
 		s.mu.Lock()
 		if s.cronExecuted == nil {

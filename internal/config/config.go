@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/lagrangian-dev/lagrangian/internal/platform/paths"
@@ -28,11 +29,12 @@ type Config struct {
 
 // ProgressDigestConfig controls automatic task progress drafting and AI summarization.
 type ProgressDigestConfig struct {
-	Enabled        bool   `yaml:"enabled" json:"enabled"`
-	AutoDraft      bool   `yaml:"auto_draft" json:"auto_draft"`                 // roll rule-based daytime draft on new activity
-	DailyTime      string `yaml:"daily_time" json:"daily_time"`                 // "HH:MM" local time, e.g. "18:30"
-	OnStatusChange bool   `yaml:"on_status_change" json:"on_status_change"`     // auto-trigger AI digest on task status change
-	Template       string `yaml:"template,omitempty" json:"template,omitempty"` // optional custom Markdown outline/instructions
+	Enabled        bool     `yaml:"enabled" json:"enabled"`
+	AutoDraft      bool     `yaml:"auto_draft" json:"auto_draft"`                 // roll rule-based daytime draft on new activity
+	DailyTime      string   `yaml:"daily_time,omitempty" json:"daily_time"`       // legacy single "HH:MM", kept in sync with daily_times[0]
+	DailyTimes     []string `yaml:"daily_times,omitempty" json:"daily_times"`     // one or more local "HH:MM" times, e.g. ["12:00", "18:30"]
+	OnStatusChange bool     `yaml:"on_status_change" json:"on_status_change"`     // auto-trigger AI digest on task status change
+	Template       string   `yaml:"template,omitempty" json:"template,omitempty"` // optional custom Markdown outline/instructions
 }
 
 func DefaultProgressDigestConfig() ProgressDigestConfig {
@@ -42,6 +44,53 @@ func DefaultProgressDigestConfig() ProgressDigestConfig {
 		DailyTime:      "18:30",
 		OnStatusChange: true,
 	}
+}
+
+// EffectiveDailyTimes returns the deduplicated, sorted list of local HH:MM digest times.
+func (p ProgressDigestConfig) EffectiveDailyTimes() []string {
+	seen := make(map[string]struct{}, len(p.DailyTimes)+1)
+	out := make([]string, 0, len(p.DailyTimes)+1)
+	for _, raw := range p.DailyTimes {
+		dt := strings.TrimSpace(raw)
+		if dt == "" {
+			continue
+		}
+		if _, ok := seen[dt]; ok {
+			continue
+		}
+		seen[dt] = struct{}{}
+		out = append(out, dt)
+	}
+	if len(out) == 0 {
+		dt := strings.TrimSpace(p.DailyTime)
+		if dt == "" {
+			dt = "18:30"
+		}
+		out = append(out, dt)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// MatchesTime reports whether hhmm (local "HH:MM") matches any configured daily digest time.
+func (p ProgressDigestConfig) MatchesTime(hhmm string) bool {
+	target := strings.TrimSpace(hhmm)
+	if target == "" {
+		return false
+	}
+	for _, dt := range p.EffectiveDailyTimes() {
+		if dt == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *ProgressDigestConfig) normalize() {
+	times := p.EffectiveDailyTimes()
+	p.DailyTimes = times
+	p.DailyTime = times[0]
+	p.Template = strings.TrimSpace(p.Template)
 }
 
 // OrbitSectorConfig controls per-sector ring layering on the Orbit Star Map.
@@ -323,11 +372,7 @@ func (c *Config) Normalize(layout paths.Layout) {
 		c.Components.MCP.Transport = "http_sse"
 	}
 	c.normalizeOrbit()
-	c.ProgressDigest.DailyTime = strings.TrimSpace(c.ProgressDigest.DailyTime)
-	if c.ProgressDigest.DailyTime == "" {
-		c.ProgressDigest.DailyTime = "18:30"
-	}
-	c.ProgressDigest.Template = strings.TrimSpace(c.ProgressDigest.Template)
+	c.ProgressDigest.normalize()
 }
 
 func (c *Config) normalizeOrbit() {
@@ -404,18 +449,27 @@ func (c Config) Validate() error {
 		}
 		seen[key] = true
 	}
-	if dt := strings.TrimSpace(c.ProgressDigest.DailyTime); dt != "" {
-		parts := strings.Split(dt, ":")
-		if len(parts) != 2 || len(parts[0]) != 2 || len(parts[1]) != 2 {
-			return fmt.Errorf("invalid progress_digest.daily_time %q: expected HH:MM", dt)
+	for _, dt := range c.ProgressDigest.EffectiveDailyTimes() {
+		if err := validateHHMM(dt); err != nil {
+			return fmt.Errorf("invalid progress_digest.daily_times %q: %w", dt, err)
 		}
-		h := (int(parts[0][0]-'0') * 10) + int(parts[0][1]-'0')
-		m := (int(parts[1][0]-'0') * 10) + int(parts[1][1]-'0')
-		if parts[0][0] < '0' || parts[0][0] > '9' || parts[0][1] < '0' || parts[0][1] > '9' ||
-			parts[1][0] < '0' || parts[1][0] > '9' || parts[1][1] < '0' || parts[1][1] > '9' ||
-			h < 0 || h > 23 || m < 0 || m > 59 {
-			return fmt.Errorf("invalid progress_digest.daily_time %q: expected 00:00..23:59", dt)
-		}
+	}
+	return nil
+}
+
+func validateHHMM(dt string) error {
+	parts := strings.Split(dt, ":")
+	if len(parts) != 2 || len(parts[0]) != 2 || len(parts[1]) != 2 {
+		return errors.New("expected HH:MM")
+	}
+	if parts[0][0] < '0' || parts[0][0] > '9' || parts[0][1] < '0' || parts[0][1] > '9' ||
+		parts[1][0] < '0' || parts[1][0] > '9' || parts[1][1] < '0' || parts[1][1] > '9' {
+		return errors.New("expected 00:00..23:59")
+	}
+	h := (int(parts[0][0]-'0') * 10) + int(parts[0][1]-'0')
+	m := (int(parts[1][0]-'0') * 10) + int(parts[1][1]-'0')
+	if h < 0 || h > 23 || m < 0 || m > 59 {
+		return errors.New("expected 00:00..23:59")
 	}
 	return nil
 }

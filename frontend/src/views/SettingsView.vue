@@ -190,12 +190,24 @@ function cloneConfig(cfg: AppConfig): AppConfig {
       enabled: true,
       auto_draft: true,
       daily_time: '18:30',
+      daily_times: ['18:30'],
       on_status_change: true,
       template: '',
     }
   } else {
     if (copy.progress_digest.auto_draft === undefined) {
       copy.progress_digest.auto_draft = true
+    }
+    const rawTimes = Array.isArray(copy.progress_digest.daily_times)
+      ? copy.progress_digest.daily_times.map((t) => String(t || '').trim()).filter(Boolean)
+      : []
+    if (rawTimes.length > 0) {
+      copy.progress_digest.daily_times = rawTimes
+      copy.progress_digest.daily_time = rawTimes[0]
+    } else {
+      const fallback = (copy.progress_digest.daily_time || '').trim() || '18:30'
+      copy.progress_digest.daily_time = fallback
+      copy.progress_digest.daily_times = [fallback]
     }
     if (copy.progress_digest.template === undefined) {
       copy.progress_digest.template = ''
@@ -641,6 +653,17 @@ async function saveSystem() {
   msg.value = ''
   errMsg.value = ''
   try {
+    const pd = draft.value.progress_digest
+    const cleanTimes = Array.from(
+      new Set((pd?.daily_times || []).map((t) => t.trim()).filter(Boolean)),
+    ).sort()
+    const normalizedDigest = pd
+      ? {
+          ...pd,
+          daily_times: cleanTimes.length > 0 ? cleanTimes : [(pd.daily_time || '18:30').trim() || '18:30'],
+          daily_time: cleanTimes[0] || (pd.daily_time || '18:30').trim() || '18:30',
+        }
+      : undefined
     const updated = await api.updateSystemConfig({
       server: {
         ...draft.value.server,
@@ -648,7 +671,7 @@ async function saveSystem() {
       },
       storage: draft.value.storage,
       workflow: draft.value.workflow,
-      progress_digest: draft.value.progress_digest,
+      progress_digest: normalizedDigest,
     })
     draft.value = cloneConfig(updated)
     emit('updated', updated)
@@ -659,6 +682,22 @@ async function saveSystem() {
   } finally {
     saving.value = false
   }
+}
+
+function addDigestTime() {
+  if (!draft.value.progress_digest) return
+  const existing = new Set(draft.value.progress_digest.daily_times || [])
+  const presets = ['12:00', '18:30', '21:30', '09:30', '15:00']
+  const next = presets.find((t) => !existing.has(t)) || '18:30'
+  draft.value.progress_digest.daily_times.push(next)
+  draft.value.progress_digest.daily_time = draft.value.progress_digest.daily_times[0] || next
+}
+
+function removeDigestTime(index: number) {
+  if (!draft.value.progress_digest) return
+  if (draft.value.progress_digest.daily_times.length <= 1) return
+  draft.value.progress_digest.daily_times.splice(index, 1)
+  draft.value.progress_digest.daily_time = draft.value.progress_digest.daily_times[0] || '18:30'
 }
 
 function addStatusRow() {
@@ -1734,24 +1773,52 @@ async function copySnippet(text: string, label: string) {
               <span>白天同步时自动生成规则草稿</span>
             </label>
           </div>
-          <div class="grid-2" style="align-items: center">
-            <label class="field">
-              <span>每日定时 AI 提炼时间（本机时间 HH:MM）</span>
-              <input
-                v-model="draft.progress_digest.daily_time"
-                type="time"
+          <div class="stack" style="gap: 8px">
+            <div class="row-between" style="flex-wrap: wrap; gap: 8px">
+              <span style="font-size: 13px; color: var(--text-secondary)">
+                每日定时 AI 提炼时间（本机时间 HH:MM，支持多个时间点，同日有新活动则原地更新）
+              </span>
+              <button
+                class="btn btn-sm"
+                type="button"
                 :disabled="!draft.progress_digest.enabled"
-              />
-            </label>
-            <label class="row" style="gap: 8px; cursor: pointer; align-self: end; padding-bottom: 8px">
-              <input
-                v-model="draft.progress_digest.on_status_change"
-                type="checkbox"
-                style="width: auto"
-                :disabled="!draft.progress_digest.enabled"
-              />
-              <span>任务切换状态时自动触发 AI 提炼</span>
-            </label>
+                @click="addDigestTime"
+              >
+                + 添加时间点
+              </button>
+            </div>
+            <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+              <div
+                v-for="(_, idx) in draft.progress_digest.daily_times"
+                :key="idx"
+                class="row"
+                style="gap: 6px; align-items: center"
+              >
+                <input
+                  v-model="draft.progress_digest.daily_times[idx]"
+                  type="time"
+                  style="width: 126px"
+                  :disabled="!draft.progress_digest.enabled"
+                />
+                <button
+                  class="btn btn-sm btn-danger"
+                  type="button"
+                  :disabled="!draft.progress_digest.enabled || draft.progress_digest.daily_times.length <= 1"
+                  @click="removeDigestTime(idx)"
+                >
+                  删
+                </button>
+              </div>
+              <label class="row" style="gap: 8px; cursor: pointer; margin-left: 8px">
+                <input
+                  v-model="draft.progress_digest.on_status_change"
+                  type="checkbox"
+                  style="width: auto"
+                  :disabled="!draft.progress_digest.enabled"
+                />
+                <span>任务切换状态时自动触发 AI 提炼</span>
+              </label>
+            </div>
           </div>
           <label class="field">
             <span>自定义 AI 提炼模板（可选，留空使用内置 4 段结构）</span>

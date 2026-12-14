@@ -537,4 +537,46 @@ func TestProgressDigestAutoDraftDisabledSkipsRuleDraft(t *testing.T) {
 	if resAI.Skipped || !resAI.UsedAI || resAI.Progress == nil || resAI.Progress.Source != "auto_digest" {
 		t.Fatalf("expected auto_digest when LLM succeeds with auto_draft=false, got %+v", resAI)
 	}
+
+	// 4. Multiple daily_times slots: second slot on same day skips if unchanged, and updates the same auto:<today> entry in place when new activity arrives
+	pd.DailyTimes = []string{"12:00", "18:30"}
+	updatedCfg, err := svc.UpdateSystemConfig(SystemConfigPatch{ProgressDigest: &pd})
+	if err != nil {
+		t.Fatalf("UpdateSystemConfig daily_times: %v", err)
+	}
+	if !updatedCfg.ProgressDigest.MatchesTime("12:00") || !updatedCfg.ProgressDigest.MatchesTime("18:30") {
+		t.Fatalf("expected both 12:00 and 18:30 matched, got %+v", updatedCfg.ProgressDigest)
+	}
+	resUnchanged, err := svc.DigestTaskProgress(ctx, task.ID, DigestTaskProgressInput{Date: today, Reason: "daily_cron"})
+	if err != nil || !resUnchanged.Skipped {
+		t.Fatalf("expected second slot with no new activity to skip, got res=%+v err=%v", resUnchanged, err)
+	}
+	if _, err := store.CreateCommitLink(ctx, domain.CommitLink{
+		ID:          "c-nodraft-2",
+		TaskID:      task.ID,
+		RepoName:    "demo-repo",
+		BranchName:  "feat/no-draft",
+		SHA:         "eeee111122223333",
+		Title:       "feat: support multiple daily digest schedules",
+		Author:      "dev",
+		CommittedAt: nowRFC,
+		Source:      "auto",
+		CreatedAt:   time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("CreateCommitLink second: %v", err)
+	}
+	resUpdated, err := svc.DigestTaskProgress(ctx, task.ID, DigestTaskProgressInput{Date: today, Reason: "daily_cron"})
+	if err != nil || resUpdated.Skipped || !resUpdated.UsedAI || resUpdated.Progress == nil {
+		t.Fatalf("expected second slot with new activity to update in place, got res=%+v err=%v", resUpdated, err)
+	}
+	if resUpdated.Progress.ID != resAI.Progress.ID {
+		t.Fatalf("expected in-place update of same progress ID %s, got %s", resAI.Progress.ID, resUpdated.Progress.ID)
+	}
+	entries, err = store.ListProgress(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("ListProgress final: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected still exactly 1 progress entry after multi-slot update, got %d", len(entries))
+	}
 }
