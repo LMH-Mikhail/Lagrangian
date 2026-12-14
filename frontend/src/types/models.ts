@@ -856,7 +856,9 @@ export interface AgentRunner {
   command_template: string
   extra_env?: Record<string, string>
   timeout_sec: number
+  inactivity_timeout_sec?: number
   max_concurrent?: number
+  fallback_runner_ids?: string[]
   enabled: boolean
   last_status: string
   last_error: string
@@ -1040,6 +1042,15 @@ export interface AutoRun {
   review_md: string
   review_passed: boolean
   error_msg: string
+  failure_category?: string
+  attempt_count?: number
+  max_attempts?: number
+  active_runner_id?: string
+  cli_session_id?: string
+  last_heartbeat_at?: string
+  depends_on_run_id?: string
+  trigger_on?: 'succeeded' | 'completed' | string
+  schedule_id?: string
   claimed_by: string
   started_at?: string
   finished_at?: string
@@ -1078,10 +1089,66 @@ export interface AutoRunDecision {
   updated_at: string
 }
 
+export interface AutoRunEvent {
+  id: string
+  run_id: string
+  stage?: string
+  seq: number
+  kind:
+    | 'session'
+    | 'thinking'
+    | 'command'
+    | 'file_change'
+    | 'message'
+    | 'steer'
+    | 'failover'
+    | 'retry'
+    | 'error'
+    | 'system'
+    | string
+  title?: string
+  body?: string
+  meta?: Record<string, string>
+  created_at: string
+}
+
+export interface AutoRunSteer {
+  id: string
+  run_id: string
+  message: string
+  status: 'pending' | 'applied' | 'canceled' | string
+  applied_at?: string
+  created_at: string
+}
+
+export interface AutoRunSchedule {
+  id: string
+  name: string
+  cron_expr: string
+  task_id?: string
+  task_title?: string
+  template_id?: string
+  runner_id?: string
+  runner_name?: string
+  execution_mode: string
+  workstation_id?: string
+  delivery_policy: string
+  contract: RunContract
+  overlap_policy: 'skip_if_running' | 'allow' | string
+  enabled: boolean
+  last_run_id?: string
+  last_run_status?: string
+  last_triggered_at?: string
+  created_at: string
+  updated_at: string
+}
+
 export interface AutoRunDetail {
   run: AutoRun
   stages: AutoRunStage[]
   decisions?: AutoRunDecision[]
+  events?: AutoRunEvent[]
+  steers?: AutoRunSteer[]
 }
 
 // --- Workspace Git Repository Catalog & Branch Management ---

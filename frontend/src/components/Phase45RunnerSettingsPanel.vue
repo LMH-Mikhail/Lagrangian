@@ -154,7 +154,9 @@ const runnerForm = ref({
   workstation_id: '',
   command_template: CODEX_PRESETS.workspace_net as string,
   timeout_sec: 1800,
+  inactivity_timeout_sec: 600,
   max_concurrent: '' as string | number,
+  fallback_runner_ids: [] as string[],
   enabled: true,
 })
 
@@ -512,11 +514,26 @@ function editRunner(r: AgentRunner) {
     workstation_id: r.workstation_id,
     command_template: r.command_template,
     timeout_sec: r.timeout_sec,
+    inactivity_timeout_sec: r.inactivity_timeout_sec || 600,
     max_concurrent: r.max_concurrent && r.max_concurrent > 0 ? r.max_concurrent : '',
+    fallback_runner_ids: [...(r.fallback_runner_ids || [])],
     enabled: r.enabled,
   }
   codexTier.value = r.driver === 'codex_cli' ? detectCodexTier(r.command_template) : 'custom'
   showRunnerModal.value = true
+}
+
+function toggleFallbackRunner(id: string) {
+  const idx = runnerForm.value.fallback_runner_ids.indexOf(id)
+  if (idx >= 0) {
+    runnerForm.value.fallback_runner_ids.splice(idx, 1)
+  } else {
+    runnerForm.value.fallback_runner_ids.push(id)
+  }
+}
+
+function runnerNameById(id: string): string {
+  return runners.value.find((x) => x.id === id)?.name || id
 }
 
 function resetRunnerForm() {
@@ -530,7 +547,9 @@ function resetRunnerForm() {
     workstation_id: '',
     command_template: CODEX_PRESETS.workspace_net,
     timeout_sec: 1800,
+    inactivity_timeout_sec: 600,
     max_concurrent: '',
+    fallback_runner_ids: [],
     enabled: true,
   }
 }
@@ -559,7 +578,9 @@ async function saveRunner() {
           : '',
       command_template: runnerForm.value.command_template.trim(),
       timeout_sec: Number(runnerForm.value.timeout_sec) || 1800,
+      inactivity_timeout_sec: Math.max(60, Number(runnerForm.value.inactivity_timeout_sec) || 600),
       max_concurrent: parsedConc,
+      fallback_runner_ids: runnerForm.value.fallback_runner_ids.filter((fid) => fid !== editingRunnerId.value),
       enabled: runnerForm.value.enabled,
     }
     let savedId = editingRunnerId.value
@@ -716,6 +737,16 @@ async function deleteRunner(r: AgentRunner) {
             </span>
             <span class="badge" :style="{ color: r.enabled ? 'var(--accent-emerald)' : 'var(--accent-rose)' }">
               {{ r.enabled ? '已启用' : '已停用' }}
+            </span>
+            <span class="badge" style="font-size: 11.5px">
+              静默上限 {{ r.inactivity_timeout_sec || 600 }}s
+            </span>
+            <span
+              v-if="r.fallback_runner_ids && r.fallback_runner_ids.length > 0"
+              class="badge"
+              style="font-size: 11.5px; color: var(--accent-primary)"
+            >
+              备用链：{{ r.fallback_runner_ids.map(runnerNameById).join(' → ') }}
             </span>
           </div>
           <div class="row" style="gap: 6px; flex-wrap: wrap">
@@ -912,6 +943,10 @@ async function deleteRunner(r: AgentRunner) {
                 <input v-model.number="runnerForm.timeout_sec" type="number" min="30" />
               </label>
               <label class="field">
+                <span>静默卡死超时（秒）</span>
+                <input v-model.number="runnerForm.inactivity_timeout_sec" type="number" min="60" placeholder="默认 600" />
+              </label>
+              <label class="field">
                 <span>单执行器并发上限</span>
                 <input
                   v-model="runnerForm.max_concurrent"
@@ -921,6 +956,32 @@ async function deleteRunner(r: AgentRunner) {
                   :placeholder="`留空或 0 跟随全局（当前 ${runnerCfg.max_concurrent}）`"
                 />
               </label>
+            </div>
+            <div v-if="runners.filter((x) => x.id !== editingRunnerId && x.execution_mode === runnerForm.execution_mode).length > 0" class="field">
+              <span>备用执行器回退链（遇到 429 配额耗尽或凭证失效时按勾选顺序自动切换）</span>
+              <div class="row" style="gap: 8px; flex-wrap: wrap">
+                <label
+                  v-for="cand in runners.filter((x) => x.id !== editingRunnerId && x.execution_mode === runnerForm.execution_mode)"
+                  :key="cand.id"
+                  class="row"
+                  style="gap: 6px; padding: 5px 10px; border-radius: 6px; background: var(--bg-surface); border: 1px solid var(--hairline); font-size: 12.5px; cursor: pointer"
+                >
+                  <input
+                    type="checkbox"
+                    style="width: auto"
+                    :checked="runnerForm.fallback_runner_ids.includes(cand.id)"
+                    @change="toggleFallbackRunner(cand.id)"
+                  />
+                  <span>{{ cand.name }}</span>
+                  <span
+                    v-if="runnerForm.fallback_runner_ids.includes(cand.id)"
+                    class="badge"
+                    style="font-size: 10.5px"
+                  >
+                    #{{ runnerForm.fallback_runner_ids.indexOf(cand.id) + 1 }}
+                  </span>
+                </label>
+              </div>
             </div>
           </div>
 

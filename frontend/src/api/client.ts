@@ -9,6 +9,9 @@ import type {
   AutoRun,
   AutoRunDecision,
   AutoRunDetail,
+  AutoRunEvent,
+  AutoRunSchedule,
+  AutoRunSteer,
   BotInboundResult,
   BotInstance,
   BotRoute,
@@ -948,6 +951,43 @@ export const api = {
     ),
   cancelAutoRun: (id: string) =>
     request<AutoRun>(`/api/v1/runner/runs/${encodeURIComponent(id)}/cancel`, {
+      method: 'POST',
+    }),
+  resumeAutoRun: (id: string, body?: { runner_id?: string; guidance?: string }) =>
+    request<AutoRunDetail>(`/api/v1/runner/runs/${encodeURIComponent(id)}/resume`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+  steerAutoRun: (id: string, message: string) =>
+    request<{ steer: AutoRunSteer; detail: AutoRunDetail }>(
+      `/api/v1/runner/runs/${encodeURIComponent(id)}/steer`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ message }),
+      },
+    ),
+  listAutoRunEvents: (id: string, limit = 200) =>
+    request<{ events: AutoRunEvent[] }>(
+      `/api/v1/runner/runs/${encodeURIComponent(id)}/events?limit=${limit}`,
+    ),
+  listAutoRunSchedules: () =>
+    request<{ schedules: AutoRunSchedule[] }>('/api/v1/runner/schedules'),
+  createAutoRunSchedule: (body: Record<string, unknown>) =>
+    request<AutoRunSchedule>('/api/v1/runner/schedules', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateAutoRunSchedule: (id: string, body: Record<string, unknown>) =>
+    request<AutoRunSchedule>(`/api/v1/runner/schedules/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteAutoRunSchedule: (id: string) =>
+    request<{ deleted: boolean }>(`/api/v1/runner/schedules/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  triggerAutoRunSchedule: (id: string) =>
+    request<AutoRunDetail>(`/api/v1/runner/schedules/${encodeURIComponent(id)}/trigger`, {
       method: 'POST',
     }),
   cleanupRunWorktree: (id: string) =>

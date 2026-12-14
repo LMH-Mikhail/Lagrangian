@@ -41,7 +41,17 @@ func (s *Server) registerPhase45Routes() {
 	s.mux.HandleFunc("PATCH /api/v1/runner/runs/{id}", s.auth(s.handleUpdateAutoRun))
 	s.mux.HandleFunc("POST /api/v1/runner/runs/{id}/start", s.auth(s.handleStartAutoRun))
 	s.mux.HandleFunc("POST /api/v1/runner/runs/{id}/cancel", s.auth(s.handleCancelAutoRun))
+	s.mux.HandleFunc("POST /api/v1/runner/runs/{id}/resume", s.auth(s.handleResumeAutoRun))
+	s.mux.HandleFunc("POST /api/v1/runner/runs/{id}/steer", s.auth(s.handleSteerAutoRun))
+	s.mux.HandleFunc("GET /api/v1/runner/runs/{id}/events", s.auth(s.handleListAutoRunEvents))
 	s.mux.HandleFunc("POST /api/v1/runner/runs/{id}/cleanup-worktree", s.auth(s.handleCleanupRunWorktree))
+
+	// Recurring Cron Schedules (Autopilot)
+	s.mux.HandleFunc("GET /api/v1/runner/schedules", s.auth(s.handleListAutoRunSchedules))
+	s.mux.HandleFunc("POST /api/v1/runner/schedules", s.auth(s.handleCreateAutoRunSchedule))
+	s.mux.HandleFunc("PATCH /api/v1/runner/schedules/{id}", s.auth(s.handleUpdateAutoRunSchedule))
+	s.mux.HandleFunc("DELETE /api/v1/runner/schedules/{id}", s.auth(s.handleDeleteAutoRunSchedule))
+	s.mux.HandleFunc("POST /api/v1/runner/schedules/{id}/trigger", s.auth(s.handleTriggerAutoRunSchedule))
 
 	// Human-in-the-Loop Pending Decisions & Deferred Digest Flush
 	s.mux.HandleFunc("GET /api/v1/runner/decisions", s.auth(s.handleListAutoRunDecisions))
@@ -616,4 +626,104 @@ func (s *Server) handleLinkExternalRunTask(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
+}
+
+// --- Runner V2: Resume, Live Steer, Structured Events & Cron Schedules ---
+
+func (s *Server) handleResumeAutoRun(w http.ResponseWriter, r *http.Request) {
+	var in core.ResumeAutoRunInput
+	if r.Body != nil {
+		_ = decodeJSON(r, &in)
+	}
+	det, err := s.svc.ResumeAutoRun(r.Context(), r.PathValue("id"), in)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, det)
+}
+
+func (s *Server) handleSteerAutoRun(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Message string `json:"message"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	steer, det, err := s.svc.SteerAutoRun(r.Context(), r.PathValue("id"), body.Message)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"steer": steer, "detail": det})
+}
+
+func (s *Server) handleListAutoRunEvents(w http.ResponseWriter, r *http.Request) {
+	limit := 200
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	events, err := s.svc.ListAutoRunEvents(r.Context(), r.PathValue("id"), limit)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+}
+
+func (s *Server) handleListAutoRunSchedules(w http.ResponseWriter, r *http.Request) {
+	items, err := s.svc.ListAutoRunSchedules(r.Context())
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"schedules": items})
+}
+
+func (s *Server) handleCreateAutoRunSchedule(w http.ResponseWriter, r *http.Request) {
+	var in core.AutoRunScheduleInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	created, err := s.svc.CreateAutoRunSchedule(r.Context(), in)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+func (s *Server) handleUpdateAutoRunSchedule(w http.ResponseWriter, r *http.Request) {
+	var in core.AutoRunScheduleInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	updated, err := s.svc.UpdateAutoRunSchedule(r.Context(), r.PathValue("id"), in)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleDeleteAutoRunSchedule(w http.ResponseWriter, r *http.Request) {
+	if err := s.svc.DeleteAutoRunSchedule(r.Context(), r.PathValue("id")); err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) handleTriggerAutoRunSchedule(w http.ResponseWriter, r *http.Request) {
+	det, err := s.svc.TriggerAutoRunSchedule(r.Context(), r.PathValue("id"), "manual")
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, det)
 }

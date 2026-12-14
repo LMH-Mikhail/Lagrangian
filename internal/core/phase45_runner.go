@@ -247,11 +247,13 @@ type AgentRunnerInput struct {
 	Name            string `json:"name"`
 	Driver          string `json:"driver"`         // "codex_cli" | "claude_code" | "generic_cli"
 	ExecutionMode   string `json:"execution_mode"` // "local_runner" | "remote_worker"
-	WorkstationID   string `json:"workstation_id"`
-	CommandTemplate string `json:"command_template"`
-	TimeoutSec      *int   `json:"timeout_sec"`
-	MaxConcurrent   *int   `json:"max_concurrent"`
-	Enabled         *bool  `json:"enabled"`
+	WorkstationID        string   `json:"workstation_id"`
+	CommandTemplate      string   `json:"command_template"`
+	TimeoutSec           *int     `json:"timeout_sec"`
+	InactivityTimeoutSec *int     `json:"inactivity_timeout_sec"`
+	MaxConcurrent        *int     `json:"max_concurrent"`
+	FallbackRunnerIDs    []string `json:"fallback_runner_ids"`
+	Enabled              *bool    `json:"enabled"`
 }
 
 func (s *Service) ListAgentRunners(ctx context.Context) ([]domain.AgentRunner, error) {
@@ -280,6 +282,10 @@ func (s *Service) CreateAgentRunner(ctx context.Context, in AgentRunnerInput) (d
 	if in.TimeoutSec != nil && *in.TimeoutSec > 0 {
 		timeout = *in.TimeoutSec
 	}
+	inactivity := 600
+	if in.InactivityTimeoutSec != nil && *in.InactivityTimeoutSec > 0 {
+		inactivity = *in.InactivityTimeoutSec
+	}
 	maxConc := 0
 	if in.MaxConcurrent != nil && *in.MaxConcurrent >= 0 {
 		maxConc = *in.MaxConcurrent
@@ -289,14 +295,16 @@ func (s *Service) CreateAgentRunner(ctx context.Context, in AgentRunnerInput) (d
 		enabled = *in.Enabled
 	}
 	return store.CreateAgentRunner(ctx, domain.AgentRunner{
-		Name:            name,
-		Driver:          driver,
-		ExecutionMode:   mode,
-		WorkstationID:   strings.TrimSpace(in.WorkstationID),
-		CommandTemplate: strings.TrimSpace(in.CommandTemplate),
-		TimeoutSec:      timeout,
-		MaxConcurrent:   maxConc,
-		Enabled:         enabled,
+		Name:                 name,
+		Driver:               driver,
+		ExecutionMode:        mode,
+		WorkstationID:        strings.TrimSpace(in.WorkstationID),
+		CommandTemplate:      strings.TrimSpace(in.CommandTemplate),
+		TimeoutSec:           timeout,
+		InactivityTimeoutSec: inactivity,
+		MaxConcurrent:        maxConc,
+		FallbackRunnerIDs:    in.FallbackRunnerIDs,
+		Enabled:              enabled,
 	})
 }
 
@@ -324,8 +332,14 @@ func (s *Service) UpdateAgentRunner(ctx context.Context, id string, in AgentRunn
 		if in.TimeoutSec != nil && *in.TimeoutSec > 0 {
 			r.TimeoutSec = *in.TimeoutSec
 		}
+		if in.InactivityTimeoutSec != nil && *in.InactivityTimeoutSec > 0 {
+			r.InactivityTimeoutSec = *in.InactivityTimeoutSec
+		}
 		if in.MaxConcurrent != nil && *in.MaxConcurrent >= 0 {
 			r.MaxConcurrent = *in.MaxConcurrent
+		}
+		if in.FallbackRunnerIDs != nil {
+			r.FallbackRunnerIDs = in.FallbackRunnerIDs
 		}
 		if in.Enabled != nil {
 			r.Enabled = *in.Enabled
@@ -368,6 +382,10 @@ type EnqueueAutoRunInput struct {
 	VerifyCommands     []string           `json:"verify_commands"`
 	ReproduceCommand   string             `json:"reproduce_command"`
 	Contract           domain.RunContract `json:"contract"`
+	MaxAttempts        int                `json:"max_attempts,omitempty"`
+	DependsOnRunID     string             `json:"depends_on_run_id,omitempty"`
+	TriggerOn          string             `json:"trigger_on,omitempty"` // "succeeded" | "completed"
+	ScheduleID         string             `json:"schedule_id,omitempty"`
 }
 
 func (s *Service) EnqueueAutoRun(ctx context.Context, in EnqueueAutoRunInput) (domain.AutoRunDetail, error) {
@@ -760,6 +778,10 @@ func (s *Service) prepareAutoRunSpec(ctx context.Context, store *storage.Store, 
 		DeliveryPolicy: deliveryPolicy,
 		Contract:       contract,
 		Status:         "queued",
+		MaxAttempts:    in.MaxAttempts,
+		DependsOnRunID: strings.TrimSpace(in.DependsOnRunID),
+		TriggerOn:      strings.TrimSpace(in.TriggerOn),
+		ScheduleID:     strings.TrimSpace(in.ScheduleID),
 	}, initialStages, nil
 }
 
@@ -923,6 +945,7 @@ func (s *Service) ExecuteAutoRunNow(ctx context.Context, runID string) (domain.A
 	})
 
 	runCtx, cancel := context.WithCancel(ctx)
+	steerCh := s.registerRunSteerChan(detail.Run.ID)
 	s.mu.Lock()
 	if s.runCancels == nil {
 		s.runCancels = map[string]context.CancelFunc{}
@@ -931,6 +954,7 @@ func (s *Service) ExecuteAutoRunNow(ctx context.Context, runID string) (domain.A
 	s.mu.Unlock()
 	defer func() {
 		cancel()
+		s.unregisterRunSteerChan(detail.Run.ID)
 		s.mu.Lock()
 		delete(s.runCancels, detail.Run.ID)
 		s.mu.Unlock()
@@ -944,59 +968,183 @@ func (s *Service) ExecuteAutoRunNow(ctx context.Context, runID string) (domain.A
 	resolvedRun, resolveErr := s.resolveRunReposForLocalExecution(runCtx, store, cfg, detail.Run)
 	if resolveErr != nil {
 		return s.finalizeAutoRun(context.Background(), detail.Run.ID, runner.ExecuteOutcome{
-			Status:       "failed",
-			CurrentStage: "prepare_workspace",
-			ErrorMsg:     resolveErr.Error(),
+			Status:          "failed",
+			CurrentStage:    "prepare_workspace",
+			ErrorMsg:        resolveErr.Error(),
+			FailureCategory: runner.ClassifyExecutionError(resolveErr.Error(), ""),
 		})
 	}
 	detail.Run = resolvedRun
 
-	extraCtx, stagedFiles := s.buildRunContextAndFiles(runCtx, detail.Run, false)
-	resumeSeq, resumeTranscript, resolvedDecisions := s.loadRunResumeState(runCtx, detail.Run.ID)
-	outcome := runner.Execute(runCtx, runner.ExecuteOptions{
-		Run:               detail.Run,
-		Template:          tpl,
-		Runner:            agRunner,
-		ExtraContext:      extraCtx,
-		StagedFiles:       stagedFiles,
-		WorktreeBaseDir:   wtBase,
-		ResumeFromSeq:     resumeSeq,
-		ResumeTranscript:  resumeTranscript,
-		ResolvedDecisions: resolvedDecisions,
-		OnStage: func(st domain.AutoRunStage) {
-			_ = store.UpsertAutoRunStage(context.Background(), st)
-			_, _ = store.UpdateAutoRun(context.Background(), detail.Run.ID, func(r *domain.AutoRun) error {
-				r.CurrentStage = st.Stage
-				return nil
-			})
-		},
-		OnWorkspaceReady: func(workBranch, worktreePath string, repos []domain.RunRepoTarget) {
-			_, _ = store.UpdateAutoRun(context.Background(), detail.Run.ID, func(r *domain.AutoRun) error {
+	candidateRunners := s.buildRunnerCandidateChain(runCtx, store, agRunner)
+	runnerIdx := 0
+	maxAttempts := detail.Run.MaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = 2
+	}
+	attemptCount := detail.Run.AttemptCount
+	cliSessionID := strings.TrimSpace(detail.Run.CLISessionID)
+	var outcome runner.ExecuteOutcome
+
+	for {
+		curRunner := candidateRunners[runnerIdx]
+		attemptCount++
+		_, _ = store.UpdateAutoRun(context.Background(), detail.Run.ID, func(r *domain.AutoRun) error {
+			r.Status = "running"
+			r.AttemptCount = attemptCount
+			r.MaxAttempts = maxAttempts
+			r.ActiveRunnerID = curRunner.ID
+			nowHB := time.Now().UTC()
+			r.LastHeartbeatAt = &nowHB
+			return nil
+		})
+
+		extraCtx, stagedFiles := s.buildRunContextAndFiles(runCtx, detail.Run, false)
+		resumeSeq, resumeTranscript, resolvedDecisions := s.loadRunResumeCheckpoint(runCtx, store, detail.Run.ID)
+
+		outcome = runner.Execute(runCtx, runner.ExecuteOptions{
+			Run:               detail.Run,
+			Template:          tpl,
+			Runner:            curRunner,
+			ExtraContext:      extraCtx,
+			StagedFiles:       stagedFiles,
+			WorktreeBaseDir:   wtBase,
+			ResumeFromSeq:     resumeSeq,
+			ResumeTranscript:  resumeTranscript,
+			ResolvedDecisions: resolvedDecisions,
+			CLISessionID:      cliSessionID,
+			SteerCh:           steerCh,
+			OnStage: func(st domain.AutoRunStage) {
+				_ = store.UpsertAutoRunStage(context.Background(), st)
+				_, _ = store.UpdateAutoRun(context.Background(), detail.Run.ID, func(r *domain.AutoRun) error {
+					r.CurrentStage = st.Stage
+					nowHB := time.Now().UTC()
+					r.LastHeartbeatAt = &nowHB
+					return nil
+				})
+			},
+			OnWorkspaceReady: func(workBranch, worktreePath string, repos []domain.RunRepoTarget) {
 				if workBranch != "" {
-					r.WorkBranch = workBranch
+					detail.Run.WorkBranch = workBranch
 				}
 				if worktreePath != "" {
-					r.WorktreePath = worktreePath
+					detail.Run.WorktreePath = worktreePath
 				}
 				if len(repos) > 0 {
-					r.Contract.Repos = repos
+					detail.Run.Contract.Repos = repos
 				}
-				return nil
-			})
-		},
-		OnReview: func(rctx context.Context, contract domain.RunContract, diffSummary, diffBody, outputMD string) (bool, string) {
-			return s.runIndependentReview(rctx, tpl.ReviewLLMProfileID, contract, diffSummary, diffBody, outputMD)
-		},
-		OnDetectDecision: func(rctx context.Context, stageName, tail string) (*domain.PendingDecisionPrompt, bool) {
-			return s.detectPendingDecisionWithLLM(rctx, stageName, tail)
-		},
-		EnvLocks: &runner.EnvLockCallbacks{
-			Acquire: s.AcquireEnvLock,
-			Release: func(rctx context.Context, envKey, runID string) {
-				_ = s.ReleaseEnvLock(rctx, envKey, runID)
+				_, _ = store.UpdateAutoRun(context.Background(), detail.Run.ID, func(r *domain.AutoRun) error {
+					if workBranch != "" {
+						r.WorkBranch = workBranch
+					}
+					if worktreePath != "" {
+						r.WorktreePath = worktreePath
+					}
+					if len(repos) > 0 {
+						r.Contract.Repos = repos
+					}
+					return nil
+				})
 			},
-		},
-	})
+			OnSessionID: func(sid string) {
+				cliSessionID = sid
+				_, _ = store.UpdateAutoRun(context.Background(), detail.Run.ID, func(r *domain.AutoRun) error {
+					r.CLISessionID = sid
+					return nil
+				})
+			},
+			OnEvent: func(ev domain.AutoRunEvent) {
+				ev.RunID = detail.Run.ID
+				_, _ = store.AppendAutoRunEvent(context.Background(), ev)
+			},
+			OnHeartbeat: func() {
+				_, _ = store.UpdateAutoRun(context.Background(), detail.Run.ID, func(r *domain.AutoRun) error {
+					nowHB := time.Now().UTC()
+					r.LastHeartbeatAt = &nowHB
+					return nil
+				})
+			},
+			OnReview: func(rctx context.Context, contract domain.RunContract, diffSummary, diffBody, outputMD string) (bool, string) {
+				return s.runIndependentReview(rctx, tpl.ReviewLLMProfileID, contract, diffSummary, diffBody, outputMD)
+			},
+			OnDetectDecision: func(rctx context.Context, stageName, tail string) (*domain.PendingDecisionPrompt, bool) {
+				return s.detectPendingDecisionWithLLM(rctx, stageName, tail)
+			},
+			EnvLocks: &runner.EnvLockCallbacks{
+				Acquire: s.AcquireEnvLock,
+				Release: func(rctx context.Context, envKey, runID string) {
+					_ = s.ReleaseEnvLock(rctx, envKey, runID)
+				},
+			},
+		})
+
+		if outcome.CLISessionID != "" {
+			cliSessionID = outcome.CLISessionID
+		}
+		if outcome.WorkBranch != "" {
+			detail.Run.WorkBranch = outcome.WorkBranch
+		}
+		if outcome.WorktreePath != "" {
+			detail.Run.WorktreePath = outcome.WorktreePath
+		}
+
+		// 1. Live Mid-Run Steer: immediately continue in-place on same worktree & session
+		if outcome.Status == "steered" || outcome.SteerRequested != nil {
+			attemptCount-- // steering does not consume retry budget
+			_, _ = store.AppendAutoRunEvent(context.Background(), domain.AutoRunEvent{
+				RunID: detail.Run.ID,
+				Stage: outcome.CurrentStage,
+				Kind:  "steer",
+				Title: "正在应用插话指令继续执行",
+				Body:  "已中断当前回合，保留工作区与会话继续执行新指令。",
+			})
+			continue
+		}
+
+		// 2. Auto-failover on quota/auth errors or auto-retry on inactivity/network errors
+		if outcome.Status == "failed" && runCtx.Err() == nil {
+			cat := outcome.FailureCategory
+			if cat == "" {
+				cat = runner.ClassifyExecutionError(outcome.ErrorMsg, outcome.OutputMD)
+				outcome.FailureCategory = cat
+			}
+			if runner.ShouldFailoverRunner(cat) && runnerIdx+1 < len(candidateRunners) {
+				nextRunner := candidateRunners[runnerIdx+1]
+				runnerIdx++
+				cliSessionID = "" // new runner needs fresh CLI session
+				_, _ = store.UpdateAutoRun(context.Background(), detail.Run.ID, func(r *domain.AutoRun) error {
+					r.ActiveRunnerID = nextRunner.ID
+					r.CLISessionID = ""
+					return nil
+				})
+				_, _ = store.AppendAutoRunEvent(context.Background(), domain.AutoRunEvent{
+					RunID: detail.Run.ID,
+					Stage: outcome.CurrentStage,
+					Kind:  "failover",
+					Title: fmt.Sprintf("自动切换备用执行器：%s → %s", curRunner.Name, nextRunner.Name),
+					Body:  fmt.Sprintf("原因（%s）：%s；已保留工作区从断点继续。", runner.FailureCategoryLabel(cat), outcome.ErrorMsg),
+				})
+				continue
+			}
+			if runner.ShouldAutoRetry(cat) && attemptCount < maxAttempts {
+				_, _ = store.AppendAutoRunEvent(context.Background(), domain.AutoRunEvent{
+					RunID: detail.Run.ID,
+					Stage: outcome.CurrentStage,
+					Kind:  "retry",
+					Title: fmt.Sprintf("自动断点重试（第 %d/%d 次）", attemptCount+1, maxAttempts),
+					Body:  fmt.Sprintf("原因（%s）：%s；保留原工作区现场重试当前步骤。", runner.FailureCategoryLabel(cat), outcome.ErrorMsg),
+				})
+				select {
+				case <-runCtx.Done():
+				case <-time.After(3 * time.Second):
+				}
+				if runCtx.Err() == nil {
+					continue
+				}
+			}
+		}
+		break
+	}
 
 	return s.finalizeAutoRun(context.Background(), detail.Run.ID, outcome)
 }
@@ -1228,12 +1376,18 @@ func (s *Service) finalizeAutoRun(ctx context.Context, runID string, out runner.
 		r.ReviewMD = out.ReviewMD
 		r.ReviewPassed = out.ReviewPassed
 		r.ErrorMsg = out.ErrorMsg
+		r.FailureCategory = out.FailureCategory
+		if out.CLISessionID != "" {
+			r.CLISessionID = out.CLISessionID
+		}
 		r.FinishedAt = &fin
 		return nil
 	})
 	if err != nil {
 		return domain.AutoRunDetail{}, err
 	}
+
+	s.handleDependentRunsOnFinish(ctx, store, updated)
 
 	// Write execution summary back to task progress ledger
 	var progBody strings.Builder
@@ -1892,6 +2046,9 @@ func (s *Service) EvaluateAutoPickupRules(ctx context.Context, now time.Time) (i
 // same batch reaches a terminal state. Runs resuming from a user-answered
 // human-in-the-loop decision bypass schedule_window / scheduled_at constraints.
 func isRunEligibleForExecution(ctx context.Context, store *storage.Store, r domain.AutoRun, now time.Time) bool {
+	if !isParentDependencySatisfied(ctx, store, r) {
+		return false
+	}
 	if store != nil && isSerialBatchRun(r) {
 		if blocked, err := store.HasBlockingBatchSibling(ctx, r.Contract.BatchID, r.ID); err == nil && blocked {
 			return false

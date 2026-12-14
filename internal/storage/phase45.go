@@ -197,7 +197,8 @@ func scanWorkflowTemplate(row mcpRowScanner) (domain.WorkflowTemplate, error) {
 func (s *Store) ListAgentRunners(ctx context.Context) ([]domain.AgentRunner, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, name, driver, execution_mode, workstation_id, command_template,
-		       timeout_sec, max_concurrent, enabled, last_error, created_at, updated_at
+		       timeout_sec, inactivity_timeout_sec, max_concurrent, fallback_runner_ids_json,
+		       enabled, last_error, created_at, updated_at
 		FROM agent_runners ORDER BY created_at ASC
 	`)
 	if err != nil {
@@ -218,7 +219,8 @@ func (s *Store) ListAgentRunners(ctx context.Context) ([]domain.AgentRunner, err
 func (s *Store) GetAgentRunner(ctx context.Context, id string) (domain.AgentRunner, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, name, driver, execution_mode, workstation_id, command_template,
-		       timeout_sec, max_concurrent, enabled, last_error, created_at, updated_at
+		       timeout_sec, inactivity_timeout_sec, max_concurrent, fallback_runner_ids_json,
+		       enabled, last_error, created_at, updated_at
 		FROM agent_runners WHERE id = ?
 	`, id)
 	r, err := scanAgentRunner(row)
@@ -232,17 +234,22 @@ func (s *Store) CreateAgentRunner(ctx context.Context, r domain.AgentRunner) (do
 	if r.ID == "" {
 		r.ID = "runner-" + uuid.NewString()[:8]
 	}
+	if r.InactivityTimeoutSec <= 0 {
+		r.InactivityTimeoutSec = 600
+	}
 	now := time.Now().UTC()
 	r.CreatedAt = now
 	r.UpdatedAt = now
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO agent_runners (
 			id, name, driver, execution_mode, workstation_id, command_template,
-			timeout_sec, max_concurrent, enabled, last_error, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			timeout_sec, inactivity_timeout_sec, max_concurrent, fallback_runner_ids_json,
+			enabled, last_error, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		r.ID, r.Name, r.Driver, r.ExecutionMode, r.WorkstationID, r.CommandTemplate,
-		r.TimeoutSec, r.MaxConcurrent, boolToInt(r.Enabled), r.LastError,
+		r.TimeoutSec, r.InactivityTimeoutSec, r.MaxConcurrent, marshalJSON(r.FallbackRunnerIDs, "[]"),
+		boolToInt(r.Enabled), r.LastError,
 		now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano),
 	)
 	if err != nil {
@@ -259,15 +266,20 @@ func (s *Store) UpdateAgentRunner(ctx context.Context, id string, fn func(*domai
 	if err := fn(&r); err != nil {
 		return domain.AgentRunner{}, err
 	}
+	if r.InactivityTimeoutSec <= 0 {
+		r.InactivityTimeoutSec = 600
+	}
 	r.UpdatedAt = time.Now().UTC()
 	_, err = s.db.ExecContext(ctx, `
 		UPDATE agent_runners
 		SET name = ?, driver = ?, execution_mode = ?, workstation_id = ?, command_template = ?,
-		    timeout_sec = ?, max_concurrent = ?, enabled = ?, last_error = ?, updated_at = ?
+		    timeout_sec = ?, inactivity_timeout_sec = ?, max_concurrent = ?, fallback_runner_ids_json = ?,
+		    enabled = ?, last_error = ?, updated_at = ?
 		WHERE id = ?
 	`,
 		r.Name, r.Driver, r.ExecutionMode, r.WorkstationID, r.CommandTemplate,
-		r.TimeoutSec, r.MaxConcurrent, boolToInt(r.Enabled), r.LastError,
+		r.TimeoutSec, r.InactivityTimeoutSec, r.MaxConcurrent, marshalJSON(r.FallbackRunnerIDs, "[]"),
+		boolToInt(r.Enabled), r.LastError,
 		r.UpdatedAt.Format(time.RFC3339Nano), r.ID,
 	)
 	if err != nil {
@@ -290,13 +302,15 @@ func (s *Store) DeleteAgentRunner(ctx context.Context, id string) error {
 func scanAgentRunner(row mcpRowScanner) (domain.AgentRunner, error) {
 	var r domain.AgentRunner
 	var enabled int
-	var createdRaw, updatedRaw string
+	var fallbacksRaw, createdRaw, updatedRaw string
 	if err := row.Scan(
 		&r.ID, &r.Name, &r.Driver, &r.ExecutionMode, &r.WorkstationID, &r.CommandTemplate,
-		&r.TimeoutSec, &r.MaxConcurrent, &enabled, &r.LastError, &createdRaw, &updatedRaw,
+		&r.TimeoutSec, &r.InactivityTimeoutSec, &r.MaxConcurrent, &fallbacksRaw,
+		&enabled, &r.LastError, &createdRaw, &updatedRaw,
 	); err != nil {
 		return domain.AgentRunner{}, err
 	}
+	r.FallbackRunnerIDs = unmarshalStringSlice(fallbacksRaw)
 	r.Enabled = enabled != 0
 	r.CreatedAt = parseTime(createdRaw)
 	r.UpdatedAt = parseTime(updatedRaw)
@@ -326,20 +340,29 @@ func (s *Store) CreateAutoRun(ctx context.Context, run domain.AutoRun, stageName
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if run.MaxAttempts <= 0 {
+		run.MaxAttempts = 2
+	}
+	if strings.TrimSpace(run.TriggerOn) == "" {
+		run.TriggerOn = "succeeded"
+	}
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO auto_runs (
 			id, task_id, template_id, runner_id, execution_mode, workstation_id,
 			repo_path, base_branch, work_branch, worktree_path, worktree_cleaned,
 			schedule_mode, schedule_window, scheduled_at, delivery_policy, contract_json,
 			status, current_stage, fix_rounds_used, commit_sha, diff_summary, diff_files, diff_lines,
-			output_md, review_md, review_passed, mr_url, error_msg, claimed_by,
-			started_at, finished_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, '', 0, '', '', 0, 0, '', '', 0, '', '', '', '', '', ?, ?)
+			output_md, review_md, review_passed, mr_url, error_msg,
+			failure_category, attempt_count, max_attempts, active_runner_id, cli_session_id,
+			last_heartbeat_at, depends_on_run_id, trigger_on, schedule_id,
+			claimed_by, started_at, finished_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, '', 0, '', '', 0, 0, '', '', 0, '', '', '', 0, ?, ?, '', '', ?, ?, ?, '', '', '', ?, ?)
 	`,
 		run.ID, run.TaskID, run.TemplateID, run.RunnerID, run.ExecutionMode, run.WorkstationID,
 		run.RepoPath, run.BaseBranch, run.WorkBranch, run.WorktreePath,
 		run.ScheduleMode, run.ScheduleWindow, schedRaw, run.DeliveryPolicy, marshalJSON(run.Contract, "{}"),
-		run.Status, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano),
+		run.Status, run.MaxAttempts, run.RunnerID, run.DependsOnRunID, run.TriggerOn, run.ScheduleID,
+		now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano),
 	)
 	if err != nil {
 		return domain.AutoRunDetail{}, err
@@ -388,8 +411,10 @@ func (s *Store) ListAutoRuns(ctx context.Context, taskID, status string, limit i
 		       ar.repo_path, ar.base_branch, ar.work_branch, ar.worktree_path, ar.worktree_cleaned,
 		       ar.schedule_mode, ar.schedule_window, ar.scheduled_at, ar.delivery_policy, ar.contract_json,
 		       ar.status, ar.current_stage, ar.fix_rounds_used, ar.commit_sha, ar.diff_summary, ar.diff_files, ar.diff_lines,
-		       ar.output_md, ar.review_md, ar.review_passed, ar.mr_url, ar.error_msg, ar.claimed_by,
-		       ar.started_at, ar.finished_at, ar.created_at, ar.updated_at
+		       ar.output_md, ar.review_md, ar.review_passed, ar.mr_url, ar.error_msg,
+		       ar.failure_category, ar.attempt_count, ar.max_attempts, ar.active_runner_id, ar.cli_session_id,
+		       ar.last_heartbeat_at, ar.depends_on_run_id, ar.trigger_on, ar.schedule_id,
+		       ar.claimed_by, ar.started_at, ar.finished_at, ar.created_at, ar.updated_at
 		FROM auto_runs ar
 		LEFT JOIN tasks t ON t.id = ar.task_id
 		LEFT JOIN workflow_templates wt ON wt.id = ar.template_id
@@ -424,8 +449,10 @@ func (s *Store) GetAutoRunDetail(ctx context.Context, runID string) (domain.Auto
 		       ar.repo_path, ar.base_branch, ar.work_branch, ar.worktree_path, ar.worktree_cleaned,
 		       ar.schedule_mode, ar.schedule_window, ar.scheduled_at, ar.delivery_policy, ar.contract_json,
 		       ar.status, ar.current_stage, ar.fix_rounds_used, ar.commit_sha, ar.diff_summary, ar.diff_files, ar.diff_lines,
-		       ar.output_md, ar.review_md, ar.review_passed, ar.mr_url, ar.error_msg, ar.claimed_by,
-		       ar.started_at, ar.finished_at, ar.created_at, ar.updated_at
+		       ar.output_md, ar.review_md, ar.review_passed, ar.mr_url, ar.error_msg,
+		       ar.failure_category, ar.attempt_count, ar.max_attempts, ar.active_runner_id, ar.cli_session_id,
+		       ar.last_heartbeat_at, ar.depends_on_run_id, ar.trigger_on, ar.schedule_id,
+		       ar.claimed_by, ar.started_at, ar.finished_at, ar.created_at, ar.updated_at
 		FROM auto_runs ar
 		LEFT JOIN tasks t ON t.id = ar.task_id
 		LEFT JOIN workflow_templates wt ON wt.id = ar.template_id
@@ -469,7 +496,9 @@ func (s *Store) GetAutoRunDetail(ctx context.Context, runID string) (domain.Auto
 		stages = append(stages, st)
 	}
 	decisions, _ := s.ListAutoRunDecisions(ctx, "", runID, 50)
-	return domain.AutoRunDetail{Run: r, Stages: stages, Decisions: decisions}, sRows.Err()
+	events, _ := s.ListAutoRunEvents(ctx, runID, 200)
+	steers, _ := s.ListAutoRunSteers(ctx, runID, "", 50)
+	return domain.AutoRunDetail{Run: r, Stages: stages, Decisions: decisions, Events: events, Steers: steers}, sRows.Err()
 }
 
 func (s *Store) UpdateAutoRun(ctx context.Context, runID string, fn func(*domain.AutoRun) error) (domain.AutoRun, error) {
@@ -482,24 +511,31 @@ func (s *Store) UpdateAutoRun(ctx context.Context, runID string, fn func(*domain
 		return domain.AutoRun{}, err
 	}
 	r.UpdatedAt = time.Now().UTC()
-	var startRaw, finRaw string
+	var startRaw, finRaw, hbRaw string
 	if r.StartedAt != nil && !r.StartedAt.IsZero() {
 		startRaw = r.StartedAt.UTC().Format(time.RFC3339Nano)
 	}
 	if r.FinishedAt != nil && !r.FinishedAt.IsZero() {
 		finRaw = r.FinishedAt.UTC().Format(time.RFC3339Nano)
 	}
+	if r.LastHeartbeatAt != nil && !r.LastHeartbeatAt.IsZero() {
+		hbRaw = r.LastHeartbeatAt.UTC().Format(time.RFC3339Nano)
+	}
 	_, err = s.db.ExecContext(ctx, `
 		UPDATE auto_runs
-		SET work_branch = ?, worktree_path = ?, worktree_cleaned = ?, status = ?, current_stage = ?,
+		SET runner_id = ?, work_branch = ?, worktree_path = ?, worktree_cleaned = ?, status = ?, current_stage = ?,
 		    fix_rounds_used = ?, commit_sha = ?, diff_summary = ?, diff_files = ?, diff_lines = ?,
 		    output_md = ?, review_md = ?, review_passed = ?, mr_url = ?, error_msg = ?,
+		    failure_category = ?, attempt_count = ?, max_attempts = ?, active_runner_id = ?, cli_session_id = ?,
+		    last_heartbeat_at = ?, depends_on_run_id = ?, trigger_on = ?, schedule_id = ?,
 		    claimed_by = ?, started_at = ?, finished_at = ?, contract_json = ?, updated_at = ?
 		WHERE id = ?
 	`,
-		r.WorkBranch, r.WorktreePath, boolToInt(r.WorktreeCleaned), r.Status, r.CurrentStage,
+		r.RunnerID, r.WorkBranch, r.WorktreePath, boolToInt(r.WorktreeCleaned), r.Status, r.CurrentStage,
 		r.FixRoundsUsed, r.CommitSHA, r.DiffSummary, r.DiffFiles, r.DiffLines,
 		r.OutputMD, r.ReviewMD, boolToInt(r.ReviewPassed), r.MRURL, r.ErrorMsg,
+		r.FailureCategory, r.AttemptCount, r.MaxAttempts, r.ActiveRunnerID, r.CLISessionID,
+		hbRaw, r.DependsOnRunID, r.TriggerOn, r.ScheduleID,
 		r.ClaimedBy, startRaw, finRaw, marshalJSON(r.Contract, "{}"), r.UpdatedAt.Format(time.RFC3339Nano), r.ID,
 	)
 	if err != nil {
@@ -673,15 +709,17 @@ func (s *Store) HasActiveRunForTask(ctx context.Context, taskID string) (bool, e
 func scanAutoRun(row mcpRowScanner) (domain.AutoRun, error) {
 	var r domain.AutoRun
 	var cleaned, revPassed int
-	var schedRaw, contractRaw, startRaw, finRaw, createdRaw, updatedRaw string
+	var schedRaw, contractRaw, hbRaw, startRaw, finRaw, createdRaw, updatedRaw string
 	if err := row.Scan(
 		&r.ID, &r.TaskID, &r.TaskTitle, &r.TemplateID, &r.TemplateName,
 		&r.RunnerID, &r.RunnerName, &r.ExecutionMode, &r.WorkstationID,
 		&r.RepoPath, &r.BaseBranch, &r.WorkBranch, &r.WorktreePath, &cleaned,
 		&r.ScheduleMode, &r.ScheduleWindow, &schedRaw, &r.DeliveryPolicy, &contractRaw,
 		&r.Status, &r.CurrentStage, &r.FixRoundsUsed, &r.CommitSHA, &r.DiffSummary, &r.DiffFiles, &r.DiffLines,
-		&r.OutputMD, &r.ReviewMD, &revPassed, &r.MRURL, &r.ErrorMsg, &r.ClaimedBy,
-		&startRaw, &finRaw, &createdRaw, &updatedRaw,
+		&r.OutputMD, &r.ReviewMD, &revPassed, &r.MRURL, &r.ErrorMsg,
+		&r.FailureCategory, &r.AttemptCount, &r.MaxAttempts, &r.ActiveRunnerID, &r.CLISessionID,
+		&hbRaw, &r.DependsOnRunID, &r.TriggerOn, &r.ScheduleID,
+		&r.ClaimedBy, &startRaw, &finRaw, &createdRaw, &updatedRaw,
 	); err != nil {
 		return domain.AutoRun{}, err
 	}
@@ -692,6 +730,12 @@ func scanAutoRun(row mcpRowScanner) (domain.AutoRun, error) {
 		t := parseTime(schedRaw)
 		if !t.IsZero() {
 			r.ScheduledAt = &t
+		}
+	}
+	if strings.TrimSpace(hbRaw) != "" {
+		t := parseTime(hbRaw)
+		if !t.IsZero() {
+			r.LastHeartbeatAt = &t
 		}
 	}
 	if strings.TrimSpace(startRaw) != "" {

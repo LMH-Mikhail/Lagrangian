@@ -16,6 +16,8 @@ import type {
   AutoRun,
   AutoRunDecision,
   AutoRunDetail,
+  AutoRunEvent,
+  AutoRunSchedule,
   EnvLockRecord,
   ExternalRun,
   IntegrationConnection,
@@ -47,7 +49,7 @@ const emit = defineEmits<{
   (e: 'consumed-batch-issues'): void
 }>()
 
-type SubTab = 'runs' | 'templates'
+type SubTab = 'runs' | 'templates' | 'schedules'
 
 const ALL_STAGES: { key: string; label: string }[] = [
   { key: 'context_gather', label: '上下文装配' },
@@ -73,12 +75,46 @@ const workspaceRepos = ref<WorkspaceRepo[]>([])
 const issueTrackerConns = ref<IntegrationConnection[]>([])
 const knowledgeBases = ref<KnowledgeBase[]>([])
 const runs = ref<AutoRun[]>([])
+const schedules = ref<AutoRunSchedule[]>([])
 const externalRuns = ref<ExternalRun[]>([])
 const orchestratorConns = ref<IntegrationConnection[]>([])
 const sourceFilter = ref<'all' | 'local' | 'external'>('all')
 const selectedExternalRunId = ref('')
 const syncingExternal = ref(false)
 const linkingExternalId = ref('')
+
+// Phase 1: Failure Checkpoint Resume modal state
+const showResumeModal = ref(false)
+const resumeBusy = ref(false)
+const resumeForm = ref({
+  run_id: '',
+  runner_id: '',
+  guidance: '',
+})
+
+// Phase 2: Mid-run Live Steer state
+const steerInput = ref('')
+const steerBusy = ref(false)
+const showEventTimeline = ref(true)
+
+// Phase 3: Recurring Cron Schedules modal state
+const showScheduleModal = ref(false)
+const scheduleBusy = ref(false)
+const triggeringScheduleId = ref('')
+const editingScheduleId = ref('')
+const scheduleForm = ref({
+  name: '',
+  cron_expr: '0 2 * * *',
+  task_id: '',
+  template_id: 'design',
+  runner_id: '',
+  delivery_policy: 'local_branch_only',
+  overlap_policy: 'skip_if_running',
+  goal: '',
+  description: '',
+  target_env: '',
+  enabled: true,
+})
 const openDecisions = ref<AutoRunDecision[]>([])
 const envLocks = ref<EnvLockRecord[]>([])
 const releasingEnvLockKey = ref('')
@@ -187,6 +223,8 @@ const enq = ref({
   description: '',
   acceptance_criteria: '',
   reference_anchors: '',
+  depends_on_run_id: '',
+  trigger_on: 'succeeded',
 })
 
 // Template editor
@@ -527,6 +565,8 @@ function openFreshEnqueueForm() {
   enq.value.description = ''
   enq.value.acceptance_criteria = ''
   enq.value.reference_anchors = ''
+  enq.value.depends_on_run_id = ''
+  enq.value.trigger_on = 'succeeded'
   enqIssueRefs.value = []
   enqIssuePreviews.value = {}
   issueKeyInput.value = ''
@@ -786,6 +826,8 @@ function populateEnqueueFromRun(detail: AutoRunDetail) {
     description: c?.description || '',
     acceptance_criteria: c?.acceptance_criteria || '',
     reference_anchors: (c?.reference_anchors || []).join('\n'),
+    depends_on_run_id: r.depends_on_run_id || '',
+    trigger_on: r.trigger_on || 'succeeded',
   }
   enqIssueRefs.value = (c?.issue_refs || []).map((x) => ({ ...x }))
   enqKnowledgeRefs.value = (c?.knowledge_refs || []).map((x) => ({ ...x }))
@@ -1021,7 +1063,7 @@ async function loadAll() {
   loading.value = true
   error.value = ''
   try {
-    const [tRes, tplRes, rRes, llmRes, wrRes, connRes, orchRes, kbRes] = await Promise.all([
+    const [tRes, tplRes, rRes, llmRes, wrRes, connRes, orchRes, kbRes, schedRes] = await Promise.all([
       api.listTasks({ include_archived: false }),
       api.listWorkflowTemplates(),
       api.listAgentRunners(),
@@ -1030,6 +1072,7 @@ async function loadAll() {
       api.listConnections('issue_tracker').catch(() => ({ connections: [] as IntegrationConnection[] })),
       api.listConnections('agent_orchestrator').catch(() => ({ connections: [] as IntegrationConnection[] })),
       api.listKnowledgeBases().catch(() => ({ knowledge_bases: [] as KnowledgeBase[] })),
+      api.listAutoRunSchedules().catch(() => ({ schedules: [] as AutoRunSchedule[] })),
     ])
     tasks.value = tRes.tasks || []
     templates.value = tplRes.templates || []
@@ -1039,6 +1082,7 @@ async function loadAll() {
     issueTrackerConns.value = connRes.connections || []
     orchestratorConns.value = orchRes.connections || []
     knowledgeBases.value = kbRes.knowledge_bases || []
+    schedules.value = schedRes.schedules || []
     if (!issueConnIdInput.value) {
       const firstIssueConn = issueTrackerConns.value.find((c) => c.enabled)
       if (firstIssueConn) issueConnIdInput.value = firstIssueConn.id
@@ -1344,6 +1388,8 @@ async function submitEnqueue() {
       schedule_window: enq.value.schedule_mode === 'window' ? enq.value.schedule_window.trim() : '',
       scheduled_at: enq.value.schedule_mode === 'scheduled' ? toRFC3339Local(enq.value.scheduled_at) : '',
       delivery_policy: f.delivery_policy || 'local_branch_only',
+      depends_on_run_id: enq.value.depends_on_run_id || '',
+      trigger_on: enq.value.depends_on_run_id ? enq.value.trigger_on || 'succeeded' : '',
       contract: {
         goal: enq.value.goal.trim(),
         target_env: enq.value.target_env.trim(),
@@ -2563,6 +2609,246 @@ function fmtTime(raw?: string): string {
   if (Number.isNaN(d.getTime())) return raw
   return d.toLocaleString('zh-CN', { hour12: false })
 }
+
+function failureCategoryLabel(cat?: string): string {
+  switch ((cat || '').trim()) {
+    case 'quota_exhausted':
+      return '配额/限流耗尽'
+    case 'auth_expired':
+      return '凭证/登录失效'
+    case 'inactivity_timeout':
+      return '静默卡死超时'
+    case 'step_timeout':
+      return '步骤执行超时'
+    case 'network_error':
+      return '网络/上游异常'
+    case 'interrupted':
+      return '进程中断可恢复'
+    case 'execution_error':
+      return '执行异常'
+    default:
+      return ''
+  }
+}
+
+function runnerDisplayName(id?: string): string {
+  if (!id) return ''
+  return runners.value.find((r) => r.id === id)?.name || id
+}
+
+function eventKindMeta(kind: string): { label: string; cls: string } {
+  switch (kind) {
+    case 'session':
+      return { label: '会话', cls: 'st-muted' }
+    case 'command':
+      return { label: '命令', cls: 'st-run' }
+    case 'file_change':
+      return { label: '文件变更', cls: 'st-ok' }
+    case 'thinking':
+      return { label: '推理', cls: 'st-muted' }
+    case 'message':
+      return { label: '输出', cls: 'st-muted' }
+    case 'steer':
+      return { label: '插话纠偏', cls: 'st-warn' }
+    case 'failover':
+      return { label: '自动切换', cls: 'st-warn' }
+    case 'retry':
+      return { label: '断点重试', cls: 'st-warn' }
+    case 'error':
+      return { label: '报错', cls: 'st-err' }
+    default:
+      return { label: '系统', cls: 'st-muted' }
+  }
+}
+
+function openResumeModal(run: AutoRun) {
+  resumeForm.value = {
+    run_id: run.id,
+    runner_id: run.active_runner_id || run.runner_id || runners.value[0]?.id || '',
+    guidance: '',
+  }
+  showResumeModal.value = true
+}
+
+async function submitResumeRun() {
+  if (!resumeForm.value.run_id) return
+  resumeBusy.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const det = await api.resumeAutoRun(resumeForm.value.run_id, {
+      runner_id: resumeForm.value.runner_id || undefined,
+      guidance: resumeForm.value.guidance.trim() || undefined,
+    })
+    showResumeModal.value = false
+    selectedDetail.value = det
+    notice.value = `已保留原工作区并从断点续跑任务 ${det.run.id}。`
+    await loadRuns(false)
+    emit('changed')
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '断点续跑失败'
+  } finally {
+    resumeBusy.value = false
+  }
+}
+
+async function submitSteer() {
+  const det = selectedDetail.value
+  const msg = steerInput.value.trim()
+  if (!det || !msg) return
+  steerBusy.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const res = await api.steerAutoRun(det.run.id, msg)
+    steerInput.value = ''
+    selectedDetail.value = res.detail
+    notice.value =
+      det.run.status === 'running' || det.run.status === 'claimed'
+        ? '插话指令已发送，引擎正在当前会话与工作区内立即按新指令续跑。'
+        : '指令已提交并恢复任务执行。'
+    await loadRuns(false)
+    emit('changed')
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '发送插话指令失败'
+  } finally {
+    steerBusy.value = false
+  }
+}
+
+function openCreateSchedule() {
+  editingScheduleId.value = ''
+  scheduleForm.value = {
+    name: '',
+    cron_expr: '0 2 * * *',
+    task_id: tasks.value[0]?.id || '',
+    template_id: templates.value[0]?.id || 'design',
+    runner_id: runners.value[0]?.id || '',
+    delivery_policy: 'local_branch_only',
+    overlap_policy: 'skip_if_running',
+    goal: '',
+    description: '',
+    target_env: '',
+    enabled: true,
+  }
+  showScheduleModal.value = true
+}
+
+function openEditSchedule(sc: AutoRunSchedule) {
+  editingScheduleId.value = sc.id
+  scheduleForm.value = {
+    name: sc.name,
+    cron_expr: sc.cron_expr,
+    task_id: sc.task_id || '',
+    template_id: sc.template_id || 'design',
+    runner_id: sc.runner_id || '',
+    delivery_policy: sc.delivery_policy || 'local_branch_only',
+    overlap_policy: sc.overlap_policy || 'skip_if_running',
+    goal: sc.contract?.goal || '',
+    description: sc.contract?.description || '',
+    target_env: sc.contract?.target_env || '',
+    enabled: sc.enabled,
+  }
+  showScheduleModal.value = true
+}
+
+async function saveSchedule() {
+  if (!scheduleForm.value.name.trim() || !scheduleForm.value.cron_expr.trim() || !scheduleForm.value.task_id) {
+    error.value = '请填写编排名称、5 位 Cron 表达式并选择关联任务'
+    return
+  }
+  scheduleBusy.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const payload = {
+      name: scheduleForm.value.name.trim(),
+      cron_expr: scheduleForm.value.cron_expr.trim(),
+      task_id: scheduleForm.value.task_id,
+      template_id: scheduleForm.value.template_id,
+      runner_id: scheduleForm.value.runner_id,
+      execution_mode: 'local_runner',
+      delivery_policy: scheduleForm.value.delivery_policy,
+      overlap_policy: scheduleForm.value.overlap_policy,
+      enabled: scheduleForm.value.enabled,
+      contract: {
+        goal: scheduleForm.value.goal.trim() || `[定时] ${scheduleForm.value.name.trim()}`,
+        description: scheduleForm.value.description.trim(),
+        target_env: scheduleForm.value.target_env.trim(),
+      },
+    }
+    if (editingScheduleId.value) {
+      await api.updateAutoRunSchedule(editingScheduleId.value, payload)
+      notice.value = `已更新定时编排「${payload.name}」。`
+    } else {
+      await api.createAutoRunSchedule(payload)
+      notice.value = `已创建定时编排「${payload.name}」。`
+    }
+    showScheduleModal.value = false
+    const res = await api.listAutoRunSchedules()
+    schedules.value = res.schedules || []
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '保存定时编排失败'
+  } finally {
+    scheduleBusy.value = false
+  }
+}
+
+async function toggleScheduleEnabled(sc: AutoRunSchedule) {
+  error.value = ''
+  try {
+    await api.updateAutoRunSchedule(sc.id, { enabled: !sc.enabled })
+    const res = await api.listAutoRunSchedules()
+    schedules.value = res.schedules || []
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '切换定时编排状态失败'
+  }
+}
+
+async function triggerScheduleNow(sc: AutoRunSchedule) {
+  triggeringScheduleId.value = sc.id
+  error.value = ''
+  notice.value = ''
+  try {
+    const det = await api.triggerAutoRunSchedule(sc.id)
+    notice.value = `已触发定时编排「${sc.name}」，生成执行记录 ${det.run.id}。`
+    const res = await api.listAutoRunSchedules()
+    schedules.value = res.schedules || []
+    await loadRuns(false)
+    subTab.value = 'runs'
+    await selectRun(det.run.id)
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '手动触发定时编排失败'
+  } finally {
+    triggeringScheduleId.value = ''
+  }
+}
+
+async function deleteSchedule(sc: AutoRunSchedule) {
+  const ok = await askConfirm({
+    title: '删除定时编排',
+    message: `确认删除定时编排「${sc.name}」？（已生成的历史执行记录不受影响）`,
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
+  error.value = ''
+  try {
+    await api.deleteAutoRunSchedule(sc.id)
+    notice.value = `已删除定时编排「${sc.name}」。`
+    const res = await api.listAutoRunSchedules()
+    schedules.value = res.schedules || []
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '删除定时编排失败'
+  }
+}
+
+async function jumpToRunById(runId: string) {
+  if (!runId) return
+  subTab.value = 'runs'
+  await loadRuns(false)
+  await selectRun(runId)
+}
 </script>
 
 <template>
@@ -2577,6 +2863,9 @@ function fmtTime(raw?: string): string {
           <button class="seg-tab" :class="{ active: subTab === 'templates' }" @click="subTab = 'templates'">
             执行模板（{{ templates.length }}）
           </button>
+          <button class="seg-tab" :class="{ active: subTab === 'schedules' }" @click="subTab = 'schedules'">
+            定时编排（{{ schedules.length }}）
+          </button>
         </div>
       </div>
       <div class="row" style="gap: 10px">
@@ -2586,6 +2875,13 @@ function fmtTime(raw?: string): string {
           @click="openFreshEnqueueForm"
         >
           + 提交任务
+        </button>
+        <button
+          v-if="subTab === 'schedules'"
+          class="primary"
+          @click="openCreateSchedule"
+        >
+          + 新建定时编排
         </button>
         <button
           v-if="subTab === 'runs' && hasEnabledOrchestrator"
@@ -2822,6 +3118,28 @@ function fmtTime(raw?: string): string {
                   v-model="enq.target_env"
                   placeholder="例如：staging-a 或 192.168.10.20（步骤 Prompt 中也可用 {env} 引用）"
                 />
+              </label>
+
+              <label class="field">
+                <span>前置依赖任务（可选，等待前置结束后再自动启动）</span>
+                <select v-model="enq.depends_on_run_id">
+                  <option value="">无前置依赖</option>
+                  <option
+                    v-for="cand in runs.filter((r) => r.id !== editingRunId && ['queued', 'claimed', 'running', 'waiting_input'].includes(r.status))"
+                    :key="cand.id"
+                    :value="cand.id"
+                  >
+                    {{ cand.id }} · {{ runDisplayTitle(cand).slice(0, 36) }}（{{ statusLabel(cand.status) }}）
+                  </option>
+                </select>
+              </label>
+
+              <label v-if="enq.depends_on_run_id" class="field">
+                <span>前置触发条件</span>
+                <select v-model="enq.trigger_on">
+                  <option value="succeeded">前置任务成功时自动启动（失败则自动取消）</option>
+                  <option value="completed">前置任务结束即启动（无论成功或失败）</option>
+                </select>
               </label>
             </div>
 
@@ -3689,6 +4007,13 @@ function fmtTime(raw?: string): string {
                     立即执行
                   </button>
                   <button
+                    v-if="['failed', 'canceled'].includes(selectedDetail.run.status)"
+                    class="primary"
+                    @click="openResumeModal(selectedDetail.run)"
+                  >
+                    断点续跑
+                  </button>
+                  <button
                     v-if="!['running', 'claimed'].includes(selectedDetail.run.status)"
                     class="ghost"
                     @click="openEditRun(selectedDetail)"
@@ -3745,6 +4070,27 @@ function fmtTime(raw?: string): string {
                   目标环境：{{ selectedDetail.run.contract.target_env }}
                 </span>
                 <span v-if="selectedDetail.run.task_title">关联任务：{{ selectedDetail.run.task_title }}</span>
+                <span
+                  v-if="selectedDetail.run.active_runner_id"
+                  class="badge"
+                  :title="`实际执行器：${selectedDetail.run.active_runner_id}`"
+                >
+                  执行器：{{ runnerDisplayName(selectedDetail.run.active_runner_id) }}
+                </span>
+                <span v-if="(selectedDetail.run.attempt_count || 0) > 1" class="badge">
+                  尝试 {{ selectedDetail.run.attempt_count }}/{{ selectedDetail.run.max_attempts || 2 }}
+                </span>
+                <span
+                  v-if="selectedDetail.run.depends_on_run_id"
+                  class="badge"
+                  style="cursor: pointer"
+                  @click="jumpToRunById(selectedDetail.run.depends_on_run_id!)"
+                >
+                  前置依赖：{{ selectedDetail.run.depends_on_run_id }}
+                </span>
+                <span v-if="selectedDetail.run.cli_session_id" class="badge" :title="selectedDetail.run.cli_session_id">
+                  会话 {{ selectedDetail.run.cli_session_id.slice(0, 8) }}
+                </span>
                 <span>RunID <code>{{ selectedDetail.run.id }}</code></span>
                 <span>{{ selectedDetail.run.execution_mode === 'remote_worker' ? '远端节点: ' + selectedDetail.run.workstation_id : '本机直跑' }}</span>
                 <span>{{ policyLabel(selectedDetail.run.delivery_policy) }}</span>
@@ -3755,6 +4101,9 @@ function fmtTime(raw?: string): string {
             </div>
 
             <div v-if="selectedDetail.run.error_msg" class="error-banner">
+              <span v-if="failureCategoryLabel(selectedDetail.run.failure_category)" class="pill st-err" style="margin-right: 8px">
+                {{ failureCategoryLabel(selectedDetail.run.failure_category) }}
+              </span>
               熔断/异常原因：{{ selectedDetail.run.error_msg }}
             </div>
 
@@ -4139,7 +4488,131 @@ function fmtTime(raw?: string): string {
                 v-html="renderMarkdown(selectedDetail.run.review_md)"
               ></div>
             </div>
+
+            <!-- Structured Live Execution Event Timeline (Phase 2) -->
+            <div v-if="selectedDetail.events && selectedDetail.events.length > 0" class="stack event-timeline-box" style="gap: 8px">
+              <div class="row" style="justify-content: space-between; align-items: center">
+                <strong style="font-size: 13px">
+                  结构化执行事件流（{{ selectedDetail.events.length }}）
+                </strong>
+                <button type="button" class="ghost" style="padding: 2px 8px; font-size: 12px" @click="showEventTimeline = !showEventTimeline">
+                  {{ showEventTimeline ? '收起事件流' : '展开事件流' }}
+                </button>
+              </div>
+              <div v-if="showEventTimeline" class="event-timeline-list">
+                <div v-for="ev in selectedDetail.events" :key="ev.id" class="event-timeline-row">
+                  <div class="row" style="justify-content: space-between; gap: 8px; align-items: center; flex-wrap: wrap">
+                    <div class="row" style="gap: 6px; align-items: center; min-width: 0">
+                      <span class="pill queue-pill" :class="eventKindMeta(ev.kind).cls">
+                        {{ eventKindMeta(ev.kind).label }}
+                      </span>
+                      <strong class="event-title">{{ ev.title || ev.kind }}</strong>
+                      <span v-if="ev.stage" class="muted" style="font-size: 11.5px">{{ ev.stage }}</span>
+                    </div>
+                    <span class="muted" style="font-size: 11px; flex-shrink: 0">{{ fmtTime(ev.created_at) }}</span>
+                  </div>
+                  <pre v-if="ev.body" class="event-body">{{ ev.body }}</pre>
+                </div>
+              </div>
+            </div>
+
+            <!-- Mid-Run Live Steering Bar (Phase 2) -->
+            <div
+              v-if="['running', 'claimed', 'waiting_input', 'failed', 'canceled'].includes(selectedDetail.run.status)"
+              class="steer-bar-box stack"
+              style="gap: 6px"
+            >
+              <strong style="font-size: 12.5px">
+                {{
+                  ['running', 'claimed'].includes(selectedDetail.run.status)
+                    ? '运行中即时插话纠偏（发送后将优雅中止当前回合，保留工作区与会话立刻按新指令续跑）'
+                    : selectedDetail.run.status === 'waiting_input'
+                      ? '回复挂起决策并继续执行'
+                      : '附带补充指令一键断点续跑'
+                }}
+              </strong>
+              <div class="row" style="gap: 8px">
+                <input
+                  v-model="steerInput"
+                  style="flex: 1"
+                  placeholder="输入纠偏指令、补充上下文或下一步要求，回车发送…"
+                  @keyup.enter="submitSteer"
+                />
+                <button
+                  type="button"
+                  class="primary"
+                  :disabled="steerBusy || !steerInput.trim()"
+                  @click="submitSteer"
+                >
+                  {{ steerBusy ? '发送中…' : '发送指令' }}
+                </button>
+              </div>
+            </div>
           </template>
+        </div>
+      </div>
+    </template>
+
+    <!-- ==================== TAB 3: RECURRING CRON SCHEDULES (AUTOPILOT) ==================== -->
+    <template v-else-if="subTab === 'schedules'">
+      <div class="card row" style="justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px">
+        <div>
+          <strong>周期定时编排（Autopilot · {{ schedules.length }}）</strong>
+          <div class="muted" style="font-size: 12px">
+            按 5 位 Cron 表达式周期自动创建并调度执行任务，默认开启重叠防堆积（上一轮未结束自动跳过）。
+          </div>
+        </div>
+        <button class="primary" @click="openCreateSchedule">+ 新建定时编排</button>
+      </div>
+
+      <div v-if="schedules.length === 0" class="card muted" style="padding: 28px; text-align: center; font-size: 13px">
+        暂无定时编排，点击「+ 新建定时编排」创建周期巡检或夜间回归任务。
+      </div>
+
+      <div v-else class="tpl-grid">
+        <div v-for="sc in schedules" :key="sc.id" class="card stack" style="gap: 8px">
+          <div class="row" style="justify-content: space-between; align-items: flex-start; gap: 8px">
+            <div>
+              <strong>{{ sc.name }}</strong>
+              <div class="row" style="gap: 6px; margin-top: 4px; flex-wrap: wrap">
+                <span class="badge"><code>{{ sc.cron_expr }}</code></span>
+                <span class="pill" :class="sc.enabled ? 'st-ok' : 'st-muted'">
+                  {{ sc.enabled ? '已启用' : '已暂停' }}
+                </span>
+                <span class="badge">{{ sc.overlap_policy === 'allow' ? '允许重叠' : '防重叠跳过' }}</span>
+              </div>
+            </div>
+            <div class="row" style="gap: 6px; flex-wrap: wrap">
+              <button
+                class="primary"
+                style="padding: 4px 10px; font-size: 12px"
+                :disabled="triggeringScheduleId === sc.id"
+                @click="triggerScheduleNow(sc)"
+              >
+                {{ triggeringScheduleId === sc.id ? '触发中…' : '立即触发' }}
+              </button>
+              <button class="ghost" style="padding: 4px 10px; font-size: 12px" @click="toggleScheduleEnabled(sc)">
+                {{ sc.enabled ? '暂停' : '启用' }}
+              </button>
+              <button class="ghost" style="padding: 4px 10px; font-size: 12px" @click="openEditSchedule(sc)">编辑</button>
+              <button class="danger" style="padding: 4px 10px; font-size: 12px" @click="deleteSchedule(sc)">删除</button>
+            </div>
+          </div>
+          <div class="muted" style="font-size: 12.5px; display: flex; flex-wrap: wrap; gap: 6px 14px">
+            <span v-if="sc.task_title">关联任务：{{ sc.task_title }}</span>
+            <span v-if="sc.runner_name">执行器：{{ sc.runner_name }}</span>
+            <span>模板：{{ runTemplateLabel(sc.template_id) }}</span>
+            <span v-if="sc.contract?.target_env">目标环境：{{ sc.contract.target_env }}</span>
+          </div>
+          <div v-if="sc.contract?.goal" style="font-size: 12.5px; color: var(--text-secondary)">
+            目标：{{ sc.contract.goal }}
+          </div>
+          <div v-if="sc.last_run_id" class="row muted" style="font-size: 12px; gap: 10px; align-items: center">
+            <span>最近触发：{{ fmtTime(sc.last_triggered_at) }}</span>
+            <button type="button" class="ghost" style="padding: 2px 8px; font-size: 11.5px" @click="jumpToRunById(sc.last_run_id)">
+              查看记录 {{ sc.last_run_id }}（{{ statusLabel(sc.last_run_status || 'queued') }}）
+            </button>
+          </div>
         </div>
       </div>
     </template>
@@ -4218,6 +4691,116 @@ function fmtTime(raw?: string): string {
         @reset="resetTemplate(editingTemplateId)"
       />
     </template>
+
+    <!-- Resume Failed/Canceled Run Modal (Phase 1) -->
+    <div v-if="showResumeModal" class="lg-modal-backdrop" @click.self="showResumeModal = false">
+      <div class="lg-modal-card" style="width: min(560px, 100%)">
+        <div class="lg-modal-head">
+          <h3>断点续跑（保留原 Worktree 与已完成步骤）</h3>
+          <button class="ghost" @click="showResumeModal = false">关闭</button>
+        </div>
+        <div class="lg-modal-body stack" style="gap: 12px">
+          <label class="field">
+            <span>执行器（可保持原执行器复用会话，或切换备用执行器）</span>
+            <select v-model="resumeForm.runner_id">
+              <option v-for="r in runners.filter((x) => x.enabled)" :key="r.id" :value="r.id">
+                {{ r.name }}（{{ r.driver }}）
+              </option>
+            </select>
+          </label>
+          <label class="field">
+            <span>补充指令或排障提示（可选）</span>
+            <textarea
+              v-model="resumeForm.guidance"
+              rows="3"
+              placeholder="例如：跳过已验证的步骤，直接修复单元测试失败并提交…"
+            />
+          </label>
+        </div>
+        <div class="lg-modal-foot">
+          <button class="ghost" @click="showResumeModal = false">取消</button>
+          <button class="primary" :disabled="resumeBusy" @click="submitResumeRun">
+            {{ resumeBusy ? '恢复中…' : '立即断点续跑' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Create / Edit Recurring Schedule Modal (Phase 3) -->
+    <div v-if="showScheduleModal" class="lg-modal-backdrop" @click.self="showScheduleModal = false">
+      <div class="lg-modal-card" style="width: min(640px, 100%)">
+        <div class="lg-modal-head">
+          <h3>{{ editingScheduleId ? '编辑定时编排' : '新建定时编排（Cron）' }}</h3>
+          <button class="ghost" @click="showScheduleModal = false">关闭</button>
+        </div>
+        <div class="lg-modal-body stack" style="gap: 12px">
+          <div class="form-grid">
+            <label class="field">
+              <span>编排名称 *</span>
+              <input v-model="scheduleForm.name" placeholder="例如：夜间回归巡检" />
+            </label>
+            <label class="field">
+              <span>Cron 表达式（分 时 日 月 周）*</span>
+              <input v-model="scheduleForm.cron_expr" placeholder="例如：0 2 * * *" />
+            </label>
+          </div>
+          <div class="form-grid">
+            <label class="field">
+              <span>关联任务 *</span>
+              <select v-model="scheduleForm.task_id">
+                <option v-for="t in tasks" :key="t.id" :value="t.id">[{{ t.status }}] {{ t.title }}</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>执行器</span>
+              <select v-model="scheduleForm.runner_id">
+                <option value="">默认执行器</option>
+                <option v-for="r in runners.filter((x) => x.enabled)" :key="r.id" :value="r.id">{{ r.name }}</option>
+              </select>
+            </label>
+          </div>
+          <div class="form-grid">
+            <label class="field">
+              <span>执行模板</span>
+              <select v-model="scheduleForm.template_id">
+                <option v-for="tpl in templates" :key="tpl.id" :value="tpl.id">{{ tpl.name }}</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>重叠防堆积策略</span>
+              <select v-model="scheduleForm.overlap_policy">
+                <option value="skip_if_running">上一轮未结束自动跳过（推荐）</option>
+                <option value="allow">允许同时排队多个实例</option>
+              </select>
+            </label>
+          </div>
+          <label class="field">
+            <span>执行目标</span>
+            <input v-model="scheduleForm.goal" placeholder="描述每次定时触发需要完成的目标" />
+          </label>
+          <label class="field">
+            <span>详细指令（可选）</span>
+            <textarea v-model="scheduleForm.description" rows="3" placeholder="可选补充上下文或验证要求" />
+          </label>
+          <div class="form-grid">
+            <label class="field">
+              <span>目标环境（可选）</span>
+              <input v-model="scheduleForm.target_env" placeholder="例如：staging-a" />
+            </label>
+            <label class="row" style="gap: 8px; align-items: center; padding-top: 22px; font-size: 13px; cursor: pointer">
+              <input v-model="scheduleForm.enabled" type="checkbox" style="width: auto" />
+              <span>启用定时触发</span>
+            </label>
+          </div>
+        </div>
+        <div class="lg-modal-foot">
+          <button class="ghost" @click="showScheduleModal = false">取消</button>
+          <button class="primary" :disabled="scheduleBusy" @click="saveSchedule">
+            {{ scheduleBusy ? '保存中…' : editingScheduleId ? '保存修改' : '创建定时编排' }}
+          </button>
+        </div>
+      </div>
+    </div>
 
     <!-- In-Page Screenshot & Worktree File Preview Modal -->
     <div
@@ -4481,6 +5064,50 @@ function fmtTime(raw?: string): string {
 }
 .ext-open-link:hover {
   background: var(--bg-subtle);
+}
+.event-timeline-box {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+}
+.event-timeline-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+.event-timeline-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--hairline);
+}
+.event-title {
+  font-size: 12.5px;
+  word-break: break-word;
+}
+.event-body {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.steer-bar-box {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid color-mix(in srgb, var(--accent-primary) 32%, var(--hairline));
 }
 .queue-list {
   flex: 1 1 auto;

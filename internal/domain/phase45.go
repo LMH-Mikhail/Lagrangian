@@ -68,18 +68,20 @@ type WorkflowTemplate struct {
 }
 
 type AgentRunner struct {
-	ID              string    `json:"id"`
-	Name            string    `json:"name"`
-	Driver          string    `json:"driver"`         // "codex_cli" | "claude_code" | "generic_cli"
-	ExecutionMode   string    `json:"execution_mode"` // "local_runner" | "remote_worker"
-	WorkstationID   string    `json:"workstation_id"`
-	CommandTemplate string    `json:"command_template"`
-	TimeoutSec      int       `json:"timeout_sec"`
-	MaxConcurrent   int       `json:"max_concurrent"`
-	Enabled         bool      `json:"enabled"`
-	LastError       string    `json:"last_error,omitempty"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	ID                   string    `json:"id"`
+	Name                 string    `json:"name"`
+	Driver               string    `json:"driver"`         // "codex_cli" | "claude_code" | "generic_cli"
+	ExecutionMode        string    `json:"execution_mode"` // "local_runner" | "remote_worker"
+	WorkstationID        string    `json:"workstation_id"`
+	CommandTemplate      string    `json:"command_template"`
+	TimeoutSec           int       `json:"timeout_sec"`
+	InactivityTimeoutSec int       `json:"inactivity_timeout_sec"`
+	MaxConcurrent        int       `json:"max_concurrent"`
+	FallbackRunnerIDs    []string  `json:"fallback_runner_ids,omitempty"`
+	Enabled              bool      `json:"enabled"`
+	LastError            string    `json:"last_error,omitempty"`
+	CreatedAt            time.Time `json:"created_at"`
+	UpdatedAt            time.Time `json:"updated_at"`
 }
 
 type RunBranchResult struct {
@@ -182,6 +184,15 @@ type AutoRun struct {
 	ReviewPassed    bool        `json:"review_passed"`
 	MRURL           string      `json:"mr_url,omitempty"`
 	ErrorMsg        string      `json:"error_msg,omitempty"`
+	FailureCategory string      `json:"failure_category,omitempty"` // "quota_exhausted" | "auth_expired" | "inactivity_timeout" | "network_error" | "step_timeout" | "interrupted" | "execution_error"
+	AttemptCount    int         `json:"attempt_count"`
+	MaxAttempts     int         `json:"max_attempts"`
+	ActiveRunnerID  string      `json:"active_runner_id,omitempty"`
+	CLISessionID    string      `json:"cli_session_id,omitempty"`
+	LastHeartbeatAt *time.Time  `json:"last_heartbeat_at,omitempty"`
+	DependsOnRunID  string      `json:"depends_on_run_id,omitempty"`
+	TriggerOn       string      `json:"trigger_on,omitempty"` // "succeeded" | "completed"
+	ScheduleID      string      `json:"schedule_id,omitempty"`
 	ClaimedBy       string      `json:"claimed_by,omitempty"`
 	StartedAt       *time.Time  `json:"started_at,omitempty"`
 	FinishedAt      *time.Time  `json:"finished_at,omitempty"`
@@ -229,10 +240,55 @@ type PendingDecisionPrompt struct {
 	Transcript string   `json:"transcript,omitempty"`
 }
 
+type AutoRunEvent struct {
+	ID        string            `json:"id"`
+	RunID     string            `json:"run_id"`
+	Stage     string            `json:"stage,omitempty"`
+	Seq       int               `json:"seq"`
+	Kind      string            `json:"kind"` // "session" | "thinking" | "command" | "file_change" | "message" | "steer" | "failover" | "retry" | "error" | "system"
+	Title     string            `json:"title,omitempty"`
+	Body      string            `json:"body,omitempty"`
+	Meta      map[string]string `json:"meta,omitempty"`
+	CreatedAt time.Time         `json:"created_at"`
+}
+
+type AutoRunSteer struct {
+	ID        string     `json:"id"`
+	RunID     string     `json:"run_id"`
+	Message   string     `json:"message"`
+	Status    string     `json:"status"` // "pending" | "applied" | "canceled"
+	AppliedAt *time.Time `json:"applied_at,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
+}
+
+type AutoRunSchedule struct {
+	ID              string      `json:"id"`
+	Name            string      `json:"name"`
+	CronExpr        string      `json:"cron_expr"`
+	TaskID          string      `json:"task_id,omitempty"`
+	TaskTitle       string      `json:"task_title,omitempty"`
+	TemplateID      string      `json:"template_id,omitempty"`
+	RunnerID        string      `json:"runner_id,omitempty"`
+	RunnerName      string      `json:"runner_name,omitempty"`
+	ExecutionMode   string      `json:"execution_mode"`
+	WorkstationID   string      `json:"workstation_id,omitempty"`
+	DeliveryPolicy  string      `json:"delivery_policy"`
+	Contract        RunContract `json:"contract"`
+	OverlapPolicy   string      `json:"overlap_policy"` // "skip_if_running" | "allow"
+	Enabled         bool        `json:"enabled"`
+	LastRunID       string      `json:"last_run_id,omitempty"`
+	LastRunStatus   string      `json:"last_run_status,omitempty"`
+	LastTriggeredAt *time.Time  `json:"last_triggered_at,omitempty"`
+	CreatedAt       time.Time   `json:"created_at"`
+	UpdatedAt       time.Time   `json:"updated_at"`
+}
+
 type AutoRunDetail struct {
 	Run       AutoRun           `json:"run"`
 	Stages    []AutoRunStage    `json:"stages"`
 	Decisions []AutoRunDecision `json:"decisions,omitempty"`
+	Events    []AutoRunEvent    `json:"events,omitempty"`
+	Steers    []AutoRunSteer    `json:"steers,omitempty"`
 }
 
 // ClaimedAutoRun bundles everything a remote lagrangian-agent worker needs to

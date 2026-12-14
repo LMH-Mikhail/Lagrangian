@@ -1068,6 +1068,7 @@ func (s *Service) StartBackgroundWorkers(ctx context.Context) {
 	if cleaned := s.CleanupStaleEnvLocks(ctx); cleaned > 0 {
 		log.Printf("[runner/env-lock] cleaned %d stale environment lock(s) on startup", cleaned)
 	}
+	s.RecoverInterruptedAutoRuns(ctx)
 
 	go func() {
 		outboxTicker := time.NewTicker(10 * time.Second)
@@ -1167,6 +1168,8 @@ func (s *Service) runCronTick(ctx context.Context, now time.Time) {
 			}
 		}
 	}
+	// Evaluate recurring Cron auto-run schedules (Autopilot)
+	s.EvaluateAutoRunSchedules(ctx, now, slotKey)
 	// Daily AI task progress digest at configured local HH:MM
 	pdCfg := s.Config().ProgressDigest
 	if pdCfg.Enabled && strings.TrimSpace(pdCfg.DailyTime) != "" && now.Format("15:04") == strings.TrimSpace(pdCfg.DailyTime) {

@@ -39,15 +39,21 @@ type ExecuteOptions struct {
 	ResumeFromSeq     int
 	ResumeTranscript  string
 	ResolvedDecisions []domain.AutoRunDecision
+	InactivityTimeout time.Duration
+	CLISessionID      string
+	SteerCh           <-chan domain.AutoRunSteer
 	OnStage           StageUpdateFunc
 	OnWorkspaceReady  WorkspaceReadyFunc
 	OnReview          ReviewFunc
 	OnDetectDecision  DetectDecisionFunc
+	OnSessionID       func(sessionID string)
+	OnEvent           func(ev domain.AutoRunEvent)
+	OnHeartbeat       func()
 	EnvLocks          *EnvLockCallbacks
 }
 
 type ExecuteOutcome struct {
-	Status          string                        `json:"status"` // "succeeded" | "needs_review" | "waiting_input" | "failed" | "canceled"
+	Status          string                        `json:"status"` // "succeeded" | "needs_review" | "waiting_input" | "failed" | "canceled" | "steered"
 	CurrentStage    string                        `json:"current_stage"`
 	WorkBranch      string                        `json:"work_branch"`
 	WorktreePath    string                        `json:"worktree_path"`
@@ -60,9 +66,99 @@ type ExecuteOutcome struct {
 	ReviewMD        string                        `json:"review_md"`
 	ReviewPassed    bool                          `json:"review_passed"`
 	ErrorMsg        string                        `json:"error_msg"`
+	FailureCategory string                        `json:"failure_category,omitempty"`
+	CLISessionID    string                        `json:"cli_session_id,omitempty"`
+	SteerRequested  *domain.AutoRunSteer          `json:"steer_requested,omitempty"`
 	PendingDecision *domain.PendingDecisionPrompt `json:"pending_decision,omitempty"`
 	RepoResults     []domain.RunRepoTarget        `json:"repo_results,omitempty"`
 	Stages          []domain.AutoRunStage         `json:"stages"`
+}
+
+type runExecHooksKey struct{}
+
+type runExecHooks struct {
+	mu                sync.Mutex
+	runID             string
+	stage             string
+	inactivityTimeout time.Duration
+	sessionID         string
+	steerCh           <-chan domain.AutoRunSteer
+	steerRequested    *domain.AutoRunSteer
+	onSessionID       func(string)
+	onEvent           func(domain.AutoRunEvent)
+	onHeartbeat       func()
+}
+
+func withRunExecHooks(ctx context.Context, h *runExecHooks) context.Context {
+	return context.WithValue(ctx, runExecHooksKey{}, h)
+}
+
+func getRunExecHooks(ctx context.Context) *runExecHooks {
+	if ctx == nil {
+		return nil
+	}
+	h, _ := ctx.Value(runExecHooksKey{}).(*runExecHooks)
+	return h
+}
+
+func (h *runExecHooks) setStage(stage string) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.stage = stage
+	h.mu.Unlock()
+}
+
+func (h *runExecHooks) getStage() string {
+	if h == nil {
+		return ""
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.stage
+}
+
+func (h *runExecHooks) setSessionID(sid string) {
+	if h == nil || strings.TrimSpace(sid) == "" {
+		return
+	}
+	h.mu.Lock()
+	changed := h.sessionID != sid
+	h.sessionID = sid
+	cb := h.onSessionID
+	h.mu.Unlock()
+	if changed && cb != nil {
+		cb(sid)
+	}
+}
+
+func (h *runExecHooks) getSessionID() string {
+	if h == nil {
+		return ""
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.sessionID
+}
+
+func (h *runExecHooks) setSteer(st domain.AutoRunSteer) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	cp := st
+	h.steerRequested = &cp
+	h.mu.Unlock()
+}
+
+func (h *runExecHooks) getSteer() *domain.AutoRunSteer {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.steerRequested
 }
 
 const decisionProtocolPrompt = `
@@ -336,6 +432,33 @@ func Execute(ctx context.Context, opts ExecuteOptions) ExecuteOutcome {
 	if timeoutSec <= 0 {
 		timeoutSec = 1800
 	}
+	inactivity := opts.InactivityTimeout
+	if inactivity <= 0 {
+		if opts.Runner.InactivityTimeoutSec > 0 {
+			inactivity = time.Duration(opts.Runner.InactivityTimeoutSec) * time.Second
+		} else {
+			inactivity = 10 * time.Minute
+		}
+	}
+	hooks := &runExecHooks{
+		runID:             opts.Run.ID,
+		inactivityTimeout: inactivity,
+		sessionID:         strings.TrimSpace(opts.CLISessionID),
+		steerCh:           opts.SteerCh,
+		onSessionID:       opts.OnSessionID,
+		onEvent:           opts.OnEvent,
+		onHeartbeat:       opts.OnHeartbeat,
+	}
+	origOnStage := opts.OnStage
+	opts.OnStage = func(st domain.AutoRunStage) {
+		if st.Status == "running" {
+			hooks.setStage(st.Stage)
+		}
+		if origOnStage != nil {
+			origOnStage(st)
+		}
+	}
+	ctx = withRunExecHooks(ctx, hooks)
 	// Materialize staged attachments into an isolated temp directory outside the git worktree
 	var stagedDir string
 	if len(opts.StagedFiles) > 0 {
@@ -350,7 +473,18 @@ func Execute(ctx context.Context, opts ExecuteOptions) ExecuteOutcome {
 		}
 	}
 	cleanupStaged := func(out ExecuteOutcome) ExecuteOutcome {
-		if stagedDir != "" && out.Status != "waiting_input" {
+		if sid := hooks.getSessionID(); sid != "" {
+			out.CLISessionID = sid
+		}
+		if st := hooks.getSteer(); st != nil {
+			out.SteerRequested = st
+			out.Status = "steered"
+			out.ErrorMsg = ""
+			out.FailureCategory = ""
+		} else if out.Status == "failed" && out.FailureCategory == "" {
+			out.FailureCategory = ClassifyExecutionError(out.ErrorMsg, out.OutputMD)
+		}
+		if stagedDir != "" && out.Status != "waiting_input" && out.Status != "steered" {
 			_ = os.RemoveAll(stagedDir)
 		}
 		return out
@@ -2026,11 +2160,63 @@ func truncateTail(s string, maxRunes int) string {
 	return "…（前文已折叠，显示最新日志）…\n" + string(r[len(r)-maxRunes:])
 }
 
+type cliInvokeOptions struct {
+	Runner            domain.AgentRunner
+	WorkDir           string
+	Prompt            string
+	RunID             string
+	Stage             string
+	InactivityTimeout time.Duration
+	SessionID         string
+	SteerCh           <-chan domain.AutoRunSteer
+	OnChunk           func(live string)
+	OnSessionID       func(string)
+	OnEvent           func(domain.AutoRunEvent)
+	OnHeartbeat       func()
+}
+
+type cliInvokeResult struct {
+	Output         string
+	SessionID      string
+	SteerRequested *domain.AutoRunSteer
+}
+
 func invokeAgentCLI(ctx context.Context, runner domain.AgentRunner, workDir, prompt string) (string, error) {
 	return invokeAgentCLIStream(ctx, runner, workDir, prompt, nil)
 }
 
 func invokeAgentCLIStream(ctx context.Context, runner domain.AgentRunner, workDir, prompt string, onChunk func(live string)) (string, error) {
+	hooks := getRunExecHooks(ctx)
+	invOpts := cliInvokeOptions{
+		Runner:  runner,
+		WorkDir: workDir,
+		Prompt:  prompt,
+		OnChunk: onChunk,
+	}
+	if hooks != nil {
+		invOpts.RunID = hooks.runID
+		invOpts.Stage = hooks.getStage()
+		invOpts.InactivityTimeout = hooks.inactivityTimeout
+		invOpts.SessionID = hooks.getSessionID()
+		invOpts.SteerCh = hooks.steerCh
+		invOpts.OnSessionID = hooks.setSessionID
+		invOpts.OnEvent = hooks.onEvent
+		invOpts.OnHeartbeat = hooks.onHeartbeat
+	}
+	res, err := invokeAgentCLIV2(ctx, invOpts)
+	if res.SessionID != "" && hooks != nil {
+		hooks.setSessionID(res.SessionID)
+	}
+	if res.SteerRequested != nil && hooks != nil {
+		hooks.setSteer(*res.SteerRequested)
+	}
+	return res.Output, err
+}
+
+func invokeAgentCLIV2(ctx context.Context, opts cliInvokeOptions) (cliInvokeResult, error) {
+	runner := opts.Runner
+	workDir := opts.WorkDir
+	prompt := opts.Prompt
 	tpl := strings.TrimSpace(runner.CommandTemplate)
 	if tpl == "" {
 		switch runner.Driver {
@@ -2039,12 +2225,12 @@ func invokeAgentCLIStream(ctx context.Context, runner domain.AgentRunner, workDi
 		case "claude_code":
 			tpl = "claude -p \"{prompt}\""
 		default:
-			return "", errors.New("AgentRunner 缺少 command_template")
+			return cliInvokeResult{}, errors.New("AgentRunner 缺少 command_template")
 		}
 	}
 	fields := splitArgs(tpl)
 	if len(fields) == 0 {
-		return "", errors.New("command_template 无效")
+		return cliInvokeResult{}, errors.New("command_template 无效")
 	}
 	usedPrompt := false
 	var promptFilePath string
@@ -2079,8 +2265,52 @@ func invokeAgentCLIStream(ctx context.Context, runner domain.AgentRunner, workDi
 		args = append(args, rep)
 	}
 	args = injectCodexSkipGitRepoCheckIfNeeded(runner, fields[0], workDir, args)
-	enrichedEnv, resolvedBin := resolveAgentCLIExec(fields[0])
-	cmd := exec.CommandContext(ctx, resolvedBin, args...)
+
+	// Prefer native CLI session resume when a session ID was previously captured
+	// for this runner; fall back to fresh invocation if resume fails due to CLI/session mismatch.
+	usingResume := false
+	freshArgs := InjectJSONStreamFlag(runner, fields[0], args)
+	execArgs := freshArgs
+	if strings.TrimSpace(opts.SessionID) != "" {
+		if resumedArgs, ok := BuildNativeResumeArgs(runner, fields[0], args, opts.SessionID, prompt); ok {
+			execArgs = resumedArgs
+			usedPrompt = true
+			usingResume = true
+		}
+	}
+
+	res, err := runCLIProcessOnce(ctx, fields[0], execArgs, workDir, prompt, usedPrompt, opts)
+	if err != nil && usingResume && !errors.Is(err, ErrInactivityTimeout) && !errors.Is(err, ErrSteerRequested) && ctx.Err() == nil {
+		cat := ClassifyExecutionError(err.Error(), res.Output)
+		// Only fall back to fresh session when the resume command/session itself failed (not quota/auth).
+		if !ShouldFailoverRunner(cat) {
+			if opts.OnEvent != nil {
+				opts.OnEvent(domain.AutoRunEvent{
+					RunID:     opts.RunID,
+					Stage:     opts.Stage,
+					Kind:      "system",
+					Title:     "原生会话续接回退",
+					Body:      "原生会话续接失败，已自动降级为同工作区新会话执行：" + clipRunes(err.Error(), 200),
+					CreatedAt: time.Now().UTC(),
+				})
+			}
+			return runCLIProcessOnce(ctx, fields[0], freshArgs, workDir, prompt, usedPrompt, opts)
+		}
+	}
+	return res, err
+}
+
+func runCLIProcessOnce(
+	ctx context.Context,
+	binName string,
+	args []string,
+	workDir, prompt string,
+	usedPrompt bool,
+	opts cliInvokeOptions,
+) (cliInvokeResult, error) {
+	enrichedEnv, resolvedBin := resolveAgentCLIExec(binName)
+	cmd := exec.Command(resolvedBin, args...)
+	configureProcessGroup(cmd)
 	cmd.Env = enrichedEnv
 	if workDir != "" {
 		cmd.Dir = workDir
@@ -2088,11 +2318,22 @@ func invokeAgentCLIStream(ctx context.Context, runner domain.AgentRunner, workDi
 	if !usedPrompt {
 		cmd.Stdin = strings.NewReader(prompt)
 	}
+
+	collector := NewStreamCollector(opts.RunID, opts.Stage, opts.OnSessionID, opts.OnEvent)
+
 	var stdout, stderr, combinedBuf bytes.Buffer
 	sharedMu := &sync.Mutex{}
+	lastActivity := time.Now()
 	lastEmit := time.Time{}
+
+	touchActivity := func() {
+		sharedMu.Lock()
+		lastActivity = time.Now()
+		sharedMu.Unlock()
+	}
 	emitChunk := func() {
-		if onChunk == nil {
+		touchActivity()
+		if opts.OnChunk == nil {
 			return
 		}
 		sharedMu.Lock()
@@ -2101,32 +2342,146 @@ func invokeAgentCLIStream(ctx context.Context, runner domain.AgentRunner, workDi
 			return
 		}
 		lastEmit = time.Now()
-		snap := strings.TrimSpace(combinedBuf.String())
+		var snap string
+		if collector.SawJSON() {
+			snap = collector.LiveText()
+		}
+		if snap == "" {
+			snap = strings.TrimSpace(combinedBuf.String())
+		}
 		sharedMu.Unlock()
 		if snap != "" {
-			onChunk(snap)
+			opts.OnChunk(snap)
 		}
 	}
-	cmd.Stdout = &streamSink{mu: sharedMu, target: &stdout, combined: &combinedBuf, notify: emitChunk}
-	cmd.Stderr = &streamSink{mu: sharedMu, target: &stderr, combined: &combinedBuf, notify: emitChunk}
-	err := cmd.Run()
-	combined := strings.TrimSpace(stdout.String())
+
+	cmd.Stdout = &streamSink{
+		mu:       sharedMu,
+		target:   &stdout,
+		combined: &combinedBuf,
+		onBytes:  collector.WriteChunk,
+		notify:   emitChunk,
+	}
+	cmd.Stderr = &streamSink{
+		mu:       sharedMu,
+		target:   &stderr,
+		combined: &combinedBuf,
+		notify:   emitChunk,
+	}
+
+	if err := cmd.Start(); err != nil {
+		return cliInvokeResult{}, fmt.Errorf("启动执行器失败: %w", err)
+	}
+
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- cmd.Wait()
+	}()
+
+	inactivity := opts.InactivityTimeout
+	var watchTicker *time.Ticker
+	var watchC <-chan time.Time
+	if inactivity > 0 {
+		tickInterval := inactivity / 4
+		if tickInterval < 100*time.Millisecond {
+			tickInterval = 100 * time.Millisecond
+		}
+		if tickInterval > 15*time.Second {
+			tickInterval = 15 * time.Second
+		}
+		watchTicker = time.NewTicker(tickInterval)
+		watchC = watchTicker.C
+		defer watchTicker.Stop()
+	}
+
+	var hbTicker *time.Ticker
+	var hbC <-chan time.Time
+	if opts.OnHeartbeat != nil {
+		hbTicker = time.NewTicker(15 * time.Second)
+		hbC = hbTicker.C
+		defer hbTicker.Stop()
+	}
+
+	var waitErr error
+	var inactivityTriggered bool
+	var steered *domain.AutoRunSteer
+
+	for {
+		select {
+		case waitErr = <-doneCh:
+			goto finished
+		case <-ctx.Done():
+			terminateProcessGroup(cmd, doneCh, 5*time.Second)
+			waitErr = ctx.Err()
+			goto finished
+		case st := <-opts.SteerCh:
+			cp := st
+			steered = &cp
+			terminateProcessGroup(cmd, doneCh, 5*time.Second)
+			waitErr = ErrSteerRequested
+			goto finished
+		case <-hbC:
+			opts.OnHeartbeat()
+		case <-watchC:
+			sharedMu.Lock()
+			idle := time.Since(lastActivity)
+			sharedMu.Unlock()
+			if idle >= inactivity {
+				inactivityTriggered = true
+				terminateProcessGroup(cmd, doneCh, 5*time.Second)
+				waitErr = ErrInactivityTimeout
+				goto finished
+			}
+		}
+	}
+
+finished:
+	collector.Flush()
+	rawStdout := strings.TrimSpace(stdout.String())
+	finalOut := rawStdout
+	if collector.SawJSON() {
+		if ft := collector.FinalText(); ft != "" {
+			finalOut = ft
+		} else if lt := collector.LiveText(); lt != "" {
+			finalOut = lt
+		}
+	}
+	combined := finalOut
 	if stderr.Len() > 0 {
 		if combined != "" {
 			combined += "\n"
 		}
 		combined += strings.TrimSpace(stderr.String())
 	}
-	if err != nil {
-		return combined, fmt.Errorf("%v: %s", err, extractCLIErrorSummary(combined, 240))
+
+	res := cliInvokeResult{
+		Output:         finalOut,
+		SessionID:      collector.SessionID(),
+		SteerRequested: steered,
 	}
-	return strings.TrimSpace(stdout.String()), nil
+	if steered != nil {
+		return res, ErrSteerRequested
+	}
+	if inactivityTriggered {
+		return cliInvokeResult{
+			Output:    combined,
+			SessionID: collector.SessionID(),
+		}, fmt.Errorf("%w: 连续 %s 无任何输出，已自动终止进程组", ErrInactivityTimeout, inactivity.Round(time.Second))
+	}
+	if waitErr != nil {
+		return cliInvokeResult{
+			Output:    combined,
+			SessionID: collector.SessionID(),
+		}, fmt.Errorf("%v: %s", waitErr, extractCLIErrorSummary(combined, 240))
+	}
+	return res, nil
 }
 
 type streamSink struct {
 	mu       *sync.Mutex
 	target   *bytes.Buffer
 	combined *bytes.Buffer
+	onBytes  func([]byte)
 	notify   func()
 }
 
@@ -2135,6 +2490,9 @@ func (s *streamSink) Write(p []byte) (int, error) {
 	_, _ = s.target.Write(p)
 	_, _ = s.combined.Write(p)
 	s.mu.Unlock()
+	if s.onBytes != nil {
+		s.onBytes(p)
+	}
 	if s.notify != nil {
 		s.notify()
 	}

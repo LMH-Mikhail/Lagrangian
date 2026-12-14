@@ -66,6 +66,7 @@ type Service struct {
 	schedulerCtx     context.Context
 	cronExecuted      map[string]bool
 	runCancels        map[string]context.CancelFunc
+	runSteerChans     map[string]chan domain.AutoRunSteer
 	runnerDispatchMu  sync.Mutex
 	envLockCoord      *envLockCoordinator
 	autoLinkMu        sync.Mutex
