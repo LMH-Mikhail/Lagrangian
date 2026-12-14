@@ -73,6 +73,8 @@ const searchQuery = ref('')
 const searchKBScope = ref('')
 const searchHits = ref<KnowledgeSearchHit[]>([])
 const hasSearched = ref(false)
+const searchPanelCollapsed = ref(false)
+const readerLayoutRef = ref<HTMLElement | null>(null)
 
 const showNewDoc = ref(false)
 const newDocForm = reactive({
@@ -735,6 +737,7 @@ async function runSearch() {
   if (!q) {
     searchHits.value = []
     hasSearched.value = false
+    searchPanelCollapsed.value = false
     return
   }
   errMsg.value = ''
@@ -742,15 +745,24 @@ async function runSearch() {
     const res = await api.searchKnowledge(q, searchKBScope.value, 30)
     searchHits.value = res.hits
     hasSearched.value = true
+    searchPanelCollapsed.value = false
   } catch (err) {
     errMsg.value = err instanceof Error ? err.message : '全文检索失败'
   }
+}
+
+async function openSearchHit(hit: KnowledgeSearchHit) {
+  await openDoc(hit.kb_id, hit.rel_path)
+  searchPanelCollapsed.value = true
+  await nextTick()
+  readerLayoutRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
 
 function clearSearch() {
   searchQuery.value = ''
   searchHits.value = []
   hasSearched.value = false
+  searchPanelCollapsed.value = false
 }
 </script>
 
@@ -800,24 +812,38 @@ function clearSearch() {
       </div>
 
       <div v-if="hasSearched" class="search-panel stack">
-        <div class="muted" style="font-size: 12px">
-          检索「{{ searchQuery }}」命中 {{ searchHits.length }} 篇文档
+        <div class="row" style="justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap">
+          <div class="muted" style="font-size: 12px">
+            检索「{{ searchQuery }}」命中 {{ searchHits.length }} 篇文档
+          </div>
+          <button
+            v-if="searchHits.length > 0"
+            type="button"
+            class="ghost"
+            style="padding: 3px 10px; font-size: 12px"
+            @click="searchPanelCollapsed = !searchPanelCollapsed"
+          >
+            {{ searchPanelCollapsed ? `展开检索结果 (${searchHits.length})` : '收起结果' }}
+          </button>
         </div>
         <div v-if="searchHits.length === 0" class="muted">未命中任何文档。</div>
-        <div
-          v-for="hit in searchHits"
-          :key="hit.doc_id"
-          class="hit-row"
-          @click="openDoc(hit.kb_id, hit.rel_path)"
-        >
-          <div class="row" style="justify-content: space-between">
-            <strong>{{ hit.title }}</strong>
-            <div class="row">
-              <span class="badge">{{ hit.kb_name }}</span>
-              <code class="muted" style="font-size: 11px">{{ hit.rel_path }}</code>
+        <div v-else-if="!searchPanelCollapsed" class="search-hits-scroll stack">
+          <div
+            v-for="hit in searchHits"
+            :key="hit.doc_id"
+            class="hit-row"
+            :class="{ active: activeDoc?.doc.kb_id === hit.kb_id && activeDoc?.doc.rel_path === hit.rel_path }"
+            @click="openSearchHit(hit)"
+          >
+            <div class="row" style="justify-content: space-between; gap: 8px">
+              <strong>{{ hit.title }}</strong>
+              <div class="row" style="gap: 6px; flex-shrink: 0">
+                <span class="badge">{{ hit.kb_name }}</span>
+                <code class="muted" style="font-size: 11px">{{ hit.rel_path }}</code>
+              </div>
             </div>
+            <div class="muted" style="font-size: 12px; margin-top: 4px">{{ hit.snippet }}</div>
           </div>
-          <div class="muted" style="font-size: 12px; margin-top: 4px">{{ hit.snippet }}</div>
         </div>
       </div>
     </div>
@@ -838,7 +864,7 @@ function clearSearch() {
     </div>
 
     <!-- Main Two-Column Directory Tree + Reader/Editor or Graph -->
-    <div v-else class="kb-layout">
+    <div v-else ref="readerLayoutRef" class="kb-layout">
       <aside class="card stack sidebar-col">
         <div class="row">
           <select
@@ -1239,8 +1265,14 @@ function clearSearch() {
   border-top: 1px solid var(--hairline);
   padding-top: 12px;
 }
+.search-hits-scroll {
+  max-height: 300px;
+  overflow-y: auto;
+  padding-right: 4px;
+  gap: 6px;
+}
 .hit-row {
-  border: none;
+  border: 1px solid transparent;
   border-bottom: 1px solid var(--hairline);
   border-radius: 8px;
   padding: 10px 12px;
@@ -1249,6 +1281,10 @@ function clearSearch() {
 }
 .hit-row:hover {
   background: var(--bg-active);
+}
+.hit-row.active {
+  background: var(--bg-active);
+  border-color: color-mix(in srgb, var(--accent-primary) 42%, var(--hairline));
 }
 .tree-tool-btn {
   padding: 4px 7px;
