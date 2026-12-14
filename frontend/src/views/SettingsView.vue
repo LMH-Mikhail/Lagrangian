@@ -188,12 +188,18 @@ function cloneConfig(cfg: AppConfig): AppConfig {
   if (!copy.progress_digest) {
     copy.progress_digest = {
       enabled: true,
+      auto_draft: true,
       daily_time: '18:30',
       on_status_change: true,
       template: '',
     }
-  } else if (copy.progress_digest.template === undefined) {
-    copy.progress_digest.template = ''
+  } else {
+    if (copy.progress_digest.auto_draft === undefined) {
+      copy.progress_digest.auto_draft = true
+    }
+    if (copy.progress_digest.template === undefined) {
+      copy.progress_digest.template = ''
+    }
   }
   return copy
 }
@@ -1710,13 +1716,24 @@ async function copySnippet(text: string, label: string) {
           <div>
             <strong>自动任务进展提炼</strong>
             <div class="muted" style="font-size: 12px">
-              白天检测到新提交、MR/工单变更或 AI 对话时自动滚动汇总当日草稿；每日定点及切换任务状态时由「摘要（digest）」大模型提炼为可读阶段进展（同任务同日仅维护 1 条，不刷屏）。
+              每日定点及切换任务状态时由「摘要（digest）」大模型提炼为可读阶段进展（同任务同日仅维护 1 条，不刷屏）；白天同步时的规则草稿可按需独立开关。
             </div>
           </div>
-          <label class="row" style="gap: 8px; cursor: pointer">
-            <input v-model="draft.progress_digest.enabled" type="checkbox" style="width: auto" />
-            <span>启用自动任务进展汇总与 AI 提炼</span>
-          </label>
+          <div class="row" style="gap: 20px; flex-wrap: wrap">
+            <label class="row" style="gap: 8px; cursor: pointer">
+              <input v-model="draft.progress_digest.enabled" type="checkbox" style="width: auto" />
+              <span>启用自动 AI 阶段进展提炼</span>
+            </label>
+            <label class="row" style="gap: 8px; cursor: pointer">
+              <input
+                v-model="draft.progress_digest.auto_draft"
+                type="checkbox"
+                style="width: auto"
+                :disabled="!draft.progress_digest.enabled"
+              />
+              <span>白天同步时自动生成规则草稿</span>
+            </label>
+          </div>
           <div class="grid-2" style="align-items: center">
             <label class="field">
               <span>每日定时 AI 提炼时间（本机时间 HH:MM）</span>

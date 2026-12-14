@@ -427,3 +427,114 @@ func TestProgressDigestIgnoresUnchangedRemoteLinkAndThreadSync(t *testing.T) {
 		t.Fatalf("expected digest to run after real remote_state change, got %+v", res2)
 	}
 }
+
+func TestProgressDigestAutoDraftDisabledSkipsRuleDraft(t *testing.T) {
+	ctx := context.Background()
+	svc := setupAutoLinkTestService(t)
+	store, _, err := svc.requireStore()
+	if err != nil {
+		t.Fatalf("requireStore: %v", err)
+	}
+
+	// Disable daytime rule-based auto_draft while keeping AI digest enabled
+	pd := svc.Config().ProgressDigest
+	pd.Enabled = true
+	pd.AutoDraft = false
+	if _, err := svc.UpdateSystemConfig(SystemConfigPatch{ProgressDigest: &pd}); err != nil {
+		t.Fatalf("UpdateSystemConfig: %v", err)
+	}
+
+	task, err := svc.CreateTask(ctx, CreateTaskInput{
+		Title:  "关闭自动草稿仅保留AI提炼",
+		Status: "in_progress",
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	today := time.Now().Format("2006-01-02")
+	nowRFC := time.Now().Format(time.RFC3339)
+
+	if _, err := store.CreateCommitLink(ctx, domain.CommitLink{
+		ID:          "c-nodraft-1",
+		TaskID:      task.ID,
+		RepoName:    "demo-repo",
+		BranchName:  "feat/no-draft",
+		SHA:         "dddd111122223333",
+		Title:       "feat: decouple auto_draft from AI digest",
+		Author:      "dev",
+		CommittedAt: nowRFC,
+		Source:      "auto",
+		CreatedAt:   time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("CreateCommitLink: %v", err)
+	}
+
+	// 1. RefreshTaskAutoProgressDraft must not write any auto_sync draft
+	svc.RefreshTaskAutoProgressDraft(ctx, task.ID)
+	entries, err := store.ListProgress(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("ListProgress: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected 0 progress entries when auto_draft=false, got %+v", entries)
+	}
+
+	// 2. When no LLM is available, DigestTaskProgress must skip instead of writing an auto_sync fallback
+	resNoLLM, err := svc.DigestTaskProgress(ctx, task.ID, DigestTaskProgressInput{Date: today, Reason: "daily_cron"})
+	if err != nil {
+		t.Fatalf("DigestTaskProgress without LLM: %v", err)
+	}
+	if !resNoLLM.Skipped || resNoLLM.UsedAI || resNoLLM.Progress != nil {
+		t.Fatalf("expected skipped without fallback draft when auto_draft=false, got %+v", resNoLLM)
+	}
+	entries, err = store.ListProgress(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("ListProgress after failed digest: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected still 0 progress entries after LLM failure with auto_draft=false, got %+v", entries)
+	}
+
+	// 3. When LLM is configured and succeeds, AI digest still writes auto_digest normally
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": "### 阶段进展\n已完成独立开关拆分。",
+					},
+				},
+			},
+		})
+	}))
+	defer llmSrv.Close()
+
+	enabledTrue := true
+	prof, err := svc.CreateLLMProfile(ctx, LLMProfileInput{
+		Name:    "TestDigestOnlyLLM",
+		Driver:  "openai_compat",
+		BaseURL: llmSrv.URL + "/v1",
+		Model:   "test-model",
+		Secret:  "test-key",
+		Enabled: &enabledTrue,
+	})
+	if err != nil {
+		t.Fatalf("CreateLLMProfile: %v", err)
+	}
+	if _, err := svc.UpdateLLMRoutes(ctx, []domain.LLMRoute{
+		{Scenario: "digest", ProfileID: prof.ID},
+	}); err != nil {
+		t.Fatalf("UpdateLLMRoutes: %v", err)
+	}
+
+	resAI, err := svc.DigestTaskProgress(ctx, task.ID, DigestTaskProgressInput{Date: today, Reason: "daily_cron"})
+	if err != nil {
+		t.Fatalf("DigestTaskProgress with LLM: %v", err)
+	}
+	if resAI.Skipped || !resAI.UsedAI || resAI.Progress == nil || resAI.Progress.Source != "auto_digest" {
+		t.Fatalf("expected auto_digest when LLM succeeds with auto_draft=false, got %+v", resAI)
+	}
+}

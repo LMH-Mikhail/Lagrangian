@@ -862,7 +862,11 @@ async function triggerProgressDigest() {
     await Promise.all([loadTasks(), loadDetail(detail.value.task.id)])
     emit('changed')
     if (res.skipped) {
-      noticeMsg.value = res.skip_reason || '暂无可提炼的新增活动。'
+      if (res.fallback_error) {
+        errorMsg.value = `${res.skip_reason || 'AI 提炼失败'}（${res.fallback_error}）`
+      } else {
+        noticeMsg.value = res.skip_reason || '暂无可提炼的新增活动。'
+      }
     } else if (res.used_ai) {
       noticeMsg.value = `已完成 AI 阶段进展提炼${res.used_profile ? `（模型：${res.used_profile}）` : ''}。`
     } else {

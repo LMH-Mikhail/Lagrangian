@@ -75,6 +75,7 @@ export interface AppConfig {
 
 export interface ProgressDigestConfig {
   enabled: boolean
+  auto_draft: boolean
   daily_time: string
   on_status_change: boolean
   template?: string

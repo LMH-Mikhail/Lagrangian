@@ -425,7 +425,7 @@ func (s *Service) taskStatusLabel(statusKey string) string {
 // for an active task when new engineering signals arrive. Zero LLM calls.
 func (s *Service) RefreshTaskAutoProgressDraft(ctx context.Context, taskID string) {
 	store, cfg, err := s.requireStore()
-	if err != nil || !cfg.ProgressDigest.Enabled {
+	if err != nil || !cfg.ProgressDigest.Enabled || !cfg.ProgressDigest.AutoDraft {
 		return
 	}
 	detail, err := s.GetTaskDetail(ctx, taskID)
@@ -671,11 +671,20 @@ func (s *Service) DigestTaskProgress(ctx context.Context, taskID string, in Dige
 		}, nil
 	}
 
-	// Graceful fallback to rule-based summary so sync/manual click never hard-fails
+	// Graceful fallback to rule-based summary only when auto_draft is enabled;
+	// otherwise skip writing an unwanted rule draft and report the LLM error cleanly.
 	fbErr := ""
 	if llmErr != nil {
 		fbErr = llmErr.Error()
-		log.Printf("[progress_digest] task=%s llm fallback to rule summary: %v", taskID, llmErr)
+		log.Printf("[progress_digest] task=%s llm failed: %v", taskID, llmErr)
+	}
+	if !cfg.ProgressDigest.AutoDraft {
+		return DigestTaskProgressResult{
+			Skipped:     true,
+			SkipReason:  "AI 提炼未成功，已按配置跳过自动规则草稿",
+			UsedAI:      false,
+			FallbackErr: fbErr,
+		}, nil
 	}
 	title, body := buildRuleProgressSummary(detail.Task, statusLabel, bundle)
 	if fbErr != "" {

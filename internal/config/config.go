@@ -29,14 +29,16 @@ type Config struct {
 // ProgressDigestConfig controls automatic task progress drafting and AI summarization.
 type ProgressDigestConfig struct {
 	Enabled        bool   `yaml:"enabled" json:"enabled"`
-	DailyTime      string `yaml:"daily_time" json:"daily_time"`               // "HH:MM" local time, e.g. "18:30"
-	OnStatusChange bool   `yaml:"on_status_change" json:"on_status_change"`   // auto-trigger AI digest on task status change
+	AutoDraft      bool   `yaml:"auto_draft" json:"auto_draft"`                 // roll rule-based daytime draft on new activity
+	DailyTime      string `yaml:"daily_time" json:"daily_time"`                 // "HH:MM" local time, e.g. "18:30"
+	OnStatusChange bool   `yaml:"on_status_change" json:"on_status_change"`     // auto-trigger AI digest on task status change
 	Template       string `yaml:"template,omitempty" json:"template,omitempty"` // optional custom Markdown outline/instructions
 }
 
 func DefaultProgressDigestConfig() ProgressDigestConfig {
 	return ProgressDigestConfig{
 		Enabled:        true,
+		AutoDraft:      true,
 		DailyTime:      "18:30",
 		OnStatusChange: true,
 	}
