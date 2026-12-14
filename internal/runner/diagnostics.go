@@ -309,6 +309,7 @@ func installAndRegisterHeadlessPlaywrightForCodex(ctx context.Context) error {
 		}
 	}
 
+	mergedPath := buildPortableToolPATH()
 	pwBlock := fmt.Sprintf(`
 [mcp_servers.playwright]
 command = %q
@@ -325,9 +326,35 @@ startup_timeout_sec = 30
 tool_timeout_sec = 60
 
 [mcp_servers.playwright.env]
-PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-`, pwBin, outDir)
+PATH = %q
+`, pwBin, outDir, mergedPath)
 
 	finalText := strings.TrimRight(strings.Join(cleaned, "\n"), "\n") + "\n" + pwBlock
 	return os.WriteFile(cfgPath, []byte(finalText), 0o600)
+}
+
+func buildPortableToolPATH() string {
+	home, _ := os.UserHomeDir()
+	candidates := []string{}
+	if cur := strings.TrimSpace(os.Getenv("PATH")); cur != "" {
+		candidates = append(candidates, filepath.SplitList(cur)...)
+	}
+	if home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, ".local", "bin"),
+			filepath.Join(home, ".npm-global", "bin"),
+		)
+	}
+	candidates = append(candidates, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin")
+	seen := map[string]bool{}
+	out := make([]string, 0, len(candidates))
+	for _, dir := range candidates {
+		dir = strings.TrimSpace(dir)
+		if dir == "" || seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		out = append(out, dir)
+	}
+	return strings.Join(out, string(os.PathListSeparator))
 }

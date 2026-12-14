@@ -837,7 +837,7 @@ func renderReportTemplate(tpl, title, startDate, endDate, summaryText string, se
 func buildReportSynthesisPrompt(isCustomTemplate bool, rawTpl, title, startDate, endDate, summaryText, baselineMD, evidenceMD string) string {
 	if !isCustomTemplate {
 		return fmt.Sprintf(
-			"请基于以下已核实的工程证据草稿，整理生成精炼、客观、适合企业微信阅读的 Markdown 工程报告。\n"+
+			"请基于以下已核实的工程证据草稿，整理生成精炼、客观、适合即时通讯或邮件阅读的 Markdown 工程报告。\n"+
 				"严格约束：\n"+
 				"1. 只能陈述下方事实证据中存在的任务、提交哈希、工单编号、Agent 线索和知识库文档，禁止编造任何未出现的数据或编号。\n"+
 				"2. 采用清晰卡片式排版：顶部用 `### 📊 %s` 作标题，紧接 `>` 引用块给出统计周期与核心量化概览，随后按「**核心进展**」「**代码交付**」「**风险与下一步**」分节提炼重点，跳过无记录的空白小节。\n"+

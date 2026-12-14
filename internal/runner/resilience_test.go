@@ -74,7 +74,7 @@ func TestStreamCollectorParsesCodexJSONL(t *testing.T) {
 func TestBuildNativeResumeArgsCodex(t *testing.T) {
 	r := domain.AgentRunner{Driver: "codex_cli"}
 	baseArgs := []string{"exec", "--sandbox", "danger-full-access", "-c", "approval_policy=never", "-C", "/tmp/wt", "old prompt"}
-	resumed, ok := BuildNativeResumeArgs(r, "codex-glm", baseArgs, "sid-123", "new prompt")
+	resumed, ok := BuildNativeResumeArgs(r, "codex-custom", baseArgs, "sid-123", "new prompt")
 	if !ok {
 		t.Fatalf("expected codex resume args to be constructed")
 	}

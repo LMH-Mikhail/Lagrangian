@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/lagrangian-dev/lagrangian/internal/components"
+	"github.com/lagrangian-dev/lagrangian/internal/components/agentsource"
 	"github.com/lagrangian-dev/lagrangian/internal/config"
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
@@ -185,7 +186,7 @@ func buildBotSystemConfigTools(allowWrite, enableAutoPickup bool) []components.T
 						"connection_id":     map[string]any{"type": "string", "description": "remote_host 仓库源绑定的外部代码托管连接 ID"},
 						"name":              map[string]any{"type": "string", "description": "源名称"},
 						"mode":              map[string]any{"type": "string", "enum": []string{"workstation", "server_local", "remote_host"}, "description": "仓库源模式"},
-						"driver":            map[string]any{"type": "string", "enum": []string{"codex", "antigravity"}, "description": "工作站 AI 采集源驱动"},
+						"driver":            map[string]any{"type": "string", "enum": agentsource.SupportedDrivers(), "description": "工作站 AI 采集源驱动"},
 						"base_dir":          map[string]any{"type": "string", "description": "工作站 AI 采集源自定义目录"},
 						"roots":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "本地扫描根目录列表"},
 						"max_depth":         map[string]any{"type": "integer", "description": "目录最大扫描深度"},

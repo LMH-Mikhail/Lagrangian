@@ -264,7 +264,7 @@ export interface ConnectionTestResult {
   statuses?: string[]
 }
 
-export interface GitLabProject {
+export interface CodeHostProject {
   id: number
   name: string
   path_with_namespace: string
@@ -272,7 +272,7 @@ export interface GitLabProject {
   web_url: string
 }
 
-export interface GitLabMR {
+export interface CodeHostMR {
   id: string
   title: string
   state: string
@@ -281,7 +281,7 @@ export interface GitLabMR {
   web_url: string
 }
 
-export interface GitLabRemoteCommit {
+export interface CodeHostRemoteCommit {
   sha: string
   title: string
   author: string
@@ -289,7 +289,7 @@ export interface GitLabRemoteCommit {
   web_url: string
 }
 
-export interface JiraIssueWithFollowup {
+export interface TrackedIssueWithFollowup {
   key: string
   title: string
   status: string

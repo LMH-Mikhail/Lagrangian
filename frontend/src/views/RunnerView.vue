@@ -3116,7 +3116,7 @@ async function jumpToRunById(runId: string) {
                 </span>
                 <input
                   v-model="enq.target_env"
-                  placeholder="例如：staging-a 或 192.168.10.20（步骤 Prompt 中也可用 {env} 引用）"
+                  placeholder="例如：staging-a 或 qa-env-1（步骤 Prompt 中也可用 {env} 引用）"
                 />
               </label>
 
@@ -3665,7 +3665,7 @@ async function jumpToRunById(runId: string) {
                 :class="{ active: sourceFilter === 'external' }"
                 @click="sourceFilter = 'external'"
               >
-                Multica ({{ externalRuns.length }})
+                外部平台 ({{ externalRuns.length }})
               </button>
             </div>
           </div>
@@ -3677,7 +3677,7 @@ async function jumpToRunById(runId: string) {
           >
             {{
               sourceFilter === 'external'
-                ? '暂无外部执行记录，可在「设置 → 自动执行引擎」接入 Multica 或点击「同步外部记录」'
+                ? '暂无外部执行记录，可在「设置 → 自动执行引擎」接入外部编排平台或点击「同步外部记录」'
                 : '暂无执行记录，点击「+ 提交任务」发起'
             }}
           </div>

@@ -11,7 +11,7 @@ import type {
   Attachment,
   BranchActionJob,
   CommitCandidate,
-  GitLabRemoteCommit,
+  CodeHostRemoteCommit,
   IntegrationConnection,
   ProgressEntry,
   RunRepoTarget,
@@ -241,7 +241,7 @@ const remoteBranchOptions = ref<string[]>([])
 const loadingRemoteBranches = ref(false)
 let remoteBranchTimer: ReturnType<typeof setTimeout> | null = null
 let remoteBranchReqSeq = 0
-const remoteCommits = ref<GitLabRemoteCommit[]>([])
+const remoteCommits = ref<CodeHostRemoteCommit[]>([])
 const selectedRemoteSHAs = ref<string[]>([])
 const loadingRemoteCommits = ref(false)
 const syncingRemoteLinks = ref(false)

@@ -430,7 +430,7 @@ func BuildNativeResumeArgs(runner domain.AgentRunner, binName string, baseArgs [
 	}
 	base := strings.ToLower(filepath.Base(strings.TrimSpace(binName)))
 
-	// Codex CLI (`codex` / `codex-glm`)
+	// Codex CLI (`codex` or custom `codex-*` wrapper commands)
 	if (runner.Driver == "codex_cli" || strings.HasPrefix(base, "codex")) && len(baseArgs) > 0 && baseArgs[0] == "exec" {
 		out := []string{"exec", "resume", "--json", "--skip-git-repo-check"}
 		hasDangerBypass := false

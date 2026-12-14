@@ -4,7 +4,7 @@ import { api } from '../api/client'
 import FloatingToast from './FloatingToast.vue'
 import { askConfirm } from '../utils/confirm'
 import type {
-  GitLabProject,
+  CodeHostProject,
   IntegrationConnection,
   RepoSource,
   RepoSourceMode,
@@ -30,7 +30,7 @@ const saving = ref(false)
 const syncingId = ref('')
 const deletingId = ref('')
 const loadingProjects = ref(false)
-const remoteProjects = ref<GitLabProject[]>([])
+const remoteProjects = ref<CodeHostProject[]>([])
 const manualProjectPath = ref('')
 
 const errMsg = ref('')

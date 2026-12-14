@@ -7,8 +7,8 @@ import FloatingToast from '../components/FloatingToast.vue'
 import type {
   BoundTaskRef,
   BranchActionJob,
-  GitLabMR,
-  GitLabProject,
+  CodeHostMR,
+  CodeHostProject,
   IntegrationConnection,
   RepoSource,
   Task,
@@ -92,8 +92,8 @@ const mrFilter = reactive({
   q: '',
 })
 const mrLoading = ref(false)
-const suggestedProjects = ref<GitLabProject[]>([])
-const mergeRequests = ref<GitLabMR[]>([])
+const suggestedProjects = ref<CodeHostProject[]>([])
+const mergeRequests = ref<CodeHostMR[]>([])
 const mrLinkTaskMap = reactive<Record<string, string>>({})
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
@@ -1264,7 +1264,7 @@ async function queryCodeHostMRs() {
   }
 }
 
-async function linkMR(mr: GitLabMR) {
+async function linkMR(mr: CodeHostMR) {
   const k = `mr:${mr.id}`
   const taskId = mrLinkTaskMap[k]
   if (!selectedCodeHostId.value || !taskId) {

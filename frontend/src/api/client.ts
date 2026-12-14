@@ -23,13 +23,13 @@ import type {
   EnvLockRecord,
   ExternalRun,
   ExternalRunSyncResult,
-  GitLabMR,
-  GitLabProject,
-  GitLabRemoteCommit,
+  CodeHostMR,
+  CodeHostProject,
+  CodeHostRemoteCommit,
   IntegrationConnection,
   IssueDetail,
   IssueFollowup,
-  JiraIssueWithFollowup,
+  TrackedIssueWithFollowup,
   KnowledgeBase,
   KnowledgeDoc,
   KnowledgeDocContent,
@@ -352,7 +352,7 @@ export const api = {
 
   gitlabProjects: (connId: string, q?: string) => {
     const suffix = q ? `?q=${encodeURIComponent(q)}` : ''
-    return request<{ projects: GitLabProject[] }>(
+    return request<{ projects: CodeHostProject[] }>(
       `/api/v1/integrations/connections/${encodeURIComponent(connId)}/codehost/projects${suffix}`,
     )
   },
@@ -366,13 +366,13 @@ export const api = {
     if (params?.state) qs.set('state', params.state)
     if (params?.q) qs.set('q', params.q)
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
-    return request<{ merge_requests: GitLabMR[] }>(
+    return request<{ merge_requests: CodeHostMR[] }>(
       `/api/v1/integrations/connections/${encodeURIComponent(connId)}/codehost/mrs${suffix}`,
     )
   },
   gitlabCommits: (connId: string, project: string, branch: string) => {
     const qs = new URLSearchParams({ project, branch })
-    return request<{ commits: GitLabRemoteCommit[] }>(
+    return request<{ commits: CodeHostRemoteCommit[] }>(
       `/api/v1/integrations/connections/${encodeURIComponent(connId)}/codehost/commits?${qs.toString()}`,
     )
   },
@@ -394,7 +394,7 @@ export const api = {
     if (params?.assignee) qs.set('assignee', params.assignee)
     if (params?.q) qs.set('q', params.q)
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
-    return request<{ issues: JiraIssueWithFollowup[] }>(
+    return request<{ issues: TrackedIssueWithFollowup[] }>(
       `/api/v1/integrations/connections/${encodeURIComponent(connId)}/jira/issues${suffix}`,
     )
   },

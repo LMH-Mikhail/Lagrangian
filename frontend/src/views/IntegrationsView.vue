@@ -4,7 +4,7 @@ import { api } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
 import type {
   IntegrationConnection,
-  JiraIssueWithFollowup,
+  TrackedIssueWithFollowup,
   RunIssueRef,
   Task,
 } from '../types/models'
@@ -34,7 +34,7 @@ const jiraFilter = reactive({
   q: '',
   onlyMe: true,
 })
-const jiraIssues = ref<JiraIssueWithFollowup[]>([])
+const jiraIssues = ref<TrackedIssueWithFollowup[]>([])
 const localStateFilter = ref('')
 const followupDrafts = reactive<Record<string, { state: string; reason: string }>>({})
 const linkTaskMap = reactive<Record<string, string>>({})
@@ -180,7 +180,7 @@ async function queryJira() {
   }
 }
 
-async function saveFollowup(issue: JiraIssueWithFollowup) {
+async function saveFollowup(issue: TrackedIssueWithFollowup) {
   if (!selectedJiraId.value) return
   const draft = followupDrafts[issue.key] || { state: issue.local_state, reason: issue.reason }
   errMsg.value = ''
@@ -203,7 +203,7 @@ async function saveFollowup(issue: JiraIssueWithFollowup) {
   }
 }
 
-async function linkJiraIssue(issue: JiraIssueWithFollowup) {
+async function linkJiraIssue(issue: TrackedIssueWithFollowup) {
   const taskId = linkTaskMap[issue.key]
   if (!selectedJiraId.value || !taskId) {
     errMsg.value = '请先选择要关联的目标任务。'

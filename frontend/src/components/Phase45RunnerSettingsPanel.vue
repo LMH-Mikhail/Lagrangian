@@ -99,6 +99,7 @@ const editingOrchId = ref('')
 const orchDraftTesting = ref(false)
 const orchDraftResult = ref<{ ok: boolean; text: string } | null>(null)
 const orchForm = ref({
+  driver: 'multica',
   name: '',
   base_url: '',
   app_url: '',
@@ -112,6 +113,11 @@ const orchForm = ref({
   autopilot_filter: '',
   enabled: true,
 })
+
+function orchDriverLabel(driver: string): string {
+  if (driver === 'multica') return 'Multica'
+  return driver || '外部编排平台'
+}
 
 const healthMap = ref<Record<string, RunnerHealthCheckResult>>({})
 const checkingId = ref('')
@@ -181,6 +187,7 @@ function openCreateOrch() {
   editingOrchId.value = ''
   orchDraftResult.value = null
   orchForm.value = {
+    driver: 'multica',
     name: '',
     base_url: '',
     app_url: '',
@@ -202,6 +209,7 @@ function openEditOrch(c: IntegrationConnection) {
   orchDraftResult.value = null
   const opts = c.options || {}
   orchForm.value = {
+    driver: c.driver || 'multica',
     name: c.name,
     base_url: c.base_url,
     app_url: opts.app_url || '',
@@ -239,8 +247,9 @@ function buildOrchOptions(): Record<string, string> {
 }
 
 async function testOrchDraft() {
+  const label = orchDriverLabel(orchForm.value.driver)
   if (!orchForm.value.base_url.trim()) {
-    orchDraftResult.value = { ok: false, text: '请先填写 Multica API 服务地址' }
+    orchDraftResult.value = { ok: false, text: `请先填写 ${label} API 服务地址` }
     return
   }
   orchDraftTesting.value = true
@@ -249,8 +258,8 @@ async function testOrchDraft() {
     const res = await api.testConnectionDraft({
       connection_id: editingOrchId.value || undefined,
       kind: 'agent_orchestrator',
-      driver: 'multica',
-      name: orchForm.value.name.trim() || 'Multica',
+      driver: orchForm.value.driver || 'multica',
+      name: orchForm.value.name.trim() || label,
       base_url: orchForm.value.base_url.trim(),
       auth_type: 'pat',
       secret: orchForm.value.secret.trim(),
@@ -266,12 +275,13 @@ async function testOrchDraft() {
 }
 
 async function saveOrch() {
+  const label = orchDriverLabel(orchForm.value.driver)
   if (!orchForm.value.name.trim() || !orchForm.value.base_url.trim()) {
     errMsg.value = '请填写连接名称与 API 服务地址'
     return
   }
   if (!editingOrchId.value && !orchForm.value.secret.trim()) {
-    errMsg.value = '请填写 Multica Personal Access Token'
+    errMsg.value = `请填写 ${label} Personal Access Token`
     return
   }
   orchBusy.value = true
@@ -293,7 +303,7 @@ async function saveOrch() {
     } else {
       const created = await api.createConnection({
         kind: 'agent_orchestrator',
-        driver: 'multica',
+        driver: orchForm.value.driver || 'multica',
         name: orchForm.value.name.trim(),
         base_url: orchForm.value.base_url.trim(),
         auth_type: 'pat',
@@ -810,20 +820,20 @@ async function deleteRunner(r: AgentRunner) {
       </div>
     </div>
 
-    <!-- 3. External Agent Orchestrator Connections (Multica) -->
+    <!-- 3. External Agent Orchestrator Connections -->
     <div class="sub-card stack" style="gap: 12px">
       <div class="row" style="justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap">
         <div>
-          <strong style="font-size: 14px">外部编排平台回流（Multica · {{ orchConns.length }}）</strong>
+          <strong style="font-size: 14px">外部编排平台回流（{{ orchConns.length }}）</strong>
           <div class="muted" style="font-size: 12px; margin-top: 2px">
-            定时拉取 Multica 上与个人相关的执行记录与结论，统一呈现在「自动执行 → 执行记录」并自动进入每日进展提炼与周报。
+            定时拉取外部 Agent 编排平台（如 Multica）上与个人相关的执行记录与结论，统一呈现在「自动执行 → 执行记录」并自动进入每日进展提炼与周报。
           </div>
         </div>
-        <button class="primary" @click="openCreateOrch">+ 接入 Multica</button>
+        <button class="primary" @click="openCreateOrch">+ 接入外部编排平台</button>
       </div>
 
       <div v-if="orchConns.length === 0" class="muted" style="font-size: 13px; padding: 6px 0">
-        尚未接入外部编排平台。若夜间自动化任务运行在 Multica，可在此接入以补齐执行与周报记录。
+        尚未接入外部编排平台。若自动化任务运行在外部平台，可在此接入以补齐执行与工作报告记录。
       </div>
 
       <div v-for="c in orchConns" :key="c.id" class="conn-item stack" style="gap: 6px">
@@ -865,10 +875,10 @@ async function deleteRunner(r: AgentRunner) {
       </div>
 
       <details class="lg-disclosure">
-        <summary>可选：为 Multica Agent 挂载 Lagrangian MCP（主动上传报告附件 / 进展）</summary>
+        <summary>可选：为外部编排 Agent 挂载 Lagrangian MCP（主动上传报告附件 / 进展）</summary>
         <div class="lg-disclosure-body" style="gap: 8px">
           <span class="muted" style="font-size: 12px">
-            服务端定时拉取已能兜底采集全部状态与结论；若需要 Multica 执行 Agent 主动上传离线测试报告附件或细粒度步骤，可在 Multica Agent 的 MCP 配置中加入：
+            服务端定时拉取已能兜底采集全部状态与结论；若需要外部执行 Agent 主动上传离线测试报告附件或细粒度步骤，可在其 MCP 配置中加入：
           </span>
           <pre class="code-box">{
   "mcpServers": {
@@ -1033,33 +1043,39 @@ async function deleteRunner(r: AgentRunner) {
       </div>
     </div>
 
-    <!-- Modal: Add / Edit Multica Orchestrator Connection -->
+    <!-- Modal: Add / Edit External Orchestrator Connection -->
     <div v-if="showOrchModal" class="lg-modal-backdrop" @click.self="closeOrchModal">
       <div class="lg-modal-card runner-modal-card">
         <div class="lg-modal-head">
-          <h3>{{ editingOrchId ? '编辑 Multica 连接' : '接入 Multica 外部编排平台' }}</h3>
+          <h3>{{ editingOrchId ? `编辑 ${orchDriverLabel(orchForm.driver)} 连接` : '接入外部编排平台' }}</h3>
           <button class="ghost" @click="closeOrchModal">关闭</button>
         </div>
         <div class="lg-modal-body runner-modal-body">
           <div class="modal-section">
             <span class="modal-section-title">基础连接</span>
-            <div class="form-grid">
+            <div class="form-grid form-grid-3">
+              <label class="field">
+                <span>平台驱动 *</span>
+                <select v-model="orchForm.driver" :disabled="Boolean(editingOrchId)">
+                  <option value="multica">Multica</option>
+                </select>
+              </label>
               <label class="field">
                 <span>连接名称 *</span>
-                <input v-model="orchForm.name" placeholder="例如：团队 Multica" />
+                <input v-model="orchForm.name" :placeholder="`例如：团队 ${orchDriverLabel(orchForm.driver)}`" />
               </label>
               <label class="field">
                 <span>Personal Access Token {{ editingOrchId ? '（留空保持原凭据）' : '*' }}</span>
-                <input v-model="orchForm.secret" type="password" placeholder="粘贴 Multica PAT" />
+                <input v-model="orchForm.secret" type="password" :placeholder="`粘贴 ${orchDriverLabel(orchForm.driver)} PAT`" />
               </label>
             </div>
             <div class="form-grid">
               <label class="field">
-                <span>Multica API 地址 *</span>
+                <span>{{ orchDriverLabel(orchForm.driver) }} API 地址 *</span>
                 <input v-model="orchForm.base_url" placeholder="例如：http://host:8080" />
               </label>
               <label class="field">
-                <span>Multica Web 控制台地址（可选，用于外链跳转）</span>
+                <span>Web 控制台地址（可选，用于外链跳转）</span>
                 <input v-model="orchForm.app_url" placeholder="例如：http://host:3000" />
               </label>
             </div>
