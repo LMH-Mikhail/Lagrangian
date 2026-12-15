@@ -276,9 +276,13 @@ echo "{\"type\":\"item.completed\",\"item\":{\"id\":\"m-${STEP_NUM}\",\"type\":\
 		return string(b)
 	}
 	inv1, inv2, inv3 := readInv("1"), readInv("2"), readInv("3")
-	// Step 1: fresh session (no resume)
+	// Step 1: fresh session (no resume) and -C must receive non-empty run-artifacts dir (never empty "")
 	if strings.Contains(inv1, " resume ") {
 		t.Fatalf("step 1 should not use resume: %s", inv1)
+	}
+	artDir := filepath.Join(tmp, "run-artifacts", "run-isolate-test")
+	if !strings.Contains(inv1, "-C "+artDir) {
+		t.Fatalf("no-repo step 1 must pass non-empty artifacts dir to -C, got: %s", inv1)
 	}
 	// Step 2: default fresh session in per_step mode (must NOT resume sess-1), and must see step-01.md in prompt
 	if strings.Contains(inv2, " resume ") {
@@ -296,7 +300,6 @@ echo "{\"type\":\"item.completed\",\"item\":{\"id\":\"m-${STEP_NUM}\",\"type\":\
 	}
 
 	// Verify artifacts files were persisted cleanly outside any git repo
-	artDir := filepath.Join(tmp, "run-artifacts", "run-isolate-test")
 	for _, fn := range []string{"step-01.md", "step-02.md", "step-03.md", "INDEX.md"} {
 		if _, err := os.Stat(filepath.Join(artDir, fn)); err != nil {
 			t.Fatalf("expected artifact %s in %s: %v", fn, artDir, err)

@@ -2269,6 +2269,11 @@ func invokeAgentCLIStream(ctx context.Context, runner domain.AgentRunner, workDi
 	if hooks != nil {
 		invOpts.RunID = hooks.runID
 		invOpts.Stage = hooks.getStage()
+		if strings.TrimSpace(invOpts.WorkDir) == "" {
+			if artDir := hooks.artifactsStore().Dir(); artDir != "" {
+				invOpts.WorkDir = artDir
+			}
+		}
 		invOpts.InactivityTimeout = hooks.inactivityTimeout
 		if stepOverride := getStepInactivityOverride(ctx); stepOverride > 0 {
 			invOpts.InactivityTimeout = stepOverride
@@ -2291,7 +2296,10 @@ func invokeAgentCLIStream(ctx context.Context, runner domain.AgentRunner, workDi
 
 func invokeAgentCLIV2(ctx context.Context, opts cliInvokeOptions) (cliInvokeResult, error) {
 	runner := opts.Runner
-	workDir := opts.WorkDir
+	workDir := strings.TrimSpace(opts.WorkDir)
+	if workDir == "" {
+		workDir = os.TempDir()
+	}
 	prompt := opts.Prompt
 	tpl := strings.TrimSpace(runner.CommandTemplate)
 	if tpl == "" {
