@@ -70,3 +70,16 @@ components:
     enabled: false
     transport: http_sse
     allow_write: false
+
+progress_digest:
+  # Enable scheduled & status-change AI task progress synthesis
+  enabled: true
+  # Independently control daytime rule-based auto_sync progress drafts
+  auto_draft: true
+  # One or more local HH:MM schedule times (same-day rolling update by evidence fingerprint)
+  daily_times:
+    - "18:30"
+  # Trigger AI digest automatically when a task changes status
+  on_status_change: true
+  # Optional custom Markdown outline/instructions for AI digest
+  template: ""
