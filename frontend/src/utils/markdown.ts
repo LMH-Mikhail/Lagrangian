@@ -282,7 +282,35 @@ export function renderSafeMarkdown(raw: string): string {
   const text = (raw || '').trim()
   if (!text) return ''
   const rawHtml = marked.parse(text, { gfm: true, breaks: true, async: false }) as string
-  return DOMPurify.sanitize(rawHtml, {
+  const safe = DOMPurify.sanitize(rawHtml, {
     ADD_ATTR: ['target', 'rel'],
   })
+  if (typeof DOMParser === 'undefined') return safe
+
+  const dom = new DOMParser().parseFromString(`<div>${safe}</div>`, 'text/html')
+  const root = dom.body.firstElementChild as HTMLElement | null
+  if (!root) return safe
+
+  root.querySelectorAll('a').forEach((a) => {
+    const href = (a.getAttribute('href') || '').trim()
+    if (!href) return
+    if (/^https?:\/\//i.test(href)) {
+      a.setAttribute('target', '_blank')
+      a.setAttribute('rel', 'noopener noreferrer')
+      return
+    }
+    if (/^(mailto:|tel:|data:|blob:|#|\/api\/)/i.test(href)) {
+      return
+    }
+    // Neutralize relative/local filesystem paths so clicking them never navigates
+    // the SPA browser tab to an invalid route like /s5/ (which falls back to Orbit).
+    a.setAttribute('data-local-href', href)
+    a.setAttribute('href', '#')
+    if (!a.getAttribute('title')) {
+      a.setAttribute('title', `本地/运行产物路径：${href}`)
+    }
+    a.classList.add('local-file-link')
+  })
+
+  return root.innerHTML
 }

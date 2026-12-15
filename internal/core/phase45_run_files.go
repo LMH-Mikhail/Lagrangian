@@ -22,6 +22,7 @@ type ResolvedRunFile struct {
 	Filename string
 	MimeType string
 	IsImage  bool
+	IsDir    bool
 	Line     int
 }
 
@@ -87,21 +88,29 @@ func stripRunPathLineSuffix(raw string) (string, int) {
 }
 
 func resolveWithinSafeRoot(rootDir, candidate string) (absFile string, relPath string, ok bool) {
+	abs, rel, isDir, found := resolveWithinSafeRootEx(rootDir, candidate)
+	if !found || isDir {
+		return "", "", false
+	}
+	return abs, rel, true
+}
+
+func resolveWithinSafeRootEx(rootDir, candidate string) (absPath string, relPath string, isDir bool, ok bool) {
 	rootDir = strings.TrimSpace(rootDir)
 	if rootDir == "" {
-		return "", "", false
+		return "", "", false, false
 	}
 	rootAbs, err := filepath.Abs(rootDir)
 	if err != nil {
-		return "", "", false
+		return "", "", false, false
 	}
 	rootReal, err := filepath.EvalSymlinks(rootAbs)
 	if err != nil {
-		return "", "", false
+		return "", "", false, false
 	}
 	info, err := os.Stat(rootReal)
 	if err != nil || !info.IsDir() {
-		return "", "", false
+		return "", "", false, false
 	}
 
 	var target string
@@ -116,24 +125,24 @@ func resolveWithinSafeRoot(rootDir, candidate string) (absFile string, relPath s
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		rel2, err2 := filepath.Rel(rootReal, target)
 		if err2 != nil || rel2 == "." || rel2 == ".." || strings.HasPrefix(rel2, ".."+string(filepath.Separator)) {
-			return "", "", false
+			return "", "", false, false
 		}
 		rel = rel2
 	}
 
 	targetReal, err := filepath.EvalSymlinks(target)
 	if err != nil {
-		return "", "", false
+		return "", "", false, false
 	}
 	realRel, err := filepath.Rel(rootReal, targetReal)
 	if err != nil || realRel == "." || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) {
-		return "", "", false
+		return "", "", false, false
 	}
 	finfo, err := os.Stat(targetReal)
-	if err != nil || finfo.IsDir() {
-		return "", "", false
+	if err != nil {
+		return "", "", false, false
 	}
-	return targetReal, filepath.ToSlash(realRel), true
+	return targetReal, filepath.ToSlash(realRel), finfo.IsDir(), true
 }
 
 func (s *Service) runArchiveDir(dataDir, runID string) string {
@@ -170,8 +179,17 @@ func (s *Service) ResolveAutoRunFile(ctx context.Context, runID, rawPath string)
 
 	// 1. Direct resolution inside active worktree roots
 	for _, root := range roots {
-		if absFile, rel, ok := resolveWithinSafeRoot(root, cleanReq); ok {
+		if absFile, rel, isDir, ok := resolveWithinSafeRootEx(root, cleanReq); ok {
 			fn := filepath.Base(absFile)
+			if isDir {
+				return ResolvedRunFile{
+					AbsPath:  absFile,
+					RelPath:  rel,
+					Filename: fn,
+					MimeType: "inode/directory",
+					IsDir:    true,
+				}, nil
+			}
 			mt, isImg := detectRunFileMime(fn)
 			return ResolvedRunFile{
 				AbsPath:  absFile,
@@ -208,8 +226,17 @@ func (s *Service) ResolveAutoRunFile(ctx context.Context, runID, rawPath string)
 	}
 
 	for _, cand := range archiveCandidates {
-		if absFile, rel, ok := resolveWithinSafeRoot(archiveDir, cand); ok {
+		if absFile, rel, isDir, ok := resolveWithinSafeRootEx(archiveDir, cand); ok {
 			fn := filepath.Base(absFile)
+			if isDir {
+				return ResolvedRunFile{
+					AbsPath:  absFile,
+					RelPath:  rel,
+					Filename: fn,
+					MimeType: "inode/directory",
+					IsDir:    true,
+				}, nil
+			}
 			mt, isImg := detectRunFileMime(fn)
 			return ResolvedRunFile{
 				AbsPath:  absFile,

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { api, attachmentAccessURL } from '../api/client'
+import { api, attachmentAccessURL, runFileAccessURL } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
 import MarkdownAttachmentPreview from '../components/MarkdownAttachmentPreview.vue'
 import { askConfirm } from '../utils/confirm'
@@ -244,6 +244,74 @@ const wikiPreviewModalOpen = ref(false)
 const wikiPreviewLoading = ref(false)
 const wikiPreviewError = ref('')
 const wikiPreviewPage = ref<WikiPage | null>(null)
+
+const runFileModal = reactive({
+  open: false,
+  runId: '',
+  rawPath: '',
+  title: '',
+  relPath: '',
+  loading: false,
+  error: '',
+  content: '',
+  isDir: false,
+  entries: [] as Array<{ name: string; rel_path: string; kind: string; size: number }>,
+  downloadURL: '',
+})
+
+function extractRunIdFromProgress(p: ProgressEntry): string {
+  const combined = `${p.title || ''}\n${p.body || ''}`
+  const m = combined.match(/\brun-[0-9a-f]{6,}\b/i)
+  return m ? m[0] : ''
+}
+
+async function openProgressRunFilePreview(runId: string, rawPath: string, titleHint = '') {
+  runFileModal.open = true
+  runFileModal.runId = runId
+  runFileModal.rawPath = rawPath
+  runFileModal.title = titleHint || rawPath
+  runFileModal.relPath = rawPath
+  runFileModal.loading = true
+  runFileModal.error = ''
+  runFileModal.content = ''
+  runFileModal.isDir = false
+  runFileModal.entries = []
+  runFileModal.downloadURL = runFileAccessURL(runId, rawPath, true)
+  try {
+    const res = await api.getAutoRunFileText(runId, rawPath)
+    const anyRes = res as unknown as {
+      filename?: string
+      rel_path?: string
+      content?: string
+      is_dir?: boolean
+      entries?: Array<{ name: string; rel_path: string; kind: string; size: number }>
+    }
+    runFileModal.title = titleHint || anyRes.filename || rawPath
+    runFileModal.relPath = anyRes.rel_path || rawPath
+    runFileModal.content = anyRes.content || ''
+    runFileModal.isDir = !!anyRes.is_dir
+    runFileModal.entries = anyRes.entries || []
+  } catch (err) {
+    runFileModal.error = err instanceof Error ? err.message : '读取运行产物失败'
+  } finally {
+    runFileModal.loading = false
+  }
+}
+
+function onProgressMarkdownClick(ev: MouseEvent, p: ProgressEntry) {
+  const target = ev.target as HTMLElement | null
+  const linkEl = target?.closest('a[data-local-href]') as HTMLAnchorElement | null
+  if (!linkEl) return
+  ev.preventDefault()
+  const localHref = (linkEl.getAttribute('data-local-href') || '').trim()
+  if (!localHref) return
+  const runId = extractRunIdFromProgress(p)
+  if (runId) {
+    void openProgressRunFilePreview(runId, localHref, (linkEl.textContent || '').trim())
+  } else {
+    noticeMsg.value = `该链接为相对/本地路径（${localHref}），未关联自动执行记录，无法在浏览器直接打开。`
+  }
+}
 const showRemoteCommits = ref(false)
 const remoteForm = reactive({
   connection_id: '',
@@ -1601,6 +1669,7 @@ async function unlinkAgentThread(threadId: string) {
               <div
                 v-if="p.body"
                 class="progress-body progress-md"
+                @click="onProgressMarkdownClick($event, p)"
                 v-html="renderSafeMarkdown(p.body)"
               />
               <div v-if="p.attachments?.length" class="progress-attachments stack" style="gap: 10px">
@@ -2520,6 +2589,63 @@ async function unlinkAgentThread(threadId: string) {
             </div>
             <div class="progress-md" v-html="renderSafeMarkdown(wikiPreviewPage.markdown || '')" />
           </template>
+        </div>
+      </div>
+    </div>
+
+    <!-- Run Artifact File / Directory Preview Modal (from Progress Markdown links) -->
+    <div v-if="runFileModal.open" class="lg-modal-backdrop" @click.self="runFileModal.open = false">
+      <div class="lg-modal-card" style="max-width: 920px; width: 92vw; max-height: 88vh; display: flex; flex-direction: column">
+        <div class="lg-modal-head">
+          <div class="row" style="gap: 8px; flex-wrap: wrap">
+            <h3 style="margin: 0">{{ runFileModal.title }}</h3>
+            <code class="muted" style="font-size: 12px">{{ runFileModal.runId }} / {{ runFileModal.relPath }}</code>
+          </div>
+          <div class="row" style="gap: 6px">
+            <a
+              v-if="!runFileModal.isDir && runFileModal.downloadURL"
+              :href="runFileModal.downloadURL"
+              class="btn ghost"
+              style="font-size: 12px; text-decoration: none"
+            >
+              下载文件
+            </a>
+            <button class="ghost" @click="runFileModal.open = false">关闭</button>
+          </div>
+        </div>
+        <div class="lg-modal-body stack" style="overflow-y: auto; flex: 1; gap: 10px">
+          <div v-if="runFileModal.error" style="color: var(--accent-rose); font-size: 13px">
+            {{ runFileModal.error }}
+          </div>
+          <div v-else-if="runFileModal.loading" class="muted" style="padding: 24px 0; text-align: center">
+            正在读取运行产物…
+          </div>
+          <template v-else-if="runFileModal.isDir">
+            <div class="muted" style="font-size: 12px">点击下方文件直接预览或下载：</div>
+            <div v-if="!runFileModal.entries.length" class="muted">目录为空。</div>
+            <div
+              v-for="item in runFileModal.entries"
+              :key="item.rel_path"
+              class="row commit-row"
+              style="justify-content: space-between; cursor: pointer"
+              @click="openProgressRunFilePreview(runFileModal.runId, item.rel_path, item.name)"
+            >
+              <div class="row" style="gap: 8px">
+                <span class="badge">{{ item.kind === 'dir' ? '目录' : '文件' }}</span>
+                <code>{{ item.name }}</code>
+              </div>
+              <span class="muted" style="font-size: 12px">{{ item.kind === 'dir' ? '进入 →' : `${item.size} bytes` }}</span>
+            </div>
+          </template>
+          <div
+            v-else-if="/\.md$/i.test(runFileModal.relPath)"
+            class="progress-md"
+            v-html="renderSafeMarkdown(runFileModal.content)"
+          />
+          <pre
+            v-else
+            style="margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12.5px; line-height: 1.55"
+          >{{ runFileModal.content }}</pre>
         </div>
       </div>
     </div>

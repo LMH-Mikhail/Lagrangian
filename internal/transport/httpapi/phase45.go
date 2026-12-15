@@ -304,6 +304,58 @@ func (s *Server) handleGetAutoRunFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if resolved.IsDir {
+		entries, derr := os.ReadDir(resolved.AbsPath)
+		if derr != nil {
+			writeError(w, http.StatusNotFound, "not_found", "读取目录失败")
+			return
+		}
+		var sb strings.Builder
+		sb.WriteString("# 目录：" + resolved.RelPath + "/\n\n")
+		var items []map[string]any
+		for _, de := range entries {
+			name := de.Name()
+			relItem := strings.TrimRight(resolved.RelPath, "/") + "/" + name
+			size := int64(0)
+			if fi, ferr := de.Info(); ferr == nil {
+				size = fi.Size()
+			}
+			kind := "file"
+			if de.IsDir() {
+				kind = "dir"
+				sb.WriteString("- [DIR] " + name + "/\n")
+			} else {
+				sb.WriteString("- " + name + " (" + strconv.FormatInt(size, 10) + " bytes)\n")
+			}
+			items = append(items, map[string]any{
+				"name":     name,
+				"rel_path": relItem,
+				"kind":     kind,
+				"size":     size,
+			})
+		}
+		content := sb.String()
+		if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("format")), "json") {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"filename":    resolved.Filename,
+				"rel_path":    resolved.RelPath,
+				"mime_type":   "inode/directory",
+				"is_image":    false,
+				"is_dir":      true,
+				"entries":     items,
+				"line":        0,
+				"content":     content,
+				"total_lines": strings.Count(content, "\n") + 1,
+				"truncated":   false,
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(content))
+		return
+	}
+
 	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("format")), "json") {
 		const maxPreviewBytes = 256 * 1024
 		f, err := os.Open(resolved.AbsPath)
