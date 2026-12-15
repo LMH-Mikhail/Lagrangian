@@ -155,7 +155,7 @@ const selectedRunId = ref('')
 const selectedDetail = ref<AutoRunDetail | null>(null)
 const detailLoading = ref(false)
 const expandedStage = ref('')
-const manualCollapsedStage = ref('')
+const userOverrideStage = ref(false)
 
 // Pre-submission lightweight preflight state
 const preflight = ref<RunPreflightResult | null>(null)
@@ -393,14 +393,15 @@ watch(
 )
 
 function toggleStageExpand(stageKey: string) {
+  const runningStage = (selectedDetail.value?.stages || []).find((s) => s.status === 'running')
   if (expandedStage.value === stageKey) {
     expandedStage.value = ''
-    manualCollapsedStage.value = stageKey
+    userOverrideStage.value = true
   } else {
     expandedStage.value = stageKey
-    if (manualCollapsedStage.value === stageKey) {
-      manualCollapsedStage.value = ''
-    }
+    // Resume auto-follow only when the user explicitly expands the currently running stage;
+    // keep manual focus pinned when viewing any completed/pending step.
+    userOverrideStage.value = !(runningStage && runningStage.stage === stageKey)
   }
 }
 
@@ -1319,15 +1320,18 @@ async function selectRun(id: string, silent = false) {
   const switched = selectedRunId.value !== id
   selectedRunId.value = id
   if (switched) {
-    manualCollapsedStage.value = ''
+    userOverrideStage.value = false
+    expandedStage.value = ''
   }
   if (!silent) detailLoading.value = true
   try {
     const det = await api.getAutoRun(id)
     selectedDetail.value = det
     const runningStage = (det.stages || []).find((s) => s.status === 'running')
-    if (runningStage && manualCollapsedStage.value !== runningStage.stage) {
+    if (runningStage && !userOverrideStage.value) {
       expandedStage.value = runningStage.stage
+    }
+    if (runningStage && expandedStage.value === runningStage.stage) {
       void nextTick(() => {
         const el = document.querySelector('.stage-log-live') as HTMLElement | null
         if (el) {
