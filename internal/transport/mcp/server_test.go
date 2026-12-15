@@ -89,10 +89,23 @@ func TestMCPKnowledgeNameResolutionDocsAndProgressStepKey(t *testing.T) {
 		t.Fatalf("CreateKnowledgeBase: %v", err)
 	}
 
-	// 1. ToolCatalog includes all 18 tools when allowWrite=true
+	// 1. ToolCatalog includes all 22 tools when allowWrite=true (including 4 Wiki tools)
 	tools := gw.ToolCatalog(true)
-	if len(tools) != 18 {
-		t.Fatalf("expected 18 MCP tools when allowWrite=true, got %d", len(tools))
+	if len(tools) != 22 {
+		t.Fatalf("expected 22 MCP tools when allowWrite=true, got %d", len(tools))
+	}
+	roTools := gw.ToolCatalog(false)
+	var sawWikiSearch, sawWikiCreate bool
+	for _, tl := range roTools {
+		if tl.Name == "lagrangian_wiki_search" {
+			sawWikiSearch = true
+		}
+		if tl.Name == "lagrangian_wiki_create_page" {
+			sawWikiCreate = true
+		}
+	}
+	if !sawWikiSearch || sawWikiCreate {
+		t.Fatalf("expected read-only catalog to include wiki_search and exclude wiki_create_page")
 	}
 
 	// 2. List docs using Chinese KB name + prefix filter

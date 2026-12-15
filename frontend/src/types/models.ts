@@ -361,7 +361,7 @@ export interface RemoteLink {
 export interface KnowledgeBase {
   id: string
   name: string
-  source_type: 'local_dir' | 'remote_git' | string
+  source_type: 'local_dir' | 'remote_git' | 'wiki' | string
   location: string
   branch: string
   has_secret: boolean
@@ -373,6 +373,43 @@ export interface KnowledgeBase {
   doc_count: number
   created_at: string
   updated_at: string
+}
+
+export interface WikiSpace {
+  id: string
+  key: string
+  name: string
+  type?: string
+  homepage_id?: string
+  web_url?: string
+}
+
+export interface WikiPageSummary {
+  page_id: string
+  space_key: string
+  space_name?: string
+  title: string
+  excerpt?: string
+  version?: number
+  updated_at?: string
+  web_url?: string
+}
+
+export interface WikiPage {
+  page_id: string
+  space_key: string
+  space_name?: string
+  parent_id?: string
+  ancestor_titles?: string[]
+  title: string
+  version: number
+  updated_at?: string
+  updated_by?: string
+  web_url?: string
+  markdown: string
+  raw_storage?: string
+  has_complex_macros: boolean
+  complex_macros?: string[]
 }
 
 export interface KnowledgeDoc {

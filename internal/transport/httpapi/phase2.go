@@ -50,6 +50,9 @@ func (s *Server) registerPhase2Routes() {
 	s.mux.HandleFunc("PUT /api/v1/knowledge/bases/{id}/doc", s.auth(s.handleSaveKnowledgeDoc))
 	s.mux.HandleFunc("DELETE /api/v1/knowledge/bases/{id}/doc", s.auth(s.handleDeleteKnowledgeDoc))
 	s.mux.HandleFunc("GET /api/v1/knowledge/search", s.auth(s.handleSearchKnowledge))
+
+	// External Wiki online search/read/create/update endpoints
+	s.registerWikiRoutes()
 }
 
 // --- Connection Handlers ---

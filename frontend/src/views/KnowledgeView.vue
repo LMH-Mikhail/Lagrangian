@@ -4,11 +4,14 @@ import { api } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
 import KnowledgeGraphView from '../components/KnowledgeGraphView.vue'
 import type {
+  IntegrationConnection,
   KnowledgeBase,
   KnowledgeDoc,
   KnowledgeDocContent,
   KnowledgeGraph,
   KnowledgeSearchHit,
+  WikiPage,
+  WikiPageSummary,
 } from '../types/models'
 import { renderKnowledgeMarkdown, resolveWikiTarget } from '../utils/markdown'
 import { renderMermaidBlocks } from '../utils/mermaid'
@@ -205,8 +208,27 @@ const activeKB = computed(() =>
 )
 
 const canEditActiveKB = computed(
-  () => !!activeKB.value && !activeKB.value.readonly,
+  () => !!activeKB.value && !activeKB.value.readonly && activeKB.value.source_type !== 'wiki',
 )
+
+const activeWikiMeta = computed(() => {
+  if (!activeDoc.value || activeKB.value?.source_type !== 'wiki') return null
+  const fm = new Map<string, string>()
+  for (const item of renderedDoc.value.frontmatter) {
+    fm.set(item.key, Array.isArray(item.value) ? item.value.join(', ') : item.value)
+  }
+  const pageId = fm.get('wiki_page_id') || ''
+  if (!pageId) return null
+  return {
+    pageId,
+    connectionId: fm.get('wiki_connection_id') || activeKB.value.location || '',
+    spaceKey: fm.get('wiki_space') || '',
+    version: fm.get('wiki_version') || '',
+    webUrl: fm.get('wiki_url') || '',
+    hasComplexMacros: fm.get('wiki_has_complex_macros') === 'true',
+    complexMacros: fm.get('wiki_complex_macros') || '',
+  }
+})
 
 const renderedDoc = computed(() => {
   if (!activeDoc.value) {
@@ -531,7 +553,189 @@ watch(
   },
 )
 
-onMounted(loadBases)
+onMounted(() => {
+  void loadBases()
+  void loadWikiConnections()
+})
+
+// --- External Wiki Online Search, Read, Create & Update ---
+const wikiConnections = ref<IntegrationConnection[]>([])
+const searchMode = ref<'local' | 'wiki'>('local')
+const selectedWikiConnId = ref('')
+const wikiSearchSpace = ref('')
+const wikiSearchHits = ref<WikiPageSummary[]>([])
+const wikiSearching = ref(false)
+const wikiHasSearched = ref(false)
+const wikiSearchCollapsed = ref(false)
+
+const wikiModalOpen = ref(false)
+const wikiModalMode = ref<'read' | 'edit' | 'create'>('read')
+const wikiModalLoading = ref(false)
+const wikiModalSaving = ref(false)
+const wikiModalError = ref('')
+const activeWikiPage = ref<WikiPage | null>(null)
+const wikiEditForm = reactive({
+  connection_id: '',
+  space_key: '',
+  parent_page_id: '',
+  title: '',
+  content_format: 'markdown' as 'markdown' | 'storage',
+  content: '',
+  version_message: '',
+  force_overwrite_macros: false,
+})
+
+const renderedWikiPreviewHTML = computed(() => {
+  if (!activeWikiPage.value) return ''
+  return renderKnowledgeMarkdown(activeWikiPage.value.markdown || '', `${activeWikiPage.value.title}.md`, []).html
+})
+
+async function loadWikiConnections() {
+  try {
+    const res = await api.listConnections('wiki_provider')
+    wikiConnections.value = (res.connections || []).filter((c) => c.enabled)
+    if (!selectedWikiConnId.value && wikiConnections.value.length > 0) {
+      selectedWikiConnId.value = wikiConnections.value[0].id
+    }
+  } catch {
+    // ignore if none configured
+  }
+}
+
+async function runWikiSearchOrOpen() {
+  const q = searchQuery.value.trim()
+  if (!q) {
+    wikiSearchHits.value = []
+    wikiHasSearched.value = false
+    return
+  }
+  const connId = selectedWikiConnId.value || wikiConnections.value[0]?.id || ''
+  // Direct open if user pasted a URL or numeric page ID
+  if (/^https?:\/\//i.test(q) || /^\d+$/.test(q)) {
+    await openWikiPageModal(q, connId, 'read')
+    return
+  }
+  wikiSearching.value = true
+  errMsg.value = ''
+  try {
+    const res = await api.searchWikiPages(q, {
+      connectionId: connId,
+      spaceKey: wikiSearchSpace.value.trim(),
+      limit: 30,
+    })
+    wikiSearchHits.value = res.pages || []
+    wikiHasSearched.value = true
+    wikiSearchCollapsed.value = false
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : 'Wiki 在线检索失败'
+  } finally {
+    wikiSearching.value = false
+  }
+}
+
+async function openWikiPageModal(pageIdOrUrl: string, connId?: string, initialMode: 'read' | 'edit' = 'read') {
+  const cid = connId || selectedWikiConnId.value || wikiConnections.value[0]?.id || ''
+  wikiModalOpen.value = true
+  wikiModalMode.value = initialMode
+  wikiModalLoading.value = true
+  wikiModalError.value = ''
+  activeWikiPage.value = null
+  try {
+    const page = await api.getWikiPage(pageIdOrUrl, cid)
+    activeWikiPage.value = page
+    wikiEditForm.connection_id = cid
+    wikiEditForm.space_key = page.space_key
+    wikiEditForm.parent_page_id = page.parent_id || ''
+    wikiEditForm.title = page.title
+    wikiEditForm.version_message = ''
+    wikiEditForm.force_overwrite_macros = false
+    if (page.has_complex_macros && page.raw_storage) {
+      wikiEditForm.content_format = 'storage'
+      wikiEditForm.content = page.raw_storage
+    } else {
+      wikiEditForm.content_format = 'markdown'
+      wikiEditForm.content = page.markdown
+    }
+  } catch (err) {
+    wikiModalError.value = err instanceof Error ? err.message : '加载 Wiki 页面失败'
+  } finally {
+    wikiModalLoading.value = false
+  }
+}
+
+function openCreateWikiPageModal() {
+  const cid = selectedWikiConnId.value || wikiConnections.value[0]?.id || ''
+  wikiModalOpen.value = true
+  wikiModalMode.value = 'create'
+  wikiModalLoading.value = false
+  wikiModalError.value = ''
+  activeWikiPage.value = null
+  wikiEditForm.connection_id = cid
+  wikiEditForm.space_key = wikiSearchSpace.value.trim() || (activeKB.value?.source_type === 'wiki' ? activeKB.value.branch.split(':')[0] || '' : '')
+  wikiEditForm.parent_page_id = ''
+  wikiEditForm.title = ''
+  wikiEditForm.content_format = 'markdown'
+  wikiEditForm.content = '# 新文档\n\n'
+  wikiEditForm.version_message = ''
+  wikiEditForm.force_overwrite_macros = false
+}
+
+function switchWikiEditFormat(fmt: 'markdown' | 'storage') {
+  wikiEditForm.content_format = fmt
+  if (activeWikiPage.value) {
+    wikiEditForm.content = fmt === 'storage'
+      ? (activeWikiPage.value.raw_storage || activeWikiPage.value.markdown)
+      : activeWikiPage.value.markdown
+  }
+}
+
+async function submitWikiModal() {
+  wikiModalSaving.value = true
+  wikiModalError.value = ''
+  try {
+    if (wikiModalMode.value === 'create') {
+      if (!wikiEditForm.space_key.trim() || !wikiEditForm.title.trim()) {
+        wikiModalError.value = '请填写目标空间 Key 和页面标题。'
+        return
+      }
+      const created = await api.createWikiPage({
+        connection_id: wikiEditForm.connection_id,
+        space_key: wikiEditForm.space_key.trim(),
+        parent_page_id: wikiEditForm.parent_page_id.trim(),
+        title: wikiEditForm.title.trim(),
+        content: wikiEditForm.content,
+        content_format: wikiEditForm.content_format,
+      })
+      activeWikiPage.value = created
+      wikiModalMode.value = 'read'
+      noticeMsg.value = `已在 Wiki 空间 ${created.space_key} 创建页面「${created.title}」（v${created.version}）。`
+      await loadBases()
+      emit('changed')
+    } else if (wikiModalMode.value === 'edit' && activeWikiPage.value) {
+      const updated = await api.updateWikiPage(activeWikiPage.value.page_id, {
+        connection_id: wikiEditForm.connection_id,
+        title: wikiEditForm.title.trim() || activeWikiPage.value.title,
+        content: wikiEditForm.content,
+        content_format: wikiEditForm.content_format,
+        expected_version: activeWikiPage.value.version,
+        version_message: wikiEditForm.version_message.trim(),
+        force_overwrite_macros: wikiEditForm.force_overwrite_macros,
+      })
+      activeWikiPage.value = updated
+      wikiModalMode.value = 'read'
+      noticeMsg.value = `已更新 Wiki 页面「${updated.title}」至 v${updated.version}。`
+      await loadBases()
+      if (activeDoc.value) {
+        await openDoc(activeDoc.value.doc.kb_id, activeDoc.value.doc.rel_path)
+      }
+      emit('changed')
+    }
+  } catch (err) {
+    wikiModalError.value = err instanceof Error ? err.message : '保存 Wiki 页面失败'
+  } finally {
+    wikiModalSaving.value = false
+  }
+}
 
 async function loadBases() {
   errMsg.value = ''
@@ -763,6 +967,9 @@ function clearSearch() {
   searchHits.value = []
   hasSearched.value = false
   searchPanelCollapsed.value = false
+  wikiSearchHits.value = []
+  wikiHasSearched.value = false
+  wikiSearchCollapsed.value = false
 }
 </script>
 
@@ -796,22 +1003,83 @@ function clearSearch() {
         </div>
       </div>
 
-      <div class="row" style="flex-wrap: wrap">
+      <div class="row" style="flex-wrap: wrap; gap: 8px">
+        <div v-if="wikiConnections.length > 0" class="mode-switch">
+          <button :class="{ active: searchMode === 'local' }" @click="searchMode = 'local'">本地索引</button>
+          <button :class="{ active: searchMode === 'wiki' }" @click="searchMode = 'wiki'">Wiki 在线</button>
+        </div>
         <input
           v-model="searchQuery"
-          placeholder="输入关键词进行跨知识库全文检索（支持中英文）…"
+          :placeholder="
+            searchMode === 'wiki'
+              ? '输入关键词在线检索 Confluence，或直接粘贴页面 URL / Page ID 打开…'
+              : '输入关键词进行跨知识库全文检索（支持中英文）…'
+          "
           style="flex: 1; min-width: 240px"
-          @keyup.enter="runSearch"
+          @keyup.enter="searchMode === 'wiki' ? runWikiSearchOrOpen() : runSearch()"
         />
-        <select v-model="searchKBScope" style="width: 200px">
-          <option value="">全部知识库</option>
-          <option v-for="kb in bases" :key="kb.id" :value="kb.id">{{ kb.name }}</option>
-        </select>
-        <button class="primary" @click="runSearch">全文检索</button>
-        <button v-if="hasSearched" class="ghost" @click="clearSearch">清除结果</button>
+        <template v-if="searchMode === 'local'">
+          <select v-model="searchKBScope" style="width: 200px">
+            <option value="">全部知识库</option>
+            <option v-for="kb in bases" :key="kb.id" :value="kb.id">{{ kb.name }}</option>
+          </select>
+          <button class="primary" @click="runSearch">全文检索</button>
+        </template>
+        <template v-else>
+          <select v-if="wikiConnections.length > 1" v-model="selectedWikiConnId" style="width: 160px">
+            <option v-for="wc in wikiConnections" :key="wc.id" :value="wc.id">{{ wc.name }}</option>
+          </select>
+          <input
+            v-model="wikiSearchSpace"
+            placeholder="空间 Key（可选）"
+            style="width: 130px"
+            @keyup.enter="runWikiSearchOrOpen"
+          />
+          <button class="primary" :disabled="wikiSearching" @click="runWikiSearchOrOpen">
+            {{ wikiSearching ? '检索中…' : '在线检索/打开' }}
+          </button>
+          <button type="button" @click="openCreateWikiPageModal">+ 新建 Wiki 页</button>
+        </template>
+        <button v-if="hasSearched || wikiHasSearched" class="ghost" @click="clearSearch">清除结果</button>
       </div>
 
-      <div v-if="hasSearched" class="search-panel stack">
+      <div v-if="searchMode === 'wiki' && wikiHasSearched" class="search-panel stack">
+        <div class="row" style="justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap">
+          <div class="muted" style="font-size: 12px">
+            Wiki 在线检索「{{ searchQuery }}」命中 {{ wikiSearchHits.length }} 篇页面
+          </div>
+          <button
+            v-if="wikiSearchHits.length > 0"
+            type="button"
+            class="ghost"
+            style="padding: 3px 10px; font-size: 12px"
+            @click="wikiSearchCollapsed = !wikiSearchCollapsed"
+          >
+            {{ wikiSearchCollapsed ? `展开结果 (${wikiSearchHits.length})` : '收起结果' }}
+          </button>
+        </div>
+        <div v-if="wikiSearchHits.length === 0" class="muted">未在 Wiki 命中任何页面。</div>
+        <div v-else-if="!wikiSearchCollapsed" class="search-hits-scroll stack">
+          <div
+            v-for="hit in wikiSearchHits"
+            :key="hit.page_id"
+            class="hit-row"
+            @click="openWikiPageModal(hit.page_id, selectedWikiConnId, 'read')"
+          >
+            <div class="row" style="justify-content: space-between; gap: 8px">
+              <strong>{{ hit.title }}</strong>
+              <div class="row" style="gap: 6px; flex-shrink: 0">
+                <span class="badge">{{ hit.space_key }}</span>
+                <span v-if="hit.version" class="badge">v{{ hit.version }}</span>
+                <code class="muted" style="font-size: 11px">#{{ hit.page_id }}</code>
+              </div>
+            </div>
+            <div v-if="hit.excerpt" class="muted" style="font-size: 12px; margin-top: 4px">{{ hit.excerpt }}</div>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="searchMode === 'local' && hasSearched" class="search-panel stack">
         <div class="row" style="justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap">
           <div class="muted" style="font-size: 12px">
             检索「{{ searchQuery }}」命中 {{ searchHits.length }} 篇文档
@@ -882,10 +1150,12 @@ function clearSearch() {
         </div>
 
         <div v-if="activeKB" class="row" style="flex-wrap: wrap">
-          <span class="badge">{{ activeKB.source_type === 'local_dir' ? '本地目录' : '远端 Git' }}</span>
-          <span class="badge">{{ activeKB.readonly ? '只读' : '可编辑' }}</span>
+          <span class="badge">
+            {{ activeKB.source_type === 'local_dir' ? '本地目录' : activeKB.source_type === 'wiki' ? 'Wiki 空间' : '远端 Git' }}
+          </span>
+          <span class="badge">{{ activeKB.source_type === 'wiki' ? '镜像同步' : activeKB.readonly ? '只读' : '可编辑' }}</span>
           <span v-if="activeKB.last_commit_sha" class="badge">
-            <code>{{ activeKB.last_commit_sha.slice(0, 8) }}</code>
+            <code>{{ activeKB.last_commit_sha.slice(0, 12) }}</code>
           </span>
         </div>
 
@@ -1042,7 +1312,26 @@ function clearSearch() {
                 {{ showToc ? '隐藏大纲' : '显示大纲' }}
               </button>
 
-              <span v-if="!canEditActiveKB" class="badge">只读</span>
+              <template v-if="activeWikiMeta">
+                <a
+                  v-if="activeWikiMeta.webUrl"
+                  :href="activeWikiMeta.webUrl"
+                  target="_blank"
+                  rel="noopener"
+                  class="btn ghost"
+                  style="font-size: 12px; text-decoration: none"
+                >
+                  原站打开 ↗
+                </a>
+                <button
+                  class="primary"
+                  style="font-size: 12px"
+                  @click="openWikiPageModal(activeWikiMeta.pageId, activeWikiMeta.connectionId, 'edit')"
+                >
+                  在线编辑回写 Wiki
+                </button>
+              </template>
+              <span v-else-if="!canEditActiveKB" class="badge">只读</span>
               <button
                 v-else
                 class="primary"
@@ -1217,6 +1506,146 @@ function clearSearch() {
           :style="{ transform: `translate(${mermaidPanX}px, ${mermaidPanY}px) scale(${mermaidZoom})` }"
           v-html="mermaidLightboxSvg"
         />
+      </div>
+    </div>
+
+    <!-- External Wiki Online Read / Edit / Create Modal -->
+    <div v-if="wikiModalOpen" class="lg-modal-backdrop" @click.self="wikiModalOpen = false">
+      <div class="lg-modal-card" style="max-width: 960px; width: 92vw; max-height: 90vh; display: flex; flex-direction: column">
+        <div class="lg-modal-head">
+          <div class="row" style="gap: 8px; flex-wrap: wrap; min-width: 0">
+            <h3 style="margin: 0">
+              {{
+                wikiModalMode === 'create'
+                  ? '新建 Wiki 页面'
+                  : activeWikiPage?.title || 'Wiki 页面'
+              }}
+            </h3>
+            <span v-if="activeWikiPage" class="badge">{{ activeWikiPage.space_key }}</span>
+            <span v-if="activeWikiPage" class="badge">v{{ activeWikiPage.version }}</span>
+            <span v-if="activeWikiPage" class="badge">#{{ activeWikiPage.page_id }}</span>
+            <a
+              v-if="activeWikiPage?.web_url"
+              :href="activeWikiPage.web_url"
+              target="_blank"
+              rel="noopener"
+              style="font-size: 12px"
+            >
+              原站查看 ↗
+            </a>
+          </div>
+          <div class="row" style="gap: 6px">
+            <template v-if="activeWikiPage && wikiModalMode !== 'create'">
+              <button
+                :class="{ primary: wikiModalMode === 'read' }"
+                @click="wikiModalMode = 'read'"
+              >
+                预览
+              </button>
+              <button
+                :class="{ primary: wikiModalMode === 'edit' }"
+                @click="wikiModalMode = 'edit'"
+              >
+                编辑回写
+              </button>
+            </template>
+            <button class="ghost" @click="wikiModalOpen = false">关闭</button>
+          </div>
+        </div>
+
+        <div class="lg-modal-body stack" style="overflow-y: auto; flex: 1; gap: 12px">
+          <div v-if="wikiModalError" style="color: var(--accent-rose); font-size: 13px; padding: 8px 10px; border: 1px solid var(--accent-rose); border-radius: 8px">
+            {{ wikiModalError }}
+          </div>
+          <div v-if="wikiModalLoading" class="muted" style="padding: 24px 0; text-align: center">
+            正在从 Wiki 加载最新页面内容…
+          </div>
+
+          <template v-else-if="wikiModalMode === 'read' && activeWikiPage">
+            <div
+              v-if="activeWikiPage.has_complex_macros"
+              style="font-size: 12px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--accent-amber, #d29922); color: var(--accent-amber, #d29922)"
+            >
+              检测到复杂 Confluence 宏/布局（{{ (activeWikiPage.complex_macros || []).join(', ') }}）。如需修改请切到「编辑回写」并使用原始 Storage XHTML 模式以保留原排版。
+            </div>
+            <div class="markdown-body" v-html="renderedWikiPreviewHTML" />
+          </template>
+
+          <template v-else-if="wikiModalMode === 'create' || wikiModalMode === 'edit'">
+            <div v-if="wikiModalMode === 'create'" class="grid-3-even">
+              <label v-if="wikiConnections.length > 1" class="field">
+                <span>Wiki 连接</span>
+                <select v-model="wikiEditForm.connection_id">
+                  <option v-for="wc in wikiConnections" :key="wc.id" :value="wc.id">{{ wc.name }}</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>目标空间 Key（必填）</span>
+                <input v-model="wikiEditForm.space_key" placeholder="例如：ENG" />
+              </label>
+              <label class="field">
+                <span>父页面 ID（可选）</span>
+                <input v-model="wikiEditForm.parent_page_id" placeholder="留空创建到空间顶层" />
+              </label>
+            </div>
+
+            <div class="grid-even">
+              <label class="field">
+                <span>页面标题</span>
+                <input v-model="wikiEditForm.title" placeholder="输入 Wiki 页面标题" />
+              </label>
+              <label class="field">
+                <span>编辑格式</span>
+                <select
+                  :value="wikiEditForm.content_format"
+                  @change="switchWikiEditFormat(($event.target as HTMLSelectElement).value as 'markdown' | 'storage')"
+                >
+                  <option value="markdown">Markdown（自动转为 Confluence XHTML）</option>
+                  <option value="storage">原始 Storage XHTML（保留复杂宏）</option>
+                </select>
+              </label>
+            </div>
+
+            <div
+              v-if="wikiModalMode === 'edit' && activeWikiPage?.has_complex_macros && wikiEditForm.content_format === 'markdown'"
+              class="stack"
+              style="gap: 6px; font-size: 12px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--accent-amber, #d29922); color: var(--accent-amber, #d29922)"
+            >
+              <span>
+                警告：当前页面包含复杂宏（{{ (activeWikiPage.complex_macros || []).join(', ') }}），直接用 Markdown 保存会被拦截以防破坏排版；推荐切换上方「编辑格式」为「原始 Storage XHTML」。
+              </span>
+              <label class="row" style="gap: 6px; cursor: pointer">
+                <input v-model="wikiEditForm.force_overwrite_macros" type="checkbox" style="width: auto" />
+                <span>我确认知晓风险，仍以 Markdown 强制覆盖原页面</span>
+              </label>
+            </div>
+
+            <textarea
+              v-model="wikiEditForm.content"
+              rows="18"
+              class="md-editor"
+              :placeholder="wikiEditForm.content_format === 'storage' ? '输入 Confluence Storage XHTML…' : '输入 Markdown 正文…'"
+            />
+
+            <label v-if="wikiModalMode === 'edit'" class="field">
+              <span>版本变更说明（可选）</span>
+              <input v-model="wikiEditForm.version_message" placeholder="例如：补充部署与验收说明" />
+            </label>
+          </template>
+        </div>
+
+        <div v-if="wikiModalMode === 'create' || wikiModalMode === 'edit'" class="lg-modal-foot">
+          <button class="ghost" @click="wikiModalOpen = false">取消</button>
+          <button class="primary" :disabled="wikiModalSaving" @click="submitWikiModal">
+            {{
+              wikiModalSaving
+                ? '提交中…'
+                : wikiModalMode === 'create'
+                  ? '创建到 Wiki'
+                  : `保存回写 Wiki（基于 v${activeWikiPage?.version || 0}）`
+            }}
+          </button>
+        </div>
       </div>
     </div>
   </div>

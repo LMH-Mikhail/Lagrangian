@@ -61,6 +61,8 @@ func inferDriverKind(kind, driver string) (string, error) {
 			k = "issue_tracker"
 		} else if _, ok := components.GetOrchestratorDriver(d); ok {
 			k = "agent_orchestrator"
+		} else if _, ok := components.GetWikiDriver(d); ok {
+			k = "wiki_provider"
 		}
 	}
 	switch k {
@@ -76,12 +78,17 @@ func inferDriverKind(kind, driver string) (string, error) {
 		if _, ok := components.GetOrchestratorDriver(d); ok {
 			return k, nil
 		}
+	case "wiki_provider":
+		if _, ok := components.GetWikiDriver(d); ok {
+			return k, nil
+		}
 	}
-	return "", fmt.Errorf("%w: 当前支持 code_host(%s)、issue_tracker(%s) 与 agent_orchestrator(%s)",
+	return "", fmt.Errorf("%w: 当前支持 code_host(%s)、issue_tracker(%s)、agent_orchestrator(%s) 与 wiki_provider(%s)",
 		ErrValidation,
 		strings.Join(components.SupportedCodeHostDrivers(), "/"),
 		strings.Join(components.SupportedIssueTrackerDrivers(), "/"),
-		strings.Join(components.SupportedOrchestratorDrivers(), "/"))
+		strings.Join(components.SupportedOrchestratorDrivers(), "/"),
+		strings.Join(components.SupportedWikiDrivers(), "/"))
 }
 
 func normalizeDriverBaseURL(kind, driver, raw string) string {
@@ -97,6 +104,10 @@ func normalizeDriverBaseURL(kind, driver, raw string) string {
 		}
 	case "agent_orchestrator":
 		if spec, ok := components.GetOrchestratorDriver(driver); ok && spec.NormalizeBaseURL != nil {
+			return spec.NormalizeBaseURL(u)
+		}
+	case "wiki_provider":
+		if spec, ok := components.GetWikiDriver(driver); ok && spec.NormalizeBaseURL != nil {
 			return spec.NormalizeBaseURL(u)
 		}
 	}
@@ -225,6 +236,33 @@ func (s *Service) verifyConnectionDraft(
 			return "", "", nil, terr
 		}
 		return ident, rawSecret, nil, nil
+
+	case "wiki_provider":
+		spec, ok := components.GetWikiDriver(driver)
+		if !ok {
+			return "", "", nil, fmt.Errorf("不支持的 Wiki 驱动 %q", driver)
+		}
+		effectiveSec := rawSecret
+		if effectiveSec == "" && existingConn != nil {
+			effectiveSec, _ = s.resolveSecret(existingConn.SecretRef)
+		}
+		if authType == "basic" && (username == "" || effectiveSec == "") {
+			return "", "", nil, fmt.Errorf("%s Basic 认证需填写账号和密码", driver)
+		}
+		if authType == "pat" && effectiveSec == "" {
+			return "", "", nil, fmt.Errorf("请填写 %s Personal Access Token", driver)
+		}
+		wp := spec.NewClient(components.DriverConfig{
+			BaseURL:  baseURL,
+			AuthType: authType,
+			Username: username,
+			Secret:   effectiveSec,
+		})
+		ident, terr := wp.TestConnection(ctx)
+		if terr != nil {
+			return "", "", nil, terr
+		}
+		return ident, rawSecret, nil, nil
 	default:
 		return "", "", nil, fmt.Errorf("不支持的连接类型 %q", kind)
 	}
@@ -247,7 +285,11 @@ func (s *Service) CreateConnection(ctx context.Context, in CreateConnectionInput
 	}
 	authType := strings.ToLower(strings.TrimSpace(in.AuthType))
 	if authType == "" {
-		authType = "pat"
+		if kind == "wiki_provider" {
+			authType = "basic"
+		} else {
+			authType = "pat"
+		}
 	}
 	if err := validateConnectionAuthType(kind, driver, authType); err != nil {
 		return domain.IntegrationConnection{}, err
@@ -425,7 +467,11 @@ func (s *Service) TestConnectionDraft(ctx context.Context, in CreateConnectionIn
 	}
 	authType := strings.ToLower(strings.TrimSpace(in.AuthType))
 	if authType == "" {
-		authType = "pat"
+		if kind == "wiki_provider" {
+			authType = "basic"
+		} else {
+			authType = "pat"
+		}
 	}
 	if err := validateConnectionAuthType(kind, driver, authType); err != nil {
 		return ConnectionTestResult{}, err
@@ -486,6 +532,13 @@ func (s *Service) TestConnection(ctx context.Context, id string) (ConnectionTest
 			testErr = oerr
 		} else {
 			identity, testErr = orch.TestConnection(ctx)
+		}
+	case "wiki_provider":
+		wp, werr := s.buildWikiProvider(conn)
+		if werr != nil {
+			testErr = werr
+		} else {
+			identity, testErr = wp.TestConnection(ctx)
 		}
 	default:
 		testErr = fmt.Errorf("不支持的连接类型 %q", conn.Kind)
@@ -1295,8 +1348,18 @@ func (s *Service) CreateKnowledgeBase(ctx context.Context, in CreateKnowledgeBas
 	if name == "" || loc == "" {
 		return domain.KnowledgeBase{}, fmt.Errorf("%w: 知识库名称与路径/仓库地址不能为空", ErrValidation)
 	}
-	if srcType != "local_dir" && srcType != "remote_git" {
-		return domain.KnowledgeBase{}, fmt.Errorf("%w: source_type 仅支持 local_dir 或 remote_git", ErrValidation)
+	if srcType != "local_dir" && srcType != "remote_git" && srcType != "wiki" {
+		return domain.KnowledgeBase{}, fmt.Errorf("%w: source_type 仅支持 local_dir、remote_git 或 wiki", ErrValidation)
+	}
+	if srcType == "wiki" {
+		conn, cerr := store.GetConnection(ctx, loc)
+		if cerr != nil || conn.Kind != "wiki_provider" {
+			return domain.KnowledgeBase{}, fmt.Errorf("%w: 请选择已配置的 Wiki 连接", ErrValidation)
+		}
+		spaceKey, rootPageID := parseWikiKBSpec(in.Branch)
+		if spaceKey == "" && rootPageID == "" {
+			return domain.KnowledgeBase{}, fmt.Errorf("%w: Wiki 知识库需填写空间标识（Space Key）或父页面 ID", ErrValidation)
+		}
 	}
 
 	id := uuid.NewString()
@@ -1313,7 +1376,7 @@ func (s *Service) CreateKnowledgeBase(ctx context.Context, in CreateKnowledgeBas
 
 	readonly := in.ReadOnly
 	mirrorDir := ""
-	if srcType == "remote_git" {
+	if srcType == "remote_git" || srcType == "wiki" {
 		mirrorDir = filepath.Join(cfg.Storage.DataDir, "kb-mirrors", id)
 	}
 
@@ -1366,6 +1429,13 @@ func (s *Service) SyncKnowledgeBase(ctx context.Context, kbID string) (domain.Kn
 			return store.GetKnowledgeBase(ctx, kb.ID)
 		}
 		commitSHA = sha
+	} else if kb.SourceType == "wiki" {
+		rev, syncErr := s.syncWikiKnowledgeBase(ctx, kb)
+		if syncErr != nil {
+			_ = store.UpdateKnowledgeBaseSync(ctx, kb.ID, commitSHA, nowStr, syncErr.Error())
+			return store.GetKnowledgeBase(ctx, kb.ID)
+		}
+		commitSHA = rev
 	}
 
 	docs, scanErr := knowledge.ScanDocs(kb.ID, knowledge.RootDir(kb))
@@ -1441,6 +1511,9 @@ func (s *Service) SaveKnowledgeDoc(ctx context.Context, kbID, relPath, content s
 	if kb.ReadOnly {
 		return domain.KnowledgeDocContent{}, fmt.Errorf("%w: 当前知识库为只读模式，不允许写入", ErrValidation)
 	}
+	if kb.SourceType == "wiki" {
+		return domain.KnowledgeDocContent{}, fmt.Errorf("%w: Wiki 知识库文档请使用 Wiki 专用更新接口保存（带版本号乐观锁与复杂宏保护）", ErrValidation)
+	}
 
 	if kb.SourceType == "remote_git" {
 		sec, _ := s.resolveSecret(kb.SecretRef)
@@ -1484,6 +1557,9 @@ func (s *Service) DeleteKnowledgeDoc(ctx context.Context, kbID, relPath string) 
 	}
 	if kb.ReadOnly {
 		return fmt.Errorf("%w: 当前知识库为只读模式，不允许删除", ErrValidation)
+	}
+	if kb.SourceType == "wiki" {
+		return fmt.Errorf("%w: 为防误删团队文档，Lagrangian 不支持通过知识库删除远端 Wiki 页面", ErrValidation)
 	}
 
 	if kb.SourceType == "remote_git" {

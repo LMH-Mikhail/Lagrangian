@@ -22,6 +22,7 @@ const (
 	KindAutoRunner        Kind = "auto_runner"
 	KindWorkspaceRepo     Kind = "workspace_repo"
 	KindAgentOrchestrator Kind = "agent_orchestrator"
+	KindWikiProvider      Kind = "wiki_provider"
 )
 
 type HealthState string
@@ -309,4 +310,73 @@ type ExternalRunRecord struct {
 	ResultSummary   string
 	ErrorMessage    string
 	WebURL          string
+}
+
+// WikiProvider abstracts external Wiki / documentation platforms (e.g. Confluence)
+// for both space/subtree local mirroring and online search/read/create/update.
+// Delete is intentionally excluded from the contract to prevent destructive writes.
+type WikiProvider interface {
+	Component
+	TestConnection(ctx context.Context) (string, error)
+	ListSpaces(ctx context.Context, limit int) ([]WikiSpace, error)
+	SearchPages(ctx context.Context, query, spaceKey string, limit int) ([]WikiPageSummary, error)
+	ListSpacePages(ctx context.Context, spaceKey, rootPageID string, limit int) ([]WikiPage, error)
+	GetPage(ctx context.Context, pageIDOrURL string) (WikiPage, error)
+	CreatePage(ctx context.Context, in WikiCreatePageInput) (WikiPage, error)
+	UpdatePage(ctx context.Context, in WikiUpdatePageInput) (WikiPage, error)
+}
+
+type WikiSpace struct {
+	ID          string `json:"id"`
+	Key         string `json:"key"`
+	Name        string `json:"name"`
+	Type        string `json:"type,omitempty"`
+	HomepageID  string `json:"homepage_id,omitempty"`
+	WebURL      string `json:"web_url,omitempty"`
+}
+
+type WikiPageSummary struct {
+	PageID    string `json:"page_id"`
+	SpaceKey  string `json:"space_key"`
+	SpaceName string `json:"space_name,omitempty"`
+	Title     string `json:"title"`
+	Excerpt   string `json:"excerpt,omitempty"`
+	Version   int    `json:"version,omitempty"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+	WebURL    string `json:"web_url,omitempty"`
+}
+
+type WikiPage struct {
+	PageID           string   `json:"page_id"`
+	SpaceKey         string   `json:"space_key"`
+	SpaceName        string   `json:"space_name,omitempty"`
+	ParentID         string   `json:"parent_id,omitempty"`
+	AncestorTitles   []string `json:"ancestor_titles,omitempty"`
+	Title            string   `json:"title"`
+	Version          int      `json:"version"`
+	UpdatedAt        string   `json:"updated_at,omitempty"`
+	UpdatedBy        string   `json:"updated_by,omitempty"`
+	WebURL           string   `json:"web_url,omitempty"`
+	Markdown         string   `json:"markdown"`
+	RawStorage       string   `json:"raw_storage,omitempty"`
+	HasComplexMacros bool     `json:"has_complex_macros"`
+	ComplexMacros    []string `json:"complex_macros,omitempty"`
+}
+
+type WikiCreatePageInput struct {
+	SpaceKey      string `json:"space_key"`
+	ParentPageID  string `json:"parent_page_id,omitempty"`
+	Title         string `json:"title"`
+	Content       string `json:"content"`
+	ContentFormat string `json:"content_format,omitempty"` // "markdown" (default) | "storage"
+}
+
+type WikiUpdatePageInput struct {
+	PageID               string `json:"page_id"`
+	Title                string `json:"title"`
+	Content              string `json:"content"`
+	ContentFormat        string `json:"content_format,omitempty"` // "markdown" (default) | "storage"
+	ExpectedVersion      int    `json:"expected_version"`
+	VersionMessage       string `json:"version_message,omitempty"`
+	ForceOverwriteMacros bool   `json:"force_overwrite_macros,omitempty"`
 }

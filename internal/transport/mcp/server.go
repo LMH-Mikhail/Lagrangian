@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lagrangian-dev/lagrangian/internal/components"
 	"github.com/lagrangian-dev/lagrangian/internal/core"
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
@@ -261,6 +262,53 @@ func (g *Gateway) ToolCatalog(allowWrite bool) []ToolSpec {
 				"thread_id": propStr("Agent 对话 ID"),
 			}, []string{"task_id", "thread_id"}),
 		},
+		{
+			Name:        "lagrangian_wiki_search",
+			Description: "在线全文搜索已接入的 Wiki 平台（如 Confluence）全站或指定空间页面，返回页面 ID、标题、空间、版本号、摘要与链接",
+			InputSchema: objSchema(map[string]any{
+				"query":         propStr("搜索关键词"),
+				"space_key":     propStr("可选：限定搜索指定空间 Key"),
+				"connection_id": propStr("可选：Wiki 连接 ID，留空默认使用第一个启用的 Wiki 连接"),
+				"limit":         propInt("最大返回条数，默认 20"),
+			}, []string{"query"}),
+		},
+		{
+			Name:        "lagrangian_wiki_get_page",
+			Description: "按页面 ID 或完整页面 URL 读取已接入 Wiki 页面的 Markdown 内容、当前版本号与复杂宏检测结果；设置 include_raw_storage=true 可返回原始 Storage XHTML 用于精确局部修改",
+			InputSchema: objSchema(map[string]any{
+				"page_id_or_url":      propStr("Wiki 页面数字 ID 或完整页面 URL"),
+				"connection_id":       propStr("可选：Wiki 连接 ID，留空默认使用第一个启用的 Wiki 连接"),
+				"include_raw_storage": propBool("是否返回原始 Storage XHTML（当页面含复杂宏需精确编辑时设为 true）"),
+			}, []string{"page_id_or_url"}),
+		},
+		{
+			Name:        "lagrangian_wiki_create_page",
+			Description: "在已接入的 Wiki 平台指定空间（可选父页面下）新建页面，默认支持 Markdown 自动转为 Wiki Storage 格式（需启用 allow_write）",
+			Write:       true,
+			InputSchema: objSchema(map[string]any{
+				"space_key":      propStr("目标空间 Key"),
+				"title":          propStr("页面标题"),
+				"content":        propStr("页面正文（默认 Markdown；content_format=storage 时为原始 Storage XHTML）"),
+				"parent_page_id": propStr("可选：父页面 ID"),
+				"content_format": propStr("可选：markdown（默认）或 storage"),
+				"connection_id":  propStr("可选：Wiki 连接 ID，留空默认使用第一个启用的 Wiki 连接"),
+			}, []string{"space_key", "title", "content"}),
+		},
+		{
+			Name:        "lagrangian_wiki_update_page",
+			Description: "更新已接入的 Wiki 页面，必须提供 expected_version 乐观锁防并发覆盖；目标页含复杂宏时默认拒绝纯 Markdown 覆写，应先用 lagrangian_wiki_get_page(include_raw_storage=true) 获取原文并以 content_format=storage 精确回写（需启用 allow_write）",
+			Write:       true,
+			InputSchema: objSchema(map[string]any{
+				"page_id":                propStr("目标页面 ID"),
+				"expected_version":       propInt("当前页面版本号（必填，必须先通过 lagrangian_wiki_get_page 获取）"),
+				"title":                  propStr("可选：新标题，留空保留原标题"),
+				"content":                propStr("更新后的页面正文"),
+				"content_format":         propStr("可选：markdown（默认）或 storage（修改含复杂宏的存量页面时使用）"),
+				"version_message":        propStr("可选：本次版本变更说明"),
+				"force_overwrite_macros": propBool("可选：确需用 Markdown 强制覆盖含复杂宏的页面时设为 true（默认 false）"),
+				"connection_id":          propStr("可选：Wiki 连接 ID，留空默认使用第一个启用的 Wiki 连接"),
+			}, []string{"page_id", "expected_version", "content"}),
+		},
 	}
 
 	out := make([]ToolSpec, 0, len(all))
@@ -303,7 +351,8 @@ func (g *Gateway) HandleRequest(ctx context.Context, req JSONRPCRequest) (JSONRP
 			},
 			"instructions": "Lagrangian universal engineering workbench MCP gateway.\n" +
 				"Workflow 1 (Record task progress & attachments): When the user asks to record task progress, first call lagrangian_list_tasks to identify the matching active task (ask the user if ambiguous), summarize accomplishments, key design/debugging decisions, and next steps from the current session, then call lagrangian_add_progress (use step_key for idempotent updates of the same milestone). When the user wants a design doc, report, log, or screenshot attached to a task or progress entry instead of published to a knowledge base, call lagrangian_upload_task_attachment (pass progress_id from lagrangian_add_progress when binding to a specific progress entry; use content for UTF-8 text/Markdown or content_base64 for binary files).\n" +
-				"Workflow 2 (Manage knowledge docs): Before writing to a knowledge base, call lagrangian_list_knowledge_bases and lagrangian_list_knowledge_docs to inspect the target knowledge base's existing directory structure, guidelines/templates, and index/README files; follow that knowledge base's own conventions and update its index or README if applicable. Use lagrangian_delete_knowledge_doc only when explicitly removing a draft or obsolete document (and update any index/README references accordingly).",
+				"Workflow 2 (Manage knowledge docs): Before writing to a knowledge base, call lagrangian_list_knowledge_bases and lagrangian_list_knowledge_docs to inspect the target knowledge base's existing directory structure, guidelines/templates, and index/README files; follow that knowledge base's own conventions and update its index or README if applicable. Use lagrangian_delete_knowledge_doc only when explicitly removing a draft or obsolete document (and update any index/README references accordingly).\n" +
+				"Workflow 3 (Read & write external Wiki / Confluence): Use lagrangian_wiki_search and lagrangian_wiki_get_page to inspect remote Wiki pages. Before calling lagrangian_wiki_update_page, always fetch the latest page version via lagrangian_wiki_get_page; if has_complex_macros is true, fetch with include_raw_storage=true and edit using content_format='storage' so existing macros/layouts are preserved.",
 		}
 	case "ping":
 		resp.Result = map[string]any{}
@@ -687,6 +736,65 @@ func (g *Gateway) callTool(ctx context.Context, name string, args map[string]any
 			return nil, err
 		}
 		return map[string]any{"linked": true, "task_id": taskID, "thread_id": threadID}, nil
+	case "lagrangian_wiki_search":
+		q := argStr(args, "query")
+		if q == "" {
+			return nil, errors.New("query 不能为空")
+		}
+		pages, err := g.svc.SearchWikiPages(ctx, argStr(args, "connection_id"), q, argStr(args, "space_key"), argInt(args, "limit", 20))
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"pages": pages, "count": len(pages)}, nil
+	case "lagrangian_wiki_get_page":
+		ref := argStr(args, "page_id_or_url")
+		if ref == "" {
+			return nil, errors.New("page_id_or_url 不能为空")
+		}
+		page, err := g.svc.GetWikiPage(ctx, argStr(args, "connection_id"), ref)
+		if err != nil {
+			return nil, err
+		}
+		if !argBool(args, "include_raw_storage") {
+			page.RawStorage = ""
+		}
+		return page, nil
+	case "lagrangian_wiki_create_page":
+		if !allowWrite {
+			return nil, errWriteDenied
+		}
+		content, _ := args["content"].(string)
+		page, err := g.svc.CreateWikiPage(ctx, argStr(args, "connection_id"), components.WikiCreatePageInput{
+			SpaceKey:      argStr(args, "space_key"),
+			ParentPageID:  argStr(args, "parent_page_id"),
+			Title:         argStr(args, "title"),
+			Content:       content,
+			ContentFormat: argStr(args, "content_format"),
+		})
+		if err != nil {
+			return nil, err
+		}
+		page.RawStorage = ""
+		return page, nil
+	case "lagrangian_wiki_update_page":
+		if !allowWrite {
+			return nil, errWriteDenied
+		}
+		content, _ := args["content"].(string)
+		page, err := g.svc.UpdateWikiPage(ctx, argStr(args, "connection_id"), components.WikiUpdatePageInput{
+			PageID:               argStr(args, "page_id"),
+			Title:                argStr(args, "title"),
+			Content:              content,
+			ContentFormat:        argStr(args, "content_format"),
+			ExpectedVersion:      argInt(args, "expected_version", 0),
+			VersionMessage:       argStr(args, "version_message"),
+			ForceOverwriteMacros: argBool(args, "force_overwrite_macros"),
+		})
+		if err != nil {
+			return nil, err
+		}
+		page.RawStorage = ""
+		return page, nil
 	default:
 		return nil, fmt.Errorf("%w: %s", errUnknownTool, name)
 	}

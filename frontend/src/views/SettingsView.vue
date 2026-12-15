@@ -17,6 +17,7 @@ import type {
   MCPClientCreated,
   MCPToolsResponse,
   OrbitSnapshot,
+  WikiSpace,
   WorkstationAgentSource,
   WorkstationSummary,
 } from '../types/models'
@@ -182,6 +183,7 @@ const setupProgress = computed(() => {
 const showAddCodeHostModal = ref(false)
 const showAddJiraModal = ref(false)
 const showAddKBModal = ref(false)
+const showAddWikiModal = ref(false)
 
 function cloneConfig(cfg: AppConfig): AppConfig {
   const copy = JSON.parse(JSON.stringify(cfg)) as AppConfig
@@ -445,12 +447,36 @@ const editSelectedJiraStatuses = computed(() =>
     .filter(Boolean),
 )
 
+// New Wiki connection form (Confluence)
+const wikiForm = reactive({
+  name: '',
+  driver: 'confluence',
+  base_url: '',
+  auth_type: 'basic' as 'basic' | 'pat',
+  username: '',
+  secret: '',
+})
+const wikiDraftVerified = reactive({
+  ok: false,
+  identity: '',
+  fingerprint: '',
+})
+const wikiFingerprint = computed(
+  () => `${wikiForm.driver}|${wikiForm.base_url.trim()}|${wikiForm.auth_type}|${wikiForm.username.trim()}|${wikiForm.secret}`,
+)
+const isWikiDraftReady = computed(
+  () => wikiDraftVerified.ok && wikiDraftVerified.fingerprint === wikiFingerprint.value,
+)
+const wikiSpacesForKB = ref<WikiSpace[]>([])
+const loadingWikiSpaces = ref(false)
+
 // New KnowledgeBase form
 const kbForm = reactive({
   name: '',
-  source_type: 'local_dir' as 'local_dir' | 'remote_git',
+  source_type: 'local_dir' as 'local_dir' | 'remote_git' | 'wiki',
   location: '',
   branch: 'main',
+  wiki_root_page_id: '',
   secret: '',
   readonly: false,
 })
@@ -465,6 +491,10 @@ const gitlabConnections = computed(() =>
 
 const jiraConnections = computed(() =>
   connections.value.filter((c) => c.kind === 'issue_tracker'),
+)
+
+const wikiConnections = computed(() =>
+  connections.value.filter((c) => c.kind === 'wiki_provider'),
 )
 
 const statusByKind = computed(() => {
@@ -1191,12 +1221,140 @@ async function removeConn(conn: IntegrationConnection) {
   }
 }
 
+// --- Phase 2: External Wiki (Confluence) ---
+
+async function testWikiDraft() {
+  if (!wikiForm.base_url.trim()) {
+    errMsg.value = '请先填写 Wiki 服务地址。'
+    return
+  }
+  testingDraft.value = true
+  msg.value = ''
+  errMsg.value = ''
+  wikiDraftVerified.ok = false
+  try {
+    const res = await api.testConnectionDraft({
+      kind: 'wiki_provider',
+      driver: wikiForm.driver,
+      base_url: wikiForm.base_url.trim(),
+      auth_type: wikiForm.auth_type,
+      username: wikiForm.username.trim(),
+      secret: wikiForm.secret.trim(),
+    })
+    if (res.ok) {
+      wikiDraftVerified.ok = true
+      wikiDraftVerified.identity = res.identity || '已验证'
+      wikiDraftVerified.fingerprint = wikiFingerprint.value
+      msg.value = `Wiki 连通性测试通过（${wikiDraftVerified.identity}）`
+    } else {
+      errMsg.value = `Wiki 连通性测试失败：${res.error || '请检查地址或认证凭据'}`
+    }
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : '测试 Wiki 连通性失败'
+  } finally {
+    testingDraft.value = false
+  }
+}
+
+async function addWikiConnection() {
+  if (!wikiForm.name.trim() || !wikiForm.base_url.trim()) {
+    errMsg.value = '请填写 Wiki 连接名称与服务地址。'
+    return
+  }
+  if (!isWikiDraftReady.value) {
+    errMsg.value = '请先点击「测试连通性」验证通过后再保存。'
+    return
+  }
+  saving.value = true
+  msg.value = ''
+  errMsg.value = ''
+  try {
+    await api.createConnection({
+      kind: 'wiki_provider',
+      driver: wikiForm.driver,
+      name: wikiForm.name.trim(),
+      base_url: wikiForm.base_url.trim(),
+      auth_type: wikiForm.auth_type,
+      username: wikiForm.username.trim(),
+      secret: wikiForm.secret.trim(),
+      enabled: true,
+    })
+    wikiForm.name = ''
+    wikiForm.base_url = ''
+    wikiForm.username = ''
+    wikiForm.secret = ''
+    wikiDraftVerified.ok = false
+    wikiDraftVerified.identity = ''
+    wikiDraftVerified.fingerprint = ''
+    showAddWikiModal.value = false
+    await Promise.all([loadConnections(), loadComponentStatuses()])
+    emit('changed')
+    msg.value = 'Wiki 连接已保存并验证通过。'
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : '保存 Wiki 连接失败'
+  } finally {
+    saving.value = false
+  }
+}
+
+async function loadWikiSpacesForKB() {
+  if (!kbForm.location.trim()) {
+    errMsg.value = '请先选择 Wiki 连接。'
+    return
+  }
+  loadingWikiSpaces.value = true
+  errMsg.value = ''
+  try {
+    const res = await api.listWikiSpaces(kbForm.location.trim(), 200)
+    wikiSpacesForKB.value = res.spaces || []
+    if (wikiSpacesForKB.value.length > 0 && !kbForm.branch.trim()) {
+      kbForm.branch = wikiSpacesForKB.value[0].key
+    }
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : '获取 Wiki 空间列表失败'
+  } finally {
+    loadingWikiSpaces.value = false
+  }
+}
+
+function openAddKBModal() {
+  wikiSpacesForKB.value = []
+  if (kbForm.source_type === 'wiki' && !kbForm.location && wikiConnections.value.length > 0) {
+    kbForm.location = wikiConnections.value[0].id
+  }
+  showAddKBModal.value = true
+}
+
+function onKBSourceTypeChange() {
+  kbForm.location = ''
+  kbForm.branch = kbForm.source_type === 'remote_git' ? 'main' : ''
+  kbForm.wiki_root_page_id = ''
+  wikiSpacesForKB.value = []
+  if (kbForm.source_type === 'wiki' && wikiConnections.value.length > 0) {
+    kbForm.location = wikiConnections.value[0].id
+  }
+}
+
 // --- Phase 2: Knowledge Bases ---
 
 async function addKnowledgeBase() {
   if (!kbForm.name.trim() || !kbForm.location.trim()) {
-    errMsg.value = '请填写知识库名称与本地目录路径或远端 Git 地址。'
+    errMsg.value = kbForm.source_type === 'wiki'
+      ? '请填写知识库名称并选择 Wiki 连接。'
+      : '请填写知识库名称与本地目录路径或远端 Git 地址。'
     return
+  }
+  let branchSpec = ''
+  if (kbForm.source_type === 'remote_git') {
+    branchSpec = kbForm.branch.trim()
+  } else if (kbForm.source_type === 'wiki') {
+    const sk = kbForm.branch.trim()
+    const rootId = kbForm.wiki_root_page_id.trim()
+    if (!sk && !rootId) {
+      errMsg.value = 'Wiki 知识库需填写空间 Key（Space Key）或父页面 ID。'
+      return
+    }
+    branchSpec = rootId ? `${sk}:${rootId}` : sk
   }
   saving.value = true
   msg.value = ''
@@ -1206,12 +1364,14 @@ async function addKnowledgeBase() {
       name: kbForm.name.trim(),
       source_type: kbForm.source_type,
       location: kbForm.location.trim(),
-      branch: kbForm.source_type === 'remote_git' ? kbForm.branch.trim() : '',
+      branch: branchSpec,
       secret: kbForm.source_type === 'remote_git' ? kbForm.secret.trim() : '',
       readonly: kbForm.readonly,
     })
     kbForm.name = ''
     kbForm.location = ''
+    kbForm.branch = kbForm.source_type === 'remote_git' ? 'main' : ''
+    kbForm.wiki_root_page_id = ''
     kbForm.secret = ''
     kbForm.readonly = false
     await Promise.all([loadKnowledgeBases(), loadComponentStatuses()])
@@ -2373,7 +2533,107 @@ async function copySnippet(text: string, label: string) {
             <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
             <span class="muted">{{ currentMeta.description }}</span>
           </div>
-          <button class="primary" @click="showAddKBModal = true">+ 添加知识库</button>
+          <div class="row" style="gap: 8px">
+            <button @click="showAddWikiModal = true">+ 连接外部 Wiki</button>
+            <button class="primary" @click="openAddKBModal">+ 添加知识库</button>
+          </div>
+        </div>
+
+        <div class="sub-card stack">
+          <div class="row" style="justify-content: space-between">
+            <strong>外部 Wiki 平台连接 ({{ wikiConnections.length }})</strong>
+            <span class="muted" style="font-size: 12px">支持 Confluence（Basic 账号密码 / PAT），连接后可在线检索读写及同步空间到本地知识库</span>
+          </div>
+          <div v-if="wikiConnections.length === 0" class="muted" style="font-size: 13px; padding: 4px 0">
+            尚未连接外部 Wiki。点击右上角「+ 连接外部 Wiki」接入 Confluence 实例。
+          </div>
+          <div v-for="c in wikiConnections" :key="c.id" class="conn-item stack">
+            <div class="row" style="justify-content: space-between; flex-wrap: wrap">
+              <div class="row">
+                <strong>{{ c.name }}</strong>
+                <span class="badge">{{ c.driver }}</span>
+                <span class="badge">{{ c.auth_type === 'basic' ? '账号密码' : 'PAT' }}</span>
+                <span v-if="c.username" class="badge">{{ c.username }}</span>
+                <span v-if="!c.last_error" class="badge" style="color: var(--accent-emerald)">已连通</span>
+                <span v-else class="badge" style="color: var(--accent-rose)">异常</span>
+              </div>
+              <div class="row">
+                <button :disabled="busyId === c.id" @click="testConn(c)">
+                  {{ busyId === c.id ? '测试中…' : '测试连通' }}
+                </button>
+                <button class="ghost danger" :disabled="busyId === c.id" @click="removeConn(c)">移除</button>
+              </div>
+            </div>
+            <div class="muted" style="font-size: 12px">
+              地址：<code>{{ c.base_url }}</code>
+              <span v-if="c.last_checked_at"> · 最近检查：{{ c.last_checked_at }}</span>
+            </div>
+            <div v-if="c.last_error" style="font-size: 12px; color: var(--accent-rose)">
+              错误：{{ c.last_error }}
+            </div>
+          </div>
+
+          <div v-if="showAddWikiModal" class="lg-modal-backdrop" @click.self="showAddWikiModal = false">
+            <div class="lg-modal-card">
+              <div class="lg-modal-head">
+                <h3>连接外部 Wiki（Confluence）</h3>
+                <button class="ghost" @click="showAddWikiModal = false">关闭</button>
+              </div>
+              <div class="lg-modal-body">
+                <div class="grid-even">
+                  <label class="field">
+                    <span>连接名称</span>
+                    <input v-model="wikiForm.name" placeholder="例如：研发 Wiki / Confluence" />
+                  </label>
+                  <label class="field">
+                    <span>Wiki 根地址</span>
+                    <input v-model="wikiForm.base_url" placeholder="https://wiki.example.com" />
+                  </label>
+                </div>
+                <div class="grid-3-even">
+                  <label class="field">
+                    <span>认证方式</span>
+                    <select v-model="wikiForm.auth_type">
+                      <option value="basic">账号密码 (Basic Auth)</option>
+                      <option value="pat">访问令牌 (PAT)</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>账号（Basic Auth 必填）</span>
+                    <input v-model="wikiForm.username" placeholder="Confluence 登录用户名" />
+                  </label>
+                  <label class="field">
+                    <span>密码 / PAT（加密保存）</span>
+                    <input v-model="wikiForm.secret" type="password" placeholder="输入密码或 PAT" />
+                  </label>
+                </div>
+                <span
+                  class="muted"
+                  style="font-size: 12px"
+                  :style="{ color: isWikiDraftReady ? 'var(--accent-emerald)' : undefined }"
+                >
+                  {{
+                    isWikiDraftReady
+                      ? `✓ 连通性已通过（${wikiDraftVerified.identity}）`
+                      : '请先点击「测试连通性」，通过后再保存。'
+                  }}
+                </span>
+              </div>
+              <div class="lg-modal-foot">
+                <button class="ghost" @click="showAddWikiModal = false">取消</button>
+                <button :disabled="testingDraft || saving" @click="testWikiDraft">
+                  {{ testingDraft ? '测试中…' : '测试连通性' }}
+                </button>
+                <button
+                  class="primary"
+                  :disabled="saving || testingDraft || !isWikiDraftReady"
+                  @click="addWikiConnection"
+                >
+                  保存连接
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div class="sub-card stack">
@@ -2382,17 +2642,19 @@ async function copySnippet(text: string, label: string) {
           </div>
 
           <div v-if="knowledgeBases.length === 0" class="muted" style="font-size: 13px; padding: 6px 0">
-            尚未挂载知识库。点击右上角「+ 添加知识库」，接入本地文档目录或远端 Git 文档仓库。
+            尚未挂载知识库。点击右上角「+ 添加知识库」，接入本地文档目录、远端 Git 文档仓库或外部 Wiki 空间。
           </div>
 
           <div v-for="kb in knowledgeBases" :key="kb.id" class="conn-item stack">
             <div class="row" style="justify-content: space-between; flex-wrap: wrap">
               <div class="row">
                 <strong>{{ kb.name }}</strong>
-                <span class="badge">{{ kb.source_type === 'local_dir' ? '本地目录' : '远端 Git' }}</span>
+                <span class="badge">
+                  {{ kb.source_type === 'local_dir' ? '本地目录' : kb.source_type === 'wiki' ? 'Wiki 空间' : '远端 Git' }}
+                </span>
                 <span class="badge">{{ kb.readonly ? '只读' : '可编辑' }}</span>
                 <span class="badge">{{ kb.doc_count }} 篇文档</span>
-                <span v-if="kb.last_commit_sha" class="badge"><code>{{ kb.last_commit_sha.slice(0, 8) }}</code></span>
+                <span v-if="kb.last_commit_sha" class="badge"><code>{{ kb.last_commit_sha.slice(0, 12) }}</code></span>
               </div>
               <div class="row">
                 <button :disabled="busyId === kb.id" @click="syncKB(kb)">
@@ -2403,7 +2665,7 @@ async function copySnippet(text: string, label: string) {
             </div>
             <div class="muted" style="font-size: 12px">
               源位置：<code>{{ kb.location }}</code>
-              <span v-if="kb.branch"> · 分支：<code>{{ kb.branch }}</code></span>
+              <span v-if="kb.branch"> · {{ kb.source_type === 'wiki' ? '空间/子树' : '分支' }}：<code>{{ kb.branch }}</code></span>
               <span v-if="kb.last_synced_at"> · 最近同步：{{ kb.last_synced_at }}</span>
             </div>
             <div v-if="kb.last_error" style="font-size: 12px; color: var(--accent-rose)">
@@ -2421,34 +2683,74 @@ async function copySnippet(text: string, label: string) {
                 <div class="grid-even">
                   <label class="field">
                     <span>知识库名称</span>
-                    <input v-model="kbForm.name" placeholder="例如：工程手册 / 个人笔记" />
+                    <input v-model="kbForm.name" placeholder="例如：工程手册 / 产品线 Wiki" />
                   </label>
                   <label class="field">
                     <span>来源方式</span>
-                    <select v-model="kbForm.source_type">
+                    <select v-model="kbForm.source_type" @change="onKBSourceTypeChange">
                       <option value="local_dir">本地 Markdown 目录</option>
                       <option value="remote_git">远端 Git 文档仓库</option>
+                      <option value="wiki">外部 Wiki 空间同步 (Confluence)</option>
                     </select>
                   </label>
                 </div>
-                <label class="field">
-                  <span>{{ kbForm.source_type === 'local_dir' ? '本地目录路径' : 'Git 仓库地址' }}</span>
-                  <input
-                    v-model="kbForm.location"
-                    :placeholder="kbForm.source_type === 'local_dir' ? '/path/to/docs' : 'https://git.example.com/team/wiki.git'"
-                  />
-                </label>
-                <div v-if="kbForm.source_type === 'remote_git'" class="grid-even">
+
+                <template v-if="kbForm.source_type === 'wiki'">
+                  <div class="row" style="align-items: flex-end; gap: 8px">
+                    <label class="field" style="flex: 1">
+                      <span>选择已连接的 Wiki 平台</span>
+                      <select v-model="kbForm.location">
+                        <option value="">请选择 Wiki 连接</option>
+                        <option v-for="wc in wikiConnections" :key="wc.id" :value="wc.id">
+                          {{ wc.name }} ({{ wc.base_url }})
+                        </option>
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      :disabled="!kbForm.location || loadingWikiSpaces"
+                      @click="loadWikiSpacesForKB"
+                    >
+                      {{ loadingWikiSpaces ? '拉取中…' : '拉取空间列表' }}
+                    </button>
+                  </div>
+                  <div class="grid-even">
+                    <label class="field">
+                      <span>空间 Key（Space Key）</span>
+                      <input v-model="kbForm.branch" list="wiki-spaces-datalist" placeholder="例如：ENG 或点右侧拉取选择" />
+                      <datalist id="wiki-spaces-datalist">
+                        <option v-for="sp in wikiSpacesForKB" :key="sp.key" :value="sp.key">
+                          {{ sp.key }} - {{ sp.name }}
+                        </option>
+                      </datalist>
+                    </label>
+                    <label class="field">
+                      <span>父页面 ID（可选，仅同步该子树）</span>
+                      <input v-model="kbForm.wiki_root_page_id" placeholder="留空则同步整个空间（最多 500 页）" />
+                    </label>
+                  </div>
+                </template>
+                <template v-else>
                   <label class="field">
-                    <span>分支名（留空使用默认分支）</span>
-                    <input v-model="kbForm.branch" placeholder="main" />
+                    <span>{{ kbForm.source_type === 'local_dir' ? '本地目录路径' : 'Git 仓库地址' }}</span>
+                    <input
+                      v-model="kbForm.location"
+                      :placeholder="kbForm.source_type === 'local_dir' ? '/path/to/docs' : 'https://git.example.com/team/wiki.git'"
+                    />
                   </label>
-                  <label class="field">
-                    <span>访问令牌 Token（私有仓库必填）</span>
-                    <input v-model="kbForm.secret" type="password" placeholder="公开或 SSH 仓库可留空" />
-                  </label>
-                </div>
-                <label class="row" style="cursor: pointer">
+                  <div v-if="kbForm.source_type === 'remote_git'" class="grid-even">
+                    <label class="field">
+                      <span>分支名（留空使用默认分支）</span>
+                      <input v-model="kbForm.branch" placeholder="main" />
+                    </label>
+                    <label class="field">
+                      <span>访问令牌 Token（私有仓库必填）</span>
+                      <input v-model="kbForm.secret" type="password" placeholder="公开或 SSH 仓库可留空" />
+                    </label>
+                  </div>
+                </template>
+
+                <label v-if="kbForm.source_type !== 'wiki'" class="row" style="cursor: pointer">
                   <input v-model="kbForm.readonly" type="checkbox" style="width: auto" />
                   <span>以只读方式挂载（勾选后仅查阅，不允许在页面编辑保存）</span>
                 </label>
@@ -2456,7 +2758,7 @@ async function copySnippet(text: string, label: string) {
               <div class="lg-modal-foot">
                 <button class="ghost" @click="showAddKBModal = false">取消</button>
                 <button class="primary" :disabled="saving" @click="addKnowledgeBase">
-                  {{ saving ? '索引中…' : '添加并建立索引' }}
+                  {{ saving ? '同步索引中…' : '添加并建立索引' }}
                 </button>
               </div>
             </div>

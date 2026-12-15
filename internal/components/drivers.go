@@ -104,11 +104,30 @@ func (s OrchestratorDriverSpec) SupportsAuthType(authType string) bool {
 	return false
 }
 
+type WikiDriverSpec struct {
+	Driver             string
+	SupportedAuthTypes []string
+	DefaultAuthType    string
+	NormalizeBaseURL   func(raw string) string
+	NewClient          func(cfg DriverConfig) WikiProvider
+}
+
+func (s WikiDriverSpec) SupportsAuthType(authType string) bool {
+	target := strings.ToLower(strings.TrimSpace(authType))
+	for _, a := range s.SupportedAuthTypes {
+		if strings.EqualFold(a, target) {
+			return true
+		}
+	}
+	return false
+}
+
 var (
 	driversMu           sync.RWMutex
 	codeHostDrivers     = map[string]CodeHostDriverSpec{}
 	issueTrackerDrivers = map[string]IssueTrackerDriverSpec{}
 	orchestratorDrivers = map[string]OrchestratorDriverSpec{}
+	wikiDrivers         = map[string]WikiDriverSpec{}
 )
 
 func RegisterCodeHostDriver(spec CodeHostDriverSpec) {
@@ -198,6 +217,35 @@ func SupportedOrchestratorDrivers() []string {
 	return out
 }
 
+func RegisterWikiDriver(spec WikiDriverSpec) {
+	key := strings.ToLower(strings.TrimSpace(spec.Driver))
+	if key == "" {
+		return
+	}
+	spec.Driver = key
+	driversMu.Lock()
+	wikiDrivers[key] = spec
+	driversMu.Unlock()
+}
+
+func GetWikiDriver(driver string) (WikiDriverSpec, bool) {
+	driversMu.RLock()
+	defer driversMu.RUnlock()
+	spec, ok := wikiDrivers[strings.ToLower(strings.TrimSpace(driver))]
+	return spec, ok
+}
+
+func SupportedWikiDrivers() []string {
+	driversMu.RLock()
+	defer driversMu.RUnlock()
+	out := make([]string, 0, len(wikiDrivers))
+	for k := range wikiDrivers {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func ValidateDriverAuth(kind, driver, authType string) error {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
 	case "code_host":
@@ -222,6 +270,15 @@ func ValidateDriverAuth(kind, driver, authType string) error {
 		spec, ok := GetOrchestratorDriver(driver)
 		if !ok {
 			return fmt.Errorf("不支持的外部编排平台驱动 %q（支持：%s）", driver, strings.Join(SupportedOrchestratorDrivers(), "/"))
+		}
+		if !spec.SupportsAuthType(authType) {
+			return fmt.Errorf("驱动 %s 仅支持认证方式：%s", spec.Driver, strings.Join(spec.SupportedAuthTypes, " / "))
+		}
+		return nil
+	case "wiki_provider":
+		spec, ok := GetWikiDriver(driver)
+		if !ok {
+			return fmt.Errorf("不支持的 Wiki 驱动 %q（支持：%s）", driver, strings.Join(SupportedWikiDrivers(), "/"))
 		}
 		if !spec.SupportsAuthType(authType) {
 			return fmt.Errorf("驱动 %s 仅支持认证方式：%s", spec.Driver, strings.Join(spec.SupportedAuthTypes, " / "))

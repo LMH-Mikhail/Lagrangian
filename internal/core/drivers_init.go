@@ -8,4 +8,5 @@ import (
 	_ "github.com/lagrangian-dev/lagrangian/internal/components/codehost/gitlab"
 	_ "github.com/lagrangian-dev/lagrangian/internal/components/issuetracker/jira"
 	_ "github.com/lagrangian-dev/lagrangian/internal/components/orchestrator/multica"
+	_ "github.com/lagrangian-dev/lagrangian/internal/components/wiki/confluence"
 )

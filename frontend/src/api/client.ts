@@ -58,6 +58,9 @@ import type {
   SyncRepoSourceResult,
   Task,
   TaskDetail,
+  WikiPage,
+  WikiPageSummary,
+  WikiSpace,
   WorkflowStep,
   WorkflowTemplate,
   WorkspaceRepo,
@@ -404,6 +407,52 @@ export const api = {
     return request<IssueDetail>(`/api/v1/integrations/issues/detail?${qs.toString()}`)
   },
 
+  // --- External Wiki (Confluence) ---
+  listWikiSpaces: (connectionId?: string, limit = 200) => {
+    const qs = new URLSearchParams({ limit: String(limit) })
+    if (connectionId) qs.set('connection_id', connectionId)
+    return request<{ spaces: WikiSpace[] }>(`/api/v1/wiki/spaces?${qs.toString()}`)
+  },
+  searchWikiPages: (query: string, opts?: { connectionId?: string; spaceKey?: string; limit?: number }) => {
+    const qs = new URLSearchParams({ q: query, limit: String(opts?.limit || 20) })
+    if (opts?.connectionId) qs.set('connection_id', opts.connectionId)
+    if (opts?.spaceKey) qs.set('space_key', opts.spaceKey)
+    return request<{ pages: WikiPageSummary[] }>(`/api/v1/wiki/search?${qs.toString()}`)
+  },
+  getWikiPage: (pageIdOrUrl: string, connectionId?: string) => {
+    const qs = new URLSearchParams({ page_id: pageIdOrUrl })
+    if (connectionId) qs.set('connection_id', connectionId)
+    return request<WikiPage>(`/api/v1/wiki/page?${qs.toString()}`)
+  },
+  createWikiPage: (body: {
+    connection_id?: string
+    space_key: string
+    parent_page_id?: string
+    title: string
+    content: string
+    content_format?: 'markdown' | 'storage'
+  }) =>
+    request<WikiPage>('/api/v1/wiki/pages', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateWikiPage: (
+    pageId: string,
+    body: {
+      connection_id?: string
+      title?: string
+      content: string
+      content_format?: 'markdown' | 'storage'
+      expected_version: number
+      version_message?: string
+      force_overwrite_macros?: boolean
+    },
+  ) =>
+    request<WikiPage>(`/api/v1/wiki/pages/${encodeURIComponent(pageId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+
   listFollowups: (params?: { connection_id?: string; local_state?: string }) => {
     const qs = new URLSearchParams()
     if (params?.connection_id) qs.set('connection_id', params.connection_id)
@@ -472,7 +521,7 @@ export const api = {
     request<{ knowledge_bases: KnowledgeBase[] }>('/api/v1/knowledge/bases'),
   createKnowledgeBase: (body: {
     name: string
-    source_type: 'local_dir' | 'remote_git'
+    source_type: 'local_dir' | 'remote_git' | 'wiki'
     location: string
     branch?: string
     secret?: string

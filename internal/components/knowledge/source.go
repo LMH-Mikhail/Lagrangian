@@ -57,9 +57,9 @@ var skipDirs = map[string]bool{
 }
 
 // RootDir returns the active local directory that holds the knowledge base files:
-// Location for local_dir, MirrorDir for remote_git.
+// Location for local_dir, MirrorDir for remote_git and wiki.
 func RootDir(kb domain.KnowledgeBase) string {
-	if kb.SourceType == "remote_git" {
+	if kb.SourceType == "remote_git" || kb.SourceType == "wiki" {
 		return kb.MirrorDir
 	}
 	return kb.Location
