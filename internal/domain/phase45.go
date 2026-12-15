@@ -14,9 +14,11 @@ type WorkflowStep struct {
 	Prompt         string   `json:"prompt,omitempty"`
 	Commands       []string `json:"commands,omitempty"`
 	OnFailure      string   `json:"on_failure,omitempty"` // "abort" | "continue" | "retry_with_agent"
-	MaxRetries     int      `json:"max_retries,omitempty"`
-	TimeoutSec     int      `json:"timeout_sec,omitempty"`
-	DeliveryPolicy string   `json:"delivery_policy,omitempty"`
+	MaxRetries           int      `json:"max_retries,omitempty"`
+	TimeoutSec           int      `json:"timeout_sec,omitempty"`
+	InactivityTimeoutSec int      `json:"inactivity_timeout_sec,omitempty"` // 0 = inherit contract/template/runner default
+	SessionMode          string   `json:"session_mode,omitempty"`           // "" | "fresh" (default in per_step) | "reuse" (continue previous step's native CLI session)
+	DeliveryPolicy       string   `json:"delivery_policy,omitempty"`
 	RequireEnvLock bool     `json:"require_env_lock,omitempty"`
 	EnvLockKey     string   `json:"env_lock_key,omitempty"`
 	Enabled        bool     `json:"enabled"`
@@ -142,9 +144,10 @@ type RunContract struct {
 	ReproduceCommand   string            `json:"reproduce_command,omitempty"`
 	MaxDiffFiles       int               `json:"max_diff_files,omitempty"`
 	MaxDiffLines       int               `json:"max_diff_lines,omitempty"`
-	MaxFixRounds       int               `json:"max_fix_rounds,omitempty"`
-	TimeoutSec         int               `json:"timeout_sec,omitempty"`
-	WorkspaceMode      string            `json:"workspace_mode,omitempty"`
+	MaxFixRounds         int               `json:"max_fix_rounds,omitempty"`
+	TimeoutSec           int               `json:"timeout_sec,omitempty"`
+	InactivityTimeoutSec int               `json:"inactivity_timeout_sec,omitempty"`
+	WorkspaceMode        string            `json:"workspace_mode,omitempty"`
 	Stages             []string          `json:"stages,omitempty"`
 	Steps              []WorkflowStep    `json:"steps,omitempty"`
 	Edges              []WorkflowEdge    `json:"edges,omitempty"`

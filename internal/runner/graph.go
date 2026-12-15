@@ -700,13 +700,21 @@ func executeCustomGraph(parentCtx context.Context, budget *execBudget, timeoutSe
 
 		switch strings.ToLower(strings.TrimSpace(step.Kind)) {
 		case "agent_prompt":
+			hooks := getRunExecHooks(stepCtx)
+			hooks.prepareStepSession(stageTitle, step.SessionMode)
+			if step.InactivityTimeoutSec > 0 {
+				stepCtx = withStepInactivityOverride(stepCtx, time.Duration(step.InactivityTimeoutSec)*time.Second)
+			}
 			var promptBuf strings.Builder
 			if strings.TrimSpace(c.PromptTemplate) != "" {
 				promptBuf.WriteString(strings.TrimSpace(c.PromptTemplate) + "\n\n")
 			}
 			promptBuf.WriteString(contextDoc.String() + "\n")
+			if artBlock := hooks.artifactsStore().DescribeForPrompt(c.WorkspaceMode); artBlock != "" {
+				promptBuf.WriteString(artBlock + "\n")
+			}
 			if tr := readTranscript(); tr != "" {
-				promptBuf.WriteString("# 前序步骤执行结果\n" + truncateText(tr, 8000) + "\n")
+				promptBuf.WriteString("# 前序步骤执行结果（摘要，完整内容见上方暂存目录落盘文件）\n" + truncateText(tr, 8000) + "\n")
 			}
 			promptBuf.WriteString(fmt.Sprintf("[当前步骤：%s]\n", stageTitle))
 			if strings.TrimSpace(step.Prompt) != "" {
@@ -779,7 +787,12 @@ func executeCustomGraph(parentCtx context.Context, budget *execBudget, timeoutSe
 				trimmedOut = cmdLog.String()
 			}
 
-			appendTranscript(stageTitle, "PASSED", trimmedOut)
+			savedPath := hooks.artifactsStore().SaveStepOutput(sIdx+1, stageTitle, "PASSED", trimmedOut)
+			trBody := trimmedOut
+			if savedPath != "" {
+				trBody = fmt.Sprintf("[完整输出已落盘: `%s`（%d 字符）]\n%s", savedPath, len([]rune(trimmedOut)), trimmedOut)
+			}
+			appendTranscript(stageTitle, "PASSED", trBody)
 			now := time.Now().UTC()
 			emitAt(stageIdx, "passed", fmt.Sprintf("AI 执行完成（输出 %d 字符）", len([]rune(trimmedOut))), trimmedOut, &stStart, &now)
 			res.passed = true

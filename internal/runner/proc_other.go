@@ -23,3 +23,7 @@ func terminateProcessGroup(cmd *exec.Cmd, done <-chan error, grace time.Duration
 		}
 	}
 }
+
+func processGroupCPUMillis(pgid int) (int64, bool) {
+	return 0, false
+}

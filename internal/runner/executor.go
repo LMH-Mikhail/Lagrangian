@@ -75,6 +75,22 @@ type ExecuteOutcome struct {
 }
 
 type runExecHooksKey struct{}
+type stepInactivityKey struct{}
+
+func withStepInactivityOverride(ctx context.Context, d time.Duration) context.Context {
+	if d <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, stepInactivityKey{}, d)
+}
+
+func getStepInactivityOverride(ctx context.Context) time.Duration {
+	if ctx == nil {
+		return 0
+	}
+	d, _ := ctx.Value(stepInactivityKey{}).(time.Duration)
+	return d
+}
 
 type runExecHooks struct {
 	mu                sync.Mutex
@@ -82,6 +98,8 @@ type runExecHooks struct {
 	stage             string
 	inactivityTimeout time.Duration
 	sessionID         string
+	sessionStage      string
+	artifacts         *runArtifacts
 	steerCh           <-chan domain.AutoRunSteer
 	steerRequested    *domain.AutoRunSteer
 	onSessionID       func(string)
@@ -140,6 +158,36 @@ func (h *runExecHooks) getSessionID() string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.sessionID
+}
+
+// prepareStepSession isolates native CLI sessions across distinct steps in
+// per_step/DAG mode unless the step explicitly sets session_mode="reuse".
+// Same-step retries, steers, and breakpoint resumes preserve the step's session.
+func (h *runExecHooks) prepareStepSession(stageTitle, sessionMode string) {
+	if h == nil {
+		return
+	}
+	reuse := strings.EqualFold(strings.TrimSpace(sessionMode), "reuse")
+	var cb func(string)
+	cleared := false
+	h.mu.Lock()
+	if !reuse && h.sessionStage != "" && h.sessionStage != stageTitle && h.sessionID != "" {
+		h.sessionID = ""
+		cb = h.onSessionID
+		cleared = true
+	}
+	h.sessionStage = stageTitle
+	h.mu.Unlock()
+	if cleared && cb != nil {
+		cb("")
+	}
+}
+
+func (h *runExecHooks) artifactsStore() *runArtifacts {
+	if h == nil {
+		return nil
+	}
+	return h.artifacts
 }
 
 func (h *runExecHooks) setSteer(st domain.AutoRunSteer) {
@@ -434,7 +482,9 @@ func Execute(ctx context.Context, opts ExecuteOptions) ExecuteOutcome {
 	}
 	inactivity := opts.InactivityTimeout
 	if inactivity <= 0 {
-		if opts.Runner.InactivityTimeoutSec > 0 {
+		if c.InactivityTimeoutSec > 0 {
+			inactivity = time.Duration(c.InactivityTimeoutSec) * time.Second
+		} else if opts.Runner.InactivityTimeoutSec > 0 {
 			inactivity = time.Duration(opts.Runner.InactivityTimeoutSec) * time.Second
 		} else {
 			inactivity = 10 * time.Minute
@@ -444,6 +494,8 @@ func Execute(ctx context.Context, opts ExecuteOptions) ExecuteOutcome {
 		runID:             opts.Run.ID,
 		inactivityTimeout: inactivity,
 		sessionID:         strings.TrimSpace(opts.CLISessionID),
+		sessionStage:      strings.TrimSpace(opts.Run.CurrentStage),
+		artifacts:         newRunArtifacts(opts.Run.ID, opts.WorktreeBaseDir),
 		steerCh:           opts.SteerCh,
 		onSessionID:       opts.OnSessionID,
 		onEvent:           opts.OnEvent,
@@ -1009,13 +1061,21 @@ func executeCustomSteps(parentCtx context.Context, budget *execBudget, timeoutSe
 
 			switch strings.ToLower(strings.TrimSpace(step.Kind)) {
 			case "agent_prompt":
+				hooks := getRunExecHooks(stepCtx)
+				hooks.prepareStepSession(stageTitle, step.SessionMode)
+				if step.InactivityTimeoutSec > 0 {
+					stepCtx = withStepInactivityOverride(stepCtx, time.Duration(step.InactivityTimeoutSec)*time.Second)
+				}
 				var promptBuf strings.Builder
 				if strings.TrimSpace(c.PromptTemplate) != "" {
 					promptBuf.WriteString(strings.TrimSpace(c.PromptTemplate) + "\n\n")
 				}
 				promptBuf.WriteString(contextDoc.String() + "\n")
+				if artBlock := hooks.artifactsStore().DescribeForPrompt(c.WorkspaceMode); artBlock != "" {
+					promptBuf.WriteString(artBlock + "\n")
+				}
 				if stepTranscript.Len() > 0 {
-					promptBuf.WriteString("# 前序步骤执行结果\n" + truncateText(stepTranscript.String(), 8000) + "\n")
+					promptBuf.WriteString("# 前序步骤执行结果（摘要，完整内容见上方暂存目录落盘文件）\n" + truncateText(stepTranscript.String(), 8000) + "\n")
 				}
 				promptBuf.WriteString(fmt.Sprintf("[当前步骤：%s]\n", stageTitle))
 				if strings.TrimSpace(step.Prompt) != "" {
@@ -1098,12 +1158,22 @@ func executeCustomSteps(parentCtx context.Context, budget *execBudget, timeoutSe
 						}
 						return nil
 					}
-					appendTranscript(stageTitle, "PASSED", cmdLog.String())
+					savedPath := hooks.artifactsStore().SaveStepOutput(i+1, stageTitle, "PASSED", cmdLog.String())
+					trBody := cmdLog.String()
+					if savedPath != "" {
+						trBody = fmt.Sprintf("[完整输出已落盘: `%s`（%d 字符）]\n%s", savedPath, len([]rune(trBody)), trBody)
+					}
+					appendTranscript(stageTitle, "PASSED", trBody)
 					now := time.Now().UTC()
 					emit(i, "passed", fmt.Sprintf("AI 执行及 %d 条附加命令全部通过", len(step.Commands)), cmdLog.String(), &stStart, &now)
 					return nil
 				}
-				appendTranscript(stageTitle, "PASSED", trimmedOut)
+				savedPath := hooks.artifactsStore().SaveStepOutput(i+1, stageTitle, "PASSED", trimmedOut)
+				trBody := trimmedOut
+				if savedPath != "" {
+					trBody = fmt.Sprintf("[完整输出已落盘: `%s`（%d 字符）]\n%s", savedPath, len([]rune(trimmedOut)), trimmedOut)
+				}
+				appendTranscript(stageTitle, "PASSED", trBody)
 				now := time.Now().UTC()
 				emit(i, "passed", fmt.Sprintf("AI 执行完成（输出 %d 字符）", len([]rune(trimmedOut))), trimmedOut, &stStart, &now)
 
@@ -1400,6 +1470,9 @@ func executeCustomSingleSession(parentCtx context.Context, budget *execBudget, t
 			base.WriteString("\n" + opts.ExtraContext + "\n")
 		}
 		base.WriteString(ws.describeForPrompt(wsCtx))
+		if artBlock := getRunExecHooks(parentCtx).artifactsStore().DescribeForPrompt(c.WorkspaceMode); artBlock != "" {
+			base.WriteString(artBlock + "\n")
+		}
 		if resolvedBlock := formatResolvedDecisions(opts.ResolvedDecisions); resolvedBlock != "" {
 			base.WriteString(resolvedBlock + "\n")
 		}
@@ -2197,6 +2270,9 @@ func invokeAgentCLIStream(ctx context.Context, runner domain.AgentRunner, workDi
 		invOpts.RunID = hooks.runID
 		invOpts.Stage = hooks.getStage()
 		invOpts.InactivityTimeout = hooks.inactivityTimeout
+		if stepOverride := getStepInactivityOverride(ctx); stepOverride > 0 {
+			invOpts.InactivityTimeout = stepOverride
+		}
 		invOpts.SessionID = hooks.getSessionID()
 		invOpts.SteerCh = hooks.steerCh
 		invOpts.OnSessionID = hooks.setSessionID
@@ -2325,10 +2401,15 @@ func runCLIProcessOnce(
 	sharedMu := &sync.Mutex{}
 	lastActivity := time.Now()
 	lastEmit := time.Time{}
+	var baselineCPU int64
+	var hasBaselineCPU bool
+	var graceExtended bool
 
 	touchActivity := func() {
 		sharedMu.Lock()
 		lastActivity = time.Now()
+		hasBaselineCPU = false
+		graceExtended = false
 		sharedMu.Unlock()
 	}
 	emitChunk := func() {
@@ -2404,6 +2485,7 @@ func runCLIProcessOnce(
 
 	var waitErr error
 	var inactivityTriggered bool
+	var inactivityElapsed time.Duration
 	var steered *domain.AutoRunSteer
 
 	for {
@@ -2425,12 +2507,54 @@ func runCLIProcessOnce(
 		case <-watchC:
 			sharedMu.Lock()
 			idle := time.Since(lastActivity)
+			cpuSampled := hasBaselineCPU
+			prevCPU := baselineCPU
+			alreadyExtended := graceExtended
 			sharedMu.Unlock()
-			if idle >= inactivity {
-				inactivityTriggered = true
-				terminateProcessGroup(cmd, doneCh, 5*time.Second)
-				waitErr = ErrInactivityTimeout
-				goto finished
+
+			if inactivity > 0 && idle >= inactivity/2 && !cpuSampled && cmd.Process != nil {
+				if c, ok := processGroupCPUMillis(cmd.Process.Pid); ok {
+					sharedMu.Lock()
+					baselineCPU = c
+					hasBaselineCPU = true
+					sharedMu.Unlock()
+				}
+			}
+
+			if inactivity > 0 && idle >= inactivity {
+				maxSilent := inactivity * 2
+				extended := false
+				if idle < maxSilent && cpuSampled && cmd.Process != nil {
+					if curCPU, ok := processGroupCPUMillis(cmd.Process.Pid); ok {
+						if delta := curCPU - prevCPU; delta >= 50 {
+							sharedMu.Lock()
+							baselineCPU = curCPU
+							graceExtended = true
+							sharedMu.Unlock()
+							extended = true
+							if opts.OnHeartbeat != nil {
+								opts.OnHeartbeat()
+							}
+							if !alreadyExtended && opts.OnEvent != nil {
+								opts.OnEvent(domain.AutoRunEvent{
+									RunID:     opts.RunID,
+									Stage:     opts.Stage,
+									Kind:      "system",
+									Title:     "静默宽限延展",
+									Body:      fmt.Sprintf("子进程持续活跃运行（CPU 增量 +%dms），自动延展静默超时上限至 %s，避免误杀长回复生成。", delta, maxSilent.Round(time.Second)),
+									CreatedAt: time.Now().UTC(),
+								})
+							}
+						}
+					}
+				}
+				if !extended {
+					inactivityTriggered = true
+					inactivityElapsed = idle
+					terminateProcessGroup(cmd, doneCh, 5*time.Second)
+					waitErr = ErrInactivityTimeout
+					goto finished
+				}
 			}
 		}
 	}
@@ -2463,10 +2587,14 @@ finished:
 		return res, ErrSteerRequested
 	}
 	if inactivityTriggered {
+		shown := inactivityElapsed.Round(time.Second)
+		if shown < inactivity.Round(time.Second) {
+			shown = inactivity.Round(time.Second)
+		}
 		return cliInvokeResult{
 			Output:    combined,
 			SessionID: collector.SessionID(),
-		}, fmt.Errorf("%w: 连续 %s 无任何输出，已自动终止进程组", ErrInactivityTimeout, inactivity.Round(time.Second))
+		}, fmt.Errorf("%w: 连续 %s 无任何输出，已自动终止进程组", ErrInactivityTimeout, shown)
 	}
 	if waitErr != nil {
 		return cliInvokeResult{

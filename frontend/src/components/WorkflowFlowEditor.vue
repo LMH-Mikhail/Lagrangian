@@ -277,6 +277,8 @@ function addBlankStep() {
     on_failure: 'abort',
     max_retries: 0,
     timeout_sec: 0,
+    inactivity_timeout_sec: 0,
+    session_mode: '',
     delivery_policy: '',
     enabled: true,
   }
@@ -917,7 +919,9 @@ const hasAdvancedOverride = computed(() => {
     st.kind !== 'agent_prompt' ||
     cmdCount > 0 ||
     (st.on_failure && st.on_failure !== 'abort') ||
-    Number(st.timeout_sec) > 0
+    Number(st.timeout_sec) > 0 ||
+    Number(st.inactivity_timeout_sec) > 0 ||
+    st.session_mode === 'reuse'
   )
 })
 
@@ -1594,6 +1598,20 @@ function presetBadgeSummary(key: string): string {
               <label class="field">
                 <span>单步超时（秒，0 = 沿用全局）</span>
                 <input v-model.number="selectedStep.timeout_sec" type="number" min="0" />
+              </label>
+            </div>
+
+            <div v-if="selectedStep.kind === 'agent_prompt'" class="grid-2">
+              <label v-if="form.step_execution_mode !== 'single_session'" class="field">
+                <span>本步会话策略</span>
+                <select v-model="selectedStep.session_mode">
+                  <option value="">默认独立新会话（推荐，防上下文爆仓）</option>
+                  <option value="reuse">复用上一步原生会话</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>静默超时上限（秒，0 = 沿用执行器）</span>
+                <input v-model.number="selectedStep.inactivity_timeout_sec" type="number" min="0" placeholder="0 = 沿用执行器" />
               </label>
             </div>
 

@@ -802,6 +802,8 @@ export interface WorkflowStep {
   on_failure?: WorkflowStepFailurePolicy
   max_retries?: number
   timeout_sec?: number
+  inactivity_timeout_sec?: number
+  session_mode?: 'fresh' | 'reuse' | string
   delivery_policy?: string
   require_env_lock?: boolean
   env_lock_key?: string
@@ -1004,6 +1006,7 @@ export interface RunContract {
   reproduce_command: string
   max_fix_rounds: number
   timeout_sec: number
+  inactivity_timeout_sec?: number
 }
 
 export interface AutoRun {
