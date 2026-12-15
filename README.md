@@ -21,7 +21,7 @@
    - 内置「代码浏览」视图：支持分支切换、懒加载目录树与过滤、带行号源码阅读、Markdown 渲染与图片预览。
 5. **通用多知识库、文档阅读与 MCP 网关**：
    - 支持本地可编辑目录 + 远端 Git（`GIT_ASKPASS`）只读镜像 + 外部 Wiki 空间同步（如 Confluence，支持 Space / 父页面子树同步进 FTS5 + 全站 CQL 在线检索 + 双格式 Markdown/Storage XHTML 乐观锁与复杂宏保护回写）、默认 `README` 首页、SQLite FTS5 全文检索（命中列表折叠与自动定位）、知识图谱与右侧滚动联动目录大纲，以及 Markdown / Mermaid 全屏灯箱（滚轮缩放 + 左键拖拽平移）。
-   - 支持同步 Codex / Antigravity 对话索引与结构化证据；提供通用跨主机 MCP 网关（Streamable HTTP/SSE + `lagrangian-mcp` stdio），覆盖 22 个读写工具（星轨快照、任务读写、进展记录与提炼、附件上传/删除、知识库检索/保存/删除、外部 Wiki 在线检索/读取/新建/更新与对话关联）。
+   - 支持同步 Codex / Antigravity 对话索引与结构化证据；提供通用跨主机 MCP 网关（Streamable HTTP/SSE + `lagrangian-mcp` stdio），覆盖 23 个读写工具（星轨快照、任务读写、进展记录与提炼、附件上传/删除、知识库检索/保存/删除、外部 Wiki 在线检索/读取/新建/更新/关联任务与对话关联）。
 6. **自主执行引擎 V2、可视化编排与外部平台回流**：
    - 内置可视化工作流 DAG 编辑器（自定义步骤、条件分支与循环回退）、调度选择器、Worktree 隔离、按工单批量拆分（串行/并发与并发上限控制）、步骤级环境锁与分段单会话执行、执行前环境诊断与人机待决策挂起（`[[NEED_DECISION]]`）。
    - 具备生产级容错与长任务护栏：进程组（`Setpgid`）彻底清理、CPU 活跃感知的静默超时看门狗（有界宽限延展 + 任务/步骤级超时覆盖）、故障自动分类、主备执行器自动切换（Failover）、有界自动断点重试与服务重启孤儿任务恢复。
@@ -58,7 +58,7 @@ Lagrangian/
 │   ├── storage/                    # 纯 Go SQLite 持久化、内嵌 SQL 迁移（001~027）与内容哈希落盘
 │   ├── components/                 # 可插拔组件契约与实现（codehost/issuetracker/knowledge/wiki/agentsource/llm/bot/orchestrator）
 │   ├── transport/httpapi/          # REST API、Bearer Token 鉴权中间件与 SPA 静态托管
-│   ├── transport/mcp/              # 跨主机 MCP 协议网关（Streamable HTTP/SSE，22 个任务/进展/知识库/Wiki 工具）
+│   ├── transport/mcp/              # 跨主机 MCP 协议网关（Streamable HTTP/SSE，23 个任务/进展/知识库/Wiki 工具）
 │   └── platform/                   # 跨平台路径（XDG/macOS/Windows）与凭据库（Keychain / AES-256-GCM）
 ├── frontend/                       # 独立 Vue 3 + TypeScript + Vite 前端工程
 ├── configs/

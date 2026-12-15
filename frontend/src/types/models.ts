@@ -348,7 +348,7 @@ export interface RemoteLink {
   id: string
   task_id: string
   connection_id: string
-  remote_kind: 'issue' | 'merge_request' | string
+  remote_kind: 'issue' | 'merge_request' | 'wiki_page' | string
   remote_key: string
   title: string
   remote_state: string

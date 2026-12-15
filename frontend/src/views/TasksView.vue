@@ -18,6 +18,8 @@ import type {
   Task,
   TaskAutoScope,
   TaskDetail,
+  WikiPage,
+  WikiPageSummary,
   WorkflowTemplate,
   WorkspaceRepo,
 } from '../types/models'
@@ -230,6 +232,18 @@ const selectedSHAs = ref<string[]>([])
 
 // Phase 2: Remote GitLab/GitHub commit lookup & binding
 const gitlabConns = ref<IntegrationConnection[]>([])
+const wikiConns = ref<IntegrationConnection[]>([])
+const showLinkWikiModal = ref(false)
+const linkWikiConnId = ref('')
+const linkWikiInput = ref('')
+const linkWikiSpace = ref('')
+const linkWikiSearchHits = ref<WikiPageSummary[]>([])
+const linkWikiSearching = ref(false)
+const linkWikiBusy = ref(false)
+const wikiPreviewModalOpen = ref(false)
+const wikiPreviewLoading = ref(false)
+const wikiPreviewError = ref('')
+const wikiPreviewPage = ref<WikiPage | null>(null)
 const showRemoteCommits = ref(false)
 const remoteForm = reactive({
   connection_id: '',
@@ -314,15 +328,101 @@ function applyCatalogRepo() {
 
 async function loadGitLabConnections() {
   try {
-    const res = await api.listConnections('code_host')
-    gitlabConns.value = res.connections.filter(
+    const [chRes, wkRes] = await Promise.all([
+      api.listConnections('code_host'),
+      api.listConnections('wiki_provider'),
+    ])
+    gitlabConns.value = chRes.connections.filter(
       (c) => c.enabled && (c.driver === 'gitlab' || c.driver === 'github'),
     )
     if (!remoteForm.connection_id && gitlabConns.value.length > 0) {
       remoteForm.connection_id = gitlabConns.value[0].id
     }
+    wikiConns.value = (wkRes.connections || []).filter((c) => c.enabled)
+    if (!linkWikiConnId.value && wikiConns.value.length > 0) {
+      linkWikiConnId.value = wikiConns.value[0].id
+    }
   } catch {
     // non-fatal
+  }
+}
+
+function openLinkWikiModal() {
+  linkWikiInput.value = ''
+  linkWikiSpace.value = ''
+  linkWikiSearchHits.value = []
+  if (!linkWikiConnId.value && wikiConns.value.length > 0) {
+    linkWikiConnId.value = wikiConns.value[0].id
+  }
+  showLinkWikiModal.value = true
+}
+
+async function searchWikiForTask() {
+  const q = linkWikiInput.value.trim()
+  if (!q) return
+  if (/^https?:\/\//i.test(q) || /^\d+$/.test(q)) {
+    await bindWikiToCurrentTask(q)
+    return
+  }
+  linkWikiSearching.value = true
+  errorMsg.value = ''
+  try {
+    const res = await api.searchWikiPages(q, {
+      connectionId: linkWikiConnId.value || wikiConns.value[0]?.id || '',
+      spaceKey: linkWikiSpace.value.trim(),
+      limit: 20,
+    })
+    linkWikiSearchHits.value = res.pages || []
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '搜索 Wiki 页面失败'
+  } finally {
+    linkWikiSearching.value = false
+  }
+}
+
+async function bindWikiToCurrentTask(pageIdOrUrl: string) {
+  if (!detail.value || !pageIdOrUrl.trim()) return
+  linkWikiBusy.value = true
+  errorMsg.value = ''
+  noticeMsg.value = ''
+  try {
+    const link = await api.linkRemote(detail.value.task.id, {
+      connection_id: linkWikiConnId.value || wikiConns.value[0]?.id || '',
+      remote_kind: 'wiki_page',
+      remote_key: pageIdOrUrl.trim(),
+    })
+    showLinkWikiModal.value = false
+    await loadDetail(detail.value.task.id)
+    emit('changed')
+    noticeMsg.value = `已关联 Wiki 文档「${link.title || link.remote_key}」（${link.remote_state || '已同步'}），后续自动执行将自动注入最新正文。`
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '关联 Wiki 文档失败'
+  } finally {
+    linkWikiBusy.value = false
+  }
+}
+
+function extractWikiRefFromLink(remoteKey: string, webUrl: string): string {
+  const rk = (remoteKey || '').trim()
+  const idx = rk.lastIndexOf('#')
+  if (idx >= 0 && idx + 1 < rk.length) return rk.slice(idx + 1).trim()
+  return rk || (webUrl || '').trim()
+}
+
+async function openWikiLinkPreview(rl: { connection_id: string; remote_key: string; web_url: string }) {
+  wikiPreviewModalOpen.value = true
+  wikiPreviewLoading.value = true
+  wikiPreviewError.value = ''
+  wikiPreviewPage.value = null
+  try {
+    wikiPreviewPage.value = await api.getWikiPage(
+      extractWikiRefFromLink(rl.remote_key, rl.web_url),
+      rl.connection_id,
+    )
+  } catch (err) {
+    wikiPreviewError.value = err instanceof Error ? err.message : '读取 Wiki 页面内容失败'
+  } finally {
+    wikiPreviewLoading.value = false
   }
 }
 
@@ -388,10 +488,11 @@ async function syncRemoteLinks(taskId?: string, discoverMRs = true, silent = fal
       if (res.issues_updated > 0) parts.push(`更新 ${res.issues_updated} 条工单状态`)
       if (res.mrs_discovered > 0) parts.push(`新关联 ${res.mrs_discovered} 条 MR/PR`)
       if (res.mrs_updated > 0) parts.push(`更新 ${res.mrs_updated} 条 MR/PR`)
+      if ((res.wikis_updated || 0) > 0) parts.push(`更新 ${res.wikis_updated} 篇 Wiki 需求版本`)
       if (parts.length > 0) {
         noticeMsg.value = `远端同步完成：${parts.join('，')}。`
       } else {
-        noticeMsg.value = '远端状态已是最新，未发现新的分支 MR / PR。'
+        noticeMsg.value = '远端状态与 Wiki 需求版本均已是最新。'
       }
       if (res.warnings && res.warnings.length > 0) {
         errorMsg.value = res.warnings[0]
@@ -1642,26 +1743,41 @@ async function unlinkAgentThread(threadId: string) {
           </div>
         </div>
 
-        <div v-if="detail.remote_links?.length || detail.repos?.length" class="card stack">
+        <div v-if="detail.remote_links?.length || detail.repos?.length || wikiConns.length" class="card stack">
           <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-            <strong>关联外部工单与 Merge Request ({{ detail.remote_links.length }})</strong>
-            <button
-              class="ghost"
-              :disabled="syncingRemoteLinks"
-              @click="syncRemoteLinks(detail.task.id, true, false)"
-            >
-              {{ syncingRemoteLinks ? '同步远端中…' : '同步工单状态与分支 MR' }}
-            </button>
+            <strong>关联外部工单、MR 与 Wiki 需求文档 ({{ detail.remote_links.length }})</strong>
+            <div class="row" style="gap: 6px; flex-wrap: wrap">
+              <button
+                v-if="wikiConns.length"
+                type="button"
+                @click="openLinkWikiModal"
+              >
+                + 关联 Wiki 需求
+              </button>
+              <button
+                class="ghost"
+                :disabled="syncingRemoteLinks"
+                @click="syncRemoteLinks(detail.task.id, true, false)"
+              >
+                {{ syncingRemoteLinks ? '同步远端中…' : '同步远端状态与版本' }}
+              </button>
+            </div>
           </div>
           <div v-if="!detail.remote_links.length" class="muted" style="font-size: 13px">
-            暂无已关联的外部工单或 MR / PR，可点击右上角「同步工单状态与分支 MR」按已绑定分支自动发现。
+            暂无已关联的外部工单、MR / PR 或 Wiki 需求文档；可点击「+ 关联 Wiki 需求」粘贴 Confluence 链接绑定，或点击「同步远端状态与版本」。
           </div>
           <div v-for="rl in detail.remote_links" :key="rl.id" class="row commit-row">
             <span
               class="badge"
-              :style="rl.remote_kind === 'merge_request' ? { background: 'var(--bg-active)', color: 'var(--accent-primary)' } : {}"
+              :style="
+                rl.remote_kind === 'merge_request'
+                  ? { background: 'var(--bg-active)', color: 'var(--accent-primary)' }
+                  : rl.remote_kind === 'wiki_page'
+                    ? { background: 'var(--ok-bg)', color: 'var(--accent-emerald)' }
+                    : {}
+              "
             >
-              {{ rl.remote_kind === 'issue' ? '工单' : 'MR / PR' }}
+              {{ rl.remote_kind === 'issue' ? '工单' : rl.remote_kind === 'wiki_page' ? 'Wiki 需求' : 'MR / PR' }}
             </span>
             <a
               v-if="rl.web_url"
@@ -1677,6 +1793,14 @@ async function unlinkAgentThread(threadId: string) {
             <span class="badge" :style="remoteStateBadgeStyle(rl.remote_kind, rl.remote_state, rl.state_category)">
               {{ remoteStateLabel(rl.remote_kind, rl.remote_state) }}
             </span>
+            <button
+              v-if="rl.remote_kind === 'wiki_page'"
+              type="button"
+              class="ghost"
+              @click="openWikiLinkPreview(rl)"
+            >
+              页内预览
+            </button>
             <button class="ghost danger" @click="unlinkRemote(rl.id)">解绑</button>
           </div>
         </div>
@@ -2280,6 +2404,122 @@ async function unlinkAgentThread(threadId: string) {
             :src="attachmentAccessURL(lightboxAttachment.download_url)"
             :alt="lightboxAttachment.filename"
           />
+        </div>
+      </div>
+    </div>
+
+    <!-- Link Wiki Requirement Doc Modal -->
+    <div v-if="showLinkWikiModal" class="lg-modal-backdrop" @click.self="showLinkWikiModal = false">
+      <div class="lg-modal-card" style="max-width: 680px; width: 92vw">
+        <div class="lg-modal-head">
+          <h3>关联 Wiki 需求文档（自动注入自动执行上下文）</h3>
+          <button class="ghost" @click="showLinkWikiModal = false">关闭</button>
+        </div>
+        <div class="lg-modal-body stack" style="gap: 10px">
+          <div class="row" style="gap: 8px; flex-wrap: wrap">
+            <select v-if="wikiConns.length > 1" v-model="linkWikiConnId" style="width: 160px">
+              <option v-for="wc in wikiConns" :key="wc.id" :value="wc.id">{{ wc.name }}</option>
+            </select>
+            <input
+              v-model="linkWikiInput"
+              placeholder="直接粘贴 Confluence URL / Page ID，或输入关键词搜索…"
+              style="flex: 1; min-width: 220px"
+              @keyup.enter="searchWikiForTask"
+            />
+            <input
+              v-model="linkWikiSpace"
+              placeholder="空间 Key（可选）"
+              style="width: 120px"
+              @keyup.enter="searchWikiForTask"
+            />
+            <button
+              class="primary"
+              :disabled="linkWikiSearching || linkWikiBusy || !linkWikiInput.trim()"
+              @click="searchWikiForTask"
+            >
+              {{
+                linkWikiBusy
+                  ? '关联中…'
+                  : linkWikiSearching
+                    ? '搜索中…'
+                    : /^https?:\/\//i.test(linkWikiInput.trim()) || /^\d+$/.test(linkWikiInput.trim())
+                      ? '直接关联'
+                      : '在线搜索'
+              }}
+            </button>
+          </div>
+          <div class="muted" style="font-size: 12px">
+            关联后可在任务页直接预览正文、同步感知 PM 文档版本变更（如 v3 → v4）；为该任务提交自动执行时会自动拉取最新正文作为需求背景。
+          </div>
+          <div v-if="linkWikiSearchHits.length" class="stack" style="max-height: 300px; overflow-y: auto; gap: 6px">
+            <div
+              v-for="hit in linkWikiSearchHits"
+              :key="hit.page_id"
+              class="row commit-row"
+              style="justify-content: space-between; gap: 8px"
+            >
+              <div class="stack" style="gap: 2px; min-width: 0; flex: 1">
+                <div class="row" style="gap: 6px">
+                  <span class="badge">{{ hit.space_key }}</span>
+                  <strong>{{ hit.title }}</strong>
+                  <span v-if="hit.version" class="badge">v{{ hit.version }}</span>
+                </div>
+                <span v-if="hit.excerpt" class="muted" style="font-size: 12px">{{ hit.excerpt }}</span>
+              </div>
+              <button
+                class="primary"
+                :disabled="linkWikiBusy"
+                @click="bindWikiToCurrentTask(hit.page_id)"
+              >
+                关联
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- In-page Wiki Requirement Preview Modal -->
+    <div v-if="wikiPreviewModalOpen" class="lg-modal-backdrop" @click.self="wikiPreviewModalOpen = false">
+      <div class="lg-modal-card" style="max-width: 920px; width: 92vw; max-height: 88vh; display: flex; flex-direction: column">
+        <div class="lg-modal-head">
+          <div class="row" style="gap: 8px; flex-wrap: wrap">
+            <h3 style="margin: 0">{{ wikiPreviewPage?.title || 'Wiki 需求文档预览' }}</h3>
+            <span v-if="wikiPreviewPage" class="badge">{{ wikiPreviewPage.space_key }}</span>
+            <span v-if="wikiPreviewPage" class="badge">v{{ wikiPreviewPage.version }}</span>
+            <a
+              v-if="wikiPreviewPage?.web_url"
+              :href="wikiPreviewPage.web_url"
+              target="_blank"
+              rel="noopener"
+              style="font-size: 12px"
+            >
+              在 Confluence 打开 ↗
+            </a>
+          </div>
+          <button class="ghost" @click="wikiPreviewModalOpen = false">关闭</button>
+        </div>
+        <div class="lg-modal-body stack" style="overflow-y: auto; flex: 1; gap: 10px">
+          <div v-if="wikiPreviewError" style="color: var(--accent-rose); font-size: 13px">
+            {{ wikiPreviewError }}
+          </div>
+          <div v-else-if="wikiPreviewLoading" class="muted" style="padding: 24px 0; text-align: center">
+            正在加载最新 Wiki 需求文档…
+          </div>
+          <template v-else-if="wikiPreviewPage">
+            <div class="muted" style="font-size: 12px">
+              Page ID: <code>{{ wikiPreviewPage.page_id }}</code>
+              <span v-if="wikiPreviewPage.updated_by"> · 最近编辑：{{ wikiPreviewPage.updated_by }}</span>
+              <span v-if="wikiPreviewPage.updated_at"> · 更新时间：{{ wikiPreviewPage.updated_at }}</span>
+            </div>
+            <div
+              v-if="wikiPreviewPage.has_complex_macros"
+              style="font-size: 12px; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--accent-amber, #d29922); color: var(--accent-amber, #d29922)"
+            >
+              该页面包含复杂 Confluence 宏（{{ (wikiPreviewPage.complex_macros || []).join(', ') }}），部分图表/宏请点击右上角「在 Confluence 打开」查看原视图。
+            </div>
+            <div class="progress-md" v-html="renderSafeMarkdown(wikiPreviewPage.markdown || '')" />
+          </template>
         </div>
       </div>
     </div>

@@ -309,6 +309,16 @@ func (g *Gateway) ToolCatalog(allowWrite bool) []ToolSpec {
 				"connection_id":          propStr("可选：Wiki 连接 ID，留空默认使用第一个启用的 Wiki 连接"),
 			}, []string{"page_id", "expected_version", "content"}),
 		},
+		{
+			Name:        "lagrangian_link_task_wiki",
+			Description: "将 Wiki（如 Confluence）需求或设计文档页面关联到指定任务（支持传入数字 Page ID 或完整页面 URL），关联后任务自动跟踪文档版本号，且自动执行会自动注入该文档正文（需启用 allow_write）",
+			Write:       true,
+			InputSchema: objSchema(map[string]any{
+				"task_id":        propStr("任务 ID"),
+				"page_id_or_url": propStr("Wiki 页面数字 ID 或完整页面 URL"),
+				"connection_id":  propStr("可选：Wiki 连接 ID，留空默认使用第一个启用的 Wiki 连接"),
+			}, []string{"task_id", "page_id_or_url"}),
+		},
 	}
 
 	out := make([]ToolSpec, 0, len(all))
@@ -795,6 +805,20 @@ func (g *Gateway) callTool(ctx context.Context, name string, args map[string]any
 		}
 		page.RawStorage = ""
 		return page, nil
+	case "lagrangian_link_task_wiki":
+		if !allowWrite {
+			return nil, errWriteDenied
+		}
+		taskID := argStr(args, "task_id")
+		pageRef := argStr(args, "page_id_or_url")
+		if taskID == "" || pageRef == "" {
+			return nil, errors.New("task_id 和 page_id_or_url 不能为空")
+		}
+		return g.svc.LinkRemote(ctx, taskID, core.CreateRemoteLinkInput{
+			ConnectionID: argStr(args, "connection_id"),
+			RemoteKind:   "wiki_page",
+			RemoteKey:    pageRef,
+		})
 	default:
 		return nil, fmt.Errorf("%w: %s", errUnknownTool, name)
 	}

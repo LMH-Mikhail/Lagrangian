@@ -152,7 +152,7 @@ func buildBotTaskAndIssueTools(hasIssueTracker, hasCodeHost, allowWrite bool) []
 				"properties": map[string]any{
 					"action":        map[string]any{"type": "string", "enum": []string{"link", "unlink", "sync"}, "description": "link 绑定 / unlink 解绑 / sync 同步状态与发现分支 MR"},
 					"task_id":       map[string]any{"type": "string", "description": "任务 ID 或标题关键词"},
-					"remote_kind":   map[string]any{"type": "string", "enum": []string{"issue", "merge_request"}, "description": "link 时必填：issue 或 merge_request"},
+					"remote_kind":   map[string]any{"type": "string", "enum": []string{"issue", "merge_request", "wiki_page"}, "description": "link 时必填：issue、merge_request 或 wiki_page"},
 					"remote_key":    map[string]any{"type": "string", "description": "外部标识（如工单 PROJ-123 或 MR group/repo!42）；unlink 时也可按此匹配"},
 					"title":         map[string]any{"type": "string", "description": "可选标题，留空时自动从外部系统拉取"},
 					"remote_state":  map[string]any{"type": "string", "description": "可选远端状态，留空时自动拉取"},
@@ -574,8 +574,8 @@ func (s *Service) executeBotTaskAndIssueTool(
 		case "link":
 			kind := strings.ToLower(args.str("remote_kind"))
 			key := args.str("remote_key")
-			if kind != "issue" && kind != "merge_request" {
-				return toolErrJSON(fmt.Errorf("remote_kind 仅支持 issue 或 merge_request")), true
+			if kind != "issue" && kind != "merge_request" && kind != "wiki_page" {
+				return toolErrJSON(fmt.Errorf("remote_kind 仅支持 issue、merge_request 或 wiki_page")), true
 			}
 			if key == "" {
 				return toolErrJSON(fmt.Errorf("remote_key 不能为空")), true
@@ -583,6 +583,8 @@ func (s *Service) executeBotTaskAndIssueTool(
 			connKind := "issue_tracker"
 			if kind == "merge_request" {
 				connKind = "code_host"
+			} else if kind == "wiki_page" {
+				connKind = "wiki_provider"
 			}
 			connID, err := s.resolveDefaultConnectionID(ctx, store, connKind, args.str("connection_id"))
 			if err != nil {

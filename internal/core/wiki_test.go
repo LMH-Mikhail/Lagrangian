@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/lagrangian-dev/lagrangian/internal/components"
+	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
 func TestWikiHybridSyncOnlineSearchAndGuardedWrite(t *testing.T) {
@@ -193,5 +194,41 @@ func TestWikiHybridSyncOnlineSearchAndGuardedWrite(t *testing.T) {
 	})
 	if err != nil || updated.Version != 5 {
 		t.Fatalf("UpdateWikiPage storage: %+v err=%v", updated, err)
+	}
+
+	// 6. Link Wiki requirement doc to a task by URL, detect PM version bump on sync,
+	// and verify auto-injection into Runner ExtraContext
+	task, err := svc.CreateTask(ctx, CreateTaskInput{Title: "LogHub 需求实现", Status: "in_progress"})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	wLink, err := svc.LinkRemote(ctx, task.ID, CreateRemoteLinkInput{
+		RemoteKind: "wiki_page",
+		RemoteKey:  srv.URL + "/pages/viewpage.action?pageId=1001",
+	})
+	if err != nil {
+		t.Fatalf("LinkRemote wiki_page: %v", err)
+	}
+	if wLink.RemoteKey != "ENG#1001" || wLink.Title != "LogHub Architecture" || wLink.RemoteState != "v2" {
+		t.Fatalf("unexpected linked wiki remote: %+v", wLink)
+	}
+
+	// Simulate PM editing the Wiki requirement doc to v3
+	mu.Lock()
+	pages["1001"].Version.Number = 3
+	pages["1001"].Body.Storage.Value = `<h1>LogHub</h1><p>PM added new acceptance criterion: zero-downtime failover.</p>`
+	mu.Unlock()
+
+	syncRes, err := svc.SyncTaskRemoteLinks(ctx, task.ID, false)
+	if err != nil {
+		t.Fatalf("SyncTaskRemoteLinks: %v", err)
+	}
+	if syncRes.WikisUpdated != 1 || len(syncRes.RemoteLinks) != 1 || syncRes.RemoteLinks[0].RemoteState != "v3" {
+		t.Fatalf("expected WikisUpdated=1 with v3, got %+v", syncRes)
+	}
+
+	extraCtx, _ := svc.buildRunContextAndFiles(ctx, domain.AutoRun{ID: "run-wiki-ctx", TaskID: task.ID}, false)
+	if !strings.Contains(extraCtx, "任务关联 Wiki 需求文档") || !strings.Contains(extraCtx, "zero-downtime failover") {
+		t.Fatalf("expected linked Wiki doc body auto-injected into Runner extra context, got:\n%s", extraCtx)
 	}
 }

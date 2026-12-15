@@ -971,7 +971,7 @@ func (s *Service) ListIssueFollowups(ctx context.Context, connID, localState str
 
 type CreateRemoteLinkInput struct {
 	ConnectionID  string `json:"connection_id"`
-	RemoteKind    string `json:"remote_kind"` // "issue" | "merge_request"
+	RemoteKind    string `json:"remote_kind"` // "issue" | "merge_request" | "wiki_page"
 	RemoteKey     string `json:"remote_key"`
 	Title         string `json:"title"`
 	RemoteState   string `json:"remote_state"`
@@ -998,27 +998,69 @@ func (s *Service) LinkRemote(ctx context.Context, taskID string, in CreateRemote
 	if _, err := store.GetTask(ctx, taskID); err != nil {
 		return domain.RemoteLink{}, err
 	}
-	if in.ConnectionID == "" || strings.TrimSpace(in.RemoteKey) == "" {
-		return domain.RemoteLink{}, fmt.Errorf("%w: connection_id 与 remote_key 不能为空", ErrValidation)
+	if in.RemoteKind != "issue" && in.RemoteKind != "merge_request" && in.RemoteKind != "wiki_page" {
+		return domain.RemoteLink{}, fmt.Errorf("%w: remote_kind 仅支持 issue、merge_request 或 wiki_page", ErrValidation)
 	}
-	if in.RemoteKind != "issue" && in.RemoteKind != "merge_request" {
-		return domain.RemoteLink{}, fmt.Errorf("%w: remote_kind 仅支持 issue 或 merge_request", ErrValidation)
-	}
+	connID := strings.TrimSpace(in.ConnectionID)
+	remoteKey := strings.TrimSpace(in.RemoteKey)
+	title := strings.TrimSpace(in.Title)
+	remoteState := strings.TrimSpace(in.RemoteState)
+	webURL := strings.TrimSpace(in.WebURL)
 	cat := strings.TrimSpace(in.StateCategory)
-	if cat == "" && in.RemoteKind == "merge_request" {
-		cat = normalizeMRStateCategory(in.RemoteState)
+
+	if in.RemoteKind == "wiki_page" {
+		pageRef := remoteKey
+		if pageRef == "" {
+			pageRef = webURL
+		}
+		if pageRef == "" {
+			return domain.RemoteLink{}, fmt.Errorf("%w: 关联 Wiki 文档需提供页面 ID 或链接", ErrValidation)
+		}
+		conn, wp, werr := s.resolveWikiProvider(ctx, connID)
+		if werr != nil {
+			return domain.RemoteLink{}, werr
+		}
+		connID = conn.ID
+		page, perr := wp.GetPage(ctx, pageRef)
+		if perr != nil {
+			return domain.RemoteLink{}, fmt.Errorf("%w: 读取 Wiki 页面失败：%v", ErrValidation, perr)
+		}
+		if page.SpaceKey != "" {
+			remoteKey = page.SpaceKey + "#" + page.PageID
+		} else {
+			remoteKey = page.PageID
+		}
+		if title == "" {
+			title = page.Title
+		}
+		if page.Version > 0 {
+			remoteState = fmt.Sprintf("v%d", page.Version)
+		}
+		if page.WebURL != "" {
+			webURL = page.WebURL
+		}
+		if cat == "" {
+			cat = "doc"
+		}
+	} else {
+		if connID == "" || remoteKey == "" {
+			return domain.RemoteLink{}, fmt.Errorf("%w: connection_id 与 remote_key 不能为空", ErrValidation)
+		}
+		if cat == "" && in.RemoteKind == "merge_request" {
+			cat = normalizeMRStateCategory(remoteState)
+		}
 	}
 	now := time.Now().UTC()
 	return store.UpsertRemoteLink(ctx, domain.RemoteLink{
 		ID:            uuid.NewString(),
 		TaskID:        taskID,
-		ConnectionID:  in.ConnectionID,
+		ConnectionID:  connID,
 		RemoteKind:    in.RemoteKind,
-		RemoteKey:     strings.TrimSpace(in.RemoteKey),
-		Title:         strings.TrimSpace(in.Title),
-		RemoteState:   strings.TrimSpace(in.RemoteState),
+		RemoteKey:     remoteKey,
+		Title:         title,
+		RemoteState:   remoteState,
 		StateCategory: cat,
-		WebURL:        strings.TrimSpace(in.WebURL),
+		WebURL:        webURL,
 		SyncedAt:      now,
 		CreatedAt:     now,
 	})
@@ -1037,6 +1079,7 @@ type TaskRemoteSyncResult struct {
 	IssuesUpdated int                 `json:"issues_updated"`
 	MRsUpdated    int                 `json:"mrs_updated"`
 	MRsDiscovered int                 `json:"mrs_discovered"`
+	WikisUpdated  int                 `json:"wikis_updated"`
 	Warnings      []string            `json:"warnings,omitempty"`
 }
 
@@ -1157,6 +1200,42 @@ func (s *Service) SyncTaskRemoteLinks(ctx context.Context, taskID string, discov
 				}); uerr == nil {
 					if newState != rl.RemoteState || newTitle != rl.Title {
 						res.MRsUpdated++
+					}
+				}
+			}
+		case "wiki_page":
+			pageRef := extractWikiPageRef(rl.RemoteKey, rl.WebURL)
+			page, perr := s.GetWikiPage(itemCtx, rl.ConnectionID, pageRef)
+			if perr != nil {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("刷新 Wiki 文档 %s 失败: %v", rl.RemoteKey, perr))
+			} else {
+				newTitle := strings.TrimSpace(page.Title)
+				if newTitle == "" {
+					newTitle = rl.Title
+				}
+				newState := rl.RemoteState
+				if page.Version > 0 {
+					newState = fmt.Sprintf("v%d", page.Version)
+				}
+				newURL := strings.TrimSpace(page.WebURL)
+				if newURL == "" {
+					newURL = rl.WebURL
+				}
+				if _, uerr := store.UpsertRemoteLink(ctx, domain.RemoteLink{
+					ID:            rl.ID,
+					TaskID:        taskID,
+					ConnectionID:  rl.ConnectionID,
+					RemoteKind:    "wiki_page",
+					RemoteKey:     rl.RemoteKey,
+					Title:         newTitle,
+					RemoteState:   newState,
+					StateCategory: "doc",
+					WebURL:        newURL,
+					SyncedAt:      now,
+					CreatedAt:     rl.CreatedAt,
+				}); uerr == nil {
+					if newState != rl.RemoteState || newTitle != rl.Title {
+						res.WikisUpdated++
 					}
 				}
 			}

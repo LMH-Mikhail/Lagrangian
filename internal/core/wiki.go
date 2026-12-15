@@ -150,6 +150,19 @@ func parseWikiKBSpec(spec string) (spaceKey, rootPageID string) {
 	return raw, ""
 }
 
+// extractWikiPageRef extracts the numeric page ID from a RemoteKey like
+// "SPACE#12345" or falls back to WebURL / raw RemoteKey.
+func extractWikiPageRef(remoteKey, webURL string) string {
+	rk := strings.TrimSpace(remoteKey)
+	if idx := strings.LastIndexByte(rk, '#'); idx >= 0 && idx+1 < len(rk) {
+		return strings.TrimSpace(rk[idx+1:])
+	}
+	if rk != "" {
+		return rk
+	}
+	return strings.TrimSpace(webURL)
+}
+
 func (s *Service) syncWikiKnowledgeBase(ctx context.Context, kb domain.KnowledgeBase) (string, error) {
 	conn, wp, err := s.resolveWikiProvider(ctx, kb.Location)
 	if err != nil {

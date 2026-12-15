@@ -1705,12 +1705,44 @@ func (s *Service) buildRunContextAndFiles(ctx context.Context, run domain.AutoRu
 		files = append(files, sf)
 	}
 
-	// 5. Associated task ledger background
+	// 5. Associated task ledger background (including linked Wiki requirement docs)
 	if detail, err := s.GetTaskDetail(ctx, run.TaskID); err == nil {
 		b.WriteString("## 关联任务背景\n")
 		b.WriteString(fmt.Sprintf("- 标题: %s\n- 状态: %s | 优先级: %s\n", detail.Task.Title, detail.Task.Status, detail.Task.Priority))
 		if detail.Task.Description != "" {
 			b.WriteString("- 描述: " + detail.Task.Description + "\n")
+		}
+		var wikiLinks []domain.RemoteLink
+		for _, rl := range detail.RemoteLinks {
+			if rl.RemoteKind == "wiki_page" {
+				wikiLinks = append(wikiLinks, rl)
+			}
+		}
+		if len(wikiLinks) > 0 {
+			b.WriteString("\n## 任务关联 Wiki 需求文档（自动注入最新正文）\n")
+			for _, wl := range wikiLinks {
+				wCtx, wCancel := context.WithTimeout(ctx, 15*time.Second)
+				page, perr := s.GetWikiPage(wCtx, wl.ConnectionID, extractWikiPageRef(wl.RemoteKey, wl.WebURL))
+				wCancel()
+				if perr != nil {
+					b.WriteString(fmt.Sprintf("### [%s] %s（读取失败：%v）\n", wl.RemoteKey, wl.Title, perr))
+					if wl.WebURL != "" {
+						b.WriteString("- 链接: " + wl.WebURL + "\n")
+					}
+					b.WriteString("\n")
+					continue
+				}
+				b.WriteString(fmt.Sprintf("### [%s] %s（v%d）\n", wl.RemoteKey, page.Title, page.Version))
+				if page.WebURL != "" {
+					b.WriteString("- 链接: " + page.WebURL + "\n")
+				}
+				if page.UpdatedAt != "" {
+					b.WriteString("- 最近更新: " + page.UpdatedAt + "\n")
+				}
+				if strings.TrimSpace(page.Markdown) != "" {
+					b.WriteString("\n" + truncateRunes(strings.TrimSpace(page.Markdown), 12000) + "\n\n")
+				}
+			}
 		}
 		if len(detail.Progress) > 0 {
 			isBatchRun := strings.TrimSpace(run.Contract.BatchID) != ""

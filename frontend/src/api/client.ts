@@ -477,12 +477,12 @@ export const api = {
   linkRemote: (
     taskId: string,
     body: {
-      connection_id: string
-      remote_kind: 'issue' | 'merge_request'
+      connection_id?: string
+      remote_kind: 'issue' | 'merge_request' | 'wiki_page'
       remote_key: string
-      title: string
-      remote_state: string
-      web_url: string
+      title?: string
+      remote_state?: string
+      web_url?: string
     },
   ) =>
     request<RemoteLink>(`/api/v1/tasks/${encodeURIComponent(taskId)}/remote-links`, {
@@ -500,6 +500,7 @@ export const api = {
       issues_updated: number
       mrs_updated: number
       mrs_discovered: number
+      wikis_updated?: number
       warnings?: string[]
     }>(`/api/v1/tasks/${encodeURIComponent(taskId)}/remote-links/sync`, {
       method: 'POST',

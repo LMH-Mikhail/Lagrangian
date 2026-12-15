@@ -946,7 +946,7 @@ func TestPhase3_GitCommitSync_MCPClientTokens_PatchBaseDir(t *testing.T) {
 		t.Fatalf("expected -32003 write denied for RO client token, got %s", roWriteRR.Body.String())
 	}
 
-	// Upgrade client token to allow_write=true -> now 22 tools & write succeeds
+	// Upgrade client token to allow_write=true -> now 23 tools & write succeeds
 	upRR := doAuthedJSON(t, srv, token, http.MethodPatch, "/api/v1/mcp/clients/"+createdClient.ID, map[string]any{
 		"allow_write": true,
 	})
@@ -962,7 +962,7 @@ func TestPhase3_GitCommitSync_MCPClientTokens_PatchBaseDir(t *testing.T) {
 		} `json:"result"`
 	}
 	_ = json.Unmarshal(rwListRR.Body.Bytes(), &rwResp)
-	if len(rwResp.Result.Tools) != 22 {
+	if len(rwResp.Result.Tools) != 23 {
 		t.Fatalf("expected 18 tools after granting write, got %d", len(rwResp.Result.Tools))
 	}
 
