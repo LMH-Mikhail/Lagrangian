@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { api, attachmentAccessURL, runFileAccessURL } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
 import MarkdownAttachmentPreview from '../components/MarkdownAttachmentPreview.vue'
+import TextAttachmentPreview from '../components/TextAttachmentPreview.vue'
 import { askConfirm } from '../utils/confirm'
 import { renderSafeMarkdown } from '../utils/markdown'
 import type {
@@ -162,6 +163,47 @@ function isPdfAttachment(a: Attachment): boolean {
   const mt = (a.mime_type || '').toLowerCase()
   const fn = (a.filename || '').toLowerCase()
   return mt === 'application/pdf' || fn.endsWith('.pdf')
+}
+
+function isTextAttachment(a: Attachment): boolean {
+  if (isHtmlAttachment(a) || isMarkdownAttachment(a) || isImageAttachment(a) || isPdfAttachment(a)) {
+    return false
+  }
+  const mt = (a.mime_type || '').toLowerCase()
+  const fn = (a.filename || '').toLowerCase()
+  const base = fn.split('/').pop() || fn
+  if (
+    mt.startsWith('text/') ||
+    mt.includes('yaml') ||
+    mt.includes('json') ||
+    mt.includes('xml') ||
+    mt.includes('toml') ||
+    mt.includes('javascript') ||
+    mt.includes('x-sh') ||
+    mt.includes('sql')
+  ) {
+    return true
+  }
+  if (/^(dockerfile|makefile|sha256sums|checksums|\.gitignore|\.dockerignore)$/.test(base)) {
+    return true
+  }
+  return /\.(ya?ml|json|toml|xml|ini|conf|cfg|env|properties|txt|log|sh|bash|zsh|sql|csv|tsv|diff|patch|go|py|tsx?|jsx?|vue|css|scss|less|java|c|h|cpp|rs|rb|php|tf|hcl|proto|graphql|dockerfile)$/i.test(
+    fn,
+  )
+}
+
+function lightboxTypeLabel(a: Attachment): string {
+  if (isHtmlAttachment(a)) return 'HTML 可视化'
+  if (isMarkdownAttachment(a)) return 'Markdown 预览'
+  if (isImageAttachment(a)) return '图片预览'
+  if (isPdfAttachment(a)) return 'PDF 预览'
+  const fn = (a.filename || '').toLowerCase()
+  const mt = (a.mime_type || '').toLowerCase()
+  if (fn.endsWith('.yaml') || fn.endsWith('.yml') || mt.includes('yaml')) return 'YAML 预览'
+  if (fn.endsWith('.json') || mt.includes('json')) return 'JSON 预览'
+  if (fn.endsWith('.log')) return '日志预览'
+  if (isTextAttachment(a)) return '文本预览'
+  return '文档预览'
 }
 
 function toggleHtmlPreview(attId: string) {
@@ -365,7 +407,14 @@ watch(
   },
 )
 
+function onTasksKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape' && lightboxAttachment.value) {
+    lightboxAttachment.value = null
+  }
+}
+
 onMounted(async () => {
+  window.addEventListener('keydown', onTasksKeydown)
   newTask.status = props.config.workflow.task_statuses[0]?.key || 'backlog'
   await Promise.all([loadTasks(), loadGitLabConnections(), loadWorkspaceRepos()])
   if (selectedId.value) {
@@ -1267,6 +1316,7 @@ watch(
 )
 
 onUnmounted(() => {
+  window.removeEventListener('keydown', onTasksKeydown)
   if (remoteBranchTimer) {
     clearTimeout(remoteBranchTimer)
     remoteBranchTimer = null
@@ -1763,7 +1813,7 @@ async function unlinkAgentThread(threadId: string) {
                   :key="a.id"
                 >
                   <button
-                    v-if="isImageAttachment(a) || isPdfAttachment(a)"
+                    v-if="isImageAttachment(a) || isPdfAttachment(a) || isTextAttachment(a)"
                     type="button"
                     class="att-chip"
                     @click="lightboxAttachment = a"
@@ -2413,15 +2463,7 @@ async function unlinkAgentThread(threadId: string) {
         <div class="row viz-modal-head">
           <div class="row" style="gap: 8px; min-width: 0">
             <span class="badge">
-              {{
-                isHtmlAttachment(lightboxAttachment)
-                  ? 'HTML 可视化'
-                  : isMarkdownAttachment(lightboxAttachment)
-                    ? 'Markdown 预览'
-                    : isImageAttachment(lightboxAttachment)
-                      ? '图片预览'
-                      : '文档预览'
-              }}
+              {{ lightboxTypeLabel(lightboxAttachment) }}
             </span>
             <strong class="viz-filename">{{ lightboxAttachment.filename }}</strong>
           </div>
@@ -2447,7 +2489,10 @@ async function unlinkAgentThread(threadId: string) {
         </div>
         <div
           class="viz-modal-body"
-          :class="{ 'viz-modal-body-md': isMarkdownAttachment(lightboxAttachment) }"
+          :class="{
+            'viz-modal-body-md':
+              isMarkdownAttachment(lightboxAttachment) || isTextAttachment(lightboxAttachment),
+          }"
         >
           <iframe
             v-if="isHtmlAttachment(lightboxAttachment)"
@@ -2460,6 +2505,10 @@ async function unlinkAgentThread(threadId: string) {
             v-else-if="isMarkdownAttachment(lightboxAttachment)"
             :attachment="lightboxAttachment"
             mode="modal"
+          />
+          <TextAttachmentPreview
+            v-else-if="isTextAttachment(lightboxAttachment)"
+            :attachment="lightboxAttachment"
           />
           <iframe
             v-else-if="isPdfAttachment(lightboxAttachment)"
