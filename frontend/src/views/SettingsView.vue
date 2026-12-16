@@ -215,6 +215,18 @@ function cloneConfig(cfg: AppConfig): AppConfig {
       copy.progress_digest.template = ''
     }
   }
+  if (!copy.auto_triage) {
+    copy.auto_triage = {
+      enabled: true,
+      debounce_minutes: 15,
+      auto_create_deliverable_task: true,
+      support_bucket_enabled: true,
+      support_bucket_title: '日常排查与临时支持',
+      auto_ignore_noise: true,
+      auto_update_task_status: true,
+      llm_route: 'digest',
+    }
+  }
   return copy
 }
 
@@ -702,6 +714,7 @@ async function saveSystem() {
       storage: draft.value.storage,
       workflow: draft.value.workflow,
       progress_digest: normalizedDigest,
+      auto_triage: draft.value.auto_triage,
     })
     draft.value = cloneConfig(updated)
     emit('updated', updated)
@@ -1989,6 +2002,78 @@ async function copySnippet(text: string, label: string) {
               placeholder="留空则按默认「阶段进展 / 关键改动与设计决策 / 当前状态与下一步 / 溯源索引」输出；可自定义章节结构与语言要求"
             />
           </label>
+        </div>
+
+        <div v-if="draft.auto_triage" class="sub-card stack">
+          <div>
+            <strong>全自动台账维护与实时全景态</strong>
+            <div class="muted" style="font-size: 12px">
+              事实层（MR/工单/分支/外部执行子项）随同步实时更新；语义层（对话归类、A/B/C 分流、顶部实时全景态）按活动指纹变化与防抖间隔增量调用大模型，人工修改自动锁定不被覆写。
+            </div>
+          </div>
+          <div class="row" style="gap: 20px; flex-wrap: wrap">
+            <label class="row" style="gap: 8px; cursor: pointer">
+              <input v-model="draft.auto_triage.enabled" type="checkbox" style="width: auto" />
+              <span>启用全自动归类与实时态势维护</span>
+            </label>
+            <label class="row" style="gap: 8px; cursor: pointer">
+              <input
+                v-model="draft.auto_triage.auto_create_deliverable_task"
+                type="checkbox"
+                style="width: auto"
+                :disabled="!draft.auto_triage.enabled"
+              />
+              <span>有代码/工单/MR 交付的新事项自动新建主任务</span>
+            </label>
+            <label class="row" style="gap: 8px; cursor: pointer">
+              <input
+                v-model="draft.auto_triage.auto_ignore_noise"
+                type="checkbox"
+                style="width: auto"
+                :disabled="!draft.auto_triage.enabled"
+              />
+              <span>自动忽略日常工具/闲聊杂项</span>
+            </label>
+            <label class="row" style="gap: 8px; cursor: pointer">
+              <input
+                v-model="draft.auto_triage.auto_update_task_status"
+                type="checkbox"
+                style="width: auto"
+                :disabled="!draft.auto_triage.enabled"
+              />
+              <span>按子项与全景态自动推进主任务状态</span>
+            </label>
+          </div>
+          <div class="row" style="gap: 16px; flex-wrap: wrap; align-items: flex-end">
+            <label class="field" style="width: 170px">
+              <span>语义层防抖间隔（分钟）</span>
+              <input
+                v-model.number="draft.auto_triage.debounce_minutes"
+                type="number"
+                min="1"
+                max="1440"
+                :disabled="!draft.auto_triage.enabled"
+              />
+            </label>
+            <label class="row" style="gap: 8px; cursor: pointer; padding-bottom: 8px">
+              <input
+                v-model="draft.auto_triage.support_bucket_enabled"
+                type="checkbox"
+                style="width: auto"
+                :disabled="!draft.auto_triage.enabled"
+              />
+              <span>纯排查/临时协助归入收口任务</span>
+            </label>
+            <label class="field" style="flex: 1; min-width: 200px">
+              <span>收口任务名称（首次命中自动创建或复用同名任务）</span>
+              <input
+                v-model="draft.auto_triage.support_bucket_title"
+                type="text"
+                placeholder="日常排查与临时支持"
+                :disabled="!draft.auto_triage.enabled || !draft.auto_triage.support_bucket_enabled"
+              />
+            </label>
+          </div>
         </div>
 
         <div class="muted" style="font-size: 12px">

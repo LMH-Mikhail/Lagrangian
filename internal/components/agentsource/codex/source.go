@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -171,17 +172,60 @@ func ScanThreads(ctx context.Context, opts agentsource.ScanOptions) ([]domain.Pu
 	maxThreads := opts.EffectiveMaxThreads()
 	metaIndex := loadCodexMetaIndex(baseDir)
 
-	threads := make([]domain.PushedAgentThread, 0, min(len(candidates), maxThreads))
+	const (
+		maxSegmentsPerThread = 4
+		maxMessagesPerThread = 240
+	)
+	mergedByID := map[string]*domain.PushedAgentThread{}
+	segCountByID := map[string]int{}
+	orderIDs := make([]string, 0, min(len(candidates), maxThreads))
+
 	for _, c := range candidates {
 		if ctx.Err() != nil {
 			break
 		}
-		t, ok := parseRolloutFile(c.path, c.modTime, opts.RedactSecrets, metaIndex)
-		if ok {
-			threads = append(threads, t)
-			if len(threads) >= maxThreads {
-				break
+		hintID := extractRolloutThreadID(c.path)
+		if hintID != "" {
+			if metaIndex[hintID].isSubagent {
+				continue
 			}
+			if existing, ok := mergedByID[hintID]; ok {
+				if segCountByID[hintID] >= maxSegmentsPerThread || len(existing.Messages) >= maxMessagesPerThread {
+					continue
+				}
+			} else if len(mergedByID) >= maxThreads {
+				continue
+			}
+		}
+		t, ok := parseRolloutFile(c.path, c.modTime, opts.RedactSecrets, metaIndex)
+		if !ok {
+			continue
+		}
+		if existing, exists := mergedByID[t.ExternalID]; exists {
+			if segCountByID[t.ExternalID] >= maxSegmentsPerThread {
+				continue
+			}
+			mergeOlderCodexSegment(existing, t, maxMessagesPerThread)
+			segCountByID[t.ExternalID]++
+			continue
+		}
+		if len(mergedByID) >= maxThreads {
+			continue
+		}
+		if len(t.Messages) > maxMessagesPerThread {
+			t.Messages = resequenceMessages(t.Messages[len(t.Messages)-maxMessagesPerThread:])
+			t.MessageCount = len(t.Messages)
+		}
+		cp := t
+		mergedByID[t.ExternalID] = &cp
+		segCountByID[t.ExternalID] = 1
+		orderIDs = append(orderIDs, t.ExternalID)
+	}
+
+	threads := make([]domain.PushedAgentThread, 0, len(orderIDs))
+	for _, id := range orderIDs {
+		if th := mergedByID[id]; th != nil {
+			threads = append(threads, *th)
 		}
 	}
 
@@ -217,6 +261,7 @@ func parseRolloutFile(path string, fallbackMod time.Time, redact bool, metaIndex
 		pendingTools  []string
 		messages      []domain.PushedAgentMessage
 		evidence      []domain.PushedEvidenceItem
+		isSubagent    bool
 	)
 
 	appendMsg := func(role, rawText string, occ time.Time) {
@@ -249,17 +294,10 @@ func parseRolloutFile(path string, fallbackMod time.Time, redact bool, metaIndex
 		})
 	}
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
+	agentsource.ReadLinesBounded(f, 8*1024*1024, func(line string) {
 		var rec map[string]any
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			continue
+			return
 		}
 
 		ts := parseAnyTime(rec["timestamp"])
@@ -279,12 +317,14 @@ func parseRolloutFile(path string, fallbackMod time.Time, redact bool, metaIndex
 		case "session_meta":
 			if payload != nil {
 				if isCodexSubagentPayloadSource(payload["source"]) {
-					return domain.PushedAgentThread{}, false
+					isSubagent = true
+					return
 				}
 				if id := strVal(payload["id"]); id != "" {
 					externalID = id
 					if metaIndex[externalID].isSubagent {
-						return domain.PushedAgentThread{}, false
+						isSubagent = true
+						return
 					}
 				}
 				if cwd := strVal(payload["cwd"]); cwd != "" {
@@ -321,10 +361,15 @@ func parseRolloutFile(path string, fallbackMod time.Time, redact bool, metaIndex
 					}
 				} else if (ptype == "agent_message" || ptype == "assistant_message") && msg != "" {
 					if strings.EqualFold(strVal(payload["phase"]), "commentary") {
-						continue
+						return
 					}
 					lastAssistMsg = msg
 					appendMsg("assistant", msg, ts)
+				} else if ptype == "task_complete" {
+					if lam := strVal(payload["last_agent_message"]); lam != "" {
+						lastAssistMsg = lam
+						appendMsg("assistant", lam, ts)
+					}
 				}
 			}
 		case "response_item":
@@ -352,7 +397,7 @@ func parseRolloutFile(path string, fallbackMod time.Time, redact bool, metaIndex
 							OccurredAt: nonZeroTime(ts, fallbackMod),
 						})
 					}
-					continue
+					return
 				}
 				text := extractContentText(payload["content"])
 				if text == "" {
@@ -360,7 +405,7 @@ func parseRolloutFile(path string, fallbackMod time.Time, redact bool, metaIndex
 				}
 				if role == "user" && text != "" {
 					if isCodexSystemPreamble(text) {
-						continue
+						return
 					}
 					if firstUserMsg == "" {
 						firstUserMsg = text
@@ -369,7 +414,7 @@ func parseRolloutFile(path string, fallbackMod time.Time, redact bool, metaIndex
 					appendMsg("user", text, ts)
 				} else if role == "assistant" && text != "" {
 					if strings.EqualFold(strVal(payload["phase"]), "commentary") {
-						continue
+						return
 					}
 					lastAssistMsg = text
 					appendMsg("assistant", text, ts)
@@ -401,9 +446,9 @@ func parseRolloutFile(path string, fallbackMod time.Time, redact bool, metaIndex
 				appendMsg("assistant", content, ts)
 			}
 		}
-	}
+	})
 
-	if metaIndex[externalID].isSubagent {
+	if isSubagent || metaIndex[externalID].isSubagent {
 		return domain.PushedAgentThread{}, false
 	}
 	if len(messages) == 0 && firstUserMsg == "" && lastAssistMsg == "" && workspace == "" {
@@ -736,10 +781,69 @@ func isCodexSystemPreamble(text string) bool {
 		"<INSTRUCTIONS>",
 		"<collaboration_mode>",
 		"<skill>",
+		"<turn_aborted>",
+		"<subagent_notification>",
 	} {
 		if strings.HasPrefix(trimmed, prefix) {
 			return true
 		}
 	}
 	return false
+}
+
+var rolloutThreadIDRe = regexp.MustCompile(`^rollout-\d{4}-\d{2}-\d{2}t\d{2}-\d{2}-\d{2}-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_|\.jsonl)`)
+
+func extractRolloutThreadID(path string) string {
+	base := strings.ToLower(filepath.Base(path))
+	m := rolloutThreadIDRe.FindStringSubmatch(base)
+	if len(m) == 2 {
+		return m[1]
+	}
+	return ""
+}
+
+func mergeOlderCodexSegment(dst *domain.PushedAgentThread, older domain.PushedAgentThread, maxMessages int) {
+	if !older.StartedAt.IsZero() && (dst.StartedAt.IsZero() || older.StartedAt.Before(dst.StartedAt)) {
+		dst.StartedAt = older.StartedAt
+	}
+	if !older.UpdatedAt.IsZero() && older.UpdatedAt.After(dst.UpdatedAt) {
+		dst.UpdatedAt = older.UpdatedAt
+	}
+	if strings.TrimSpace(dst.Workspace) == "" && strings.TrimSpace(older.Workspace) != "" {
+		dst.Workspace = older.Workspace
+	}
+	if strings.TrimSpace(dst.Title) == "" || strings.HasPrefix(dst.Title, "Codex 会话 ") {
+		if strings.TrimSpace(older.Title) != "" {
+			dst.Title = older.Title
+		}
+	}
+	if strings.TrimSpace(dst.Summary) == "" && strings.TrimSpace(older.Summary) != "" {
+		dst.Summary = older.Summary
+	}
+	if len(older.Messages) > 0 {
+		combined := make([]domain.PushedAgentMessage, 0, len(older.Messages)+len(dst.Messages))
+		combined = append(combined, older.Messages...)
+		combined = append(combined, dst.Messages...)
+		if maxMessages > 0 && len(combined) > maxMessages {
+			combined = combined[len(combined)-maxMessages:]
+		}
+		dst.Messages = resequenceMessages(combined)
+		dst.MessageCount = len(dst.Messages)
+	}
+	if len(dst.Evidence) < 8 && len(older.Evidence) > 0 {
+		need := 8 - len(dst.Evidence)
+		if len(older.Evidence) < need {
+			need = len(older.Evidence)
+		}
+		dst.Evidence = append(dst.Evidence, older.Evidence[:need]...)
+	}
+}
+
+func resequenceMessages(in []domain.PushedAgentMessage) []domain.PushedAgentMessage {
+	out := make([]domain.PushedAgentMessage, len(in))
+	for i, m := range in {
+		m.Seq = i + 1
+		out[i] = m
+	}
+	return out
 }

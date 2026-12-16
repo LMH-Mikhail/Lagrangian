@@ -234,11 +234,15 @@ func (s *Store) CreateTask(ctx context.Context, t domain.Task) (domain.Task, err
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO tasks (
 			id, title, description, status, priority, next_action, blocker,
-			resume_condition, tags_json, due_date, product_line, auto_scope_json, archived, created_at, updated_at, completed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			resume_condition, tags_json, due_date, product_line, auto_scope_json,
+			live_snapshot_json, live_snapshot_fingerprint, live_snapshot_updated_at,
+			auto_managed, status_locked_at, archived, created_at, updated_at, completed_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		t.ID, t.Title, t.Description, t.Status, t.Priority, t.NextAction, t.Blocker,
-		t.ResumeCondition, string(tagsBytes), t.DueDate, t.ProductLine, scopeRaw, boolToInt(t.Archived),
+		t.ResumeCondition, string(tagsBytes), t.DueDate, t.ProductLine, scopeRaw,
+		encodeTaskLiveSnapshot(t.LiveSnapshot), liveSnapshotFingerprint(t.LiveSnapshot), t.LiveSnapshotUpdatedAt,
+		boolToInt(t.AutoManaged), t.StatusLockedAt, boolToInt(t.Archived),
 		t.CreatedAt.UTC().Format(time.RFC3339Nano),
 		t.UpdatedAt.UTC().Format(time.RFC3339Nano),
 		completedAt,
@@ -261,12 +265,14 @@ func (s *Store) UpdateTask(ctx context.Context, t domain.Task) (domain.Task, err
 		UPDATE tasks SET
 			title = ?, description = ?, status = ?, priority = ?,
 			next_action = ?, blocker = ?, resume_condition = ?,
-			tags_json = ?, due_date = ?, product_line = ?, auto_scope_json = ?, archived = ?, updated_at = ?, completed_at = ?
+			tags_json = ?, due_date = ?, product_line = ?, auto_scope_json = ?,
+			status_locked_at = ?, archived = ?, updated_at = ?, completed_at = ?
 		WHERE id = ?
 	`,
 		t.Title, t.Description, t.Status, t.Priority,
 		t.NextAction, t.Blocker, t.ResumeCondition,
-		string(tagsBytes), t.DueDate, t.ProductLine, scopeRaw, boolToInt(t.Archived),
+		string(tagsBytes), t.DueDate, t.ProductLine, scopeRaw,
+		t.StatusLockedAt, boolToInt(t.Archived),
 		t.UpdatedAt.UTC().Format(time.RFC3339Nano), completedAt, t.ID,
 	)
 	if err != nil {
@@ -302,12 +308,17 @@ func (s *Store) GetTask(ctx context.Context, id string) (domain.Task, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT
 			t.id, t.title, t.description, t.status, t.priority, t.next_action,
-			t.blocker, t.resume_condition, t.tags_json, t.due_date, t.product_line, t.auto_scope_json, t.archived,
+			t.blocker, t.resume_condition, t.tags_json, t.due_date, t.product_line, t.auto_scope_json,
+			t.live_snapshot_json, t.live_snapshot_updated_at, t.auto_managed, t.status_locked_at, t.archived,
 			t.created_at, t.updated_at, t.completed_at,
 			(SELECT COUNT(1) FROM task_progress p WHERE p.task_id = t.id),
 			(SELECT COUNT(1) FROM commit_links c WHERE c.task_id = t.id AND c.superseded_by = ''),
 			(SELECT COUNT(1) FROM repo_bindings r WHERE r.task_id = t.id),
-			(SELECT COUNT(1) FROM attachments a WHERE a.task_id = t.id)
+			(SELECT COUNT(1) FROM attachments a WHERE a.task_id = t.id),
+			(SELECT COUNT(1) FROM task_subtasks st WHERE st.task_id = t.id AND st.deleted = 0 AND st.status != 'canceled'),
+			(SELECT COUNT(1) FROM task_subtasks st WHERE st.task_id = t.id AND st.deleted = 0 AND st.status = 'done'),
+			(SELECT COUNT(1) FROM task_subtasks st WHERE st.task_id = t.id AND st.deleted = 0 AND st.status = 'blocked'),
+			(SELECT COUNT(1) FROM remote_links rl WHERE rl.task_id = t.id AND rl.remote_kind IN ('mr', 'pr') AND LOWER(rl.remote_state) IN ('opened', 'open'))
 		FROM tasks t
 		WHERE t.id = ?
 	`, id)
@@ -343,12 +354,17 @@ func (s *Store) ListTasks(ctx context.Context, f TaskFilter) ([]domain.Task, err
 	query := fmt.Sprintf(`
 		SELECT
 			t.id, t.title, t.description, t.status, t.priority, t.next_action,
-			t.blocker, t.resume_condition, t.tags_json, t.due_date, t.product_line, t.auto_scope_json, t.archived,
+			t.blocker, t.resume_condition, t.tags_json, t.due_date, t.product_line, t.auto_scope_json,
+			t.live_snapshot_json, t.live_snapshot_updated_at, t.auto_managed, t.status_locked_at, t.archived,
 			t.created_at, t.updated_at, t.completed_at,
 			(SELECT COUNT(1) FROM task_progress p WHERE p.task_id = t.id),
 			(SELECT COUNT(1) FROM commit_links c WHERE c.task_id = t.id AND c.superseded_by = ''),
 			(SELECT COUNT(1) FROM repo_bindings r WHERE r.task_id = t.id),
-			(SELECT COUNT(1) FROM attachments a WHERE a.task_id = t.id)
+			(SELECT COUNT(1) FROM attachments a WHERE a.task_id = t.id),
+			(SELECT COUNT(1) FROM task_subtasks st WHERE st.task_id = t.id AND st.deleted = 0 AND st.status != 'canceled'),
+			(SELECT COUNT(1) FROM task_subtasks st WHERE st.task_id = t.id AND st.deleted = 0 AND st.status = 'done'),
+			(SELECT COUNT(1) FROM task_subtasks st WHERE st.task_id = t.id AND st.deleted = 0 AND st.status = 'blocked'),
+			(SELECT COUNT(1) FROM remote_links rl WHERE rl.task_id = t.id AND rl.remote_kind IN ('mr', 'pr') AND LOWER(rl.remote_state) IN ('opened', 'open'))
 		FROM tasks t
 		%s
 		ORDER BY t.archived ASC, t.updated_at DESC
@@ -860,20 +876,24 @@ type rowScanner interface {
 
 func scanTask(row rowScanner) (domain.Task, error) {
 	var t domain.Task
-	var tagsRaw, scopeRaw, createdRaw, updatedRaw string
-	var archivedInt int
+	var tagsRaw, scopeRaw, snapRaw, createdRaw, updatedRaw string
+	var autoManagedInt, archivedInt int
 	var completedRaw sql.NullString
 	err := row.Scan(
 		&t.ID, &t.Title, &t.Description, &t.Status, &t.Priority, &t.NextAction,
-		&t.Blocker, &t.ResumeCondition, &tagsRaw, &t.DueDate, &t.ProductLine, &scopeRaw, &archivedInt,
+		&t.Blocker, &t.ResumeCondition, &tagsRaw, &t.DueDate, &t.ProductLine, &scopeRaw,
+		&snapRaw, &t.LiveSnapshotUpdatedAt, &autoManagedInt, &t.StatusLockedAt, &archivedInt,
 		&createdRaw, &updatedRaw, &completedRaw,
 		&t.ProgressCount, &t.CommitCount, &t.RepoCount, &t.AttachmentCount,
+		&t.SubtaskTotal, &t.SubtaskDone, &t.SubtaskBlocked, &t.OpenMRCount,
 	)
 	if err != nil {
 		return domain.Task{}, err
 	}
+	t.AutoManaged = autoManagedInt != 0
 	t.Archived = archivedInt != 0
 	t.AutoScope = decodeTaskAutoScope(scopeRaw)
+	t.LiveSnapshot = decodeTaskLiveSnapshot(snapRaw)
 	t.CreatedAt = parseTime(createdRaw)
 	t.UpdatedAt = parseTime(updatedRaw)
 	if completedRaw.Valid && completedRaw.String != "" {

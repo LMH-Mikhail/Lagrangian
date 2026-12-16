@@ -235,6 +235,34 @@ func (g *Gateway) ToolCatalog(allowWrite bool) []ToolSpec {
 			}, []string{"task_id"}),
 		},
 		{
+			Name:        "lagrangian_list_subtasks",
+			Description: "列出指定主任务下的全部子任务清单（含 MR/工单/验证/排查状态与人工锁定标记）",
+			InputSchema: objSchema(map[string]any{
+				"task_id": propStr("主任务 ID"),
+			}, []string{"task_id"}),
+		},
+		{
+			Name:        "lagrangian_upsert_subtask",
+			Description: "在指定主任务下新增或更新一条子任务（传 subtask_id 为更新，留空为新增；需启用 allow_write）",
+			Write:       true,
+			InputSchema: objSchema(map[string]any{
+				"task_id":    propStr("主任务 ID"),
+				"subtask_id": propStr("可选：更新已有子任务时传入"),
+				"title":      propStr("子任务标题"),
+				"category":   propStr("分类：code_mr | issue | verification | deployment | investigation | general"),
+				"status":     propStr("状态：todo | in_progress | blocked | done | canceled"),
+				"detail":     propStr("进度或阻塞说明"),
+			}, []string{"task_id"}),
+		},
+		{
+			Name:        "lagrangian_refresh_task_live_state",
+			Description: "立即同步指定任务的确定性子项并刷新顶部实时全景态快照与主状态（需启用 allow_write）",
+			Write:       true,
+			InputSchema: objSchema(map[string]any{
+				"task_id": propStr("主任务 ID"),
+			}, []string{"task_id"}),
+		},
+		{
 			Name:        "lagrangian_save_knowledge_doc",
 			Description: "向可写知识库创建或更新一篇 Markdown 文档（远端 Git 知识库将自动安全提交推送；需启用 allow_write）",
 			Write:       true,
@@ -700,6 +728,60 @@ func (g *Gateway) callTool(ctx context.Context, name string, args map[string]any
 			Date:   argStr(args, "date"),
 			Force:  force,
 			Reason: "manual",
+		})
+	case "lagrangian_list_subtasks":
+		taskID := argStr(args, "task_id")
+		if taskID == "" {
+			return nil, errors.New("task_id 不能为空")
+		}
+		items, err := g.svc.ListTaskSubtasks(ctx, taskID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"task_id": taskID, "subtasks": items}, nil
+	case "lagrangian_upsert_subtask":
+		if !allowWrite {
+			return nil, errWriteDenied
+		}
+		taskID := argStr(args, "task_id")
+		if taskID == "" {
+			return nil, errors.New("task_id 不能为空")
+		}
+		subID := argStr(args, "subtask_id")
+		if subID != "" {
+			in := core.UpdateSubtaskInput{}
+			if v := argStr(args, "title"); v != "" {
+				in.Title = &v
+			}
+			if v := argStr(args, "category"); v != "" {
+				in.Category = &v
+			}
+			if v := argStr(args, "status"); v != "" {
+				in.Status = &v
+			}
+			if _, ok := args["detail"]; ok {
+				v := argStr(args, "detail")
+				in.Detail = &v
+			}
+			return g.svc.UpdateTaskSubtask(ctx, taskID, subID, in)
+		}
+		return g.svc.CreateTaskSubtask(ctx, taskID, core.CreateSubtaskInput{
+			Title:    argStr(args, "title"),
+			Category: argStr(args, "category"),
+			Status:   argStr(args, "status"),
+			Detail:   argStr(args, "detail"),
+		})
+	case "lagrangian_refresh_task_live_state":
+		if !allowWrite {
+			return nil, errWriteDenied
+		}
+		taskID := argStr(args, "task_id")
+		if taskID == "" {
+			return nil, errors.New("task_id 不能为空")
+		}
+		return g.svc.RefreshTaskLiveState(ctx, taskID, core.RefreshLiveStateOptions{
+			Force:  true,
+			Reason: "mcp",
 		})
 	case "lagrangian_save_knowledge_doc":
 		if !allowWrite {

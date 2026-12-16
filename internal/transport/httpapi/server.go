@@ -67,6 +67,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/tasks/{id}", s.auth(s.handleGetTask))
 	s.mux.HandleFunc("PATCH /api/v1/tasks/{id}", s.auth(s.handleUpdateTask))
 	s.mux.HandleFunc("DELETE /api/v1/tasks/{id}", s.auth(s.handleDeleteTask))
+	s.registerTaskLiveStateRoutes()
 
 	s.mux.HandleFunc("POST /api/v1/tasks/{id}/progress", s.auth(s.handleAddProgress))
 	s.mux.HandleFunc("PATCH /api/v1/tasks/{id}/progress/{pid}", s.auth(s.handleUpdateProgress))

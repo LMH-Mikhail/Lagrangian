@@ -1100,9 +1100,10 @@ func (s *Service) StartBackgroundWorkers(ctx context.Context) {
 				s.runAutoRunnerTick(ctx, now)
 			case <-autoLinkTicker.C:
 				go func() {
-					cycleCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+					cycleCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 					defer cancel()
 					_, _ = s.RunAutoLinkCycle(cycleCtx)
+					_, _ = s.RunAutoTriageCycle(cycleCtx, false)
 				}()
 			}
 		}
@@ -1115,9 +1116,10 @@ func (s *Service) StartBackgroundWorkers(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			cycleCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+			cycleCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 			defer cancel()
 			_, _ = s.RunAutoLinkCycle(cycleCtx)
+			_, _ = s.RunAutoTriageCycle(cycleCtx, false)
 		}
 	}()
 }

@@ -4,7 +4,6 @@
 package antigravity
 
 import (
-	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -240,16 +239,10 @@ func parseConversationDir(convID, convPath string, fallbackMod time.Time, redact
 
 	if f, err := os.Open(transcriptPath); err == nil {
 		defer f.Close()
-		scanner := bufio.NewScanner(f)
-		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line == "" {
-				continue
-			}
+		agentsource.ReadLinesBounded(f, 8*1024*1024, func(line string) {
 			var step map[string]any
 			if err := json.Unmarshal([]byte(line), &step); err != nil {
-				continue
+				return
 			}
 			ts := parseTimeValue(step["created_at"])
 			if !ts.IsZero() {
@@ -263,6 +256,9 @@ func parseConversationDir(convID, convPath string, fallbackMod time.Time, redact
 
 			stepType := strings.ToUpper(strVal(step["type"]))
 			content := strVal(step["content"])
+			if content == "" {
+				content = strVal(step["response"])
+			}
 			if ws := strVal(step["workspace"]); ws != "" && workspace == "" {
 				workspace = ws
 			}
@@ -339,7 +335,7 @@ func parseConversationDir(convID, convPath string, fallbackMod time.Time, redact
 					})
 				}
 			}
-		}
+		})
 	}
 
 	// Inspect top-level markdown artifacts as structured artifact evidence (index only, not raw dump)

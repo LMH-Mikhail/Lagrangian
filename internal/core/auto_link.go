@@ -857,6 +857,7 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 		res.AutoRunIssuesLinked > 0 || res.AutoRunBranchesBound > 0 || res.CrossRepoBranches > 0 || res.IssueBranchesBound > 0 {
 		s.RefreshTaskAutoProgressDraft(ctx, task.ID)
 	}
+	_, _ = s.SyncTaskDeterministicSubtasks(ctx, task.ID)
 
 	return res, nil
 }

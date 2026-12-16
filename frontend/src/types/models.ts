@@ -71,6 +71,74 @@ export interface AppConfig {
   }
   orbit?: OrbitConfig
   progress_digest?: ProgressDigestConfig
+  auto_triage?: AutoTriageConfig
+}
+
+export interface AutoTriageConfig {
+  enabled: boolean
+  debounce_minutes: number
+  auto_create_deliverable_task: boolean
+  support_bucket_enabled: boolean
+  support_bucket_task_id?: string
+  support_bucket_title?: string
+  auto_ignore_noise: boolean
+  auto_update_task_status: boolean
+  llm_route?: string
+}
+
+export interface TaskLiveSnapshot {
+  summary: string
+  completed_items: string[]
+  pending_items: string[]
+  blockers: string[]
+  next_actions: string[]
+  updated_at: string
+  used_ai: boolean
+  evidence_fingerprint?: string
+}
+
+export interface TaskSubtask {
+  id: string
+  task_id: string
+  dedup_key?: string
+  title: string
+  category: 'code_mr' | 'issue' | 'verification' | 'deployment' | 'investigation' | 'general' | string
+  status: 'todo' | 'in_progress' | 'blocked' | 'done' | 'canceled' | string
+  detail?: string
+  source: 'manual' | 'auto_rule' | 'auto_ai' | string
+  source_ref?: Record<string, string>
+  manual_locked: boolean
+  deleted?: boolean
+  sort_order: number
+  created_at: string
+  updated_at: string
+  completed_at?: string
+}
+
+export interface RefreshLiveStateResult {
+  task_id: string
+  snapshot?: TaskLiveSnapshot
+  subtasks_synced: number
+  status_updated: boolean
+  new_status?: string
+  used_ai: boolean
+  skipped: boolean
+  skip_reason?: string
+  fallback_error?: string
+}
+
+export interface AutoTriageCycleResult {
+  threads_evaluated: number
+  orphan_mrs_evaluated: number
+  external_runs_evaluated: number
+  threads_linked: number
+  mrs_linked: number
+  external_runs_linked: number
+  tasks_created: number
+  support_items_routed: number
+  noise_ignored: number
+  tasks_refreshed: number
+  warnings?: string[]
 }
 
 export interface ProgressDigestConfig {
@@ -155,6 +223,10 @@ export interface Task {
   due_date: string
   product_line?: string
   auto_scope?: TaskAutoScope | null
+  live_snapshot?: TaskLiveSnapshot | null
+  live_snapshot_updated_at?: string
+  auto_managed?: boolean
+  status_locked_at?: string
   archived: boolean
   created_at: string
   updated_at: string
@@ -163,6 +235,10 @@ export interface Task {
   commit_count?: number
   repo_count?: number
   attachment_count?: number
+  subtask_total?: number
+  subtask_done?: number
+  subtask_blocked?: number
+  open_mr_count?: number
 }
 
 export interface Attachment {
@@ -233,6 +309,7 @@ export interface CommitCandidate {
 
 export interface TaskDetail {
   task: Task
+  subtasks: TaskSubtask[]
   progress: ProgressEntry[]
   attachments: Attachment[]
   repos: RepoBinding[]

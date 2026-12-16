@@ -71,6 +71,8 @@ type Service struct {
 	envLockCoord      *envLockCoordinator
 	autoLinkMu        sync.Mutex
 	autoLinkRunning   bool
+	autoTriageMu      sync.Mutex
+	autoTriageRunning bool
 	codeHostUserCache map[string]cachedCodeHostUser
 	orbitIssuesCache  []orbitTrackedIssue
 	orbitIssuesAt     time.Time
@@ -276,6 +278,7 @@ type SystemConfigPatch struct {
 	Workflow       *config.WorkflowConfig       `json:"workflow,omitempty"`
 	Orbit          *config.OrbitConfig          `json:"orbit,omitempty"`
 	ProgressDigest *config.ProgressDigestConfig `json:"progress_digest,omitempty"`
+	AutoTriage     *config.AutoTriageConfig     `json:"auto_triage,omitempty"`
 }
 
 // UpdateSystemConfig updates only base system settings (server/storage/workflow/orbit)
@@ -311,6 +314,9 @@ func (s *Service) UpdateSystemConfig(patch SystemConfigPatch) (config.Config, er
 	}
 	if patch.ProgressDigest != nil {
 		next.ProgressDigest = *patch.ProgressDigest
+	}
+	if patch.AutoTriage != nil {
+		next.AutoTriage = *patch.AutoTriage
 	}
 	return s.saveConfigLocked(next)
 }
@@ -659,8 +665,11 @@ func (s *Service) UpdateTask(ctx context.Context, id string, in UpdateTaskInput)
 		if !cfg.HasStatus(st) {
 			return domain.Task{}, fmt.Errorf("%w: 未知任务状态 %q", ErrValidation, st)
 		}
-		task.Status = st
 		now := time.Now().UTC()
+		if st != task.Status {
+			task.StatusLockedAt = now.Format(time.RFC3339Nano)
+		}
+		task.Status = st
 		if cfg.StatusCategory(st) == "done" {
 			if task.CompletedAt == nil {
 				task.CompletedAt = &now
@@ -733,6 +742,10 @@ func (s *Service) GetTaskDetail(ctx context.Context, id string) (domain.TaskDeta
 	if err != nil {
 		return domain.TaskDetail{}, err
 	}
+	subtasks, err := store.ListTaskSubtasks(ctx, id, false)
+	if err != nil {
+		return domain.TaskDetail{}, err
+	}
 	progress, err := store.ListProgress(ctx, id)
 	if err != nil {
 		return domain.TaskDetail{}, err
@@ -770,6 +783,7 @@ func (s *Service) GetTaskDetail(ctx context.Context, id string) (domain.TaskDeta
 
 	return domain.TaskDetail{
 		Task:         task,
+		Subtasks:     subtasks,
 		Progress:     progress,
 		Attachments:  attachments,
 		Repos:        repos,

@@ -6,6 +6,7 @@ import type {
   Attachment,
   AutoLinkCycleResult,
   AutoLinkTaskResult,
+  AutoTriageCycleResult,
   AutoRun,
   AutoRunDecision,
   AutoRunDetail,
@@ -47,6 +48,7 @@ import type {
   ProgressEntry,
   ProjectSetting,
   ReconcileResult,
+  RefreshLiveStateResult,
   RemoteLink,
   RepoBinding,
   RepoSource,
@@ -58,6 +60,7 @@ import type {
   SyncRepoSourceResult,
   Task,
   TaskDetail,
+  TaskSubtask,
   WikiPage,
   WikiPageSummary,
   WikiSpace,
@@ -164,6 +167,7 @@ export const api = {
     workflow?: AppConfig['workflow']
     orbit?: AppConfig['orbit']
     progress_digest?: AppConfig['progress_digest']
+    auto_triage?: AppConfig['auto_triage']
   }) =>
     request<AppConfig>('/api/v1/config/system', {
       method: 'PATCH',
@@ -206,6 +210,54 @@ export const api = {
     }),
   deleteTask: (id: string) =>
     request<{ deleted: boolean }>(`/api/v1/tasks/${id}`, { method: 'DELETE' }),
+
+  listTaskSubtasks: (taskId: string) =>
+    request<{ subtasks: TaskSubtask[] }>(`/api/v1/tasks/${taskId}/subtasks`),
+  createTaskSubtask: (
+    taskId: string,
+    body: {
+      title: string
+      category?: string
+      status?: string
+      detail?: string
+      source_ref?: Record<string, string>
+      sort_order?: number
+    },
+  ) =>
+    request<TaskSubtask>(`/api/v1/tasks/${taskId}/subtasks`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateTaskSubtask: (
+    taskId: string,
+    subtaskId: string,
+    body: {
+      title?: string
+      category?: string
+      status?: string
+      detail?: string
+      source_ref?: Record<string, string>
+      sort_order?: number
+    },
+  ) =>
+    request<TaskSubtask>(`/api/v1/tasks/${taskId}/subtasks/${subtaskId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteTaskSubtask: (taskId: string, subtaskId: string) =>
+    request<{ deleted: boolean }>(`/api/v1/tasks/${taskId}/subtasks/${subtaskId}`, {
+      method: 'DELETE',
+    }),
+  refreshTaskLiveState: (taskId: string, body?: { force?: boolean; reason?: string }) =>
+    request<RefreshLiveStateResult>(`/api/v1/tasks/${taskId}/live-state/refresh`, {
+      method: 'POST',
+      body: JSON.stringify(body || { force: true, reason: 'manual' }),
+    }),
+  runAutoTriage: (force = false) =>
+    request<AutoTriageCycleResult>('/api/v1/tasks/auto-triage', {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    }),
 
   addProgress: (
     taskId: string,

@@ -29,33 +29,71 @@ type TaskAutoScope struct {
 	ExtraContext      string          `json:"extra_context,omitempty"`
 }
 
+type TaskLiveSnapshot struct {
+	Summary             string   `json:"summary"`
+	CompletedItems      []string `json:"completed_items"`
+	PendingItems        []string `json:"pending_items"`
+	Blockers            []string `json:"blockers"`
+	NextActions         []string `json:"next_actions"`
+	UpdatedAt           string   `json:"updated_at"`
+	UsedAI              bool     `json:"used_ai"`
+	EvidenceFingerprint string   `json:"evidence_fingerprint,omitempty"`
+}
+
+type TaskSubtask struct {
+	ID           string            `json:"id"`
+	TaskID       string            `json:"task_id"`
+	DedupKey     string            `json:"dedup_key,omitempty"`
+	Title        string            `json:"title"`
+	Category     string            `json:"category"` // "code_mr" | "issue" | "verification" | "deployment" | "investigation" | "general"
+	Status       string            `json:"status"`   // "todo" | "in_progress" | "blocked" | "done" | "canceled"
+	Detail       string            `json:"detail,omitempty"`
+	Source       string            `json:"source"` // "manual" | "auto_rule" | "auto_ai"
+	SourceRef    map[string]string `json:"source_ref,omitempty"`
+	ManualLocked bool              `json:"manual_locked"`
+	Deleted      bool              `json:"deleted,omitempty"`
+	SortOrder    int               `json:"sort_order"`
+	CreatedAt    time.Time         `json:"created_at"`
+	UpdatedAt    time.Time         `json:"updated_at"`
+	CompletedAt  *time.Time        `json:"completed_at,omitempty"`
+}
+
 type Task struct {
-	ID              string         `json:"id"`
-	Title           string         `json:"title"`
-	Description     string         `json:"description"`
-	Status          string         `json:"status"`
-	Priority        string         `json:"priority"` // "low" | "medium" | "high" | "urgent"
-	NextAction      string         `json:"next_action"`
-	Blocker         string         `json:"blocker"`
-	ResumeCondition string         `json:"resume_condition"`
-	Tags            []string       `json:"tags"`
-	DueDate         string         `json:"due_date"` // YYYY-MM-DD or empty
-	ProductLine     string         `json:"product_line,omitempty"`
-	AutoScope       *TaskAutoScope `json:"auto_scope,omitempty"`
-	Archived        bool           `json:"archived"`
-	CreatedAt       time.Time      `json:"created_at"`
-	UpdatedAt       time.Time      `json:"updated_at"`
-	CompletedAt     *time.Time     `json:"completed_at,omitempty"`
+	ID                    string            `json:"id"`
+	Title                 string            `json:"title"`
+	Description           string            `json:"description"`
+	Status                string            `json:"status"`
+	Priority              string            `json:"priority"` // "low" | "medium" | "high" | "urgent"
+	NextAction            string            `json:"next_action"`
+	Blocker               string            `json:"blocker"`
+	ResumeCondition       string            `json:"resume_condition"`
+	Tags                  []string          `json:"tags"`
+	DueDate               string            `json:"due_date"` // YYYY-MM-DD or empty
+	ProductLine           string            `json:"product_line,omitempty"`
+	AutoScope             *TaskAutoScope    `json:"auto_scope,omitempty"`
+	LiveSnapshot          *TaskLiveSnapshot `json:"live_snapshot,omitempty"`
+	LiveSnapshotUpdatedAt string            `json:"live_snapshot_updated_at,omitempty"`
+	AutoManaged           bool              `json:"auto_managed,omitempty"`
+	StatusLockedAt        string            `json:"status_locked_at,omitempty"`
+	Archived              bool              `json:"archived"`
+	CreatedAt             time.Time         `json:"created_at"`
+	UpdatedAt             time.Time         `json:"updated_at"`
+	CompletedAt           *time.Time        `json:"completed_at,omitempty"`
 
 	// Aggregated counts populated on list queries
 	ProgressCount   int `json:"progress_count,omitempty"`
 	CommitCount     int `json:"commit_count,omitempty"`
 	RepoCount       int `json:"repo_count,omitempty"`
 	AttachmentCount int `json:"attachment_count,omitempty"`
+	SubtaskTotal    int `json:"subtask_total,omitempty"`
+	SubtaskDone     int `json:"subtask_done,omitempty"`
+	SubtaskBlocked  int `json:"subtask_blocked,omitempty"`
+	OpenMRCount     int `json:"open_mr_count,omitempty"`
 }
 
 type TaskDetail struct {
 	Task         Task            `json:"task"`
+	Subtasks     []TaskSubtask   `json:"subtasks"`
 	Progress     []ProgressEntry `json:"progress"`
 	Attachments  []Attachment    `json:"attachments"`
 	Repos        []RepoBinding   `json:"repos"`

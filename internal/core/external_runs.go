@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -214,8 +215,11 @@ func (s *Service) SyncExternalRuns(ctx context.Context, connectionID string) (do
 				continue
 			}
 			res.Upserted++
-			if saved.TaskID != "" && saved.LinkSource == "auto" {
-				res.AutoLinked++
+			if saved.TaskID != "" {
+				if saved.LinkSource == "auto" {
+					res.AutoLinked++
+				}
+				_, _ = s.SyncTaskDeterministicSubtasks(ctx, saved.TaskID)
 			}
 		}
 	}
@@ -249,12 +253,43 @@ func resolveAutoLinkedTask(ctx context.Context, store *storage.Store, tasks []do
 		return "", ""
 	}
 
+	// Build generic scope prefixes from active tasks (product_line or leading ASCII identifier)
+	// so runs explicitly tagged with one product/version never cross-link into another.
+	knownScopes := map[string]bool{}
+	taskScopes := make([]string, len(tasks))
+	taskVersions := make([]string, len(tasks))
+	for i, t := range tasks {
+		sc, ver := extractScopePrefixAndVersion(t.Title, t.ProductLine)
+		taskScopes[i] = sc
+		taskVersions[i] = ver
+		if sc != "" {
+			knownScopes[sc] = true
+		}
+	}
+	recScopes, recScopeVersions := detectRecordScopes(rec.Title+" "+rec.ProjectName, knownScopes)
+
 	bestTaskID := ""
 	bestScore := 0
 	secondScore := 0
 
-	for _, t := range tasks {
+	for i, t := range tasks {
+		taskScope := taskScopes[i]
+		taskVer := taskVersions[i]
+		if taskScope != "" && len(recScopes) > 0 {
+			if !recScopes[taskScope] {
+				continue
+			}
+			if taskVer != "" {
+				if rv := recScopeVersions[taskScope]; rv != "" && rv != taskVer {
+					continue
+				}
+			}
+		}
+
 		score := 0
+		if taskScope != "" && recScopes[taskScope] {
+			score += 3
+		}
 		titleLower := strings.ToLower(strings.TrimSpace(t.Title))
 		if titleLower != "" && len([]rune(titleLower)) >= 4 && strings.Contains(corpus, titleLower) {
 			score += 6
@@ -292,6 +327,78 @@ func resolveAutoLinkedTask(ctx context.Context, store *storage.Store, tasks []do
 		return bestTaskID, "auto"
 	}
 	return "", ""
+}
+
+var (
+	leadingScopeRe = regexp.MustCompile(`(?i)^\s*([a-z][a-z0-9_-]{1,15}?)(?:[\s_-]*v?(\d+\.\d+(?:\.\d+)?))?(?:\b|[^a-z0-9])`)
+	inlineScopeRe  = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])([a-z][a-z]{1,11})(?:[\s_-]*v?(\d+\.\d+(?:\.\d+)?))?(?:$|[^a-z])`)
+)
+
+// extractScopePrefixAndVersion derives a neutral scope prefix (e.g. product code)
+// and optional semantic version from a task's explicit product_line or leading title token.
+func extractScopePrefixAndVersion(title, productLine string) (string, string) {
+	pl := strings.ToLower(strings.TrimSpace(productLine))
+	if pl != "" {
+		if m := leadingScopeRe.FindStringSubmatch(pl); len(m) >= 2 {
+			cand := normalizeScopePrefix(m[1])
+			if cand != "" {
+				ver := ""
+				if len(m) >= 3 {
+					ver = strings.TrimSpace(m[2])
+				}
+				return cand, ver
+			}
+		}
+	}
+	trimmed := strings.TrimSpace(title)
+	if trimmed == "" {
+		return "", ""
+	}
+	if m := leadingScopeRe.FindStringSubmatch(trimmed); len(m) >= 2 {
+		cand := normalizeScopePrefix(m[1])
+		ver := ""
+		if len(m) >= 3 {
+			ver = strings.TrimSpace(m[2])
+		}
+		return cand, ver
+	}
+	return "", ""
+}
+
+func normalizeScopePrefix(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	// Strip trailing digits if any leaked into prefix
+	end := len(s)
+	for end > 0 && s[end-1] >= '0' && s[end-1] <= '9' {
+		end--
+	}
+	s = strings.TrimRight(s[:end], "-_")
+	if len(s) < 2 || isStopMatchToken(s) {
+		return ""
+	}
+	return s
+}
+
+func detectRecordScopes(text string, knownScopes map[string]bool) (map[string]bool, map[string]string) {
+	scopes := map[string]bool{}
+	versions := map[string]string{}
+	if len(knownScopes) == 0 || strings.TrimSpace(text) == "" {
+		return scopes, versions
+	}
+	for _, m := range inlineScopeRe.FindAllStringSubmatch(text, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		sc := strings.ToLower(strings.TrimSpace(m[1]))
+		if !knownScopes[sc] {
+			continue
+		}
+		scopes[sc] = true
+		if len(m) >= 3 && strings.TrimSpace(m[2]) != "" && versions[sc] == "" {
+			versions[sc] = strings.TrimSpace(m[2])
+		}
+	}
+	return scopes, versions
 }
 
 func extractMatchTokens(s string) map[string]bool {

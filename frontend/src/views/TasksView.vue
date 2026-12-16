@@ -19,6 +19,7 @@ import type {
   Task,
   TaskAutoScope,
   TaskDetail,
+  TaskSubtask,
   WikiPage,
   WikiPageSummary,
   WorkflowTemplate,
@@ -50,6 +51,159 @@ const savingTaskMeta = ref(false)
 const autoLinkingTask = ref(false)
 const autoSyncingAll = ref(false)
 const digestingProgress = ref(false)
+const refreshingLiveState = ref(false)
+const subtaskFilter = ref<'open' | 'all' | 'done'>('all')
+const showAddSubtask = ref(false)
+const savingSubtask = ref(false)
+const newSubtask = reactive({
+  title: '',
+  category: 'general',
+  detail: '',
+})
+
+const allSubtasks = computed(() => detail.value?.subtasks || [])
+const activeSubtaskTotal = computed(
+  () => allSubtasks.value.filter((s) => s.status !== 'canceled').length,
+)
+const activeSubtaskDone = computed(
+  () => allSubtasks.value.filter((s) => s.status === 'done').length,
+)
+const filteredSubtasks = computed(() => {
+  const list = allSubtasks.value
+  if (subtaskFilter.value === 'open') {
+    return list.filter((s) => s.status !== 'done' && s.status !== 'canceled')
+  }
+  if (subtaskFilter.value === 'done') {
+    return list.filter((s) => s.status === 'done' || s.status === 'canceled')
+  }
+  return list
+})
+
+function subtaskCategoryLabel(cat: string): string {
+  const m: Record<string, string> = {
+    code_mr: '代码/MR',
+    issue: '工单',
+    verification: '验证',
+    deployment: '部署',
+    investigation: '排查',
+    general: '子项',
+  }
+  return m[cat] || '子项'
+}
+
+function subtaskSourceLabel(st: TaskSubtask): string {
+  if (st.manual_locked) return '已人工锁定'
+  if (st.source === 'auto_rule') return '自动同步'
+  if (st.source === 'auto_ai') return 'AI 提炼'
+  return '手动'
+}
+
+function subtaskPercent(done?: number, total?: number): number {
+  if (!total || total <= 0) return 0
+  return Math.min(100, Math.round(((done || 0) / total) * 100))
+}
+
+function formatSnapshotTime(raw?: string): string {
+  if (!raw) return ''
+  const d = new Date(raw)
+  if (Number.isNaN(d.getTime())) return raw
+  return d.toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
+
+async function refreshCurrentLiveState() {
+  if (!detail.value || refreshingLiveState.value) return
+  refreshingLiveState.value = true
+  errorMsg.value = ''
+  noticeMsg.value = ''
+  try {
+    const res = await api.refreshTaskLiveState(detail.value.task.id, { force: true, reason: 'manual' })
+    await loadTasks()
+    await loadDetail(detail.value.task.id)
+    emit('changed')
+    if (res.skipped) {
+      noticeMsg.value = res.skip_reason || '实时态势已是最新。'
+    } else {
+      const mode = res.used_ai ? 'AI 实时态势' : '规则态势'
+      noticeMsg.value = `已刷新${mode}（同步子项 ${res.subtasks_synced} 条${res.status_updated ? `，状态更新为 ${statusMap.value.get(res.new_status || '')?.label || res.new_status}` : ''}）。`
+    }
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '刷新实时态势失败'
+  } finally {
+    refreshingLiveState.value = false
+  }
+}
+
+async function createSubtaskItem() {
+  if (!detail.value || savingSubtask.value) return
+  const title = newSubtask.title.trim()
+  if (!title) {
+    errorMsg.value = '请输入子任务标题'
+    return
+  }
+  savingSubtask.value = true
+  errorMsg.value = ''
+  try {
+    await api.createTaskSubtask(detail.value.task.id, {
+      title,
+      category: newSubtask.category,
+      status: 'todo',
+      detail: newSubtask.detail.trim(),
+    })
+    newSubtask.title = ''
+    newSubtask.detail = ''
+    showAddSubtask.value = false
+    await loadTasks()
+    await loadDetail(detail.value.task.id)
+    emit('changed')
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '添加子任务失败'
+  } finally {
+    savingSubtask.value = false
+  }
+}
+
+async function toggleSubtaskDone(st: TaskSubtask) {
+  if (!detail.value) return
+  const nextStatus = st.status === 'done' ? 'in_progress' : 'done'
+  try {
+    await api.updateTaskSubtask(detail.value.task.id, st.id, { status: nextStatus })
+    await loadTasks()
+    await loadDetail(detail.value.task.id)
+    emit('changed')
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '更新子任务状态失败'
+  }
+}
+
+async function changeSubtaskStatus(st: TaskSubtask, nextStatus: string) {
+  if (!detail.value || st.status === nextStatus) return
+  try {
+    await api.updateTaskSubtask(detail.value.task.id, st.id, { status: nextStatus })
+    await loadTasks()
+    await loadDetail(detail.value.task.id)
+    emit('changed')
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '更新子任务状态失败'
+  }
+}
+
+async function removeSubtaskItem(st: TaskSubtask) {
+  if (!detail.value) return
+  try {
+    await api.deleteTaskSubtask(detail.value.task.id, st.id)
+    await loadTasks()
+    await loadDetail(detail.value.task.id)
+    emit('changed')
+    noticeMsg.value = '子任务已移除（自动归类将不再重建该项）。'
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '删除子任务失败'
+  }
+}
 const scopeTemplates = ref<WorkflowTemplate[]>([])
 const scopeRunners = ref<AgentRunner[]>([])
 const taskMetaDraft = reactive({
@@ -853,7 +1007,7 @@ async function runAutoSyncAllTasks() {
   errorMsg.value = ''
   noticeMsg.value = ''
   try {
-    const res = await api.runAutoLinkCycle()
+    const [res, triageRes] = await Promise.all([api.runAutoLinkCycle(), api.runAutoTriage(true)])
     await loadTasks()
     if (selectedId.value) {
       await loadDetail(selectedId.value)
@@ -870,6 +1024,11 @@ async function runAutoSyncAllTasks() {
     if (res.remote_commits_bound > 0) parts.push(`绑定 ${res.remote_commits_bound} 条本人提交`)
     if (res.remote_commits_upgraded > 0) parts.push(`补全 ${res.remote_commits_upgraded} 条提交标题`)
     if (res.mrs_discovered > 0) parts.push(`发现 ${res.mrs_discovered} 条本人 MR`)
+    if (triageRes.threads_linked > 0) parts.push(`自动归类 ${triageRes.threads_linked} 条对话`)
+    if (triageRes.mrs_linked > 0) parts.push(`自动吸附 ${triageRes.mrs_linked} 条 MR`)
+    if (triageRes.tasks_created > 0) parts.push(`新建 ${triageRes.tasks_created} 条任务`)
+    if (triageRes.support_items_routed > 0) parts.push(`收口 ${triageRes.support_items_routed} 条排查项`)
+    if (triageRes.tasks_refreshed > 0) parts.push(`刷新 ${triageRes.tasks_refreshed} 个任务全景态`)
     noticeMsg.value =
       parts.length > 0
         ? `全量自动同步完成（扫描 ${res.tasks_scanned} 条活跃任务）：${parts.join('，')}。`
@@ -1542,14 +1701,34 @@ async function unlinkAgentThread(threadId: string) {
               {{ statusMap.get(t.status)?.label || t.status }}
             </span>
           </div>
-          <div v-if="t.next_action" class="muted" style="font-size: 12px">
+          <div v-if="t.subtask_total && t.subtask_total > 0" class="task-progress-row">
+            <div class="task-progress-track">
+              <div
+                class="task-progress-fill"
+                :style="{ width: `${subtaskPercent(t.subtask_done, t.subtask_total)}%` }"
+              ></div>
+            </div>
+            <span class="task-progress-text">{{ t.subtask_done || 0 }}/{{ t.subtask_total }}</span>
+          </div>
+          <div v-if="t.live_snapshot?.summary" class="muted task-live-line">
+            {{ t.live_snapshot.summary }}
+          </div>
+          <div v-else-if="t.next_action" class="muted task-live-line">
             下一步：{{ t.next_action }}
           </div>
-          <div class="row muted" style="font-size: 11px">
+          <div class="row muted" style="font-size: 11px; flex-wrap: wrap; gap: 4px">
             <span>进展 {{ t.progress_count || 0 }}</span>
             <span>· 分支 {{ t.repo_count || 0 }}</span>
             <span>· 提交 {{ t.commit_count || 0 }}</span>
-            <span v-if="t.blocker" style="color: var(--accent-rose)">· 有阻塞</span>
+            <span v-if="t.open_mr_count && t.open_mr_count > 0" style="color: var(--accent-primary)">
+              · 待合 MR {{ t.open_mr_count }}
+            </span>
+            <span
+              v-if="t.blocker || (t.subtask_blocked && t.subtask_blocked > 0)"
+              style="color: var(--accent-rose)"
+            >
+              · 有阻塞
+            </span>
           </div>
         </div>
 
@@ -1630,6 +1809,204 @@ async function unlinkAgentThread(threadId: string) {
           </div>
           <p v-if="detail.task.description" class="task-desc-preview">
             {{ detail.task.description }}
+          </p>
+        </div>
+
+        <!-- Live Panoramic Snapshot Card -->
+        <div class="card stack live-snapshot-card">
+          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+            <div class="row" style="gap: 8px; flex-wrap: wrap">
+              <strong>实时全景态</strong>
+              <span v-if="detail.task.live_snapshot" class="badge">
+                {{ detail.task.live_snapshot.used_ai ? 'AI 自动维护' : '规则汇总' }}
+              </span>
+              <span v-if="detail.task.live_snapshot?.updated_at" class="muted" style="font-size: 12px">
+                更新于 {{ formatSnapshotTime(detail.task.live_snapshot.updated_at) }}
+              </span>
+            </div>
+            <button
+              type="button"
+              class="ghost"
+              :disabled="refreshingLiveState"
+              title="同步 MR/工单/分支与近期 AI 对话结论，立即更新实时全景态与子任务进度"
+              @click="refreshCurrentLiveState"
+            >
+              {{ refreshingLiveState ? '刷新中…' : '刷新态势' }}
+            </button>
+          </div>
+
+          <template v-if="detail.task.live_snapshot">
+            <p class="live-summary-text">{{ detail.task.live_snapshot.summary }}</p>
+            <div class="live-grid">
+              <div class="live-quad">
+                <div class="live-quad-title live-done">已闭环事项 ({{ detail.task.live_snapshot.completed_items.length }})</div>
+                <ul v-if="detail.task.live_snapshot.completed_items.length > 0" class="live-list">
+                  <li v-for="(item, idx) in detail.task.live_snapshot.completed_items" :key="'c' + idx">
+                    {{ item }}
+                  </li>
+                </ul>
+                <div v-else class="muted" style="font-size: 12px">暂无已闭环记录</div>
+              </div>
+              <div class="live-quad">
+                <div class="live-quad-title live-pending">待收尾项 ({{ detail.task.live_snapshot.pending_items.length }})</div>
+                <ul v-if="detail.task.live_snapshot.pending_items.length > 0" class="live-list">
+                  <li v-for="(item, idx) in detail.task.live_snapshot.pending_items" :key="'p' + idx">
+                    {{ item }}
+                  </li>
+                </ul>
+                <div v-else class="muted" style="font-size: 12px">当前无明显待收尾项</div>
+              </div>
+              <div class="live-quad">
+                <div class="live-quad-title live-blocked">当前阻塞 ({{ detail.task.live_snapshot.blockers.length }})</div>
+                <ul v-if="detail.task.live_snapshot.blockers.length > 0" class="live-list">
+                  <li v-for="(item, idx) in detail.task.live_snapshot.blockers" :key="'b' + idx">
+                    {{ item }}
+                  </li>
+                </ul>
+                <div v-else class="muted" style="font-size: 12px">暂无阻塞</div>
+              </div>
+              <div class="live-quad">
+                <div class="live-quad-title live-next">下一步行动 ({{ detail.task.live_snapshot.next_actions.length }})</div>
+                <ul v-if="detail.task.live_snapshot.next_actions.length > 0" class="live-list">
+                  <li v-for="(item, idx) in detail.task.live_snapshot.next_actions" :key="'n' + idx">
+                    {{ item }}
+                  </li>
+                </ul>
+                <div v-else class="muted" style="font-size: 12px">待后续活动自动补充</div>
+              </div>
+            </div>
+          </template>
+          <p v-else class="muted" style="font-size: 12.5px; margin: 0">
+            暂无全景态快照；点击右上角「刷新态势」或等待系统下一次自动同步防抖触发后生成。
+          </p>
+        </div>
+
+        <!-- Structured Subtasks Checklist Card -->
+        <div class="card stack">
+          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+            <div class="row" style="gap: 8px; flex-wrap: wrap">
+              <strong>子任务清单 ({{ activeSubtaskDone }}/{{ activeSubtaskTotal }})</strong>
+              <div v-if="activeSubtaskTotal > 0" class="task-progress-track" style="width: 96px">
+                <div
+                  class="task-progress-fill"
+                  :style="{ width: `${subtaskPercent(activeSubtaskDone, activeSubtaskTotal)}%` }"
+                ></div>
+              </div>
+            </div>
+            <div class="row" style="gap: 6px; flex-wrap: wrap">
+              <button
+                type="button"
+                class="ghost"
+                :class="{ primary: subtaskFilter === 'open' }"
+                style="padding: 3px 8px; font-size: 12px"
+                @click="subtaskFilter = 'open'"
+              >
+                未完成
+              </button>
+              <button
+                type="button"
+                class="ghost"
+                :class="{ primary: subtaskFilter === 'all' }"
+                style="padding: 3px 8px; font-size: 12px"
+                @click="subtaskFilter = 'all'"
+              >
+                全部
+              </button>
+              <button
+                type="button"
+                class="ghost"
+                :class="{ primary: subtaskFilter === 'done' }"
+                style="padding: 3px 8px; font-size: 12px"
+                @click="subtaskFilter = 'done'"
+              >
+                已完成
+              </button>
+              <button type="button" @click="showAddSubtask = !showAddSubtask">
+                {{ showAddSubtask ? '收起' : '+ 添加子项' }}
+              </button>
+            </div>
+          </div>
+
+          <div v-if="showAddSubtask" class="subtask-add-box stack">
+            <div class="row" style="gap: 8px">
+              <input
+                v-model="newSubtask.title"
+                style="flex: 1"
+                placeholder="子任务标题（例如：MR !123 合入 / 冒烟回归复测）"
+                @keyup.enter="createSubtaskItem"
+              />
+              <select v-model="newSubtask.category" style="width: 112px">
+                <option value="code_mr">代码/MR</option>
+                <option value="issue">工单</option>
+                <option value="verification">验证</option>
+                <option value="deployment">部署</option>
+                <option value="investigation">排查</option>
+                <option value="general">子项</option>
+              </select>
+              <button class="primary" :disabled="savingSubtask" @click="createSubtaskItem">
+                {{ savingSubtask ? '保存中…' : '添加' }}
+              </button>
+            </div>
+            <input v-model="newSubtask.detail" placeholder="补充说明或阻塞原因（可选）" />
+          </div>
+
+          <div v-if="filteredSubtasks.length > 0" class="stack" style="gap: 6px">
+            <div
+              v-for="st in filteredSubtasks"
+              :key="st.id"
+              class="subtask-row"
+              :class="{ 'is-done': st.status === 'done', 'is-blocked': st.status === 'blocked' }"
+            >
+              <input
+                type="checkbox"
+                class="subtask-check"
+                :checked="st.status === 'done'"
+                title="切换完成状态（手动修改将自动锁定，不被后续自动刷新覆写）"
+                @change="toggleSubtaskDone(st)"
+              />
+              <div class="subtask-main">
+                <div class="row" style="gap: 6px; flex-wrap: wrap">
+                  <span class="badge subtask-cat">{{ subtaskCategoryLabel(st.category) }}</span>
+                  <span class="subtask-title">{{ st.title }}</span>
+                  <a
+                    v-if="st.source_ref?.url"
+                    :href="st.source_ref.url"
+                    target="_blank"
+                    rel="noreferrer"
+                    class="subtask-link"
+                  >
+                    链接 ↗
+                  </a>
+                </div>
+                <div v-if="st.detail" class="muted subtask-detail">{{ st.detail }}</div>
+              </div>
+              <div class="row subtask-actions" style="gap: 6px">
+                <span class="muted" style="font-size: 11px">{{ subtaskSourceLabel(st) }}</span>
+                <select
+                  :value="st.status"
+                  class="subtask-status-select"
+                  @change="changeSubtaskStatus(st, ($event.target as HTMLSelectElement).value)"
+                >
+                  <option value="todo">待处理</option>
+                  <option value="in_progress">进行中</option>
+                  <option value="blocked">阻塞</option>
+                  <option value="done">已完成</option>
+                  <option value="canceled">已取消</option>
+                </select>
+                <button
+                  type="button"
+                  class="ghost"
+                  style="padding: 2px 6px; font-size: 11.5px; color: var(--accent-rose)"
+                  title="删除子任务（自动生成项删除后将锁定，不再自动重建）"
+                  @click="removeSubtaskItem(st)"
+                >
+                  删
+                </button>
+              </div>
+            </div>
+          </div>
+          <p v-else class="muted" style="font-size: 12.5px; margin: 0">
+            {{ allSubtasks.length === 0 ? '暂无子任务；自动同步 MR/工单/对话后将自动生成，也可点击「+ 添加子项」手动补充。' : '当前筛选条件下无子任务。' }}
           </p>
         </div>
 
@@ -3294,10 +3671,151 @@ async function unlinkAgentThread(threadId: string) {
   padding-top: 14px;
   border-top: 1px solid var(--hairline);
 }
+.task-progress-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+.task-progress-track {
+  flex: 1;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--hairline-strong);
+  overflow: hidden;
+}
+.task-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent-primary);
+  transition: width 0.2s ease;
+}
+.task-progress-text {
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.task-live-line {
+  font-size: 12px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.live-snapshot-card {
+  border-color: var(--hairline-strong);
+}
+.live-summary-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-primary);
+}
+.live-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.live-quad {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+}
+.live-quad-title {
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.live-done {
+  color: #3fb950;
+}
+.live-pending {
+  color: #d29922;
+}
+.live-blocked {
+  color: var(--accent-rose);
+}
+.live-next {
+  color: var(--accent-primary);
+}
+.live-list {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+.live-list li {
+  margin-bottom: 3px;
+}
+.subtask-add-box {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  gap: 8px;
+}
+.subtask-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+}
+.subtask-row.is-done {
+  opacity: 0.72;
+}
+.subtask-row.is-done .subtask-title {
+  text-decoration: line-through;
+}
+.subtask-row.is-blocked {
+  border-color: rgba(248, 81, 73, 0.45);
+}
+.subtask-check {
+  width: auto;
+  margin-top: 3px;
+  cursor: pointer;
+}
+.subtask-main {
+  flex: 1;
+  min-width: 0;
+}
+.subtask-cat {
+  font-size: 11px;
+  padding: 1px 6px;
+}
+.subtask-title {
+  font-size: 13px;
+  font-weight: 500;
+  word-break: break-word;
+}
+.subtask-detail {
+  font-size: 12px;
+  margin-top: 3px;
+  word-break: break-word;
+}
+.subtask-link {
+  font-size: 11.5px;
+  color: var(--accent-primary);
+  text-decoration: none;
+}
+.subtask-actions {
+  flex-shrink: 0;
+  align-items: center;
+}
+.subtask-status-select {
+  width: auto;
+  padding: 2px 6px;
+  font-size: 11.5px;
+}
 @media (max-width: 960px) {
   .tasks-layout,
   .grid-2,
-  .grid-3 {
+  .grid-3,
+  .live-grid {
     grid-template-columns: 1fr;
   }
   .list-col {

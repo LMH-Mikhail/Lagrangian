@@ -1,0 +1,718 @@
+package core
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"log"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/lagrangian-dev/lagrangian/internal/components"
+	"github.com/lagrangian-dev/lagrangian/internal/domain"
+	"github.com/lagrangian-dev/lagrangian/internal/storage"
+)
+
+type AutoTriageCycleResult struct {
+	ThreadsEvaluated      int      `json:"threads_evaluated"`
+	OrphanMRsEvaluated    int      `json:"orphan_mrs_evaluated"`
+	ExternalRunsEvaluated int      `json:"external_runs_evaluated"`
+	ThreadsLinked         int      `json:"threads_linked"`
+	MRsLinked             int      `json:"mrs_linked"`
+	ExternalRunsLinked    int      `json:"external_runs_linked"`
+	TasksCreated          int      `json:"tasks_created"`
+	SupportItemsRouted    int      `json:"support_items_routed"`
+	NoiseIgnored          int      `json:"noise_ignored"`
+	TasksRefreshed        int      `json:"tasks_refreshed"`
+	Warnings              []string `json:"warnings,omitempty"`
+}
+
+type orphanMRCandidate struct {
+	ID           string
+	ConnectionID string
+	RepoName     string
+	RepoPath     string
+	BranchName   string
+	RemoteURL    string
+	MRKey        string
+	Title        string
+	State        string
+	WebURL       string
+}
+
+type llmTriageDecision struct {
+	CandidateID     string   `json:"candidate_id"`
+	Action          string   `json:"action"` // "link_existing" | "create_deliverable" | "route_support_bucket" | "ignore_noise"
+	TaskIDs         []string `json:"task_ids,omitempty"`
+	NewTaskTitle    string   `json:"new_task_title,omitempty"`
+	NewProductLine  string   `json:"new_product_line,omitempty"`
+	SubtaskTitle    string   `json:"subtask_title,omitempty"`
+	SubtaskCategory string   `json:"subtask_category,omitempty"`
+	SubtaskStatus   string   `json:"subtask_status,omitempty"`
+	SubtaskDetail   string   `json:"subtask_detail,omitempty"`
+	Reason          string   `json:"reason,omitempty"`
+}
+
+type llmTriageResponse struct {
+	Decisions []llmTriageDecision `json:"decisions"`
+}
+
+func computeThreadTriageFingerprint(th domain.AgentThread) string {
+	raw := fmt.Sprintf("%s|%d|%d", th.ID, th.UpdatedAt.Unix(), th.MessageCount)
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:6])
+}
+
+func (s *Service) triggerAutoTriageAsync() {
+	s.mu.RLock()
+	baseCtx := s.schedulerCtx
+	cfg := s.cfg
+	s.mu.RUnlock()
+	if !cfg.AutoTriage.Enabled {
+		return
+	}
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	go func() {
+		tctx, cancel := context.WithTimeout(baseCtx, 4*time.Minute)
+		defer cancel()
+		if _, err := s.RunAutoTriageCycle(tctx, false); err != nil {
+			log.Printf("[auto_triage] async cycle err: %v", err)
+		}
+	}()
+}
+
+// RunAutoTriageCycle executes zero-manual triage of newly synced/updated agent
+// threads, unlinked self-authored open MRs, and unlinked external runs, then
+// refreshes deterministic subtasks and debounced live snapshots across active tasks.
+func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriageCycleResult, error) {
+	store, cfg, err := s.requireStore()
+	if err != nil {
+		return AutoTriageCycleResult{}, err
+	}
+	if !cfg.AutoTriage.Enabled && !force {
+		return AutoTriageCycleResult{}, nil
+	}
+
+	s.autoTriageMu.Lock()
+	if s.autoTriageRunning {
+		s.autoTriageMu.Unlock()
+		return AutoTriageCycleResult{}, nil
+	}
+	s.autoTriageRunning = true
+	s.autoTriageMu.Unlock()
+	defer func() {
+		s.autoTriageMu.Lock()
+		s.autoTriageRunning = false
+		s.autoTriageMu.Unlock()
+	}()
+
+	res := AutoTriageCycleResult{}
+	activeTasks, err := store.ListTasks(ctx, storage.TaskFilter{IncludeArchived: false})
+	if err != nil {
+		return res, err
+	}
+	taskByID := map[string]domain.Task{}
+	for _, t := range activeTasks {
+		taskByID[t.ID] = t
+	}
+
+	// 1. Collect candidate threads whose triage fingerprint changed
+	recentThreads, terr := store.ListThreadsForAutoTriage(ctx, time.Now().AddDate(0, 0, -7), 30)
+	if terr != nil {
+		res.Warnings = append(res.Warnings, "查询待归类对话失败: "+terr.Error())
+	}
+	candThreads := make([]domain.AgentThread, 0)
+	threadFP := map[string]string{}
+	for _, th := range recentThreads {
+		fp := computeThreadTriageFingerprint(th)
+		if !force && th.TriageFingerprint == fp && th.TriageState != "pending" {
+			continue
+		}
+		threadFP[th.ID] = fp
+		candThreads = append(candThreads, th)
+		if len(candThreads) >= 15 {
+			break
+		}
+	}
+	res.ThreadsEvaluated = len(candThreads)
+
+	// 2. Collect unlinked recent external runs
+	allExtRuns, _ := store.ListExternalRuns(ctx, storage.ExternalRunFilter{Limit: 40})
+	candExtRuns := make([]domain.ExternalRun, 0)
+	extCutoff := time.Now().AddDate(0, 0, -14)
+	for _, er := range allExtRuns {
+		if strings.TrimSpace(er.TaskID) != "" {
+			continue
+		}
+		if !er.CreatedAt.IsZero() && er.CreatedAt.Before(extCutoff) {
+			continue
+		}
+		candExtRuns = append(candExtRuns, er)
+		if len(candExtRuns) >= 10 {
+			break
+		}
+	}
+	res.ExternalRunsEvaluated = len(candExtRuns)
+
+	// 3. Collect self-authored open MRs whose repo+branch is not yet bound to any active task
+	candMRs := s.collectOrphanOpenMRs(ctx, store, activeTasks, 15)
+	res.OrphanMRsEvaluated = len(candMRs)
+
+	affectedTaskIDs := map[string]bool{}
+
+	// 4. Semantic Triage via LLM when there are any pending candidates
+	if len(candThreads) > 0 || len(candExtRuns) > 0 || len(candMRs) > 0 {
+		decisions, triageErr := s.classifyCandidatesWithLLM(ctx, store, activeTasks, candThreads, candExtRuns, candMRs)
+		if triageErr != nil {
+			res.Warnings = append(res.Warnings, "语义归类暂不可用: "+triageErr.Error())
+		} else {
+			threadByCand := map[string]domain.AgentThread{}
+			for _, th := range candThreads {
+				threadByCand["thread:"+th.ID] = th
+			}
+			extByCand := map[string]domain.ExternalRun{}
+			for _, er := range candExtRuns {
+				extByCand["extrun:"+er.ID] = er
+			}
+			mrByCand := map[string]orphanMRCandidate{}
+			for _, mr := range candMRs {
+				mrByCand[mr.ID] = mr
+			}
+
+			ensureSupportTask := func() (string, error) {
+				return s.resolveOrCreateSupportBucketTask(ctx, store, &activeTasks, taskByID)
+			}
+
+			for _, dec := range decisions {
+				cid := strings.TrimSpace(dec.CandidateID)
+				action := strings.ToLower(strings.TrimSpace(dec.Action))
+				if cid == "" {
+					continue
+				}
+
+				switch {
+				case strings.HasPrefix(cid, "thread:"):
+					th, ok := threadByCand[cid]
+					if !ok {
+						continue
+					}
+					fp := threadFP[th.ID]
+					switch action {
+					case "link_existing":
+						linkedAny := false
+						for _, tid := range dec.TaskIDs {
+							if _, exists := taskByID[tid]; !exists {
+								continue
+							}
+							if err := store.LinkTaskAgentThread(ctx, tid, th.ID); err == nil {
+								linkedAny = true
+								affectedTaskIDs[tid] = true
+							}
+						}
+						if linkedAny {
+							_ = store.UpdateAgentThreadTriage(ctx, th.ID, "linked", fp, nil)
+							res.ThreadsLinked++
+						}
+					case "create_deliverable":
+						if !cfg.AutoTriage.AutoCreateDeliverableTask {
+							continue
+						}
+						title := strings.TrimSpace(dec.NewTaskTitle)
+						if title == "" {
+							title = truncateRunes(th.Title, 80)
+						}
+						tid, created, cerr := s.findOrCreateAutoTask(ctx, store, title, dec.NewProductLine, &activeTasks, taskByID)
+						if cerr == nil && tid != "" {
+							if created {
+								res.TasksCreated++
+							}
+							if err := store.LinkTaskAgentThread(ctx, tid, th.ID); err == nil {
+								_ = store.UpdateAgentThreadTriage(ctx, th.ID, "linked", fp, nil)
+								res.ThreadsLinked++
+								affectedTaskIDs[tid] = true
+							}
+						}
+					case "route_support_bucket":
+						if !cfg.AutoTriage.SupportBucketEnabled {
+							continue
+						}
+						supID, serr := ensureSupportTask()
+						if serr == nil && supID != "" {
+							_ = store.LinkTaskAgentThread(ctx, supID, th.ID)
+							stTitle := strings.TrimSpace(dec.SubtaskTitle)
+							if stTitle == "" {
+								stTitle = truncateRunes(th.Title, 90)
+							}
+							_, _, _ = store.UpsertAutoTaskSubtask(ctx, domain.TaskSubtask{
+								TaskID:   supID,
+								DedupKey: "thread:" + th.ID,
+								Title:    stTitle,
+								Category: "investigation",
+								Status:   normalizeSubtaskStatus(nonEmpty(dec.SubtaskStatus, "in_progress")),
+								Detail:   truncateRunes(nonEmpty(dec.SubtaskDetail, dec.Reason), 220),
+								Source:   "auto_ai",
+								SourceRef: map[string]string{
+									"kind":      "thread",
+									"thread_id": th.ID,
+									"source":    th.Source,
+								},
+								SortOrder: 45,
+							})
+							_ = store.UpdateAgentThreadTriage(ctx, th.ID, "support_bucket", fp, nil)
+							res.SupportItemsRouted++
+							affectedTaskIDs[supID] = true
+						}
+					case "ignore_noise":
+						if cfg.AutoTriage.AutoIgnoreNoise {
+							_ = store.UpdateAgentThreadTriage(ctx, th.ID, "ignored", fp, nil)
+							res.NoiseIgnored++
+						}
+					}
+
+				case strings.HasPrefix(cid, "mr:"):
+					mr, ok := mrByCand[cid]
+					if !ok {
+						continue
+					}
+					var targetIDs []string
+					switch action {
+					case "link_existing":
+						for _, tid := range dec.TaskIDs {
+							if _, exists := taskByID[tid]; exists {
+								targetIDs = append(targetIDs, tid)
+							}
+						}
+					case "create_deliverable":
+						if cfg.AutoTriage.AutoCreateDeliverableTask {
+							title := strings.TrimSpace(dec.NewTaskTitle)
+							if title == "" {
+								title = truncateRunes(mr.Title, 80)
+							}
+							if tid, created, cerr := s.findOrCreateAutoTask(ctx, store, title, dec.NewProductLine, &activeTasks, taskByID); cerr == nil && tid != "" {
+								if created {
+									res.TasksCreated++
+								}
+								targetIDs = append(targetIDs, tid)
+							}
+						}
+					}
+					for _, tid := range targetIDs {
+						s.attachOrphanMRToTask(ctx, store, tid, mr)
+						affectedTaskIDs[tid] = true
+						res.MRsLinked++
+					}
+
+				case strings.HasPrefix(cid, "extrun:"):
+					er, ok := extByCand[cid]
+					if !ok {
+						continue
+					}
+					switch action {
+					case "link_existing":
+						for _, tid := range dec.TaskIDs {
+							if _, exists := taskByID[tid]; !exists {
+								continue
+							}
+							if _, lerr := store.LinkExternalRunTask(ctx, er.ID, tid, "auto"); lerr == nil {
+								res.ExternalRunsLinked++
+								affectedTaskIDs[tid] = true
+							}
+							break
+						}
+					case "route_support_bucket":
+						if cfg.AutoTriage.SupportBucketEnabled {
+							if supID, serr := ensureSupportTask(); serr == nil && supID != "" {
+								if _, lerr := store.LinkExternalRunTask(ctx, er.ID, supID, "auto"); lerr == nil {
+									res.SupportItemsRouted++
+									affectedTaskIDs[supID] = true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 5. Refresh deterministic subtasks (always) + debounced live state across active tasks
+	// Process affected tasks first so newly linked activities reflect immediately.
+	ordered := make([]domain.Task, 0, len(activeTasks))
+	for _, t := range activeTasks {
+		if affectedTaskIDs[t.ID] {
+			ordered = append(ordered, t)
+		}
+	}
+	for _, t := range activeTasks {
+		if !affectedTaskIDs[t.ID] {
+			ordered = append(ordered, t)
+		}
+	}
+
+	refreshedAI := 0
+	for _, t := range ordered {
+		if ctx.Err() != nil {
+			break
+		}
+		_, _ = s.SyncTaskDeterministicSubtasks(ctx, t.ID)
+		// Cap per-cycle AI refreshes to avoid long stalls on large backlogs unless forced
+		if !force && refreshedAI >= 6 {
+			continue
+		}
+		r, rerr := s.RefreshTaskLiveState(ctx, t.ID, RefreshLiveStateOptions{
+			Force:  force,
+			Reason: "auto_triage",
+		})
+		if rerr != nil {
+			continue
+		}
+		if !r.Skipped {
+			res.TasksRefreshed++
+			if r.UsedAI {
+				refreshedAI++
+			}
+		}
+	}
+
+	if res.ThreadsLinked > 0 || res.MRsLinked > 0 || res.TasksCreated > 0 || res.TasksRefreshed > 0 {
+		log.Printf("[auto_triage] threads_linked=%d mrs_linked=%d ext_linked=%d tasks_created=%d support=%d noise=%d refreshed=%d",
+			res.ThreadsLinked, res.MRsLinked, res.ExternalRunsLinked, res.TasksCreated, res.SupportItemsRouted, res.NoiseIgnored, res.TasksRefreshed)
+	}
+	return res, nil
+}
+
+func (s *Service) collectOrphanOpenMRs(ctx context.Context, store *storage.Store, activeTasks []domain.Task, maxItems int) []orphanMRCandidate {
+	conns, err := store.ListConnections(ctx, "code_host")
+	if err != nil || len(conns) == 0 {
+		return nil
+	}
+	allWRs, _ := store.ListWorkspaceRepos(ctx, storage.WorkspaceRepoFilter{})
+	reposByConn := map[string][]domain.WorkspaceRepo{}
+	for _, w := range allWRs {
+		if w.SourceMode == "remote_host" && w.ConnectionID != "" {
+			reposByConn[w.ConnectionID] = append(reposByConn[w.ConnectionID], w)
+		}
+	}
+
+	// Build set of already bound (repo, branch) and already linked MR keys across active tasks
+	boundBranches := map[string]bool{}
+	linkedMRKeys := map[string]bool{}
+	for _, t := range activeTasks {
+		if rbs, err := store.ListRepoBindings(ctx, t.ID); err == nil {
+			for _, rb := range rbs {
+				boundBranches[strings.ToLower(strings.TrimSpace(rb.RepoName))+"|"+strings.TrimSpace(rb.BranchName)] = true
+				boundBranches[strings.ToLower(strings.TrimSpace(rb.RepoPath))+"|"+strings.TrimSpace(rb.BranchName)] = true
+			}
+		}
+		if rls, err := store.ListRemoteLinks(ctx, t.ID); err == nil {
+			for _, rl := range rls {
+				if rl.RemoteKind == "mr" || rl.RemoteKind == "pr" {
+					linkedMRKeys[strings.ToLower(strings.TrimSpace(rl.RemoteKey))] = true
+				}
+			}
+		}
+	}
+
+	cfg := s.Config()
+	out := make([]orphanMRCandidate, 0, maxItems)
+	seen := map[string]bool{}
+	for _, conn := range conns {
+		if !conn.Enabled || len(out) >= maxItems {
+			continue
+		}
+		curUser, ok := s.resolveCodeHostCurrentUser(ctx, conn)
+		if !ok {
+			continue
+		}
+		repos := reposByConn[conn.ID]
+		if len(repos) == 0 {
+			continue
+		}
+		qCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		client, cerr := s.openCodeHost(qCtx, conn)
+		if cerr != nil {
+			cancel()
+			continue
+		}
+		for _, w := range repos {
+			if len(out) >= maxItems || ctx.Err() != nil {
+				break
+			}
+			slug := remoteRepoProjectSlug(w)
+			if slug == "" {
+				continue
+			}
+			mrs, merr := client.ListMergeRequests(qCtx, slug, "opened")
+			if merr != nil {
+				continue
+			}
+			for _, mr := range mrs {
+				if len(out) >= maxItems {
+					break
+				}
+				if !matchesCodeHostIdentity(curUser, conn.Username, cfg.Git.AuthorAliases, mr.AuthorUsername, mr.AuthorName) {
+					continue
+				}
+				if isPublicOrBaseBranch(mr.SourceBranch, w.Branch, cfg.Git.BaseBranchPatterns...) {
+					continue
+				}
+				mrRef := strings.TrimSpace(mr.ID)
+				if mrRef == "" {
+					continue
+				}
+				if !strings.HasPrefix(mrRef, "!") && !strings.HasPrefix(mrRef, "#") {
+					mrRef = "!" + mrRef
+				}
+				mrKey := w.Name + mrRef
+				mrKeySlug := slug + mrRef
+				if linkedMRKeys[strings.ToLower(mrKey)] || linkedMRKeys[strings.ToLower(mrKeySlug)] {
+					continue
+				}
+				if boundBranches[strings.ToLower(w.Name)+"|"+mr.SourceBranch] || boundBranches[strings.ToLower(slug)+"|"+mr.SourceBranch] {
+					continue
+				}
+				candID := "mr:" + strings.ToLower(mrKey)
+				if seen[candID] {
+					continue
+				}
+				seen[candID] = true
+				out = append(out, orphanMRCandidate{
+					ID:           candID,
+					ConnectionID: conn.ID,
+					RepoName:     w.Name,
+					RepoPath:     slug,
+					BranchName:   mr.SourceBranch,
+					RemoteURL:    w.RemoteURL,
+					MRKey:        mrKey,
+					Title:        mr.Title,
+					State:        mr.State,
+					WebURL:       mr.WebURL,
+				})
+			}
+		}
+		cancel()
+	}
+	return out
+}
+
+func (s *Service) attachOrphanMRToTask(ctx context.Context, store *storage.Store, taskID string, mr orphanMRCandidate) {
+	now := time.Now().UTC()
+	if mr.BranchName != "" {
+		existing, _ := store.ListRepoBindings(ctx, taskID)
+		found := false
+		for _, rb := range existing {
+			if strings.EqualFold(rb.RepoName, mr.RepoName) && rb.BranchName == mr.BranchName {
+				found = true
+				break
+			}
+		}
+		if !found {
+			_, _ = store.CreateRepoBinding(ctx, domain.RepoBinding{
+				ID:         uuid.NewString(),
+				TaskID:     taskID,
+				RepoName:   mr.RepoName,
+				RepoPath:   mr.RepoPath,
+				BranchName: mr.BranchName,
+				RemoteURL:  mr.RemoteURL,
+				CreatedAt:  now,
+			})
+		}
+	}
+	_, _ = store.UpsertRemoteLink(ctx, domain.RemoteLink{
+		ID:             uuid.NewString(),
+		TaskID:         taskID,
+		ConnectionID:   mr.ConnectionID,
+		RemoteKind:     "mr",
+		RemoteKey:      mr.MRKey,
+		Title:          mr.Title,
+		RemoteState:    mr.State,
+		StateCategory:  normalizeMRStateCategory(mr.State),
+		StateChangedAt: now,
+		WebURL:         mr.WebURL,
+		CreatedAt:      now,
+	})
+}
+
+func (s *Service) findOrCreateAutoTask(
+	ctx context.Context,
+	store *storage.Store,
+	title, productLine string,
+	activeTasks *[]domain.Task,
+	taskByID map[string]domain.Task,
+) (string, bool, error) {
+	cleanTitle := strings.TrimSpace(title)
+	if cleanTitle == "" {
+		return "", false, fmt.Errorf("empty title")
+	}
+	// Deduplicate against existing active tasks by case-insensitive exact title
+	for _, t := range *activeTasks {
+		if strings.EqualFold(strings.TrimSpace(t.Title), cleanTitle) {
+			return t.ID, false, nil
+		}
+	}
+	pl := strings.TrimSpace(productLine)
+	if pl == "" {
+		sc, _ := extractScopePrefixAndVersion(cleanTitle, "")
+		if sc != "" {
+			pl = strings.ToUpper(sc)
+		}
+	}
+	now := time.Now().UTC()
+	created, err := store.CreateTask(ctx, domain.Task{
+		ID:          "task-" + now.Format("20060102-150405") + "-" + uuid.NewString()[:6],
+		Title:       truncateRunes(cleanTitle, 100),
+		Status:      "in_progress",
+		Priority:    "medium",
+		ProductLine: pl,
+		Tags:        []string{"auto"},
+		AutoManaged: true,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	})
+	if err != nil {
+		return "", false, err
+	}
+	*activeTasks = append(*activeTasks, created)
+	taskByID[created.ID] = created
+	return created.ID, true, nil
+}
+
+func (s *Service) resolveOrCreateSupportBucketTask(
+	ctx context.Context,
+	store *storage.Store,
+	activeTasks *[]domain.Task,
+	taskByID map[string]domain.Task,
+) (string, error) {
+	cfg := s.Config().AutoTriage
+	if cfg.SupportBucketTaskID != "" {
+		if _, ok := taskByID[cfg.SupportBucketTaskID]; ok {
+			return cfg.SupportBucketTaskID, nil
+		}
+		if t, err := store.GetTask(ctx, cfg.SupportBucketTaskID); err == nil && !t.Archived {
+			*activeTasks = append(*activeTasks, t)
+			taskByID[t.ID] = t
+			return t.ID, nil
+		}
+	}
+	bucketTitle := strings.TrimSpace(cfg.SupportBucketTitle)
+	if bucketTitle == "" {
+		bucketTitle = "日常排查与临时支持"
+	}
+	for _, t := range *activeTasks {
+		if strings.EqualFold(strings.TrimSpace(t.Title), bucketTitle) {
+			return t.ID, nil
+		}
+	}
+	tid, _, err := s.findOrCreateAutoTask(ctx, store, bucketTitle, "", activeTasks, taskByID)
+	if err != nil {
+		return "", err
+	}
+	// Persist resolved support bucket ID into config for stable reuse
+	at := s.Config().AutoTriage
+	at.SupportBucketTaskID = tid
+	_, _ = s.UpdateSystemConfig(SystemConfigPatch{AutoTriage: &at})
+	return tid, nil
+}
+
+func (s *Service) classifyCandidatesWithLLM(
+	ctx context.Context,
+	store *storage.Store,
+	activeTasks []domain.Task,
+	threads []domain.AgentThread,
+	extRuns []domain.ExternalRun,
+	mrs []orphanMRCandidate,
+) ([]llmTriageDecision, error) {
+	var sb strings.Builder
+	sb.WriteString("## 当前活跃主任务清单\n")
+	for _, t := range activeTasks {
+		rbs, _ := store.ListRepoBindings(ctx, t.ID)
+		branches := make([]string, 0, min(len(rbs), 6))
+		for i, rb := range rbs {
+			if i >= 6 {
+				break
+			}
+			branches = append(branches, rb.RepoName+":"+rb.BranchName)
+		}
+		sb.WriteString(fmt.Sprintf("- id=%s | title=%s | product_line=%s | status=%s", t.ID, t.Title, t.ProductLine, t.Status))
+		if len(branches) > 0 {
+			sb.WriteString(" | branches=" + strings.Join(branches, ", "))
+		}
+		sb.WriteString("\n")
+	}
+	sb.WriteString("\n## 待归类的新增/活跃活动\n")
+
+	endDate := time.Now().Format("2006-01-02")
+	startDate := time.Now().AddDate(0, 0, -7).Format("2006-01-02")
+	for _, th := range threads {
+		sn, _, _ := extractThreadPeriodHighlights(ctx, store, th, startDate, endDate, 2, 240, 520)
+		if sn == "" {
+			sn = truncateRunes(strings.ReplaceAll(th.Summary, "\n", " "), 300)
+		}
+		sb.WriteString(fmt.Sprintf("- candidate_id=thread:%s | type=agent_thread | source=%s | title=%s | workspace=%s | summary=%s\n",
+			th.ID, th.Source, truncateRunes(th.Title, 90), truncateRunes(th.Workspace, 100), sn))
+	}
+	for _, mr := range mrs {
+		sb.WriteString(fmt.Sprintf("- candidate_id=%s | type=open_mr | repo=%s | branch=%s | key=%s | title=%s\n",
+			mr.ID, mr.RepoName, mr.BranchName, mr.MRKey, truncateRunes(mr.Title, 110)))
+	}
+	for _, er := range extRuns {
+		sb.WriteString(fmt.Sprintf("- candidate_id=extrun:%s | type=external_run | provider=%s | key=%s | status=%s | title=%s | summary=%s\n",
+			er.ID, er.Provider, er.ExternalKey, er.RunStatus, truncateRunes(er.Title, 90), truncateRunes(strings.ReplaceAll(er.ResultSummary, "\n", " "), 180)))
+	}
+
+	sb.WriteString(`
+请为每条待归类活动输出归属决策（严格按单个合法 JSON 对象输出，不要 Markdown 围栏）：
+{
+  "decisions": [
+    {
+      "candidate_id": "原样 candidate_id",
+      "action": "link_existing | create_deliverable | route_support_bucket | ignore_noise",
+      "task_ids": ["仅 action=link_existing 时填写，支持多选（长对话跨多个专题时）"],
+      "new_task_title": "仅 action=create_deliverable 时填写，参考现有主任务粒度（版本/项目 + 模块）",
+      "new_product_line": "可选，产品或项目前缀",
+      "subtask_title": "仅 action=route_support_bucket 时填写具体排查项标题",
+      "subtask_status": "in_progress|done|blocked",
+      "subtask_detail": "简明结论或当前卡点",
+      "reason": "1句依据"
+    }
+  ]
+}
+判定准则：
+1. 严格区分不同产品线与版本前缀，禁止跨产品线错配（例如产品A的问题绝不可挂到产品B任务下）。
+2. 能归入已有主任务时优先 link_existing；单条长对话同时处理多个主任务时，task_ids 可填多个。
+3. 无法归入已有主任务时：
+   - A类（有明确代码/文档/MR/工单交付）-> create_deliverable；
+   - B类（纯排查、故障分析、临时协助，无代码或工单交付）-> route_support_bucket；
+   - C类（个人电脑/浏览器/工具账号故障、环境运维杂项、纯闲聊问答）-> ignore_noise。`)
+
+	route := s.Config().AutoTriage.LLMRoute
+	if strings.TrimSpace(route) == "" {
+		route = "digest"
+	}
+	llmCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	raw, _, err := s.GenerateWithLLM(llmCtx, route, "", sb.String(), components.GenerateOptions{
+		System:      "你是严谨的工程活动归类引擎。只依据客观事实与产品作用域输出严格 JSON，宁可按规则分流也不可跨产品误归属。",
+		MaxTokens:   1800,
+		Temperature: 0.1,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var parsed llmTriageResponse
+	if err := json.Unmarshal([]byte(extractJSONObject(raw)), &parsed); err != nil {
+		return nil, fmt.Errorf("解析归类结果失败: %w", err)
+	}
+	return parsed.Decisions, nil
+}
+
+func nonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return strings.TrimSpace(a)
+	}
+	return strings.TrimSpace(b)
+}

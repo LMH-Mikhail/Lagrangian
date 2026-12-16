@@ -16,11 +16,14 @@ type AgentThread struct {
 	MessageCount    int       `json:"message_count"`
 	EvidenceCount   int       `json:"evidence_count,omitempty"`
 	LinkedTaskCount int       `json:"linked_task_count,omitempty"`
-	Redacted        bool      `json:"redacted"`
-	Ignored         bool      `json:"ignored"`
-	StartedAt       time.Time `json:"started_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
-	SyncedAt        time.Time `json:"synced_at"`
+	Redacted          bool      `json:"redacted"`
+	Ignored           bool      `json:"ignored"`
+	TriageState       string    `json:"triage_state,omitempty"`
+	TriageFingerprint string    `json:"triage_fingerprint,omitempty"`
+	TriageLocked      bool      `json:"triage_locked,omitempty"`
+	StartedAt         time.Time `json:"started_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+	SyncedAt          time.Time `json:"synced_at"`
 }
 
 // AgentMessage stores a single complete human-AI turn (full prompt or full

@@ -25,6 +25,52 @@ type Config struct {
 	Components     ComponentsConfig     `yaml:"components" json:"components"`
 	Orbit          OrbitConfig          `yaml:"orbit,omitempty" json:"orbit"`
 	ProgressDigest ProgressDigestConfig `yaml:"progress_digest,omitempty" json:"progress_digest"`
+	AutoTriage     AutoTriageConfig     `yaml:"auto_triage,omitempty" json:"auto_triage"`
+}
+
+// AutoTriageConfig controls zero-manual activity triage, subtask syncing,
+// and debounced live snapshot maintenance (L3 user policy, neutral defaults).
+type AutoTriageConfig struct {
+	Enabled                   bool   `yaml:"enabled" json:"enabled"`
+	DebounceMinutes           int    `yaml:"debounce_minutes" json:"debounce_minutes"`
+	AutoCreateDeliverableTask bool   `yaml:"auto_create_deliverable_task" json:"auto_create_deliverable_task"`
+	SupportBucketEnabled      bool   `yaml:"support_bucket_enabled" json:"support_bucket_enabled"`
+	SupportBucketTaskID       string `yaml:"support_bucket_task_id,omitempty" json:"support_bucket_task_id,omitempty"`
+	SupportBucketTitle        string `yaml:"support_bucket_title,omitempty" json:"support_bucket_title,omitempty"`
+	AutoIgnoreNoise           bool   `yaml:"auto_ignore_noise" json:"auto_ignore_noise"`
+	AutoUpdateTaskStatus      bool   `yaml:"auto_update_task_status" json:"auto_update_task_status"`
+	LLMRoute                  string `yaml:"llm_route,omitempty" json:"llm_route,omitempty"`
+}
+
+func DefaultAutoTriageConfig() AutoTriageConfig {
+	return AutoTriageConfig{
+		Enabled:                   true,
+		DebounceMinutes:           15,
+		AutoCreateDeliverableTask: true,
+		SupportBucketEnabled:      true,
+		SupportBucketTitle:        "日常排查与临时支持",
+		AutoIgnoreNoise:           true,
+		AutoUpdateTaskStatus:      true,
+		LLMRoute:                  "digest",
+	}
+}
+
+func (a *AutoTriageConfig) normalize() {
+	if a.DebounceMinutes <= 0 {
+		a.DebounceMinutes = 15
+	}
+	if a.DebounceMinutes > 1440 {
+		a.DebounceMinutes = 1440
+	}
+	a.SupportBucketTaskID = strings.TrimSpace(a.SupportBucketTaskID)
+	a.SupportBucketTitle = strings.TrimSpace(a.SupportBucketTitle)
+	if a.SupportBucketTitle == "" {
+		a.SupportBucketTitle = "日常排查与临时支持"
+	}
+	a.LLMRoute = strings.TrimSpace(a.LLMRoute)
+	if a.LLMRoute == "" {
+		a.LLMRoute = "digest"
+	}
 }
 
 // ProgressDigestConfig controls automatic task progress drafting and AI summarization.
@@ -265,6 +311,7 @@ func Default(layout paths.Layout) Config {
 		},
 		Orbit:          DefaultOrbitConfig(),
 		ProgressDigest: DefaultProgressDigestConfig(),
+		AutoTriage:     DefaultAutoTriageConfig(),
 	}
 }
 
@@ -373,6 +420,7 @@ func (c *Config) Normalize(layout paths.Layout) {
 	}
 	c.normalizeOrbit()
 	c.ProgressDigest.normalize()
+	c.AutoTriage.normalize()
 }
 
 func (c *Config) normalizeOrbit() {

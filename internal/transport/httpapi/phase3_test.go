@@ -930,8 +930,8 @@ func TestPhase3_GitCommitSync_MCPClientTokens_PatchBaseDir(t *testing.T) {
 		} `json:"result"`
 	}
 	_ = json.Unmarshal(roListRR.Body.Bytes(), &roResp)
-	if len(roResp.Result.Tools) != 11 {
-		t.Fatalf("expected 11 read-only tools for RO client token, got %d", len(roResp.Result.Tools))
+	if len(roResp.Result.Tools) != 12 {
+		t.Fatalf("expected 12 read-only tools for RO client token, got %d", len(roResp.Result.Tools))
 	}
 	for _, tool := range roResp.Result.Tools {
 		if tool.Name == "lagrangian_list_agent_threads" && strings.Contains(tool.Description, "已脱敏") {
@@ -962,8 +962,8 @@ func TestPhase3_GitCommitSync_MCPClientTokens_PatchBaseDir(t *testing.T) {
 		} `json:"result"`
 	}
 	_ = json.Unmarshal(rwListRR.Body.Bytes(), &rwResp)
-	if len(rwResp.Result.Tools) != 23 {
-		t.Fatalf("expected 18 tools after granting write, got %d", len(rwResp.Result.Tools))
+	if len(rwResp.Result.Tools) != 26 {
+		t.Fatalf("expected 26 tools after granting write, got %d", len(rwResp.Result.Tools))
 	}
 
 	// Rotate token -> old token returns 401, new token returns 200

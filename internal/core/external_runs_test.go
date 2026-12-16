@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lagrangian-dev/lagrangian/internal/components"
+	"github.com/lagrangian-dev/lagrangian/internal/domain"
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
@@ -210,5 +212,42 @@ func TestExtractMatchTokensSplitsAlphaVersionPrefix(t *testing.T) {
 	toks := extractMatchTokens("Alpha4.4.0日志中心适配")
 	if !toks["alpha"] || !toks["日志"] || !toks["中心"] {
 		t.Fatalf("expected split prefix and CJK tokens, got %+v", toks)
+	}
+}
+
+func TestResolveAutoLinkedTaskRejectsCrossProductScope(t *testing.T) {
+	svc := setupAutoLinkTestService(t)
+	ctx := context.Background()
+	store, _, _ := svc.requireStore()
+
+	alphaTask, err := svc.CreateTask(ctx, CreateTaskInput{Title: "Alpha4.2.0健康体检缺陷修复", Status: "in_progress"})
+	if err != nil {
+		t.Fatalf("create alpha task: %v", err)
+	}
+	betaTask, err := svc.CreateTask(ctx, CreateTaskInput{Title: "Beta4.1.0健康巡检适配", Status: "in_progress"})
+	if err != nil {
+		t.Fatalf("create beta task: %v", err)
+	}
+	tasks := []domain.Task{alphaTask, betaTask}
+
+	// Record explicitly belongs to Beta 4.1.0 and uses "健康体检" which overlaps Alpha's title more than Beta's.
+	// Scope conflict guard must reject Alpha and match Beta instead.
+	tid, src := resolveAutoLinkedTask(ctx, store, tasks, components.ExternalRunRecord{
+		ExternalKey: "TASK-501",
+		Title:       "Beta 4.1.0 健康体检冒烟 | 失败与阻塞用例复测",
+		ProjectName: "platform",
+	})
+	if tid != betaTask.ID || src != "auto" {
+		t.Fatalf("expected Beta task %s, got task=%q src=%q (alpha=%s)", betaTask.ID, tid, src, alphaTask.ID)
+	}
+
+	// Version mismatch under same product prefix should not cross-link.
+	tid2, _ := resolveAutoLinkedTask(ctx, store, []domain.Task{alphaTask}, components.ExternalRunRecord{
+		ExternalKey: "TASK-502",
+		Title:       "Alpha 5.0.0 健康体检缺陷修复",
+		ProjectName: "platform",
+	})
+	if tid2 != "" {
+		t.Fatalf("expected version-mismatched run to remain unlinked, got %q", tid2)
 	}
 }

@@ -535,6 +535,10 @@ func (s *Service) IngestWorkstationSync(ctx context.Context, payload domain.Work
 		}
 	}
 
+	if res.ThreadsSynced > 0 || res.CommitsSynced > 0 || res.CommitsReconciled > 0 {
+		s.triggerAutoTriageAsync()
+	}
+
 	return res, nil
 }
 
@@ -730,7 +734,12 @@ func (s *Service) IgnoreAgentThread(ctx context.Context, threadID string) error 
 	if err != nil {
 		return err
 	}
-	return store.IgnoreAgentThread(ctx, strings.TrimSpace(threadID))
+	tid := strings.TrimSpace(threadID)
+	if err := store.IgnoreAgentThread(ctx, tid); err != nil {
+		return err
+	}
+	_ = store.SetAgentThreadTriageLocked(ctx, tid, true, "ignored")
+	return nil
 }
 
 func (s *Service) RestoreAgentThread(ctx context.Context, threadID string) error {
@@ -738,7 +747,12 @@ func (s *Service) RestoreAgentThread(ctx context.Context, threadID string) error
 	if err != nil {
 		return err
 	}
-	return store.RestoreAgentThread(ctx, strings.TrimSpace(threadID))
+	tid := strings.TrimSpace(threadID)
+	if err := store.RestoreAgentThread(ctx, tid); err != nil {
+		return err
+	}
+	_ = store.SetAgentThreadTriageLocked(ctx, tid, false, "pending")
+	return nil
 }
 
 func (s *Service) LinkTaskAgentThread(ctx context.Context, taskID, threadID string) error {
@@ -755,6 +769,7 @@ func (s *Service) LinkTaskAgentThread(ctx context.Context, taskID, threadID stri
 	if err := store.LinkTaskAgentThread(ctx, taskID, threadID); err != nil {
 		return err
 	}
+	_ = store.SetAgentThreadTriageLocked(ctx, threadID, true, "linked")
 	s.RefreshTaskAutoProgressDraft(ctx, taskID)
 	return nil
 }
@@ -764,7 +779,11 @@ func (s *Service) UnlinkTaskAgentThread(ctx context.Context, taskID, threadID st
 	if err != nil {
 		return err
 	}
-	return store.UnlinkTaskAgentThread(ctx, taskID, threadID)
+	if err := store.UnlinkTaskAgentThread(ctx, taskID, threadID); err != nil {
+		return err
+	}
+	_ = store.SetAgentThreadTriageLocked(ctx, threadID, true, "ignored")
+	return nil
 }
 
 // liveComponentStatuses merges Phase 2 live DB components with Phase 3 live
