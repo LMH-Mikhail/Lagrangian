@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -1527,7 +1528,16 @@ func (s *Service) SyncKnowledgeBase(ctx context.Context, kbID string) (domain.Kn
 		return store.GetKnowledgeBase(ctx, kb.ID)
 	}
 	_ = store.UpdateKnowledgeBaseSync(ctx, kb.ID, commitSHA, nowStr, "")
-	return store.GetKnowledgeBase(ctx, kb.ID)
+	syncedKB, gerr := store.GetKnowledgeBase(ctx, kb.ID)
+	if gerr == nil {
+		cfg := s.Config()
+		if cfg.WorkflowTemplateSync.Enabled && strings.TrimSpace(cfg.WorkflowTemplateSync.KnowledgeBaseID) == kb.ID {
+			if _, werr := s.SyncWorkflowTemplatesFromKB(ctx, false); werr != nil {
+				log.Printf("[workflow_kb_sync] auto sync after kb=%s err: %v", kb.ID, werr)
+			}
+		}
+	}
+	return syncedKB, gerr
 }
 
 func (s *Service) DeleteKnowledgeBase(ctx context.Context, kbID string) error {

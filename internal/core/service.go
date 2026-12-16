@@ -277,8 +277,9 @@ type SystemConfigPatch struct {
 	Storage        *config.StorageConfig        `json:"storage,omitempty"`
 	Workflow       *config.WorkflowConfig       `json:"workflow,omitempty"`
 	Orbit          *config.OrbitConfig          `json:"orbit,omitempty"`
-	ProgressDigest *config.ProgressDigestConfig `json:"progress_digest,omitempty"`
-	AutoTriage     *config.AutoTriageConfig     `json:"auto_triage,omitempty"`
+	ProgressDigest       *config.ProgressDigestConfig       `json:"progress_digest,omitempty"`
+	AutoTriage           *config.AutoTriageConfig           `json:"auto_triage,omitempty"`
+	WorkflowTemplateSync *config.WorkflowTemplateSyncConfig `json:"workflow_template_sync,omitempty"`
 }
 
 // UpdateSystemConfig updates only base system settings (server/storage/workflow/orbit)
@@ -317,6 +318,9 @@ func (s *Service) UpdateSystemConfig(patch SystemConfigPatch) (config.Config, er
 	}
 	if patch.AutoTriage != nil {
 		next.AutoTriage = *patch.AutoTriage
+	}
+	if patch.WorkflowTemplateSync != nil {
+		next.WorkflowTemplateSync = *patch.WorkflowTemplateSync
 	}
 	return s.saveConfigLocked(next)
 }

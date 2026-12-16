@@ -4,6 +4,7 @@
 package multica
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -31,6 +32,7 @@ type Client struct {
 }
 
 var _ components.AgentOrchestrator = (*Client)(nil)
+var _ components.OrchestratorDispatcher = (*Client)(nil)
 
 func init() {
 	components.RegisterOrchestratorDriver(components.OrchestratorDriverSpec{
@@ -658,6 +660,232 @@ func (c *Client) getRaw(ctx context.Context, path, workspaceID string, query url
 		return nil, fmt.Errorf("Multica API %s 返回 HTTP %d: %s", path, resp.StatusCode, snippet)
 	}
 	return body, nil
+}
+
+func (c *Client) postJSON(ctx context.Context, path, workspaceID string, payload any, dst any) error {
+	if c.cfg.BaseURL == "" {
+		return fmt.Errorf("Multica 服务地址不能为空")
+	}
+	rawReq, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.BaseURL+path, bytes.NewReader(rawReq))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if tok := strings.TrimSpace(c.cfg.Secret); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	if ws := strings.TrimSpace(workspaceID); ws != "" {
+		req.Header.Set("X-Workspace-ID", ws)
+	}
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("请求 Multica 失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		snippet := strings.TrimSpace(string(body))
+		if len(snippet) > 320 {
+			snippet = snippet[:320]
+		}
+		return fmt.Errorf("Multica API POST %s 返回 HTTP %d: %s", path, resp.StatusCode, snippet)
+	}
+	if dst != nil && len(bytes.TrimSpace(body)) > 0 {
+		if err := json.Unmarshal(body, dst); err != nil {
+			return fmt.Errorf("解析 Multica 响应失败 (%s): %w", path, err)
+		}
+	}
+	return nil
+}
+
+// ListDispatchTargets discovers workspaces, agents, and projects available for
+// dispatching standardized tasks to Multica.
+func (c *Client) ListDispatchTargets(ctx context.Context, workspaceFilter []string) ([]components.OrchestratorWorkspaceTargets, error) {
+	var allWorkspaces []apiWorkspace
+	if err := c.getJSON(ctx, "/api/workspaces", "", nil, &allWorkspaces); err != nil {
+		return nil, fmt.Errorf("multica /api/workspaces: %w", err)
+	}
+	workspaces := filterWorkspaces(allWorkspaces, workspaceFilter)
+	out := make([]components.OrchestratorWorkspaceTargets, 0, len(workspaces))
+	for _, ws := range workspaces {
+		agentMap := c.fetchAgentMap(ctx, ws.ID)
+		projMap := c.fetchProjectMap(ctx, ws.ID)
+
+		agents := make([]components.OrchestratorNamedOption, 0, len(agentMap))
+		for id, name := range agentMap {
+			agents = append(agents, components.OrchestratorNamedOption{ID: id, Name: name})
+		}
+		projects := make([]components.OrchestratorNamedOption, 0, len(projMap))
+		for id, name := range projMap {
+			projects = append(projects, components.OrchestratorNamedOption{ID: id, Name: name})
+		}
+		out = append(out, components.OrchestratorWorkspaceTargets{
+			Workspace: components.OrchestratorNamedOption{ID: ws.ID, Name: ws.Name, Slug: ws.Slug},
+			Agents:    agents,
+			Projects:  projects,
+		})
+	}
+	return out, nil
+}
+
+// CreateDispatchTask creates a Multica issue from a validated & rendered
+// workflow specification.
+func (c *Client) CreateDispatchTask(ctx context.Context, req components.OrchestratorDispatchRequest) (components.OrchestratorDispatchResult, error) {
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		return components.OrchestratorDispatchResult{}, fmt.Errorf("Multica 任务标题不能为空")
+	}
+
+	var allWorkspaces []apiWorkspace
+	if err := c.getJSON(ctx, "/api/workspaces", "", nil, &allWorkspaces); err != nil {
+		return components.OrchestratorDispatchResult{}, fmt.Errorf("multica /api/workspaces: %w", err)
+	}
+	if len(allWorkspaces) == 0 {
+		return components.OrchestratorDispatchResult{}, fmt.Errorf("未找到可用的 Multica 工作区")
+	}
+
+	var targetWS apiWorkspace
+	wsQuery := strings.TrimSpace(req.Workspace)
+	if wsQuery == "" {
+		targetWS = allWorkspaces[0]
+	} else {
+		matched := filterWorkspaces(allWorkspaces, []string{wsQuery})
+		if len(matched) == 0 {
+			return components.OrchestratorDispatchResult{}, fmt.Errorf("未找到匹配的 Multica 工作区 %q", wsQuery)
+		}
+		targetWS = matched[0]
+	}
+
+	payload := map[string]any{
+		"title":       title,
+		"description": req.Description,
+	}
+	if st := strings.TrimSpace(req.Status); st != "" {
+		payload["status"] = st
+	}
+	if pri := strings.TrimSpace(req.Priority); pri != "" {
+		payload["priority"] = pri
+	}
+
+	var agentName string
+	if ag := strings.TrimSpace(req.AssigneeAgent); ag != "" {
+		agentMap := c.fetchAgentMap(ctx, targetWS.ID)
+		agentID, resolvedName := resolveOptionID(agentMap, ag)
+		if agentID == "" {
+			return components.OrchestratorDispatchResult{}, fmt.Errorf("工作区 %s 中未找到匹配的 Agent %q", targetWS.Name, ag)
+		}
+		payload["assignee_type"] = "agent"
+		payload["assignee_id"] = agentID
+		agentName = resolvedName
+	}
+
+	var projectName string
+	if proj := strings.TrimSpace(req.Project); proj != "" {
+		projMap := c.fetchProjectMap(ctx, targetWS.ID)
+		projID, resolvedName := resolveOptionID(projMap, proj)
+		if projID == "" {
+			return components.OrchestratorDispatchResult{}, fmt.Errorf("工作区 %s 中未找到匹配的项目 %q", targetWS.Name, proj)
+		}
+		payload["project_id"] = projID
+		projectName = resolvedName
+	}
+
+	var parentKey string
+	if parentRef := strings.TrimSpace(req.ParentIssue); parentRef != "" {
+		parentIss, perr := c.getIssue(ctx, targetWS.ID, parentRef)
+		if perr != nil || parentIss.ID == "" {
+			return components.OrchestratorDispatchResult{}, fmt.Errorf("工作区 %s 中未找到父任务 %q: %v", targetWS.Name, parentRef, perr)
+		}
+		payload["parent_issue_id"] = parentIss.ID
+		parentKey = parentIss.Identifier
+		if parentKey == "" {
+			parentKey = parentRef
+		}
+	}
+
+	var rawResp json.RawMessage
+	if err := c.postJSON(ctx, "/api/issues", targetWS.ID, payload, &rawResp); err != nil {
+		return components.OrchestratorDispatchResult{}, err
+	}
+	var created apiIssue
+	_ = json.Unmarshal(rawResp, &created)
+	if created.ID == "" {
+		var wrapped struct {
+			Issue apiIssue `json:"issue"`
+		}
+		if json.Unmarshal(rawResp, &wrapped) == nil && wrapped.Issue.ID != "" {
+			created = wrapped.Issue
+		}
+	}
+
+	appURL := strings.TrimRight(strings.TrimSpace(req.AppURL), "/")
+	if appURL == "" && c.cfg.Options != nil {
+		appURL = strings.TrimRight(strings.TrimSpace(c.cfg.Options["app_url"]), "/")
+	}
+	if appURL == "" {
+		appURL = c.cfg.BaseURL
+	}
+	webURL := ""
+	wsSlug := strings.TrimSpace(targetWS.Slug)
+	if wsSlug == "" {
+		wsSlug = strings.TrimSpace(targetWS.Name)
+	}
+	if appURL != "" && wsSlug != "" && created.Identifier != "" {
+		webURL = fmt.Sprintf("%s/%s/issues/%s", appURL, url.PathEscape(wsSlug), url.PathEscape(created.Identifier))
+	}
+
+	return components.OrchestratorDispatchResult{
+		Provider:        "multica",
+		WorkspaceID:     targetWS.ID,
+		WorkspaceName:   targetWS.Name,
+		ExternalIssueID: created.ID,
+		ExternalKey:     created.Identifier,
+		Title:           nonEmptyStr(created.Title, title),
+		IssueStatus:     nonEmptyStr(created.Status, "todo"),
+		AgentName:       agentName,
+		ProjectName:     projectName,
+		ParentKey:       parentKey,
+		WebURL:          webURL,
+	}, nil
+}
+
+func resolveOptionID(m map[string]string, query string) (string, string) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return "", ""
+	}
+	if name, ok := m[q]; ok {
+		return q, name
+	}
+	ql := strings.ToLower(q)
+	for id, name := range m {
+		if strings.ToLower(strings.TrimSpace(name)) == ql {
+			return id, name
+		}
+	}
+	for id, name := range m {
+		if strings.Contains(strings.ToLower(name), ql) {
+			return id, name
+		}
+	}
+	return "", ""
+}
+
+func nonEmptyStr(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return strings.TrimSpace(a)
+	}
+	return strings.TrimSpace(b)
 }
 
 func filterWorkspaces(all []apiWorkspace, allow []string) []apiWorkspace {

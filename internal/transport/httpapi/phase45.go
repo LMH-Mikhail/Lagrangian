@@ -15,12 +15,17 @@ import (
 )
 
 func (s *Server) registerPhase45Routes() {
-	// Workflow Templates (6 customizable built-ins + custom user templates)
+	// Workflow Templates (KB-synced SSOT + customizable built-ins + custom user templates)
 	s.mux.HandleFunc("GET /api/v1/runner/templates", s.auth(s.handleListWorkflowTemplates))
 	s.mux.HandleFunc("POST /api/v1/runner/templates", s.auth(s.handleCreateWorkflowTemplate))
+	s.mux.HandleFunc("POST /api/v1/runner/templates/sync-kb", s.auth(s.handleSyncKBWorkflowTemplates))
 	s.mux.HandleFunc("PATCH /api/v1/runner/templates/{id}", s.auth(s.handleUpdateWorkflowTemplate))
 	s.mux.HandleFunc("DELETE /api/v1/runner/templates/{id}", s.auth(s.handleDeleteWorkflowTemplate))
 	s.mux.HandleFunc("POST /api/v1/runner/templates/{id}/reset", s.auth(s.handleResetWorkflowTemplate))
+	s.mux.HandleFunc("POST /api/v1/runner/templates/{id}/render", s.auth(s.handleRenderWorkflowTemplate))
+	s.mux.HandleFunc("POST /api/v1/runner/templates/{id}/dispatch-orchestrator", s.auth(s.handleDispatchWorkflowToOrchestrator))
+	s.mux.HandleFunc("POST /api/v1/runner/templates/{id}/create-run", s.auth(s.handleCreateAutoRunFromTemplate))
+	s.mux.HandleFunc("GET /api/v1/orchestrators/targets", s.auth(s.handleListOrchestratorTargets))
 
 	// Agent Runners (local_runner + remote_worker)
 	s.mux.HandleFunc("GET /api/v1/runner/agents", s.auth(s.handleListAgentRunners))
@@ -81,7 +86,20 @@ func (s *Server) registerPhase45Routes() {
 // --- Workflow Templates ---
 
 func (s *Server) handleListWorkflowTemplates(w http.ResponseWriter, r *http.Request) {
-	items, err := s.svc.ListWorkflowTemplates(r.Context())
+	q := r.URL.Query()
+	includeUnverified := true
+	if raw := strings.TrimSpace(q.Get("include_unverified")); raw != "" {
+		includeUnverified = raw == "1" || strings.EqualFold(raw, "true")
+	}
+	includeHidden := false
+	if raw := strings.TrimSpace(q.Get("include_hidden")); raw != "" {
+		includeHidden = raw == "1" || strings.EqualFold(raw, "true")
+	}
+	items, err := s.svc.ListWorkflowTemplatesWithOptions(r.Context(), core.WorkflowTemplateListOptions{
+		IncludeUnverified: includeUnverified,
+		IncludeHidden:     includeHidden,
+		Target:            strings.TrimSpace(q.Get("target")),
+	})
 	if err != nil {
 		handleServiceError(w, err)
 		return

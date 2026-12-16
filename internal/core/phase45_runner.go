@@ -47,11 +47,10 @@ type WorkflowTemplateInput struct {
 }
 
 func (s *Service) ListWorkflowTemplates(ctx context.Context) ([]domain.WorkflowTemplate, error) {
-	store, _, err := s.requireStore()
-	if err != nil {
-		return nil, err
-	}
-	return store.ListWorkflowTemplates(ctx)
+	return s.ListWorkflowTemplatesWithOptions(ctx, WorkflowTemplateListOptions{
+		IncludeUnverified: true,
+		IncludeHidden:     false,
+	})
 }
 
 func (s *Service) CreateWorkflowTemplate(ctx context.Context, in WorkflowTemplateInput) (domain.WorkflowTemplate, error) {
@@ -125,6 +124,9 @@ func (s *Service) UpdateWorkflowTemplate(ctx context.Context, id string, in Work
 		return domain.WorkflowTemplate{}, err
 	}
 	return store.UpdateWorkflowTemplate(ctx, strings.TrimSpace(id), func(t *domain.WorkflowTemplate) error {
+		if t.ReadOnly || t.SourceKind == "knowledge_base" {
+			return fmt.Errorf("%w: 知识库同步模板为只读真源，请直接在知识库文档修改并重新同步", ErrValidation)
+		}
 		if n := strings.TrimSpace(in.Name); n != "" {
 			t.Name = n
 		}

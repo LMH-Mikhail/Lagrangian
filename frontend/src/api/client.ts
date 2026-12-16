@@ -27,9 +27,11 @@ import type {
   CodeHostMR,
   CodeHostProject,
   CodeHostRemoteCommit,
+  DispatchOrchestratorTaskResult,
   IntegrationConnection,
   IssueDetail,
   IssueFollowup,
+  KBWorkflowTemplateSyncResult,
   TrackedIssueWithFollowup,
   KnowledgeBase,
   KnowledgeDoc,
@@ -43,6 +45,7 @@ import type {
   MCPClientCreated,
   MCPToolsResponse,
   OrbitSnapshot,
+  OrchestratorConnectionTargets,
   OutboxFlushResult,
   OutboxMessage,
   ProgressEntry,
@@ -50,6 +53,7 @@ import type {
   ReconcileResult,
   RefreshLiveStateResult,
   RemoteLink,
+  RenderedWorkflowSpec,
   RepoBinding,
   RepoSource,
   RepoSourceMode,
@@ -58,6 +62,7 @@ import type {
   RunPreflightResult,
   RunnerHealthCheckResult,
   SyncRepoSourceResult,
+  WorkflowValidationIssue,
   Task,
   TaskDetail,
   TaskSubtask,
@@ -145,11 +150,20 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const payload = text ? JSON.parse(text) : {}
   if (!resp.ok) {
     const errObj = payload?.error
-    throw new APIError(
-      resp.status,
-      errObj?.code || 'request_failed',
-      errObj?.message || `请求失败 (${resp.status})`,
-    )
+    const msg =
+      (typeof errObj === 'object' ? errObj?.message : '') ||
+      payload?.detail ||
+      `请求失败 (${resp.status})`
+    const code =
+      (typeof errObj === 'object' ? errObj?.code : typeof errObj === 'string' ? errObj : '') ||
+      'request_failed'
+    const apiErr = new APIError(resp.status, code, msg) as APIError & {
+      issues?: WorkflowValidationIssue[]
+    }
+    if (Array.isArray(payload?.issues)) {
+      apiErr.issues = payload.issues
+    }
+    throw apiErr
   }
   return payload as T
 }
@@ -168,6 +182,7 @@ export const api = {
     orbit?: AppConfig['orbit']
     progress_digest?: AppConfig['progress_digest']
     auto_triage?: AppConfig['auto_triage']
+    workflow_template_sync?: AppConfig['workflow_template_sync']
   }) =>
     request<AppConfig>('/api/v1/config/system', {
       method: 'PATCH',
@@ -972,6 +987,76 @@ export const api = {
     request<WorkflowTemplate>(`/api/v1/runner/templates/${encodeURIComponent(id)}/reset`, {
       method: 'POST',
     }),
+  syncKBWorkflowTemplates: (syncKBFirst = true) =>
+    request<KBWorkflowTemplateSyncResult>('/api/v1/runner/templates/sync-kb', {
+      method: 'POST',
+      body: JSON.stringify({ sync_kb_first: syncKBFirst }),
+    }),
+  renderWorkflowTemplate: (
+    id: string,
+    body: {
+      target: string
+      inputs: Record<string, unknown>
+      title_override?: string
+      allow_unverified?: boolean
+    },
+  ) =>
+    request<{ rendered: RenderedWorkflowSpec; issues: WorkflowValidationIssue[] }>(
+      `/api/v1/runner/templates/${encodeURIComponent(id)}/render`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+  dispatchWorkflowToOrchestrator: (
+    id: string,
+    body: {
+      inputs: Record<string, unknown>
+      title_override?: string
+      connection_id?: string
+      workspace?: string
+      assignee_agent?: string
+      parent_issue?: string
+      project?: string
+      priority?: string
+      status?: string
+      task_id?: string
+    },
+  ) =>
+    request<DispatchOrchestratorTaskResult>(
+      `/api/v1/runner/templates/${encodeURIComponent(id)}/dispatch-orchestrator`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+  createAutoRunFromTemplate: (
+    id: string,
+    body: {
+      inputs: Record<string, unknown>
+      title_override?: string
+      task_id?: string
+      runner_id?: string
+      workstation_id?: string
+      repo_path?: string
+      base_branch?: string
+      schedule_mode?: string
+      scheduled_at?: string
+    },
+  ) =>
+    request<{ rendered: RenderedWorkflowSpec; run: AutoRunDetail }>(
+      `/api/v1/runner/templates/${encodeURIComponent(id)}/create-run`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+  listOrchestratorTargets: (connectionId?: string) => {
+    const qs = connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ''
+    return request<{ orchestrators: OrchestratorConnectionTargets[] }>(
+      `/api/v1/orchestrators/targets${qs}`,
+    )
+  },
 
   listAgentRunners: () =>
     request<{ runners: AgentRunner[] }>('/api/v1/runner/agents'),

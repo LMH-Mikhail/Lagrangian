@@ -16,16 +16,36 @@ import (
 
 // --- Workflow Templates (6 customizable built-ins + custom user templates) ---
 
+const workflowTemplateSelectCols = `
+	id, name, description, builtin,
+	source_kind, source_kb_id, source_rel_path, source_commit_sha, readonly,
+	verification_status, verified_at, template_version, contract_spec_json,
+	workspace_mode, stages_json, steps_json, edges_json, step_execution_mode, prompt_template,
+	allowed_paths_json, forbidden_paths_json, max_diff_files, max_diff_lines,
+	verify_commands_json, reproduce_command, max_fix_rounds, timeout_sec,
+	delivery_policy, review_llm_profile_id, enabled, created_at, updated_at
+`
+
+func marshalContractSpec(spec *domain.WorkflowTemplateContractSpec) string {
+	if spec == nil {
+		return "{}"
+	}
+	return marshalJSON(spec, "{}")
+}
+
 func (s *Store) EnsureBuiltinWorkflowTemplates(ctx context.Context) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	for _, tpl := range domain.BuiltinWorkflowTemplates() {
 		_, err := s.db.ExecContext(ctx, `
 			INSERT OR IGNORE INTO workflow_templates (
-				id, name, description, builtin, workspace_mode, stages_json, steps_json, edges_json, step_execution_mode, prompt_template,
+				id, name, description, builtin,
+				source_kind, source_kb_id, source_rel_path, source_commit_sha, readonly,
+				verification_status, verified_at, template_version, contract_spec_json,
+				workspace_mode, stages_json, steps_json, edges_json, step_execution_mode, prompt_template,
 				allowed_paths_json, forbidden_paths_json, max_diff_files, max_diff_lines,
 				verify_commands_json, reproduce_command, max_fix_rounds, timeout_sec,
 				delivery_policy, review_llm_profile_id, enabled, created_at, updated_at
-			) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, 1, 'builtin', '', '', '', 0, 'verified', '', '', '{}', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`,
 			tpl.ID, tpl.Name, tpl.Description, tpl.WorkspaceMode,
 			marshalJSON(tpl.Stages, "[]"), marshalJSON(tpl.Steps, "[]"), marshalJSON(tpl.Edges, "[]"), defaultStepExecMode(tpl.StepExecutionMode), tpl.PromptTemplate,
@@ -47,12 +67,11 @@ func (s *Store) ListWorkflowTemplates(ctx context.Context) ([]domain.WorkflowTem
 		return nil, err
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, description, builtin, workspace_mode, stages_json, steps_json, edges_json, step_execution_mode, prompt_template,
-		       allowed_paths_json, forbidden_paths_json, max_diff_files, max_diff_lines,
-		       verify_commands_json, reproduce_command, max_fix_rounds, timeout_sec,
-		       delivery_policy, review_llm_profile_id, enabled, created_at, updated_at
+		SELECT `+workflowTemplateSelectCols+`
 		FROM workflow_templates
-		ORDER BY builtin DESC, created_at ASC
+		ORDER BY
+			CASE source_kind WHEN 'knowledge_base' THEN 0 WHEN 'manual' THEN 1 ELSE 2 END,
+			created_at ASC
 	`)
 	if err != nil {
 		return nil, err
@@ -72,10 +91,7 @@ func (s *Store) ListWorkflowTemplates(ctx context.Context) ([]domain.WorkflowTem
 func (s *Store) GetWorkflowTemplate(ctx context.Context, id string) (domain.WorkflowTemplate, error) {
 	_ = s.EnsureBuiltinWorkflowTemplates(ctx)
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, description, builtin, workspace_mode, stages_json, steps_json, edges_json, step_execution_mode, prompt_template,
-		       allowed_paths_json, forbidden_paths_json, max_diff_files, max_diff_lines,
-		       verify_commands_json, reproduce_command, max_fix_rounds, timeout_sec,
-		       delivery_policy, review_llm_profile_id, enabled, created_at, updated_at
+		SELECT `+workflowTemplateSelectCols+`
 		FROM workflow_templates WHERE id = ?
 	`, id)
 	t, err := scanWorkflowTemplate(row)
@@ -89,18 +105,34 @@ func (s *Store) CreateWorkflowTemplate(ctx context.Context, t domain.WorkflowTem
 	if t.ID == "" {
 		t.ID = "wf-" + uuid.NewString()[:8]
 	}
+	if strings.TrimSpace(t.SourceKind) == "" {
+		if t.Builtin {
+			t.SourceKind = "builtin"
+		} else {
+			t.SourceKind = "manual"
+		}
+	}
+	if strings.TrimSpace(t.VerificationStatus) == "" {
+		t.VerificationStatus = "verified"
+	}
 	now := time.Now().UTC()
 	t.CreatedAt = now
 	t.UpdatedAt = now
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO workflow_templates (
-			id, name, description, builtin, workspace_mode, stages_json, steps_json, edges_json, step_execution_mode, prompt_template,
+			id, name, description, builtin,
+			source_kind, source_kb_id, source_rel_path, source_commit_sha, readonly,
+			verification_status, verified_at, template_version, contract_spec_json,
+			workspace_mode, stages_json, steps_json, edges_json, step_execution_mode, prompt_template,
 			allowed_paths_json, forbidden_paths_json, max_diff_files, max_diff_lines,
 			verify_commands_json, reproduce_command, max_fix_rounds, timeout_sec,
 			delivery_policy, review_llm_profile_id, enabled, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
-		t.ID, t.Name, t.Description, boolToInt(t.Builtin), t.WorkspaceMode,
+		t.ID, t.Name, t.Description, boolToInt(t.Builtin),
+		t.SourceKind, t.SourceKBID, t.SourceRelPath, t.SourceCommitSHA, boolToInt(t.ReadOnly),
+		t.VerificationStatus, t.VerifiedAt, t.TemplateVersion, marshalContractSpec(t.ContractSpec),
+		t.WorkspaceMode,
 		marshalJSON(t.Stages, "[]"), marshalJSON(t.Steps, "[]"), marshalJSON(t.Edges, "[]"), defaultStepExecMode(t.StepExecutionMode), t.PromptTemplate,
 		marshalJSON(t.AllowedPaths, "[]"), marshalJSON(t.ForbiddenPaths, "[]"),
 		t.MaxDiffFiles, t.MaxDiffLines,
@@ -125,13 +157,19 @@ func (s *Store) UpdateWorkflowTemplate(ctx context.Context, id string, fn func(*
 	t.UpdatedAt = time.Now().UTC()
 	_, err = s.db.ExecContext(ctx, `
 		UPDATE workflow_templates
-		SET name = ?, description = ?, workspace_mode = ?, stages_json = ?, steps_json = ?, edges_json = ?, step_execution_mode = ?, prompt_template = ?,
+		SET name = ?, description = ?,
+		    source_kind = ?, source_kb_id = ?, source_rel_path = ?, source_commit_sha = ?, readonly = ?,
+		    verification_status = ?, verified_at = ?, template_version = ?, contract_spec_json = ?,
+		    workspace_mode = ?, stages_json = ?, steps_json = ?, edges_json = ?, step_execution_mode = ?, prompt_template = ?,
 		    allowed_paths_json = ?, forbidden_paths_json = ?, max_diff_files = ?, max_diff_lines = ?,
 		    verify_commands_json = ?, reproduce_command = ?, max_fix_rounds = ?, timeout_sec = ?,
 		    delivery_policy = ?, review_llm_profile_id = ?, enabled = ?, updated_at = ?
 		WHERE id = ?
 	`,
-		t.Name, t.Description, t.WorkspaceMode, marshalJSON(t.Stages, "[]"), marshalJSON(t.Steps, "[]"), marshalJSON(t.Edges, "[]"), defaultStepExecMode(t.StepExecutionMode), t.PromptTemplate,
+		t.Name, t.Description,
+		t.SourceKind, t.SourceKBID, t.SourceRelPath, t.SourceCommitSHA, boolToInt(t.ReadOnly),
+		t.VerificationStatus, t.VerifiedAt, t.TemplateVersion, marshalContractSpec(t.ContractSpec),
+		t.WorkspaceMode, marshalJSON(t.Stages, "[]"), marshalJSON(t.Steps, "[]"), marshalJSON(t.Edges, "[]"), defaultStepExecMode(t.StepExecutionMode), t.PromptTemplate,
 		marshalJSON(t.AllowedPaths, "[]"), marshalJSON(t.ForbiddenPaths, "[]"),
 		t.MaxDiffFiles, t.MaxDiffLines, marshalJSON(t.VerifyCommands, "[]"), t.ReproduceCommand,
 		t.MaxFixRounds, t.TimeoutSec, t.DeliveryPolicy, t.ReviewLLMProfileID,
@@ -143,12 +181,94 @@ func (s *Store) UpdateWorkflowTemplate(ctx context.Context, id string, fn func(*
 	return t, nil
 }
 
+// UpsertKBWorkflowTemplate atomically inserts or replaces a read-only template
+// synced from a Knowledge Base markdown file.
+func (s *Store) UpsertKBWorkflowTemplate(ctx context.Context, t domain.WorkflowTemplate) (domain.WorkflowTemplate, bool, error) {
+	t.Builtin = false
+	t.SourceKind = "knowledge_base"
+	t.ReadOnly = true
+	if strings.TrimSpace(t.VerificationStatus) == "" {
+		t.VerificationStatus = "draft"
+	}
+	existing, err := s.GetWorkflowTemplate(ctx, t.ID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			created, cerr := s.CreateWorkflowTemplate(ctx, t)
+			return created, true, cerr
+		}
+		return domain.WorkflowTemplate{}, false, err
+	}
+	if existing.SourceKind != "knowledge_base" {
+		return domain.WorkflowTemplate{}, false, fmt.Errorf("%w: template id %q collides with non-KB template", ErrConflict, t.ID)
+	}
+	updated, uerr := s.UpdateWorkflowTemplate(ctx, t.ID, func(cur *domain.WorkflowTemplate) error {
+		cur.Name = t.Name
+		cur.Description = t.Description
+		cur.SourceKind = "knowledge_base"
+		cur.SourceKBID = t.SourceKBID
+		cur.SourceRelPath = t.SourceRelPath
+		cur.SourceCommitSHA = t.SourceCommitSHA
+		cur.ReadOnly = true
+		cur.VerificationStatus = t.VerificationStatus
+		cur.VerifiedAt = t.VerifiedAt
+		cur.TemplateVersion = t.TemplateVersion
+		cur.ContractSpec = t.ContractSpec
+		cur.WorkspaceMode = t.WorkspaceMode
+		cur.Stages = t.Stages
+		cur.Steps = t.Steps
+		cur.Edges = t.Edges
+		cur.StepExecutionMode = t.StepExecutionMode
+		cur.PromptTemplate = t.PromptTemplate
+		cur.AllowedPaths = t.AllowedPaths
+		cur.ForbiddenPaths = t.ForbiddenPaths
+		cur.MaxDiffFiles = t.MaxDiffFiles
+		cur.MaxDiffLines = t.MaxDiffLines
+		cur.VerifyCommands = t.VerifyCommands
+		cur.ReproduceCommand = t.ReproduceCommand
+		cur.MaxFixRounds = t.MaxFixRounds
+		cur.TimeoutSec = t.TimeoutSec
+		cur.DeliveryPolicy = t.DeliveryPolicy
+		cur.ReviewLLMProfileID = t.ReviewLLMProfileID
+		cur.Enabled = t.Enabled
+		return nil
+	})
+	return updated, false, uerr
+}
+
+// PruneKBWorkflowTemplates removes KB-synced templates whose backing files no
+// longer exist under the configured Knowledge Base and path prefix.
+func (s *Store) PruneKBWorkflowTemplates(ctx context.Context, kbID string, keepIDs map[string]bool) (int, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id FROM workflow_templates WHERE source_kind = 'knowledge_base'
+	`)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var toDelete []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err == nil {
+			if !keepIDs[id] {
+				toDelete = append(toDelete, id)
+			}
+		}
+	}
+	removed := 0
+	for _, id := range toDelete {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM workflow_templates WHERE id = ? AND source_kind = 'knowledge_base'`, id); err == nil {
+			removed++
+		}
+	}
+	return removed, nil
+}
+
 func (s *Store) DeleteWorkflowTemplate(ctx context.Context, id string) error {
 	t, err := s.GetWorkflowTemplate(ctx, id)
 	if err != nil {
 		return err
 	}
-	if t.Builtin {
+	if t.Builtin || t.ReadOnly {
 		return ErrConflict
 	}
 	_, err = s.db.ExecContext(ctx, `DELETE FROM workflow_templates WHERE id = ?`, id)
@@ -164,10 +284,13 @@ func defaultStepExecMode(raw string) string {
 
 func scanWorkflowTemplate(row mcpRowScanner) (domain.WorkflowTemplate, error) {
 	var t domain.WorkflowTemplate
-	var builtin, enabled int
-	var stagesRaw, stepsRaw, edgesRaw, allowRaw, forbidRaw, verifyRaw, createdRaw, updatedRaw string
+	var builtin, readonly, enabled int
+	var contractRaw, stagesRaw, stepsRaw, edgesRaw, allowRaw, forbidRaw, verifyRaw, createdRaw, updatedRaw string
 	if err := row.Scan(
-		&t.ID, &t.Name, &t.Description, &builtin, &t.WorkspaceMode, &stagesRaw, &stepsRaw, &edgesRaw, &t.StepExecutionMode, &t.PromptTemplate,
+		&t.ID, &t.Name, &t.Description, &builtin,
+		&t.SourceKind, &t.SourceKBID, &t.SourceRelPath, &t.SourceCommitSHA, &readonly,
+		&t.VerificationStatus, &t.VerifiedAt, &t.TemplateVersion, &contractRaw,
+		&t.WorkspaceMode, &stagesRaw, &stepsRaw, &edgesRaw, &t.StepExecutionMode, &t.PromptTemplate,
 		&allowRaw, &forbidRaw, &t.MaxDiffFiles, &t.MaxDiffLines,
 		&verifyRaw, &t.ReproduceCommand, &t.MaxFixRounds, &t.TimeoutSec,
 		&t.DeliveryPolicy, &t.ReviewLLMProfileID, &enabled, &createdRaw, &updatedRaw,
@@ -175,7 +298,24 @@ func scanWorkflowTemplate(row mcpRowScanner) (domain.WorkflowTemplate, error) {
 		return domain.WorkflowTemplate{}, err
 	}
 	t.Builtin = builtin != 0
+	t.ReadOnly = readonly != 0
 	t.Enabled = enabled != 0
+	if strings.TrimSpace(t.SourceKind) == "" {
+		if t.Builtin {
+			t.SourceKind = "builtin"
+		} else {
+			t.SourceKind = "manual"
+		}
+	}
+	if strings.TrimSpace(t.VerificationStatus) == "" {
+		t.VerificationStatus = "verified"
+	}
+	if trimmed := strings.TrimSpace(contractRaw); trimmed != "" && trimmed != "{}" && trimmed != "null" {
+		var spec domain.WorkflowTemplateContractSpec
+		if err := json.Unmarshal([]byte(trimmed), &spec); err == nil {
+			t.ContractSpec = &spec
+		}
+	}
 	t.StepExecutionMode = defaultStepExecMode(t.StepExecutionMode)
 	t.Stages = unmarshalStringSlice(stagesRaw)
 	if strings.TrimSpace(stepsRaw) != "" && strings.TrimSpace(stepsRaw) != "[]" {

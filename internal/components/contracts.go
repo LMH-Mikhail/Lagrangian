@@ -280,6 +280,53 @@ type AgentOrchestrator interface {
 	SyncRuns(ctx context.Context, opts ExternalRunSyncOptions) ([]ExternalRunRecord, error)
 }
 
+// OrchestratorDispatcher is an optional capability implemented by
+// AgentOrchestrator drivers that support dispatching standardized tasks back
+// into the external orchestration platform.
+type OrchestratorDispatcher interface {
+	AgentOrchestrator
+	ListDispatchTargets(ctx context.Context, workspaceFilter []string) ([]OrchestratorWorkspaceTargets, error)
+	CreateDispatchTask(ctx context.Context, req OrchestratorDispatchRequest) (OrchestratorDispatchResult, error)
+}
+
+type OrchestratorNamedOption struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Slug string `json:"slug,omitempty"`
+}
+
+type OrchestratorWorkspaceTargets struct {
+	Workspace OrchestratorNamedOption   `json:"workspace"`
+	Agents    []OrchestratorNamedOption `json:"agents"`
+	Projects  []OrchestratorNamedOption `json:"projects"`
+}
+
+type OrchestratorDispatchRequest struct {
+	Workspace     string `json:"workspace"`                // name, slug, or ID
+	Title         string `json:"title"`                    // required
+	Description   string `json:"description"`              // rendered standard workflow specification
+	AssigneeAgent string `json:"assignee_agent,omitempty"` // agent name or UUID
+	ParentIssue   string `json:"parent_issue,omitempty"`   // parent identifier (e.g. PROJ-123) or UUID
+	Project       string `json:"project,omitempty"`        // project name or UUID
+	Priority      string `json:"priority,omitempty"`
+	Status        string `json:"status,omitempty"`
+	AppURL        string `json:"app_url,omitempty"`
+}
+
+type OrchestratorDispatchResult struct {
+	Provider        string `json:"provider"`
+	WorkspaceID     string `json:"workspace_id"`
+	WorkspaceName   string `json:"workspace_name"`
+	ExternalIssueID string `json:"external_issue_id"`
+	ExternalKey     string `json:"external_key"`
+	Title           string `json:"title"`
+	IssueStatus     string `json:"issue_status"`
+	AgentName       string `json:"agent_name,omitempty"`
+	ProjectName     string `json:"project_name,omitempty"`
+	ParentKey       string `json:"parent_key,omitempty"`
+	WebURL          string `json:"web_url,omitempty"`
+}
+
 type ExternalRunSyncOptions struct {
 	AppURL           string
 	Workspaces       []string

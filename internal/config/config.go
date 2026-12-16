@@ -24,8 +24,40 @@ type Config struct {
 	Git        GitConfig        `yaml:"git" json:"git"`
 	Components     ComponentsConfig     `yaml:"components" json:"components"`
 	Orbit          OrbitConfig          `yaml:"orbit,omitempty" json:"orbit"`
-	ProgressDigest ProgressDigestConfig `yaml:"progress_digest,omitempty" json:"progress_digest"`
-	AutoTriage     AutoTriageConfig     `yaml:"auto_triage,omitempty" json:"auto_triage"`
+	ProgressDigest       ProgressDigestConfig       `yaml:"progress_digest,omitempty" json:"progress_digest"`
+	AutoTriage           AutoTriageConfig           `yaml:"auto_triage,omitempty" json:"auto_triage"`
+	WorkflowTemplateSync WorkflowTemplateSyncConfig `yaml:"workflow_template_sync,omitempty" json:"workflow_template_sync"`
+}
+
+// WorkflowTemplateSyncConfig controls one-way synchronization of verified
+// execution templates from a configured Knowledge Base directory (L3 policy).
+type WorkflowTemplateSyncConfig struct {
+	Enabled               bool   `yaml:"enabled" json:"enabled"`
+	KnowledgeBaseID       string `yaml:"knowledge_base_id,omitempty" json:"knowledge_base_id,omitempty"`
+	PathPrefix            string `yaml:"path_prefix,omitempty" json:"path_prefix,omitempty"`
+	RequireVerifiedStatus bool   `yaml:"require_verified_status" json:"require_verified_status"`
+	HideBuiltinTemplates  bool   `yaml:"hide_builtin_templates" json:"hide_builtin_templates"`
+}
+
+func DefaultWorkflowTemplateSyncConfig() WorkflowTemplateSyncConfig {
+	return WorkflowTemplateSyncConfig{
+		Enabled:               false,
+		KnowledgeBaseID:       "",
+		PathPrefix:            "Workflows/",
+		RequireVerifiedStatus: true,
+		HideBuiltinTemplates:  false,
+	}
+}
+
+func (w *WorkflowTemplateSyncConfig) normalize() {
+	w.KnowledgeBaseID = strings.TrimSpace(w.KnowledgeBaseID)
+	w.PathPrefix = strings.TrimSpace(strings.ReplaceAll(w.PathPrefix, "\\", "/"))
+	w.PathPrefix = strings.TrimLeft(w.PathPrefix, "/")
+	if w.PathPrefix == "" {
+		w.PathPrefix = "Workflows/"
+	} else if !strings.HasSuffix(w.PathPrefix, "/") {
+		w.PathPrefix += "/"
+	}
 }
 
 // AutoTriageConfig controls zero-manual activity triage, subtask syncing,
@@ -309,9 +341,10 @@ func Default(layout paths.Layout) Config {
 				AskDigestTime:    "09:30",
 			},
 		},
-		Orbit:          DefaultOrbitConfig(),
-		ProgressDigest: DefaultProgressDigestConfig(),
-		AutoTriage:     DefaultAutoTriageConfig(),
+		Orbit:                DefaultOrbitConfig(),
+		ProgressDigest:       DefaultProgressDigestConfig(),
+		AutoTriage:           DefaultAutoTriageConfig(),
+		WorkflowTemplateSync: DefaultWorkflowTemplateSyncConfig(),
 	}
 }
 
@@ -421,6 +454,7 @@ func (c *Config) Normalize(layout paths.Layout) {
 	c.normalizeOrbit()
 	c.ProgressDigest.normalize()
 	c.AutoTriage.normalize()
+	c.WorkflowTemplateSync.normalize()
 }
 
 func (c *Config) normalizeOrbit() {

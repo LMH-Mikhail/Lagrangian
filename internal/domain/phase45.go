@@ -43,30 +43,120 @@ type WorkflowEdge struct {
 	OnLimit       string `json:"on_limit,omitempty"`       // "ask_human" (default) | "fail"
 }
 
+// WorkflowInputField defines a strongly-typed input parameter declared by a
+// workflow template contract.
+type WorkflowInputField struct {
+	Name        string   `json:"name" yaml:"name"`
+	Label       string   `json:"label,omitempty" yaml:"label,omitempty"`
+	Type        string   `json:"type,omitempty" yaml:"type,omitempty"` // "string" | "number" | "boolean" | "enum" | "string_list"
+	Required    bool     `json:"required,omitempty" yaml:"required,omitempty"`
+	Default     any      `json:"default,omitempty" yaml:"default,omitempty"`
+	Options     []string `json:"options,omitempty" yaml:"options,omitempty"`
+	Pattern     string   `json:"pattern,omitempty" yaml:"pattern,omitempty"`
+	Placeholder string   `json:"placeholder,omitempty" yaml:"placeholder,omitempty"`
+	Description string   `json:"description,omitempty" yaml:"description,omitempty"`
+}
+
+// WorkflowPreflightCheck defines a mandatory pre-execution readiness gate rendered
+// at the top of the execution specification.
+type WorkflowPreflightCheck struct {
+	ID     string `json:"id,omitempty" yaml:"id,omitempty"`
+	Title  string `json:"title" yaml:"title"`
+	Check  string `json:"check" yaml:"check"`
+	OnFail string `json:"on_fail,omitempty" yaml:"on_fail,omitempty"` // "abort" | "block_and_report"
+}
+
+// WorkflowGuardrails defines concurrency, retry/polling caps, and safety constraints.
+type WorkflowGuardrails struct {
+	ConcurrencyLock  string   `json:"concurrency_lock,omitempty" yaml:"concurrency_lock,omitempty"`
+	MaxRetries       int      `json:"max_retries,omitempty" yaml:"max_retries,omitempty"`
+	MaxPollRounds    int      `json:"max_poll_rounds,omitempty" yaml:"max_poll_rounds,omitempty"`
+	ReadOnly         bool     `json:"readonly,omitempty" yaml:"readonly,omitempty"`
+	ForbiddenActions []string `json:"forbidden_actions,omitempty" yaml:"forbidden_actions,omitempty"`
+}
+
+// WorkflowOutputContract defines required output structure and writeback rules.
+type WorkflowOutputContract struct {
+	SummaryFormat    string   `json:"summary_format,omitempty" yaml:"summary_format,omitempty"`
+	RequiredSections []string `json:"required_sections,omitempty" yaml:"required_sections,omitempty"`
+	WritebackRules   string   `json:"writeback_rules,omitempty" yaml:"writeback_rules,omitempty"`
+}
+
+// WorkflowOrchestratorDefaults carries optional neutral dispatch hints for
+// external orchestrators (e.g. Multica) declared inside a user's template file.
+type WorkflowOrchestratorDefaults struct {
+	Workspace     string `json:"workspace,omitempty" yaml:"workspace,omitempty"`
+	Agent         string `json:"agent,omitempty" yaml:"agent,omitempty"`
+	Project       string `json:"project,omitempty" yaml:"project,omitempty"`
+	Priority      string `json:"priority,omitempty" yaml:"priority,omitempty"`
+	Status        string `json:"status,omitempty" yaml:"status,omitempty"`
+	TitleTemplate string `json:"title_template,omitempty" yaml:"title_template,omitempty"`
+}
+
+// WorkflowTemplateContractSpec stores the structured contract metadata parsed
+// from a knowledge-base workflow template (or configured on a template).
+type WorkflowTemplateContractSpec struct {
+	Targets          []string                      `json:"targets,omitempty" yaml:"targets,omitempty"` // "agent_direct" | "multica" | "lagrangian_runner"
+	TitleTemplate    string                        `json:"title_template,omitempty" yaml:"title_template,omitempty"`
+	Inputs           []WorkflowInputField          `json:"inputs,omitempty" yaml:"inputs,omitempty"`
+	PreflightChecks  []WorkflowPreflightCheck      `json:"preflight_checks,omitempty" yaml:"preflight_checks,omitempty"`
+	Guardrails       WorkflowGuardrails            `json:"guardrails,omitempty" yaml:"guardrails,omitempty"`
+	OutputContract   WorkflowOutputContract        `json:"output_contract,omitempty" yaml:"output_contract,omitempty"`
+	MulticaDefaults  *WorkflowOrchestratorDefaults `json:"multica_defaults,omitempty" yaml:"multica_defaults,omitempty"`
+}
+
+// RenderedWorkflowSpec is the validated, deterministic output of rendering a
+// workflow template for any execution entry (Agent direct / Multica / Runner).
+type RenderedWorkflowSpec struct {
+	TemplateID         string                        `json:"template_id"`
+	TemplateName       string                        `json:"template_name"`
+	TemplateVersion    string                        `json:"template_version,omitempty"`
+	SourceKind         string                        `json:"source_kind"`
+	SourceKBID         string                        `json:"source_kb_id,omitempty"`
+	SourceRelPath      string                        `json:"source_rel_path,omitempty"`
+	SourceCommitSHA    string                        `json:"source_commit_sha,omitempty"`
+	VerificationStatus string                        `json:"verification_status"`
+	Target             string                        `json:"target"`
+	Title              string                        `json:"title"`
+	ResolvedInputs     map[string]any                `json:"resolved_inputs"`
+	RenderedBody       string                        `json:"rendered_body"`
+	ConcurrencyLock    string                        `json:"concurrency_lock,omitempty"`
+	MulticaHints       *WorkflowOrchestratorDefaults `json:"multica_hints,omitempty"`
+}
+
 type WorkflowTemplate struct {
-	ID                 string         `json:"id"`
-	Name               string         `json:"name"`
-	Description        string         `json:"description"`
-	Builtin            bool           `json:"builtin"`
-	WorkspaceMode      string         `json:"workspace_mode"` // "readonly" | "worktree"
-	Stages             []string       `json:"stages"`         // ordered preset pipeline stages
-	Steps              []WorkflowStep `json:"steps,omitempty"`
-	Edges              []WorkflowEdge `json:"edges,omitempty"`
-	StepExecutionMode  string         `json:"step_execution_mode,omitempty"` // "per_step" | "single_session"
-	PromptTemplate     string         `json:"prompt_template"`
-	AllowedPaths       []string  `json:"allowed_paths"`
-	ForbiddenPaths     []string  `json:"forbidden_paths"`
-	MaxDiffFiles       int       `json:"max_diff_files"`
-	MaxDiffLines       int       `json:"max_diff_lines"`
-	VerifyCommands     []string  `json:"verify_commands"`
-	ReproduceCommand   string    `json:"reproduce_command"`
-	MaxFixRounds       int       `json:"max_fix_rounds"`
-	TimeoutSec         int       `json:"timeout_sec"`
-	DeliveryPolicy     string    `json:"delivery_policy"` // "local_branch_only" | "auto_push_branch" | "auto_create_draft_mr"
-	ReviewLLMProfileID string    `json:"review_llm_profile_id"`
-	Enabled            bool      `json:"enabled"`
-	CreatedAt          time.Time `json:"created_at"`
-	UpdatedAt          time.Time `json:"updated_at"`
+	ID                 string                        `json:"id"`
+	Name               string                        `json:"name"`
+	Description        string                        `json:"description"`
+	Builtin            bool                          `json:"builtin"`
+	SourceKind         string                        `json:"source_kind,omitempty"` // "builtin" | "manual" | "knowledge_base"
+	SourceKBID         string                        `json:"source_kb_id,omitempty"`
+	SourceRelPath      string                        `json:"source_rel_path,omitempty"`
+	SourceCommitSHA    string                        `json:"source_commit_sha,omitempty"`
+	ReadOnly           bool                          `json:"readonly,omitempty"`
+	VerificationStatus string                        `json:"verification_status,omitempty"` // "draft" | "verified" | "deprecated"
+	VerifiedAt         string                        `json:"verified_at,omitempty"`
+	TemplateVersion    string                        `json:"template_version,omitempty"`
+	ContractSpec       *WorkflowTemplateContractSpec `json:"contract_spec,omitempty"`
+	WorkspaceMode      string                        `json:"workspace_mode"` // "readonly" | "worktree"
+	Stages             []string                      `json:"stages"`         // ordered preset pipeline stages
+	Steps              []WorkflowStep                `json:"steps,omitempty"`
+	Edges              []WorkflowEdge                `json:"edges,omitempty"`
+	StepExecutionMode  string                        `json:"step_execution_mode,omitempty"` // "per_step" | "single_session"
+	PromptTemplate     string                        `json:"prompt_template"`
+	AllowedPaths       []string                      `json:"allowed_paths"`
+	ForbiddenPaths     []string                      `json:"forbidden_paths"`
+	MaxDiffFiles       int                           `json:"max_diff_files"`
+	MaxDiffLines       int                           `json:"max_diff_lines"`
+	VerifyCommands     []string                      `json:"verify_commands"`
+	ReproduceCommand   string                        `json:"reproduce_command"`
+	MaxFixRounds       int                           `json:"max_fix_rounds"`
+	TimeoutSec         int                           `json:"timeout_sec"`
+	DeliveryPolicy     string                        `json:"delivery_policy"` // "local_branch_only" | "auto_push_branch" | "auto_create_draft_mr"
+	ReviewLLMProfileID string                        `json:"review_llm_profile_id"`
+	Enabled            bool                          `json:"enabled"`
+	CreatedAt          time.Time                     `json:"created_at"`
+	UpdatedAt          time.Time                     `json:"updated_at"`
 }
 
 type AgentRunner struct {

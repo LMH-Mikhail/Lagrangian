@@ -25,6 +25,8 @@ import type {
   KnowledgeBase,
   KnowledgeSearchHit,
   LLMProfile,
+  OrchestratorConnectionTargets,
+  RenderedWorkflowSpec,
   RepoBinding,
   RunIssueRef,
   RunKnowledgeRef,
@@ -35,6 +37,7 @@ import type {
   WorkflowEdge,
   WorkflowStep,
   WorkflowTemplate,
+  WorkflowValidationIssue,
   WorkspaceRepo,
 } from '../types/models'
 
@@ -2551,6 +2554,239 @@ async function deleteTemplate(id: string) {
   }
 }
 
+// --- KB Template Sync & Contract Dispatch Modal ---
+const syncingKBTemplates = ref(false)
+
+async function syncKBTemplatesNow() {
+  syncingKBTemplates.value = true
+  error.value = ''
+  try {
+    const res = await api.syncKBWorkflowTemplates(true)
+    const listRes = await api.listWorkflowTemplates()
+    templates.value = listRes.templates || []
+    const errSuffix = res.errors?.length ? `（告警 ${res.errors.length} 项：${res.errors[0]}）` : ''
+    notice.value = `知识库模板同步完成：扫描 ${res.scanned}，已核验 ${res.verified_count}，草稿 ${res.draft_count}${errSuffix}`
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '从知识库同步模板失败'
+  } finally {
+    syncingKBTemplates.value = false
+  }
+}
+
+const contractDispatchTpl = ref<WorkflowTemplate | null>(null)
+const contractDispatchTarget = ref<'multica' | 'lagrangian_runner' | 'agent_direct'>('multica')
+const contractInputs = ref<Record<string, any>>({})
+const contractTitleOverride = ref('')
+const contractTaskId = ref('')
+const contractRunnerId = ref('')
+const contractRepoPath = ref('')
+const contractBaseBranch = ref('')
+const contractOrchTargets = ref<OrchestratorConnectionTargets[]>([])
+const contractOrchLoading = ref(false)
+const contractOrchConnId = ref('')
+const contractOrchWorkspace = ref('')
+const contractOrchAgent = ref('')
+const contractOrchProject = ref('')
+const contractOrchParent = ref('')
+const contractRendered = ref<RenderedWorkflowSpec | null>(null)
+const contractIssues = ref<WorkflowValidationIssue[]>([])
+const contractBusy = ref(false)
+const contractResult = ref<{ msg: string; url?: string }>({ msg: '' })
+
+const activeOrchConn = computed(() =>
+  contractOrchTargets.value.find((c) => c.connection_id === contractOrchConnId.value) ||
+  contractOrchTargets.value[0] ||
+  null,
+)
+
+const activeOrchWorkspace = computed(() => {
+  const wsList = activeOrchConn.value?.workspaces || []
+  if (!wsList.length) return null
+  const q = contractOrchWorkspace.value.trim().toLowerCase()
+  return (
+    wsList.find(
+      (w) =>
+        w.workspace.name.toLowerCase() === q ||
+        (w.workspace.slug || '').toLowerCase() === q ||
+        w.workspace.id === contractOrchWorkspace.value,
+    ) || wsList[0]
+  )
+})
+
+async function openContractDispatch(tpl: WorkflowTemplate) {
+  contractDispatchTpl.value = tpl
+  contractRendered.value = null
+  contractIssues.value = []
+  contractResult.value = { msg: '' }
+  contractTitleOverride.value = ''
+  contractTaskId.value = ''
+  contractRepoPath.value = ''
+  contractBaseBranch.value = ''
+  contractOrchParent.value = ''
+
+  const supported = tpl.contract_spec?.targets || []
+  if (supported.includes('multica')) {
+    contractDispatchTarget.value = 'multica'
+  } else if (supported.includes('lagrangian_runner')) {
+    contractDispatchTarget.value = 'lagrangian_runner'
+  } else {
+    contractDispatchTarget.value = 'agent_direct'
+  }
+
+  const initInputs: Record<string, any> = {}
+  for (const field of tpl.contract_spec?.inputs || []) {
+    if (field.default !== undefined && field.default !== null) {
+      initInputs[field.name] = Array.isArray(field.default)
+        ? field.default.join('\n')
+        : field.default
+    } else if (field.type === 'boolean') {
+      initInputs[field.name] = false
+    } else {
+      initInputs[field.name] = ''
+    }
+  }
+  contractInputs.value = initInputs
+
+  const md = tpl.contract_spec?.multica_defaults
+  contractOrchWorkspace.value = md?.workspace || ''
+  contractOrchAgent.value = md?.agent || ''
+  contractOrchProject.value = md?.project || ''
+
+  const enabledRunners = runners.value.filter((r) => r.enabled)
+  contractRunnerId.value = enabledRunners[0]?.id || ''
+
+  if (contractOrchTargets.value.length === 0) {
+    contractOrchLoading.value = true
+    try {
+      const res = await api.listOrchestratorTargets()
+      contractOrchTargets.value = res.orchestrators || []
+      if (contractOrchTargets.value.length > 0) {
+        contractOrchConnId.value = contractOrchTargets.value[0].connection_id
+        if (!contractOrchWorkspace.value && contractOrchTargets.value[0].workspaces?.length) {
+          contractOrchWorkspace.value = contractOrchTargets.value[0].workspaces[0].workspace.name
+        }
+      }
+    } catch {
+      // Ignore if no orchestrator configured
+    } finally {
+      contractOrchLoading.value = false
+    }
+  }
+}
+
+function buildNormalizedContractInputs(): Record<string, unknown> {
+  const tpl = contractDispatchTpl.value
+  const out: Record<string, unknown> = {}
+  for (const f of tpl?.contract_spec?.inputs || []) {
+    const raw = contractInputs.value[f.name]
+    if (f.type === 'string_list') {
+      out[f.name] = String(raw || '')
+        .split(/[\n,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    } else if (f.type === 'number') {
+      out[f.name] = raw === '' || raw === null || raw === undefined ? '' : Number(raw)
+    } else {
+      out[f.name] = raw
+    }
+  }
+  return out
+}
+
+async function previewContractRender() {
+  const tpl = contractDispatchTpl.value
+  if (!tpl) return
+  contractBusy.value = true
+  contractIssues.value = []
+  contractResult.value = { msg: '' }
+  try {
+    const res = await api.renderWorkflowTemplate(tpl.id, {
+      target: contractDispatchTarget.value,
+      inputs: buildNormalizedContractInputs(),
+      title_override: contractTitleOverride.value.trim() || undefined,
+      allow_unverified: tpl.verification_status !== 'verified',
+    })
+    contractRendered.value = res.rendered
+  } catch (err: any) {
+    if (Array.isArray(err?.issues) && err.issues.length > 0) {
+      contractIssues.value = err.issues
+    } else {
+      contractIssues.value = [
+        { field: 'template', code: 'error', message: err instanceof Error ? err.message : '校验渲染失败' },
+      ]
+    }
+  } finally {
+    contractBusy.value = false
+  }
+}
+
+async function copyRenderedSpec() {
+  if (!contractRendered.value?.rendered_body) return
+  try {
+    await navigator.clipboard.writeText(contractRendered.value.rendered_body)
+    notice.value = '已复制标准执行单到剪贴板'
+  } catch {
+    error.value = '复制失败，请手动选中文本复制'
+  }
+}
+
+async function submitContractDispatch() {
+  const tpl = contractDispatchTpl.value
+  if (!tpl) return
+  contractBusy.value = true
+  contractIssues.value = []
+  contractResult.value = { msg: '' }
+  try {
+    const inputs = buildNormalizedContractInputs()
+    if (contractDispatchTarget.value === 'multica') {
+      const res = await api.dispatchWorkflowToOrchestrator(tpl.id, {
+        inputs,
+        title_override: contractTitleOverride.value.trim() || undefined,
+        connection_id: contractOrchConnId.value || undefined,
+        workspace: contractOrchWorkspace.value.trim() || undefined,
+        assignee_agent: contractOrchAgent.value.trim() || undefined,
+        parent_issue: contractOrchParent.value.trim() || undefined,
+        project: contractOrchProject.value.trim() || undefined,
+        task_id: contractTaskId.value || undefined,
+      })
+      contractRendered.value = res.rendered
+      contractResult.value = {
+        msg: `已下发至 Multica：${res.dispatched.external_key || res.dispatched.external_issue_id}（${res.dispatched.title}）`,
+        url: res.dispatched.web_url,
+      }
+      notice.value = contractResult.value.msg
+      await loadAll()
+    } else if (contractDispatchTarget.value === 'lagrangian_runner') {
+      const res = await api.createAutoRunFromTemplate(tpl.id, {
+        inputs,
+        title_override: contractTitleOverride.value.trim() || undefined,
+        task_id: contractTaskId.value || undefined,
+        runner_id: contractRunnerId.value || undefined,
+        repo_path: contractRepoPath.value.trim() || undefined,
+        base_branch: contractBaseBranch.value.trim() || undefined,
+      })
+      contractRendered.value = res.rendered
+      contractResult.value = {
+        msg: `已入队 Lagrangian 自动执行：${res.rendered.title || res.run.run.id}`,
+      }
+      notice.value = contractResult.value.msg
+      await loadAll()
+    } else {
+      await previewContractRender()
+    }
+  } catch (err: any) {
+    if (Array.isArray(err?.issues) && err.issues.length > 0) {
+      contractIssues.value = err.issues
+    } else {
+      contractIssues.value = [
+        { field: 'dispatch', code: 'error', message: err instanceof Error ? err.message : '下发失败' },
+      ]
+    }
+  } finally {
+    contractBusy.value = false
+  }
+}
+
 // --- Display Helpers ---
 
 function statusLabel(st: string): string {
@@ -4627,36 +4863,88 @@ async function jumpToRunById(runId: string) {
       </div>
     </template>
 
-    <!-- ==================== TAB 2: 6 BUILT-IN CUSTOMIZABLE + CUSTOM TEMPLATES ==================== -->
+    <!-- ==================== TAB 2: KB SSOT + BUILT-IN + CUSTOM TEMPLATES ==================== -->
     <template v-else-if="subTab === 'templates'">
-      <div class="card row" style="justify-content: space-between">
+      <div class="card row" style="justify-content: space-between; gap: 12px; flex-wrap: wrap">
         <div>
-          <strong>工作流模板管理（6 套标准内置模板均支持用户个性化定制与一键恢复默认）</strong>
+          <strong>工作流执行模板（知识库唯一真源 + 强入参校验 + 四端复用）</strong>
           <div class="muted" style="font-size: 12px">
-            可按场景独立调整工作区模式、阶段组合、路径白名单/黑名单、改动上限、验证门禁命令、最大修复轮次与交付策略。
+            知识库同步的模板为只读真源，仅 <code>status: verified</code> 允许下发；支持一键校验入参并下发到 Lagrangian Runner、Multica 或复制标准执行单供 Agent 直跑。
           </div>
         </div>
-        <button class="primary" @click="openCreateTemplate">新建自定义模板</button>
+        <div class="row" style="gap: 8px">
+          <button class="ghost" :disabled="syncingKBTemplates" @click="syncKBTemplatesNow">
+            {{ syncingKBTemplates ? '同步中...' : '从知识库同步模板' }}
+          </button>
+          <button class="primary" @click="openCreateTemplate">新建自定义模板</button>
+        </div>
       </div>
 
       <div class="tpl-grid">
         <div v-for="t in templates" :key="t.id" class="card stack" style="gap: 8px">
-          <div class="row" style="justify-content: space-between; align-items: flex-start">
+          <div class="row" style="justify-content: space-between; align-items: flex-start; gap: 8px">
             <div>
               <strong>{{ t.name }}</strong>
-              <div class="row" style="gap: 6px; margin-top: 4px">
+              <div class="row" style="gap: 6px; margin-top: 4px; flex-wrap: wrap">
                 <span class="badge">{{ t.id }}</span>
-                <span class="badge">{{ t.builtin ? '内置可定制' : '自定义' }}</span>
+                <span v-if="t.source_kind === 'knowledge_base'" class="badge" style="background: rgba(56,189,248,0.16); color: #7dd3fc">
+                  知识库真源 · 只读
+                </span>
+                <span v-else class="badge">{{ t.builtin ? '内置可定制' : '自定义' }}</span>
+                <span
+                  v-if="t.source_kind === 'knowledge_base'"
+                  class="badge"
+                  :style="
+                    t.verification_status === 'verified'
+                      ? 'background: rgba(63,185,80,0.18); color: #7ee787'
+                      : t.verification_status === 'deprecated'
+                        ? 'background: rgba(139,148,158,0.18); color: #8b949e'
+                        : 'background: rgba(210,153,34,0.18); color: #f2cc60'
+                  "
+                >
+                  {{
+                    t.verification_status === 'verified'
+                      ? '已核验'
+                      : t.verification_status === 'deprecated'
+                        ? '已废弃'
+                        : '草稿 · 待核验'
+                  }}
+                </span>
                 <span class="badge">{{ t.workspace_mode === 'readonly' ? '只读零改动' : 'Worktree 隔离' }}</span>
               </div>
             </div>
-            <div class="row" style="gap: 6px">
-              <button class="ghost" @click="openEditTemplate(t)">自定义编辑</button>
-              <button v-if="t.builtin" class="ghost" @click="resetTemplate(t.id)">恢复默认</button>
-              <button v-else class="ghost danger" @click="deleteTemplate(t.id)">删除</button>
+            <div class="row" style="gap: 6px; flex-wrap: wrap; justify-content: flex-end">
+              <button
+                class="primary"
+                :disabled="t.verification_status === 'deprecated'"
+                @click="openContractDispatch(t)"
+              >
+                按契约发起 / 下发
+              </button>
+              <template v-if="!t.readonly">
+                <button class="ghost" @click="openEditTemplate(t)">自定义编辑</button>
+                <button v-if="t.builtin" class="ghost" @click="resetTemplate(t.id)">恢复默认</button>
+                <button v-else class="ghost danger" @click="deleteTemplate(t.id)">删除</button>
+              </template>
             </div>
           </div>
           <div class="muted" style="font-size: 12px">{{ t.description }}</div>
+          <div
+            v-if="t.source_rel_path || t.contract_spec?.inputs?.length || t.contract_spec?.preflight_checks?.length"
+            class="row muted"
+            style="font-size: 11px; gap: 10px; flex-wrap: wrap"
+          >
+            <span v-if="t.source_rel_path">真源：<code>{{ t.source_rel_path }}</code></span>
+            <span v-if="t.contract_spec?.inputs?.length">
+              入参：{{ t.contract_spec.inputs.length }} 项（必填 {{ t.contract_spec.inputs.filter((x) => x.required).length }}）
+            </span>
+            <span v-if="t.contract_spec?.preflight_checks?.length">
+              前置门禁：{{ t.contract_spec.preflight_checks.length }} 项
+            </span>
+            <span v-if="t.contract_spec?.targets?.length">
+              入口：{{ t.contract_spec.targets.join(' / ') }}
+            </span>
+          </div>
           <div class="mini-flow">
             <template v-if="t.steps?.length">
               <template v-for="(st, idx) in t.steps.filter((x) => x.enabled)" :key="st.id || idx">
@@ -4700,6 +4988,246 @@ async function jumpToRunById(runId: string) {
         @save="saveTemplate"
         @reset="resetTemplate(editingTemplateId)"
       />
+
+      <!-- Contract-Validated Template Dispatch Modal (Lagrangian Runner / Multica / Agent Direct) -->
+      <div
+        v-if="contractDispatchTpl"
+        class="lg-modal-backdrop"
+        @click.self="contractDispatchTpl = null"
+      >
+        <div class="lg-modal-card" style="width: min(820px, 96vw); max-height: 90vh; overflow-y: auto">
+          <div class="lg-modal-head">
+            <div>
+              <h3>按模板契约发起 / 下发：{{ contractDispatchTpl.name }}</h3>
+              <div class="muted" style="font-size: 12px">
+                模板 ID：<code>{{ contractDispatchTpl.id }}</code>
+                <span v-if="contractDispatchTpl.source_rel_path"> · 真源：<code>{{ contractDispatchTpl.source_rel_path }}</code></span>
+              </div>
+            </div>
+            <button class="ghost" @click="contractDispatchTpl = null">关闭</button>
+          </div>
+
+          <div class="lg-modal-body stack" style="gap: 14px">
+            <div
+              v-if="contractDispatchTpl.source_kind === 'knowledge_base' && contractDispatchTpl.verification_status !== 'verified'"
+              class="card"
+              style="border-color: rgba(210,153,34,0.6); background: rgba(210,153,34,0.1); font-size: 12.5px"
+            >
+              该模板当前状态为 <strong>{{ contractDispatchTpl.verification_status }}</strong>（尚未人工核验）。你可以先预览渲染效果，但需在知识库中将 Frontmatter 改为 <code>status: verified</code> 并重新同步后才能正式下发。
+            </div>
+
+            <div class="row" style="gap: 10px; flex-wrap: wrap">
+              <label class="field" style="min-width: 220px; flex: 1">
+                <span>执行目标入口</span>
+                <select v-model="contractDispatchTarget">
+                  <option value="multica">直接下发到 Multica</option>
+                  <option value="lagrangian_runner">启动 Lagrangian 自动执行</option>
+                  <option value="agent_direct">仅校验并渲染标准单（复制给 Agent 直跑）</option>
+                </select>
+              </label>
+              <label class="field" style="min-width: 220px; flex: 1">
+                <span>关联 Lagrangian 任务（可选）</span>
+                <select v-model="contractTaskId">
+                  <option value="">（不指定，交由自动归类关联）</option>
+                  <option v-for="tk in tasks" :key="tk.id" :value="tk.id">{{ tk.title }}</option>
+                </select>
+              </label>
+            </div>
+
+            <label class="field">
+              <span>自定义任务标题（可选，留空自动按模板 title_template 渲染）</span>
+              <input v-model="contractTitleOverride" type="text" placeholder="留空使用模板默认标题" />
+            </label>
+
+            <!-- Dynamic typed inputs from contract_spec.inputs -->
+            <div v-if="contractDispatchTpl.contract_spec?.inputs?.length" class="sub-card stack" style="gap: 10px">
+              <strong>模板必填/可选入参（提交前强校验）</strong>
+              <div
+                v-for="field in contractDispatchTpl.contract_spec.inputs"
+                :key="field.name"
+                class="field"
+              >
+                <span>
+                  {{ field.label || field.name }}
+                  <code style="font-size: 11px; margin-left: 4px">{{ field.name }}</code>
+                  <span v-if="field.required" style="color: #f85149; margin-left: 4px">* 必填</span>
+                </span>
+                <select v-if="field.type === 'enum'" v-model="contractInputs[field.name]">
+                  <option value="">（请选择）</option>
+                  <option v-for="opt in field.options || []" :key="opt" :value="opt">{{ opt }}</option>
+                </select>
+                <label v-else-if="field.type === 'boolean'" class="row" style="gap: 8px; cursor: pointer">
+                  <input v-model="contractInputs[field.name]" type="checkbox" style="width: auto" />
+                  <span class="muted" style="font-size: 12px">{{ field.description || '启用' }}</span>
+                </label>
+                <textarea
+                  v-else-if="field.type === 'string_list'"
+                  v-model="contractInputs[field.name]"
+                  rows="2"
+                  :placeholder="field.placeholder || '每行或逗号分隔多项'"
+                />
+                <input
+                  v-else-if="field.type === 'number'"
+                  v-model="contractInputs[field.name]"
+                  type="number"
+                  :placeholder="field.placeholder || ''"
+                />
+                <input
+                  v-else
+                  v-model="contractInputs[field.name]"
+                  type="text"
+                  :placeholder="field.placeholder || ''"
+                />
+                <span v-if="field.description && field.type !== 'boolean'" class="muted" style="font-size: 11.5px">
+                  {{ field.description }}
+                </span>
+              </div>
+            </div>
+
+            <!-- Target-specific options: Multica -->
+            <div v-if="contractDispatchTarget === 'multica'" class="sub-card stack" style="gap: 10px">
+              <strong>Multica 下发目标</strong>
+              <div v-if="contractOrchLoading" class="muted" style="font-size: 12px">正在读取 Multica 工作区与 Agent 列表...</div>
+              <div class="row" style="gap: 10px; flex-wrap: wrap">
+                <label class="field" style="flex: 1; min-width: 170px">
+                  <span>编排连接</span>
+                  <select v-model="contractOrchConnId">
+                    <option v-for="c in contractOrchTargets" :key="c.connection_id" :value="c.connection_id">
+                      {{ c.connection_name }}（{{ c.driver }}）
+                    </option>
+                  </select>
+                </label>
+                <label class="field" style="flex: 1; min-width: 170px">
+                  <span>工作区</span>
+                  <select v-if="activeOrchConn?.workspaces?.length" v-model="contractOrchWorkspace">
+                    <option v-for="ws in activeOrchConn.workspaces" :key="ws.workspace.id" :value="ws.workspace.name">
+                      {{ ws.workspace.name }}
+                    </option>
+                  </select>
+                  <input v-else v-model="contractOrchWorkspace" type="text" placeholder="工作区名称" />
+                </label>
+                <label class="field" style="flex: 1; min-width: 170px">
+                  <span>执行 Agent</span>
+                  <select v-if="activeOrchWorkspace?.agents?.length" v-model="contractOrchAgent">
+                    <option value="">（不指派）</option>
+                    <option v-for="ag in activeOrchWorkspace.agents" :key="ag.id" :value="ag.name">
+                      {{ ag.name }}
+                    </option>
+                  </select>
+                  <input v-else v-model="contractOrchAgent" type="text" placeholder="Agent 名称（如 auto-test）" />
+                </label>
+              </div>
+              <div class="row" style="gap: 10px; flex-wrap: wrap">
+                <label class="field" style="flex: 1; min-width: 180px">
+                  <span>父任务编号（可选）</span>
+                  <input v-model="contractOrchParent" type="text" placeholder="例如 CLOUD-287" />
+                </label>
+                <label class="field" style="flex: 1; min-width: 180px">
+                  <span>项目（可选）</span>
+                  <select v-if="activeOrchWorkspace?.projects?.length" v-model="contractOrchProject">
+                    <option value="">（不指定）</option>
+                    <option v-for="pr in activeOrchWorkspace.projects" :key="pr.id" :value="pr.name">
+                      {{ pr.name }}
+                    </option>
+                  </select>
+                  <input v-else v-model="contractOrchProject" type="text" placeholder="项目名称" />
+                </label>
+              </div>
+            </div>
+
+            <!-- Target-specific options: Lagrangian Runner -->
+            <div v-else-if="contractDispatchTarget === 'lagrangian_runner'" class="sub-card stack" style="gap: 10px">
+              <strong>Lagrangian Runner 目标</strong>
+              <div class="row" style="gap: 10px; flex-wrap: wrap">
+                <label class="field" style="flex: 1; min-width: 180px">
+                  <span>执行器</span>
+                  <select v-model="contractRunnerId">
+                    <option value="">（自动选择）</option>
+                    <option v-for="r in runners.filter((x) => x.enabled)" :key="r.id" :value="r.id">
+                      {{ r.name }}（{{ r.driver }}）
+                    </option>
+                  </select>
+                </label>
+                <label class="field" style="flex: 1; min-width: 200px">
+                  <span>本地仓库路径（可选）</span>
+                  <input v-model="contractRepoPath" type="text" placeholder="只读模板可留空" />
+                </label>
+                <label class="field" style="width: 160px">
+                  <span>基线分支（可选）</span>
+                  <input v-model="contractBaseBranch" type="text" placeholder="main" />
+                </label>
+              </div>
+            </div>
+
+            <!-- Preflight & Guardrails summary -->
+            <div
+              v-if="contractDispatchTpl.contract_spec?.preflight_checks?.length || contractDispatchTpl.contract_spec?.guardrails?.concurrency_lock"
+              class="muted"
+              style="font-size: 12px"
+            >
+              <strong>自动注入门禁：</strong>
+              前置检查 {{ contractDispatchTpl.contract_spec?.preflight_checks?.length || 0 }} 项
+              <span v-if="contractDispatchTpl.contract_spec?.guardrails?.concurrency_lock">
+                · 并发锁 <code>{{ contractDispatchTpl.contract_spec.guardrails.concurrency_lock }}</code>
+              </span>
+              <span v-if="contractDispatchTpl.contract_spec?.guardrails?.max_poll_rounds">
+                · 最大续查 {{ contractDispatchTpl.contract_spec.guardrails.max_poll_rounds }} 轮
+              </span>
+            </div>
+
+            <!-- Validation Errors -->
+            <div
+              v-if="contractIssues.length"
+              class="card stack"
+              style="border-color: rgba(248,81,73,0.6); background: rgba(248,81,73,0.08); gap: 4px"
+            >
+              <strong style="color: #ff7b72; font-size: 12.5px">入参/核验校验未通过（已拦截）：</strong>
+              <div v-for="(iss, idx) in contractIssues" :key="idx" style="font-size: 12px; color: #ffa198">
+                • [{{ iss.field }}] {{ iss.message }}
+              </div>
+            </div>
+
+            <!-- Dispatch Success -->
+            <div
+              v-if="contractResult.msg"
+              class="card row"
+              style="border-color: rgba(63,185,80,0.6); background: rgba(63,185,80,0.08); justify-content: space-between"
+            >
+              <span style="color: #7ee787; font-size: 12.5px">{{ contractResult.msg }}</span>
+              <a v-if="contractResult.url" :href="contractResult.url" target="_blank" rel="noopener">打开 Multica 任务 →</a>
+            </div>
+
+            <!-- Rendered preview -->
+            <div v-if="contractRendered" class="sub-card stack" style="gap: 8px">
+              <div class="row" style="justify-content: space-between">
+                <strong>渲染预览：{{ contractRendered.title }}</strong>
+                <button class="ghost" @click="copyRenderedSpec">复制标准执行单</button>
+              </div>
+              <pre style="white-space: pre-wrap; max-height: 280px; overflow-y: auto; font-size: 12px; margin: 0">{{ contractRendered.rendered_body }}</pre>
+            </div>
+
+            <div class="row" style="justify-content: flex-end; gap: 8px">
+              <button class="ghost" :disabled="contractBusy" @click="previewContractRender">
+                {{ contractBusy ? '校验中...' : '校验并预览标准单' }}
+              </button>
+              <button
+                v-if="contractDispatchTarget !== 'agent_direct'"
+                class="primary"
+                :disabled="contractBusy"
+                @click="submitContractDispatch"
+              >
+                {{
+                  contractBusy
+                    ? '下发中...'
+                    : contractDispatchTarget === 'multica'
+                      ? '校验并直接下发到 Multica'
+                      : '校验并启动 Lagrangian 执行'
+                }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
     </template>
 
     <!-- Resume Failed/Canceled Run Modal (Phase 1) -->

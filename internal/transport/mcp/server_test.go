@@ -89,10 +89,10 @@ func TestMCPKnowledgeNameResolutionDocsAndProgressStepKey(t *testing.T) {
 		t.Fatalf("CreateKnowledgeBase: %v", err)
 	}
 
-	// 1. ToolCatalog includes all 26 tools when allowWrite=true (including Wiki & Subtask/LiveState tools)
+	// 1. ToolCatalog includes all 30 tools when allowWrite=true (including Wiki, Subtask/LiveState & WorkflowTemplate tools)
 	tools := gw.ToolCatalog(true)
-	if len(tools) != 26 {
-		t.Fatalf("expected 26 MCP tools when allowWrite=true, got %d", len(tools))
+	if len(tools) != 30 {
+		t.Fatalf("expected 30 MCP tools when allowWrite=true, got %d", len(tools))
 	}
 	roTools := gw.ToolCatalog(false)
 	var sawWikiSearch, sawWikiCreate bool

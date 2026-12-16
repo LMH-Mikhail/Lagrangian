@@ -72,6 +72,15 @@ export interface AppConfig {
   orbit?: OrbitConfig
   progress_digest?: ProgressDigestConfig
   auto_triage?: AutoTriageConfig
+  workflow_template_sync?: WorkflowTemplateSyncConfig
+}
+
+export interface WorkflowTemplateSyncConfig {
+  enabled: boolean
+  knowledge_base_id?: string
+  path_prefix?: string
+  require_verified_status: boolean
+  hide_builtin_templates: boolean
 }
 
 export interface AutoTriageConfig {
@@ -939,11 +948,149 @@ export interface WorkflowEdge {
   on_limit?: WorkflowLoopLimitPolicy | string
 }
 
+export interface WorkflowInputField {
+  name: string
+  label?: string
+  type?: 'string' | 'number' | 'boolean' | 'enum' | 'string_list' | string
+  required?: boolean
+  default?: unknown
+  options?: string[]
+  pattern?: string
+  placeholder?: string
+  description?: string
+}
+
+export interface WorkflowPreflightCheck {
+  id?: string
+  title: string
+  check: string
+  on_fail?: 'abort' | 'block_and_report' | string
+}
+
+export interface WorkflowGuardrails {
+  concurrency_lock?: string
+  max_retries?: number
+  max_poll_rounds?: number
+  readonly?: boolean
+  forbidden_actions?: string[]
+}
+
+export interface WorkflowOutputContract {
+  summary_format?: string
+  required_sections?: string[]
+  writeback_rules?: string
+}
+
+export interface WorkflowOrchestratorDefaults {
+  workspace?: string
+  agent?: string
+  project?: string
+  priority?: string
+  status?: string
+  title_template?: string
+}
+
+export interface WorkflowTemplateContractSpec {
+  targets?: string[]
+  title_template?: string
+  inputs?: WorkflowInputField[]
+  preflight_checks?: WorkflowPreflightCheck[]
+  guardrails?: WorkflowGuardrails
+  output_contract?: WorkflowOutputContract
+  multica_defaults?: WorkflowOrchestratorDefaults
+}
+
+export interface WorkflowValidationIssue {
+  field: string
+  code: string
+  message: string
+}
+
+export interface RenderedWorkflowSpec {
+  template_id: string
+  template_name: string
+  template_version?: string
+  source_kind: string
+  source_kb_id?: string
+  source_rel_path?: string
+  source_commit_sha?: string
+  verification_status: string
+  target: string
+  title: string
+  resolved_inputs: Record<string, unknown>
+  rendered_body: string
+  concurrency_lock?: string
+  multica_hints?: WorkflowOrchestratorDefaults
+}
+
+export interface KBWorkflowTemplateSyncResult {
+  knowledge_base_id: string
+  knowledge_base_name?: string
+  path_prefix: string
+  commit_sha?: string
+  scanned: number
+  created: number
+  updated: number
+  removed: number
+  verified_count: number
+  draft_count: number
+  deprecated_count: number
+  errors?: string[]
+}
+
+export interface OrchestratorNamedOption {
+  id: string
+  name: string
+  slug?: string
+}
+
+export interface OrchestratorWorkspaceTargets {
+  workspace: OrchestratorNamedOption
+  agents: OrchestratorNamedOption[]
+  projects: OrchestratorNamedOption[]
+}
+
+export interface OrchestratorConnectionTargets {
+  connection_id: string
+  connection_name: string
+  driver: string
+  workspaces: OrchestratorWorkspaceTargets[]
+  error?: string
+}
+
+export interface DispatchOrchestratorTaskResult {
+  rendered: RenderedWorkflowSpec
+  dispatched: {
+    provider: string
+    workspace_id: string
+    workspace_name: string
+    external_issue_id: string
+    external_key: string
+    title: string
+    issue_status: string
+    agent_name?: string
+    project_name?: string
+    parent_key?: string
+    web_url?: string
+  }
+  external_run_id?: string
+  task_id?: string
+}
+
 export interface WorkflowTemplate {
   id: string
   name: string
   description: string
   builtin: boolean
+  source_kind?: 'builtin' | 'manual' | 'knowledge_base' | string
+  source_kb_id?: string
+  source_rel_path?: string
+  source_commit_sha?: string
+  readonly?: boolean
+  verification_status?: 'draft' | 'verified' | 'deprecated' | string
+  verified_at?: string
+  template_version?: string
+  contract_spec?: WorkflowTemplateContractSpec
   workspace_mode: 'readonly' | 'worktree' | string
   stages: string[]
   steps?: WorkflowStep[]

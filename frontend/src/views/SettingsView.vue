@@ -227,6 +227,15 @@ function cloneConfig(cfg: AppConfig): AppConfig {
       llm_route: 'digest',
     }
   }
+  if (!copy.workflow_template_sync) {
+    copy.workflow_template_sync = {
+      enabled: false,
+      knowledge_base_id: '',
+      path_prefix: 'Workflows/',
+      require_verified_status: true,
+      hide_builtin_templates: false,
+    }
+  }
   return copy
 }
 
@@ -715,6 +724,7 @@ async function saveSystem() {
       workflow: draft.value.workflow,
       progress_digest: normalizedDigest,
       auto_triage: draft.value.auto_triage,
+      workflow_template_sync: draft.value.workflow_template_sync,
     })
     draft.value = cloneConfig(updated)
     emit('updated', updated)
@@ -741,6 +751,26 @@ function removeDigestTime(index: number) {
   if (draft.value.progress_digest.daily_times.length <= 1) return
   draft.value.progress_digest.daily_times.splice(index, 1)
   draft.value.progress_digest.daily_time = draft.value.progress_digest.daily_times[0] || '18:30'
+}
+
+const syncingKBTemplates = ref(false)
+const kbTemplateSyncMsg = ref('')
+
+async function syncKBWorkflowTemplatesNow() {
+  if (!draft.value.workflow_template_sync?.knowledge_base_id) return
+  syncingKBTemplates.value = true
+  kbTemplateSyncMsg.value = ''
+  errMsg.value = ''
+  try {
+    await saveSystem()
+    const res = await api.syncKBWorkflowTemplates(true)
+    const errPart = res.errors?.length ? `，告警 ${res.errors.length} 条：${res.errors[0]}` : ''
+    kbTemplateSyncMsg.value = `同步完成（${res.path_prefix}）：扫描 ${res.scanned} 篇，新增 ${res.created} / 更新 ${res.updated} / 清理 ${res.removed}；已核验 ${res.verified_count}，草稿 ${res.draft_count}${errPart}`
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : '同步知识库模板失败'
+  } finally {
+    syncingKBTemplates.value = false
+  }
 }
 
 function addStatusRow() {
@@ -2074,6 +2104,58 @@ async function copySnippet(text: string, label: string) {
               />
             </label>
           </div>
+        </div>
+
+        <div v-if="draft.workflow_template_sync" class="sub-card stack">
+          <div class="row" style="justify-content: space-between; align-items: flex-start; gap: 12px">
+            <div>
+              <strong>知识库自动执行模板真源（单向同步 + 核验门禁）</strong>
+              <div class="muted" style="font-size: 12px">
+                从指定知识库目录单向同步 YAML Frontmatter + Markdown 执行模板，供 Agent 直跑、Multica 建单与 Lagrangian 自动执行四端统一校验与复用。
+              </div>
+            </div>
+            <button
+              class="ghost"
+              :disabled="syncingKBTemplates || !draft.workflow_template_sync.knowledge_base_id"
+              @click="syncKBWorkflowTemplatesNow"
+            >
+              {{ syncingKBTemplates ? '同步中...' : '立即同步模板' }}
+            </button>
+          </div>
+          <div class="row" style="gap: 16px; flex-wrap: wrap; align-items: flex-end">
+            <label class="row" style="gap: 8px; cursor: pointer; padding-bottom: 8px">
+              <input v-model="draft.workflow_template_sync.enabled" type="checkbox" style="width: auto" />
+              <span>启用知识库模板自动同步</span>
+            </label>
+            <label class="field" style="flex: 1; min-width: 220px">
+              <span>模板来源知识库</span>
+              <select v-model="draft.workflow_template_sync.knowledge_base_id">
+                <option value="">（未选择）</option>
+                <option v-for="kb in knowledgeBases" :key="kb.id" :value="kb.id">
+                  {{ kb.name }}（{{ kb.doc_count }} 篇）
+                </option>
+              </select>
+            </label>
+            <label class="field" style="width: 200px">
+              <span>目录前缀</span>
+              <input
+                v-model="draft.workflow_template_sync.path_prefix"
+                type="text"
+                placeholder="Workflows/"
+              />
+            </label>
+          </div>
+          <div class="row" style="gap: 20px; flex-wrap: wrap">
+            <label class="row" style="gap: 8px; cursor: pointer">
+              <input v-model="draft.workflow_template_sync.require_verified_status" type="checkbox" style="width: auto" />
+              <span>核验门禁：仅允许 <code>status: verified</code> 模板对外下发</span>
+            </label>
+            <label class="row" style="gap: 8px; cursor: pointer">
+              <input v-model="draft.workflow_template_sync.hide_builtin_templates" type="checkbox" style="width: auto" />
+              <span>隐藏 Lagrangian 默认内置模板（优先展示知识库模板）</span>
+            </label>
+          </div>
+          <div v-if="kbTemplateSyncMsg" class="muted" style="font-size: 12px">{{ kbTemplateSyncMsg }}</div>
         </div>
 
         <div class="muted" style="font-size: 12px">
