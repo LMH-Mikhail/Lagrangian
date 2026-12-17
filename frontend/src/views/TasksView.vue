@@ -1724,10 +1724,17 @@ async function unlinkAgentThread(threadId: string) {
               · 待合 MR {{ t.open_mr_count }}
             </span>
             <span
-              v-if="t.blocker || (t.subtask_blocked && t.subtask_blocked > 0)"
+              v-if="(t.blocker && t.blocker.trim()) || (t.live_snapshot?.blockers?.length || 0) > 0"
               style="color: var(--accent-rose)"
             >
               · 有阻塞
+            </span>
+            <span
+              v-else-if="t.subtask_blocked && t.subtask_blocked > 0"
+              style="color: var(--accent-amber, #d29922)"
+              title="任务主态势无阻塞，但子任务清单中仍有阻塞状态子项"
+            >
+              · 阻塞子项 {{ t.subtask_blocked }}
             </span>
           </div>
         </div>
@@ -1800,12 +1807,30 @@ async function unlinkAgentThread(threadId: string) {
               }}（{{ autoScopeActionLabel(detail.task.auto_scope.action_mode) }}）
             </span>
             <span v-for="tag in detail.task.tags || []" :key="tag" class="badge">#{{ tag }}</span>
-            <span v-if="detail.task.blocker" class="badge" style="color: var(--accent-rose)">
-              阻塞：{{ detail.task.blocker }}
-            </span>
-            <span v-if="detail.task.next_action" class="muted" style="font-size: 12.5px">
-              下一步：{{ detail.task.next_action }}
-            </span>
+          </div>
+          <div
+            v-if="detail.task.blocker && (!detail.task.live_snapshot || !(detail.task.live_snapshot.blockers?.length))"
+            style="
+              color: var(--accent-rose);
+              background: rgba(248, 81, 73, 0.08);
+              border: 1px solid rgba(248, 81, 73, 0.25);
+              border-radius: 8px;
+              padding: 6px 10px;
+              font-size: 12.5px;
+              line-height: 1.5;
+              white-space: normal;
+              overflow-wrap: anywhere;
+              word-break: break-word;
+            "
+          >
+            <strong>阻塞：</strong>{{ detail.task.blocker }}
+          </div>
+          <div
+            v-if="detail.task.next_action && !detail.task.live_snapshot"
+            class="muted"
+            style="font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere"
+          >
+            下一步：{{ detail.task.next_action }}
           </div>
           <p v-if="detail.task.description" class="task-desc-preview">
             {{ detail.task.description }}
