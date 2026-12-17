@@ -1508,9 +1508,16 @@ interface RunResultImageItem {
   url: string
 }
 
+interface RunFileDirEntry {
+  name: string
+  rel_path: string
+  kind: 'dir' | 'file'
+  size: number
+}
+
 interface RunFilePreviewState {
   open: boolean
-  kind: 'image' | 'text'
+  kind: 'image' | 'text' | 'dir'
   title: string
   rawPath: string
   relPath: string
@@ -1519,6 +1526,8 @@ interface RunFilePreviewState {
   loading: boolean
   error: string
   lines: string[]
+  entries: RunFileDirEntry[]
+  history: Array<{ rawPath: string; title: string }>
   targetLine: number
   truncated: boolean
   galleryIndex: number
@@ -1535,6 +1544,8 @@ const filePreview = ref<RunFilePreviewState>({
   loading: false,
   error: '',
   lines: [],
+  entries: [],
+  history: [],
   targetLine: 0,
   truncated: false,
   galleryIndex: -1,
@@ -1637,16 +1648,38 @@ watch(
 
 function closeRunFilePreview() {
   filePreview.value.open = false
+  filePreview.value.history = []
 }
 
-async function openRunFilePreview(rawPath: string, titleHint = '') {
+function formatRunFileSize(size: number): string {
+  if (!Number.isFinite(size) || size < 0) return ''
+  if (size < 1024) return `${size} B`
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
+  return `${(size / (1024 * 1024)).toFixed(2)} MB`
+}
+
+async function openRunFilePreview(
+  rawPath: string,
+  titleHint = '',
+  opts?: { pushHistory?: boolean; preserveHistory?: boolean },
+) {
   const runId = selectedDetail.value?.run.id
   if (!runId || !rawPath) return
   const img = isImagePath(rawPath)
   const galleryIdx = img ? resultImageGallery.value.findIndex((item) => item.rawPath === rawPath) : -1
-  const fallbackName = stripLineAnchor(rawPath).cleanPath.split('/').pop() || rawPath
+  const fallbackName = stripLineAnchor(rawPath).cleanPath.replace(/\/+$/, '').split('/').pop() || rawPath
   const openURL = runFileAccessURL(runId, rawPath, false)
   const downloadURL = runFileAccessURL(runId, rawPath, true)
+
+  let nextHistory: Array<{ rawPath: string; title: string }> = []
+  if (opts?.pushHistory && filePreview.value.open && filePreview.value.rawPath) {
+    nextHistory = [
+      ...filePreview.value.history,
+      { rawPath: filePreview.value.rawPath, title: filePreview.value.title },
+    ]
+  } else if (opts?.preserveHistory) {
+    nextHistory = [...filePreview.value.history]
+  }
 
   filePreview.value = {
     open: true,
@@ -1659,6 +1692,8 @@ async function openRunFilePreview(rawPath: string, titleHint = '') {
     loading: !img,
     error: '',
     lines: [],
+    entries: [],
+    history: nextHistory,
     targetLine: stripLineAnchor(rawPath).line,
     truncated: false,
     galleryIndex: galleryIdx,
@@ -1670,6 +1705,19 @@ async function openRunFilePreview(rawPath: string, titleHint = '') {
     const data = await api.getAutoRunFileText(runId, rawPath)
     filePreview.value.title = titleHint || data.filename || fallbackName
     filePreview.value.relPath = data.rel_path || data.filename || fallbackName
+    if (data.is_dir) {
+      filePreview.value.kind = 'dir'
+      const rawEntries = Array.isArray(data.entries) ? [...data.entries] : []
+      rawEntries.sort((a, b) => {
+        if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1
+        return a.name.localeCompare(b.name)
+      })
+      filePreview.value.entries = rawEntries
+      filePreview.value.lines = []
+      filePreview.value.truncated = false
+      filePreview.value.loading = false
+      return
+    }
     filePreview.value.lines = data.content ? data.content.split('\n') : []
     filePreview.value.targetLine = data.line || filePreview.value.targetLine
     filePreview.value.truncated = !!data.truncated
@@ -1682,6 +1730,16 @@ async function openRunFilePreview(rawPath: string, titleHint = '') {
   } catch (err) {
     filePreview.value.loading = false
     filePreview.value.error = err instanceof Error ? err.message : '读取文件失败'
+  }
+}
+
+function goBackRunFilePreview() {
+  if (!filePreview.value.history.length) return
+  const next = [...filePreview.value.history]
+  const prev = next.pop()
+  filePreview.value.history = next
+  if (prev) {
+    void openRunFilePreview(prev.rawPath, prev.title, { preserveHistory: true })
   }
 }
 
@@ -5357,6 +5415,14 @@ async function jumpToRunById(runId: string) {
           </div>
           <div class="row" style="gap: 6px; flex-shrink: 0">
             <button
+              v-if="filePreview.history.length > 0"
+              type="button"
+              class="ghost meta-copy-btn"
+              @click="goBackRunFilePreview"
+            >
+              ← 返回上级
+            </button>
+            <button
               v-if="filePreview.kind === 'image' && resultImageGallery.length > 1 && filePreview.galleryIndex >= 0"
               type="button"
               class="ghost meta-copy-btn"
@@ -5373,6 +5439,7 @@ async function jumpToRunById(runId: string) {
               下一张
             </button>
             <a
+              v-if="filePreview.kind !== 'dir'"
               :href="filePreview.openURL"
               target="_blank"
               rel="noopener noreferrer"
@@ -5381,6 +5448,7 @@ async function jumpToRunById(runId: string) {
               新标签打开
             </a>
             <a
+              v-if="filePreview.kind !== 'dir'"
               :href="filePreview.downloadURL"
               class="run-preview-action-link"
             >
@@ -5398,6 +5466,31 @@ async function jumpToRunById(runId: string) {
           </div>
           <div v-else-if="filePreview.error" class="run-preview-error">
             {{ filePreview.error }}
+          </div>
+          <div v-else-if="filePreview.kind === 'dir'" class="run-dir-viewer">
+            <div class="run-dir-hint muted">
+              共 {{ filePreview.entries.length }} 项，点击文件直接查看内容，点击子目录继续展开：
+            </div>
+            <div v-if="!filePreview.entries.length" class="muted" style="padding: 24px; text-align: center">
+              目录为空
+            </div>
+            <button
+              v-for="item in filePreview.entries"
+              :key="item.rel_path"
+              type="button"
+              class="run-dir-row"
+              @click="openRunFilePreview(item.rel_path, item.name, { pushHistory: true })"
+            >
+              <span class="run-dir-left">
+                <span class="badge" :class="item.kind === 'dir' ? 'run-dir-badge-dir' : ''">
+                  {{ item.kind === 'dir' ? '目录' : '文件' }}
+                </span>
+                <code class="run-dir-name">{{ item.name }}</code>
+              </span>
+              <span class="run-dir-right muted">
+                {{ item.kind === 'dir' ? '进入 →' : `${formatRunFileSize(item.size)} · 查看 →` }}
+              </span>
+            </button>
           </div>
           <div v-else-if="filePreview.kind === 'image'" class="run-preview-image-stage">
             <img
@@ -6972,6 +7065,56 @@ async function jumpToRunById(runId: string) {
   margin: 16px;
   border-radius: 8px;
   font-size: 13px;
+}
+.run-dir-viewer {
+  display: flex;
+  flex-direction: column;
+  padding: 12px 16px 16px;
+  gap: 6px;
+}
+.run-dir-hint {
+  font-size: 12px;
+  padding: 2px 2px 6px;
+}
+.run-dir-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.run-dir-row:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent-primary);
+}
+.run-dir-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.run-dir-name {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.run-dir-badge-dir {
+  color: var(--accent-primary);
+}
+.run-dir-right {
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .run-preview-image-stage {
   display: flex;

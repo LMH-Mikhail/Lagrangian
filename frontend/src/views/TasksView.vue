@@ -451,7 +451,8 @@ const runFileModal = reactive({
   error: '',
   content: '',
   isDir: false,
-  entries: [] as Array<{ name: string; rel_path: string; kind: string; size: number }>,
+  entries: [] as Array<{ name: string; rel_path: string; kind: 'dir' | 'file'; size: number }>,
+  history: [] as Array<{ rawPath: string; title: string }>,
   downloadURL: '',
 })
 
@@ -461,7 +462,20 @@ function extractRunIdFromProgress(p: ProgressEntry): string {
   return m ? m[0] : ''
 }
 
-async function openProgressRunFilePreview(runId: string, rawPath: string, titleHint = '') {
+async function openProgressRunFilePreview(
+  runId: string,
+  rawPath: string,
+  titleHint = '',
+  opts?: { pushHistory?: boolean; preserveHistory?: boolean },
+) {
+  if (opts?.pushHistory && runFileModal.open && runFileModal.rawPath) {
+    runFileModal.history = [
+      ...runFileModal.history,
+      { rawPath: runFileModal.rawPath, title: runFileModal.title },
+    ]
+  } else if (!opts?.preserveHistory) {
+    runFileModal.history = []
+  }
   runFileModal.open = true
   runFileModal.runId = runId
   runFileModal.rawPath = rawPath
@@ -475,22 +489,32 @@ async function openProgressRunFilePreview(runId: string, rawPath: string, titleH
   runFileModal.downloadURL = runFileAccessURL(runId, rawPath, true)
   try {
     const res = await api.getAutoRunFileText(runId, rawPath)
-    const anyRes = res as unknown as {
-      filename?: string
-      rel_path?: string
-      content?: string
-      is_dir?: boolean
-      entries?: Array<{ name: string; rel_path: string; kind: string; size: number }>
-    }
-    runFileModal.title = titleHint || anyRes.filename || rawPath
-    runFileModal.relPath = anyRes.rel_path || rawPath
-    runFileModal.content = anyRes.content || ''
-    runFileModal.isDir = !!anyRes.is_dir
-    runFileModal.entries = anyRes.entries || []
+    runFileModal.title = titleHint || res.filename || rawPath
+    runFileModal.relPath = res.rel_path || rawPath
+    runFileModal.content = res.content || ''
+    runFileModal.isDir = !!res.is_dir
+    const rawEntries = Array.isArray(res.entries) ? [...res.entries] : []
+    rawEntries.sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1
+      return a.name.localeCompare(b.name)
+    })
+    runFileModal.entries = rawEntries
   } catch (err) {
     runFileModal.error = err instanceof Error ? err.message : '读取运行产物失败'
   } finally {
     runFileModal.loading = false
+  }
+}
+
+function goBackProgressRunFilePreview() {
+  if (!runFileModal.history.length || !runFileModal.runId) return
+  const next = [...runFileModal.history]
+  const prev = next.pop()
+  runFileModal.history = next
+  if (prev) {
+    void openProgressRunFilePreview(runFileModal.runId, prev.rawPath, prev.title, {
+      preserveHistory: true,
+    })
   }
 }
 
@@ -3053,6 +3077,14 @@ async function unlinkAgentThread(threadId: string) {
             <code class="muted" style="font-size: 12px">{{ runFileModal.runId }} / {{ runFileModal.relPath }}</code>
           </div>
           <div class="row" style="gap: 6px">
+            <button
+              v-if="runFileModal.history.length > 0"
+              class="ghost"
+              style="font-size: 12px"
+              @click="goBackProgressRunFilePreview"
+            >
+              ← 返回上级
+            </button>
             <a
               v-if="!runFileModal.isDir && runFileModal.downloadURL"
               :href="runFileModal.downloadURL"
@@ -3079,7 +3111,7 @@ async function unlinkAgentThread(threadId: string) {
               :key="item.rel_path"
               class="row commit-row"
               style="justify-content: space-between; cursor: pointer"
-              @click="openProgressRunFilePreview(runFileModal.runId, item.rel_path, item.name)"
+              @click="openProgressRunFilePreview(runFileModal.runId, item.rel_path, item.name, { pushHistory: true })"
             >
               <div class="row" style="gap: 8px">
                 <span class="badge">{{ item.kind === 'dir' ? '目录' : '文件' }}</span>

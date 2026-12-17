@@ -1371,6 +1371,13 @@ export const api = {
       rel_path: string
       mime_type: string
       is_image: boolean
+      is_dir?: boolean
+      entries?: Array<{
+        name: string
+        rel_path: string
+        kind: 'dir' | 'file'
+        size: number
+      }>
       line: number
       content: string
       total_lines: number
