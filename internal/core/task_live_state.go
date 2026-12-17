@@ -567,7 +567,7 @@ func buildLiveStatePrompt(
 			if th.Ignored || written >= 6 {
 				continue
 			}
-			sn, ok := extractLiveStateThreadTimeline(ctx, store, th, taskTokens, startDate, endDate, 10, 420, 3600)
+			sn, ok := extractLiveStateThreadTimeline(ctx, store, th, taskTokens, startDate, endDate, 28, 280, 7200)
 			if !ok && strings.TrimSpace(th.Summary) == "" {
 				continue
 			}
@@ -618,7 +618,7 @@ func buildLiveStatePrompt(
 }
 要求：
 1. 绝不编造未出现的 MR、工单、提交或测试结果；
-2. 时间演化优先：严格以时间靠后的最新结论覆盖早期的「待修/未执行/阻塞」状态；若某问题或待办在后续时间点已确认修复、复测通过、回填完成或推送 MR，必须归入 completed_items 并将对应已有子任务（复用原 dedup_key）更新为 done，不得把过期的中间态留在 pending_items 或 blockers 中；
+2. 时间演化优先：严格以时间靠后的最新结论覆盖早期的「待修/未执行/阻塞」状态；若某问题或待办在后续时间点已确认修复、复测通过、回填完成、推送 MR，或用户明确决策「暂不处理 / 保持现有范围」，必须将对应已有子任务（复用原 dedup_key，勿改 locked=true 项）更新为 done 或 canceled，严禁把已闭环或明确暂不处理的历史中间态继续留在 pending_items、blockers 或 next_actions 中；
 3. 多主题对话聚焦：若关联对话中穿插了其他任务/模块的讨论，只提炼与当前主任务直接相关的结论；
 4. 子任务只提炼清晰、可追踪的独立事项（最多 8 条新增/更新），不要重复创建已有 mr:/issue:/branch: 子项。`)
 	return sb.String()
@@ -744,37 +744,51 @@ func extractLiveStateThreadTimeline(
 	}
 
 	if maxTurns <= 0 {
-		maxTurns = 10
+		maxTurns = 28
 	}
 	pickedIdx := map[int]bool{}
 	var picked []msgEntry
+	addEntry := func(e msgEntry) {
+		if pickedIdx[e.idx] || len(picked) >= maxTurns {
+			return
+		}
+		pickedIdx[e.idx] = true
+		picked = append(picked, e)
+	}
 
-	// 1. Prioritize the most recent turns that match the task's topic tokens
-	//    (walking newest -> oldest so final closure/fix conclusions are never dropped).
-	if len(taskTokens) > 0 {
-		for i := len(all) - 1; i >= 0 && len(picked) < maxTurns; i-- {
-			if all[i].topicHits >= 2 || (len(taskTokens) <= 2 && all[i].topicHits >= 1) {
-				picked = append(picked, all[i])
-				pickedIdx[all[i].idx] = true
+	// If the 7-day assistant timeline already fits within maxTurns, keep every
+	// turn contiguously (newest -> oldest) so follow-up push/confirm/decision
+	// turns that omit repeating the module name are NEVER severed from context.
+	if len(all) <= maxTurns {
+		for i := len(all) - 1; i >= 0; i-- {
+			addEntry(all[i])
+		}
+	} else {
+		// Always keep a contiguous recent tail (last 14 turns) for unbroken
+		// continuity of late-stage pushes, reviews, and decisions.
+		tailCount := maxTurns / 2
+		if tailCount < 10 {
+			tailCount = 10
+		}
+		for i := len(all) - 1; i >= 0 && len(picked) < tailCount; i-- {
+			addEntry(all[i])
+		}
+		// Fill remaining slots with earlier task-relevant turns AND their
+		// immediate next (+1) follow-up turn (e.g. writeback / push / decision).
+		if len(taskTokens) > 0 {
+			for i := len(all) - 1; i >= 0 && len(picked) < maxTurns; i-- {
+				if all[i].topicHits >= 2 || (len(taskTokens) <= 2 && all[i].topicHits >= 1) {
+					if i+1 < len(all) && len(picked) < maxTurns {
+						addEntry(all[i+1])
+					}
+					addEntry(all[i])
+				}
 			}
 		}
-	}
-
-	// 2. Always include the latest 2 turns as recency anchor (or backfill up to
-	//    maxTurns when a single-topic thread didn't repeat the title verbatim).
-	minRecent := 2
-	if len(picked) == 0 {
-		minRecent = maxTurns
-	}
-	recentAdded := 0
-	for i := len(all) - 1; i >= 0 && len(picked) < maxTurns && recentAdded < minRecent; i-- {
-		if pickedIdx[all[i].idx] {
-			recentAdded++
-			continue
+		// Backfill any remaining capacity with most recent unselected turns.
+		for i := len(all) - 1; i >= 0 && len(picked) < maxTurns; i-- {
+			addEntry(all[i])
 		}
-		picked = append(picked, all[i])
-		pickedIdx[all[i].idx] = true
-		recentAdded++
 	}
 
 	// 3. Enforce total rune budget favoring the NEWEST selected turns first,
