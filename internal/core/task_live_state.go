@@ -560,20 +560,21 @@ func buildLiveStatePrompt(
 	endDate := time.Now().Format("2006-01-02")
 	startDate := time.Now().AddDate(0, 0, -7).Format("2006-01-02")
 	if len(detail.AgentThreads) > 0 {
-		sb.WriteString("## 关联 AI 对话近期关键结论\n")
+		taskTokens := extractTaskTopicTokens(detail.Task.Title, detail.Task.ProductLine)
+		sb.WriteString("## 关联 AI 对话近期关键结论（按时间先后排列，后置结论覆盖早期中间态）\n")
 		written := 0
 		for _, th := range detail.AgentThreads {
 			if th.Ignored || written >= 6 {
 				continue
 			}
-			sn, _, ok := extractThreadPeriodHighlights(ctx, store, th, startDate, endDate, 2, 320, 760)
+			sn, ok := extractLiveStateThreadTimeline(ctx, store, th, taskTokens, startDate, endDate, 10, 420, 3600)
 			if !ok && strings.TrimSpace(th.Summary) == "" {
 				continue
 			}
 			if sn == "" {
-				sn = truncateRunes(strings.ReplaceAll(th.Summary, "\n", " "), 360)
+				sn = truncateRunes(strings.ReplaceAll(th.Summary, "\n", " "), 420)
 			}
-			sb.WriteString(fmt.Sprintf("- [%s] %s: %s\n", th.Source, truncateRunes(th.Title, 90), sn))
+			sb.WriteString(fmt.Sprintf("### [%s] %s\n%s\n", th.Source, truncateRunes(th.Title, 90), sn))
 			written++
 		}
 		sb.WriteString("\n")
@@ -615,8 +616,190 @@ func buildLiveStatePrompt(
     }
   ]
 }
-要求：绝不编造未出现的 MR、工单、提交或测试结果；子任务只提炼清晰、可追踪的独立事项（最多 8 条新增/更新），不要重复创建已有 mr:/issue:/branch: 子项。`)
+要求：
+1. 绝不编造未出现的 MR、工单、提交或测试结果；
+2. 时间演化优先：严格以时间靠后的最新结论覆盖早期的「待修/未执行/阻塞」状态；若某问题或待办在后续时间点已确认修复、复测通过、回填完成或推送 MR，必须归入 completed_items 并将对应已有子任务（复用原 dedup_key）更新为 done，不得把过期的中间态留在 pending_items 或 blockers 中；
+3. 多主题对话聚焦：若关联对话中穿插了其他任务/模块的讨论，只提炼与当前主任务直接相关的结论；
+4. 子任务只提炼清晰、可追踪的独立事项（最多 8 条新增/更新），不要重复创建已有 mr:/issue:/branch: 子项。`)
 	return sb.String()
+}
+
+// extractTaskTopicTokens derives neutral ASCII words and CJK bigrams from a
+// task's title and product line to prioritize relevant turns inside long
+// multi-topic agent threads without hardcoding any domain vocabulary.
+func extractTaskTopicTokens(title, productLine string) []string {
+	raw := strings.ToLower(strings.TrimSpace(title + " " + productLine))
+	if raw == "" {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(tok string) {
+		if tok == "" || seen[tok] {
+			return
+		}
+		seen[tok] = true
+		out = append(out, tok)
+	}
+
+	var asciiBuf strings.Builder
+	var cjkRunes []rune
+	flushASCII := func() {
+		if asciiBuf.Len() >= 2 {
+			add(asciiBuf.String())
+		}
+		asciiBuf.Reset()
+	}
+	flushCJK := func() {
+		for i := 0; i+1 < len(cjkRunes); i++ {
+			add(string(cjkRunes[i : i+2]))
+		}
+		cjkRunes = cjkRunes[:0]
+	}
+	for _, r := range raw {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_':
+			flushCJK()
+			asciiBuf.WriteRune(r)
+		case r >= 0x4e00 && r <= 0x9fff:
+			flushASCII()
+			cjkRunes = append(cjkRunes, r)
+		default:
+			flushASCII()
+			flushCJK()
+		}
+	}
+	flushASCII()
+	flushCJK()
+	return out
+}
+
+// extractLiveStateThreadTimeline builds a chronological, timestamped timeline of
+// recent assistant turns for live-state synthesis. Unlike daily progress digests
+// (which pick at most 2 snippets/day), this preserves late-stage closure turns
+// even inside long multi-topic threads where the very last turn switched topics.
+func extractLiveStateThreadTimeline(
+	ctx context.Context,
+	store *storage.Store,
+	th domain.AgentThread,
+	taskTokens []string,
+	startDate, endDate string,
+	maxTurns, maxRunesPerTurn, maxTotalRunes int,
+) (string, bool) {
+	if !threadOverlapsRange(th, startDate, endDate) {
+		return "", false
+	}
+	td, err := store.GetAgentThreadDetail(ctx, th.ID)
+	if err != nil || len(td.Messages) == 0 {
+		sum := strings.ReplaceAll(strings.TrimSpace(th.Summary), "\n", " ")
+		if sum == "" {
+			return "", false
+		}
+		return truncateRunes(sum, maxTotalRunes), true
+	}
+
+	type msgEntry struct {
+		idx        int
+		tsLabel    string
+		text       string
+		topicHits  int
+	}
+	var all []msgEntry
+	for i, m := range td.Messages {
+		mDate := localDateOfRFC3339("", m.OccurredAt)
+		if !dateInRange(mDate, startDate, endDate) {
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(m.Role)) != "assistant" {
+			continue
+		}
+		txt := strings.ReplaceAll(strings.TrimSpace(m.Content), "\n", " ")
+		if len([]rune(txt)) < 24 {
+			continue
+		}
+		low := strings.ToLower(txt)
+		hits := 0
+		for _, tok := range taskTokens {
+			if strings.Contains(low, tok) {
+				hits++
+			}
+		}
+		tsLabel := mDate
+		if !m.OccurredAt.IsZero() {
+			tsLabel = m.OccurredAt.Local().Format("01-02 15:04")
+		}
+		all = append(all, msgEntry{
+			idx:       i,
+			tsLabel:   tsLabel,
+			text:      txt,
+			topicHits: hits,
+		})
+	}
+	if len(all) == 0 {
+		sum := strings.ReplaceAll(strings.TrimSpace(th.Summary), "\n", " ")
+		if sum == "" {
+			return "", false
+		}
+		return truncateRunes(sum, maxTotalRunes), true
+	}
+
+	if maxTurns <= 0 {
+		maxTurns = 10
+	}
+	pickedIdx := map[int]bool{}
+	var picked []msgEntry
+
+	// 1. Prioritize the most recent turns that match the task's topic tokens
+	//    (walking newest -> oldest so final closure/fix conclusions are never dropped).
+	if len(taskTokens) > 0 {
+		for i := len(all) - 1; i >= 0 && len(picked) < maxTurns; i-- {
+			if all[i].topicHits >= 2 || (len(taskTokens) <= 2 && all[i].topicHits >= 1) {
+				picked = append(picked, all[i])
+				pickedIdx[all[i].idx] = true
+			}
+		}
+	}
+
+	// 2. Always include the latest 2 turns as recency anchor (or backfill up to
+	//    maxTurns when a single-topic thread didn't repeat the title verbatim).
+	minRecent := 2
+	if len(picked) == 0 {
+		minRecent = maxTurns
+	}
+	recentAdded := 0
+	for i := len(all) - 1; i >= 0 && len(picked) < maxTurns && recentAdded < minRecent; i-- {
+		if pickedIdx[all[i].idx] {
+			recentAdded++
+			continue
+		}
+		picked = append(picked, all[i])
+		pickedIdx[all[i].idx] = true
+		recentAdded++
+	}
+
+	// 3. Enforce total rune budget favoring the NEWEST selected turns first,
+	//    then sort chronologically (oldest -> newest) for clear temporal reading.
+	var budgeted []msgEntry
+	usedRunes := 0
+	for _, e := range picked {
+		snippet := truncateRunes(e.text, maxRunesPerTurn)
+		cost := len([]rune(snippet)) + 20
+		if maxTotalRunes > 0 && len(budgeted) > 0 && usedRunes+cost > maxTotalRunes {
+			break
+		}
+		e.text = snippet
+		budgeted = append(budgeted, e)
+		usedRunes += cost
+	}
+	sort.Slice(budgeted, func(i, j int) bool {
+		return budgeted[i].idx < budgeted[j].idx
+	})
+
+	lines := make([]string, 0, len(budgeted))
+	for _, e := range budgeted {
+		lines = append(lines, fmt.Sprintf("- [%s] %s", e.tsLabel, e.text))
+	}
+	return strings.Join(lines, "\n"), true
 }
 
 func extractJSONObject(raw string) string {

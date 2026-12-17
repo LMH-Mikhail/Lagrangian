@@ -308,3 +308,69 @@ func TestAutoTriageABCAndLiveSnapshotDebounce(t *testing.T) {
 		t.Fatalf("expected both support bucket (%v) and deliverable task (%v) created", foundSupport, foundGamma)
 	}
 }
+
+func TestLiveStateTimelinePreservesLatestTopicConclusions(t *testing.T) {
+	svc := setupAutoLinkTestService(t)
+	ctx := context.Background()
+	store, _, _ := svc.requireStore()
+
+	task, err := svc.CreateTask(ctx, CreateTaskInput{
+		Title:  "Alpha4.1.0告警中心适配",
+		Status: "in_progress",
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	baseTime := time.Now().UTC().Add(-4 * time.Hour)
+	ws := domain.WorkstationNode{
+		ID:              "ws-timeline",
+		Name:            "ws-timeline",
+		Mode:            "local_direct",
+		OS:              "darwin",
+		Arch:            "arm64",
+		LastHeartbeatAt: baseTime,
+		CreatedAt:       baseTime,
+	}
+	if err := store.UpsertWorkstation(ctx, ws); err != nil {
+		t.Fatalf("UpsertWorkstation: %v", err)
+	}
+
+	messages := []domain.AgentMessage{
+		{ID: uuid.NewString(), Seq: 1, Role: "assistant", Content: "告警中心第一轮排查：剩余 7 条用例未执行，存在 2 处告警误报待修复，4 条受前置条件限制。", OccurredAt: baseTime},
+		{ID: uuid.NewString(), Seq: 2, Role: "assistant", Content: "无关模块日常日志巡检记录，仅检查节点连通性与磁盘空间余量，无告警相关变更。", OccurredAt: baseTime.Add(15 * time.Minute)},
+		{ID: uuid.NewString(), Seq: 3, Role: "assistant", Content: "告警中心第二轮复测：已修复两项误报规则，3 条告警用例复测通过并回填测试平台成功。", OccurredAt: baseTime.Add(40 * time.Minute)},
+		{ID: uuid.NewString(), Seq: 4, Role: "assistant", Content: "告警中心第三轮验收：全部 14 条告警中心冒烟用例已全部验收通过并回读确认，3 个仓库 MR 已提交审查通过。", OccurredAt: baseTime.Add(90 * time.Minute)},
+		{ID: uuid.NewString(), Seq: 5, Role: "assistant", Content: "切回另一个独立模块的事务诊断用例 99999，当前镜像缺少兼容补丁导致事务验证阻塞。", OccurredAt: baseTime.Add(120 * time.Minute)},
+	}
+	th, _, _, err := store.UpsertAgentThreadWithEvidence(ctx, domain.AgentThread{
+		WorkstationID: ws.ID,
+		Source:        "codex",
+		ExternalID:    "ext-multi-topic-thread",
+		Title:         "多模块适配长对话",
+		Workspace:     "/tmp/repo",
+		Summary:       "告警中心与事务诊断多模块长对话",
+		MessageCount:  len(messages),
+		StartedAt:     baseTime,
+		UpdatedAt:     baseTime.Add(120 * time.Minute),
+		SyncedAt:      baseTime.Add(120 * time.Minute),
+	}, nil, messages)
+	if err != nil {
+		t.Fatalf("UpsertAgentThreadWithEvidence: %v", err)
+	}
+	if err := store.LinkTaskAgentThread(ctx, task.ID, th.ID); err != nil {
+		t.Fatalf("LinkTaskAgentThread: %v", err)
+	}
+
+	detail, err := svc.GetTaskDetail(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("GetTaskDetail: %v", err)
+	}
+	prompt := buildLiveStatePrompt(ctx, store, detail, detail.Subtasks, nil, []string{"in_progress", "in_review", "done"})
+	if !strings.Contains(prompt, "全部 14 条告警中心冒烟用例已全部验收通过") {
+		t.Fatalf("expected live-state prompt to preserve late-stage topic closure turn, got:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "时间演化优先") {
+		t.Fatalf("expected live-state prompt to include temporal override instruction")
+	}
+}
