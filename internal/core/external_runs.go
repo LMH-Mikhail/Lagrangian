@@ -224,11 +224,90 @@ func (s *Service) SyncExternalRuns(ctx context.Context, connectionID string) (do
 		}
 	}
 
-	if res.Fetched > 0 || len(res.Errors) > 0 {
-		log.Printf("[external_runs] conns=%d fetched=%d upserted=%d auto_linked=%d errors=%d",
-			res.Connections, res.Fetched, res.Upserted, res.AutoLinked, len(res.Errors))
+	reconciled := s.reconcileCrossScopeExternalRuns(ctx, store, activeTasks)
+	if res.Fetched > 0 || len(res.Errors) > 0 || reconciled > 0 {
+		log.Printf("[external_runs] conns=%d fetched=%d upserted=%d auto_linked=%d reconciled=%d errors=%d",
+			res.Connections, res.Fetched, res.Upserted, res.AutoLinked, reconciled, len(res.Errors))
 	}
 	return res, nil
+}
+
+// reconcileCrossScopeExternalRuns repairs historical auto-linked external runs
+// whose currently bound task has a hard product/version scope conflict (never
+// overriding manual links).
+func (s *Service) reconcileCrossScopeExternalRuns(ctx context.Context, store *storage.Store, tasks []domain.Task) int {
+	if len(tasks) == 0 {
+		return 0
+	}
+	knownScopes := map[string]bool{}
+	taskScopeByID := map[string][2]string{}
+	for _, t := range tasks {
+		sc, ver := extractScopePrefixAndVersion(t.Title, t.ProductLine)
+		taskScopeByID[t.ID] = [2]string{sc, ver}
+		if sc != "" {
+			knownScopes[sc] = true
+		}
+	}
+	if len(knownScopes) == 0 {
+		return 0
+	}
+	runs, err := store.ListExternalRuns(ctx, storage.ExternalRunFilter{Limit: 300})
+	if err != nil {
+		return 0
+	}
+	fixed := 0
+	affectedTasks := map[string]bool{}
+	for _, er := range runs {
+		if strings.TrimSpace(er.TaskID) == "" || er.LinkSource == "manual" {
+			continue
+		}
+		tv, exists := taskScopeByID[er.TaskID]
+		if !exists {
+			continue
+		}
+		recScopes, recVersions := detectRecordScopes(er.Title+" "+er.ProjectName, knownScopes)
+		if !externalRecordConflictsWithTask(recScopes, recVersions, tv[0], tv[1]) {
+			continue
+		}
+		oldTaskID := er.TaskID
+		newTaskID, newSource := resolveAutoLinkedTask(ctx, store, tasks, components.ExternalRunRecord{
+			ExternalKey:   er.ExternalKey,
+			ParentKey:     er.ParentKey,
+			ProjectName:   er.ProjectName,
+			Title:         er.Title,
+			ResultSummary: er.ResultSummary,
+		})
+		if newTaskID == oldTaskID {
+			newTaskID = ""
+			newSource = ""
+		}
+		if _, lerr := store.LinkExternalRunTask(ctx, er.ID, newTaskID, newSource); lerr == nil {
+			fixed++
+			affectedTasks[oldTaskID] = true
+			if newTaskID != "" {
+				affectedTasks[newTaskID] = true
+			}
+		}
+	}
+	for tid := range affectedTasks {
+		_, _ = s.SyncTaskDeterministicSubtasks(ctx, tid)
+	}
+	return fixed
+}
+
+func externalRecordConflictsWithTask(recScopes map[string]bool, recScopeVersions map[string]string, taskScope, taskVer string) bool {
+	if taskScope == "" || len(recScopes) == 0 {
+		return false
+	}
+	if !recScopes[taskScope] {
+		return true
+	}
+	if taskVer != "" {
+		if rv := recScopeVersions[taskScope]; rv != "" && rv != taskVer {
+			return true
+		}
+	}
+	return false
 }
 
 // resolveAutoLinkedTask performs conservative 2-tier task matching:
@@ -238,11 +317,40 @@ func (s *Service) SyncExternalRuns(ctx context.Context, connectionID string) (do
 // Returns ("", "") when no high-confidence match exists so unrelated runs stay
 // cleanly unlinked until the user optionally binds them.
 func resolveAutoLinkedTask(ctx context.Context, store *storage.Store, tasks []domain.Task, rec components.ExternalRunRecord) (string, string) {
-	if tid := store.FindLinkedTaskByExternalKey(ctx, rec.ExternalKey); tid != "" {
+	// Build generic scope prefixes from active tasks (product_line or leading ASCII identifier)
+	// so runs explicitly tagged with one product/version never cross-link into another
+	// (including rejecting previously mis-linked Tier-1 inherited keys).
+	knownScopes := map[string]bool{}
+	taskScopes := make([]string, len(tasks))
+	taskVersions := make([]string, len(tasks))
+	taskScopeByID := make(map[string][2]string, len(tasks))
+	for i, t := range tasks {
+		sc, ver := extractScopePrefixAndVersion(t.Title, t.ProductLine)
+		taskScopes[i] = sc
+		taskVersions[i] = ver
+		taskScopeByID[t.ID] = [2]string{sc, ver}
+		if sc != "" {
+			knownScopes[sc] = true
+		}
+	}
+	recScopes, recScopeVersions := detectRecordScopes(rec.Title+" "+rec.ProjectName, knownScopes)
+
+	isCompatibleTask := func(tid string) bool {
+		if tid == "" {
+			return false
+		}
+		tv, ok := taskScopeByID[tid]
+		if !ok {
+			return true
+		}
+		return !externalRecordConflictsWithTask(recScopes, recScopeVersions, tv[0], tv[1])
+	}
+
+	if tid := store.FindLinkedTaskByExternalKey(ctx, rec.ExternalKey); isCompatibleTask(tid) {
 		return tid, "auto"
 	}
 	if rec.ParentKey != "" {
-		if tid := store.FindLinkedTaskByExternalKey(ctx, rec.ParentKey); tid != "" {
+		if tid := store.FindLinkedTaskByExternalKey(ctx, rec.ParentKey); isCompatibleTask(tid) {
 			return tid, "auto"
 		}
 	}
@@ -253,21 +361,6 @@ func resolveAutoLinkedTask(ctx context.Context, store *storage.Store, tasks []do
 		return "", ""
 	}
 
-	// Build generic scope prefixes from active tasks (product_line or leading ASCII identifier)
-	// so runs explicitly tagged with one product/version never cross-link into another.
-	knownScopes := map[string]bool{}
-	taskScopes := make([]string, len(tasks))
-	taskVersions := make([]string, len(tasks))
-	for i, t := range tasks {
-		sc, ver := extractScopePrefixAndVersion(t.Title, t.ProductLine)
-		taskScopes[i] = sc
-		taskVersions[i] = ver
-		if sc != "" {
-			knownScopes[sc] = true
-		}
-	}
-	recScopes, recScopeVersions := detectRecordScopes(rec.Title+" "+rec.ProjectName, knownScopes)
-
 	bestTaskID := ""
 	bestScore := 0
 	secondScore := 0
@@ -275,15 +368,8 @@ func resolveAutoLinkedTask(ctx context.Context, store *storage.Store, tasks []do
 	for i, t := range tasks {
 		taskScope := taskScopes[i]
 		taskVer := taskVersions[i]
-		if taskScope != "" && len(recScopes) > 0 {
-			if !recScopes[taskScope] {
-				continue
-			}
-			if taskVer != "" {
-				if rv := recScopeVersions[taskScope]; rv != "" && rv != taskVer {
-					continue
-				}
-			}
+		if externalRecordConflictsWithTask(recScopes, recScopeVersions, taskScope, taskVer) {
+			continue
 		}
 
 		score := 0

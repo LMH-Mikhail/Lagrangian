@@ -334,6 +334,36 @@ func (s *Store) UpsertAutoTaskSubtask(ctx context.Context, st domain.TaskSubtask
 	return created, false, cerr
 }
 
+// PruneOrphanedAutoRuleSubtasksByPrefix removes non-locked auto_rule subtasks
+// under a task matching prefix (e.g. "extrun:") whose dedup_key is no longer in
+// keepKeys (for example after an external run is unlinked or moved to another task).
+func (s *Store) PruneOrphanedAutoRuleSubtasksByPrefix(ctx context.Context, taskID, prefix string, keepKeys map[string]bool) (int, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, dedup_key FROM task_subtasks
+		WHERE task_id = ? AND source = 'auto_rule' AND manual_locked = 0 AND deleted = 0 AND dedup_key LIKE ?
+	`, taskID, prefix+"%")
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var staleIDs []string
+	for rows.Next() {
+		var id, dk string
+		if err := rows.Scan(&id, &dk); err == nil {
+			if !keepKeys[dk] {
+				staleIDs = append(staleIDs, id)
+			}
+		}
+	}
+	removed := 0
+	for _, id := range staleIDs {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM task_subtasks WHERE id = ? AND task_id = ?`, id, taskID); err == nil {
+			removed++
+		}
+	}
+	return removed, nil
+}
+
 func (s *Store) SaveTaskLiveSnapshot(
 	ctx context.Context,
 	taskID string,

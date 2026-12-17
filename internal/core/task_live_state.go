@@ -286,6 +286,7 @@ func (s *Service) SyncTaskDeterministicSubtasks(ctx context.Context, taskID stri
 
 	// 4. Recent External Runs -> deterministic verification subtasks
 	cutoff := time.Now().AddDate(0, 0, -14)
+	activeExtRunKeys := map[string]bool{}
 	for _, er := range extRuns {
 		if !er.CreatedAt.IsZero() && er.CreatedAt.Before(cutoff) && er.SyncedAt.Before(cutoff) {
 			continue
@@ -297,6 +298,8 @@ func (s *Service) SyncTaskDeterministicSubtasks(ctx context.Context, taskID stri
 		if key == "" {
 			continue
 		}
+		dedupKey := "extrun:" + strings.ToLower(er.Provider) + ":" + strings.ToLower(key)
+		activeExtRunKeys[dedupKey] = true
 		status := "in_progress"
 		switch strings.ToLower(strings.TrimSpace(er.RunStatus)) {
 		case "succeeded":
@@ -316,7 +319,7 @@ func (s *Service) SyncTaskDeterministicSubtasks(ctx context.Context, taskID stri
 		}
 		if _, skipped, uerr := store.UpsertAutoTaskSubtask(ctx, domain.TaskSubtask{
 			TaskID:   detail.Task.ID,
-			DedupKey: "extrun:" + strings.ToLower(er.Provider) + ":" + strings.ToLower(key),
+			DedupKey: dedupKey,
 			Title:    title,
 			Category: "verification",
 			Status:   status,
@@ -332,6 +335,9 @@ func (s *Service) SyncTaskDeterministicSubtasks(ctx context.Context, taskID stri
 		}); uerr == nil && !skipped {
 			synced++
 		}
+	}
+	if pruned, perr := store.PruneOrphanedAutoRuleSubtasksByPrefix(ctx, detail.Task.ID, "extrun:", activeExtRunKeys); perr == nil {
+		synced += pruned
 	}
 
 	// Seed a baseline deterministic snapshot if task has never had a snapshot yet.
