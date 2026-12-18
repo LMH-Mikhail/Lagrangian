@@ -367,11 +367,12 @@ func (g *Gateway) ToolCatalog(allowWrite bool) []ToolSpec {
 		},
 		{
 			Name:        "lagrangian_dispatch_orchestrator_task",
-			Description: "基于已核验模板执行强入参校验与标准单据渲染，并直接向外部编排平台（如 Multica）创建自动执行任务，同时回写并关联至 Lagrangian 任务台账（需启用 allow_write）",
+			Description: "基于已核验模板执行强入参校验与标准单据渲染，并直接向外部编排平台（如 Multica）创建单条或批量（batch_items）独立自动执行任务，同时回写并关联至 Lagrangian 任务台账（需启用 allow_write）",
 			Write:       true,
 			InputSchema: objSchema(map[string]any{
 				"template_id":    propStr("模板 ID"),
-				"inputs":         map[string]any{"type": "object", "description": "模板输入参数键值对对象"},
+				"inputs":         map[string]any{"type": "object", "description": "模板输入参数键值对对象（批量模式时作为公共共享参数）"},
+				"batch_items":    map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "可选：批量拆单明细列表，每项与 inputs 合并后原子校验并各自独立建单"},
 				"title_override": propStr("可选：自定义任务标题"),
 				"connection_id":  propStr("可选：外部编排连接 ID 或名称（留空默认第一个启用连接）"),
 				"workspace":      propStr("可选：目标工作区名称/Slug/ID（留空使用模板或连接默认）"),
@@ -381,15 +382,17 @@ func (g *Gateway) ToolCatalog(allowWrite bool) []ToolSpec {
 				"priority":       propStr("可选：优先级"),
 				"status":         propStr("可选：初始状态"),
 				"task_id":        propStr("可选：需自动关联的 Lagrangian 任务 ID"),
-			}, []string{"template_id", "inputs"}),
+			}, []string{"template_id"}),
 		},
 		{
 			Name:        "lagrangian_create_auto_run",
-			Description: "基于已核验模板执行强入参校验与标准契约渲染，并在 Lagrangian Autonomous Runner 中入队自动执行任务（需启用 allow_write）",
+			Description: "基于已核验模板执行强入参校验与标准契约渲染，并在 Lagrangian Autonomous Runner 中入队单条或批量（batch_items）独立自动执行任务（需启用 allow_write）",
 			Write:       true,
 			InputSchema: objSchema(map[string]any{
 				"template_id":    propStr("模板 ID"),
-				"inputs":         map[string]any{"type": "object", "description": "模板输入参数键值对对象"},
+				"inputs":         map[string]any{"type": "object", "description": "模板输入参数键值对对象（批量模式时作为公共共享参数）"},
+				"batch_items":    map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "可选：批量拆单明细列表，每项与 inputs 合并后原子校验并拆为独立子任务（支持有工单与无工单混排）"},
+				"batch_mode":     propStr("可选：批量模式执行策略：parallel（默认，改码并行+环境锁串行）或 serial（整批串行）"),
 				"title_override": propStr("可选：自定义执行目标标题"),
 				"task_id":        propStr("可选：关联的 Lagrangian 任务 ID"),
 				"runner_id":      propStr("可选：指定执行器 Runner ID"),
@@ -398,7 +401,7 @@ func (g *Gateway) ToolCatalog(allowWrite bool) []ToolSpec {
 				"base_branch":    propStr("可选：基线分支名"),
 				"schedule_mode":  propStr("可选：immediate / window / scheduled"),
 				"scheduled_at":   propStr("可选：定时启动时间 RFC3339"),
-			}, []string{"template_id", "inputs"}),
+			}, []string{"template_id"}),
 		},
 	}
 
@@ -873,9 +876,11 @@ func (g *Gateway) callTool(ctx context.Context, name string, args map[string]any
 			return nil, errWriteDenied
 		}
 		rawInputs, _ := args["inputs"].(map[string]any)
+		batchItems := argObjectSlice(args, "batch_items")
 		res, issues, err := g.svc.DispatchWorkflowToOrchestrator(ctx, core.DispatchOrchestratorTaskRequest{
 			TemplateID:    argStr(args, "template_id"),
 			Inputs:        rawInputs,
+			BatchItems:    batchItems,
 			TitleOverride: argStr(args, "title_override"),
 			ConnectionID:  argStr(args, "connection_id"),
 			Workspace:     argStr(args, "workspace"),
@@ -902,9 +907,12 @@ func (g *Gateway) callTool(ctx context.Context, name string, args map[string]any
 			return nil, errWriteDenied
 		}
 		rawInputs, _ := args["inputs"].(map[string]any)
+		batchItems := argObjectSlice(args, "batch_items")
 		res, issues, err := g.svc.CreateAutoRunFromTemplate(ctx, core.CreateAutoRunFromTemplateRequest{
 			TemplateID:    argStr(args, "template_id"),
 			Inputs:        rawInputs,
+			BatchItems:    batchItems,
+			BatchMode:     argStr(args, "batch_mode"),
 			TitleOverride: argStr(args, "title_override"),
 			TaskID:        argStr(args, "task_id"),
 			RunnerID:      argStr(args, "runner_id"),
@@ -1378,6 +1386,20 @@ func argInt(args map[string]any, key string, fallback int) int {
 		return int(v)
 	}
 	return fallback
+}
+
+func argObjectSlice(args map[string]any, key string) []map[string]any {
+	raw, ok := args[key].([]any)
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(raw))
+	for _, item := range raw {
+		if m, ok := item.(map[string]any); ok {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 func inferAttachmentMime(filename string) string {

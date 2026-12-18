@@ -8,20 +8,20 @@ import "time"
 // When WorkflowTemplate.Steps is non-empty, the runner executes these steps in
 // exact user order instead of the fixed 8-stage preset pipeline.
 type WorkflowStep struct {
-	ID             string   `json:"id"`
-	Name           string   `json:"name"`
-	Kind           string   `json:"kind"` // "agent_prompt" | "shell_cmd" | "llm_review" | "scope_guard" | "deliver"
-	Prompt         string   `json:"prompt,omitempty"`
-	Commands       []string `json:"commands,omitempty"`
-	OnFailure      string   `json:"on_failure,omitempty"` // "abort" | "continue" | "retry_with_agent"
-	MaxRetries           int      `json:"max_retries,omitempty"`
-	TimeoutSec           int      `json:"timeout_sec,omitempty"`
-	InactivityTimeoutSec int      `json:"inactivity_timeout_sec,omitempty"` // 0 = inherit contract/template/runner default
-	SessionMode          string   `json:"session_mode,omitempty"`           // "" | "fresh" (default in per_step) | "reuse" (continue previous step's native CLI session)
-	DeliveryPolicy       string   `json:"delivery_policy,omitempty"`
-	RequireEnvLock bool     `json:"require_env_lock,omitempty"`
-	EnvLockKey     string   `json:"env_lock_key,omitempty"`
-	Enabled        bool     `json:"enabled"`
+	ID                   string   `json:"id" yaml:"id"`
+	Name                 string   `json:"name" yaml:"name"`
+	Kind                 string   `json:"kind" yaml:"kind"` // "agent_prompt" | "shell_cmd" | "llm_review" | "scope_guard" | "deliver"
+	Prompt               string   `json:"prompt,omitempty" yaml:"prompt,omitempty"`
+	Commands             []string `json:"commands,omitempty" yaml:"commands,omitempty"`
+	OnFailure            string   `json:"on_failure,omitempty" yaml:"on_failure,omitempty"` // "abort" | "continue" | "retry_with_agent"
+	MaxRetries           int      `json:"max_retries,omitempty" yaml:"max_retries,omitempty"`
+	TimeoutSec           int      `json:"timeout_sec,omitempty" yaml:"timeout_sec,omitempty"`
+	InactivityTimeoutSec int      `json:"inactivity_timeout_sec,omitempty" yaml:"inactivity_timeout_sec,omitempty"` // 0 = inherit contract/template/runner default
+	SessionMode          string   `json:"session_mode,omitempty" yaml:"session_mode,omitempty"`                     // "" | "fresh" (default in per_step) | "reuse" (continue previous step's native CLI session)
+	DeliveryPolicy       string   `json:"delivery_policy,omitempty" yaml:"delivery_policy,omitempty"`
+	RequireEnvLock       bool     `json:"require_env_lock,omitempty" yaml:"require_env_lock,omitempty"`
+	EnvLockKey           string   `json:"env_lock_key,omitempty" yaml:"env_lock_key,omitempty"`
+	Enabled              bool     `json:"enabled" yaml:"enabled"`
 }
 
 // WorkflowEndNodeID is the built-in terminal target ID allowing any conditional,
@@ -32,15 +32,15 @@ const WorkflowEndNodeID = "__end__"
 // (or from a WorkflowStep to WorkflowEndNodeID), enabling parallel fan-out/join,
 // conditional routing, early completion, and multi-step loops.
 type WorkflowEdge struct {
-	ID            string `json:"id"`
-	From          string `json:"from"`
-	To            string `json:"to"`
-	Kind          string `json:"kind,omitempty"`           // "always" | "on_success" | "on_failure" | "condition"
-	Label         string `json:"label,omitempty"`          // short label rendered on flow diagram
-	Condition     string `json:"condition,omitempty"`      // natural language condition for AI routing
-	IsLoop        bool   `json:"is_loop,omitempty"`        // true when edge loops back to an upstream/same step
-	MaxIterations int    `json:"max_iterations,omitempty"` // max loop traversals (default 3 when IsLoop)
-	OnLimit       string `json:"on_limit,omitempty"`       // "ask_human" (default) | "fail"
+	ID            string `json:"id" yaml:"id"`
+	From          string `json:"from" yaml:"from"`
+	To            string `json:"to" yaml:"to"`
+	Kind          string `json:"kind,omitempty" yaml:"kind,omitempty"`                     // "always" | "on_success" | "on_failure" | "condition"
+	Label         string `json:"label,omitempty" yaml:"label,omitempty"`                   // short label rendered on flow diagram
+	Condition     string `json:"condition,omitempty" yaml:"condition,omitempty"`           // natural language condition for AI routing
+	IsLoop        bool   `json:"is_loop,omitempty" yaml:"is_loop,omitempty"`               // true when edge loops back to an upstream/same step
+	MaxIterations int    `json:"max_iterations,omitempty" yaml:"max_iterations,omitempty"` // max loop traversals (default 3 when IsLoop)
+	OnLimit       string `json:"on_limit,omitempty" yaml:"on_limit,omitempty"`             // "ask_human" (default) | "fail"
 }
 
 // WorkflowInputField defines a strongly-typed input parameter declared by a
@@ -120,6 +120,8 @@ type RenderedWorkflowSpec struct {
 	Title              string                        `json:"title"`
 	ResolvedInputs     map[string]any                `json:"resolved_inputs"`
 	RenderedBody       string                        `json:"rendered_body"`
+	RenderedSteps      []WorkflowStep                `json:"rendered_steps,omitempty"`
+	RenderedEdges      []WorkflowEdge                `json:"rendered_edges,omitempty"`
 	ConcurrencyLock    string                        `json:"concurrency_lock,omitempty"`
 	MulticaHints       *WorkflowOrchestratorDefaults `json:"multica_hints,omitempty"`
 }

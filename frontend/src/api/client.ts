@@ -27,6 +27,7 @@ import type {
   CodeHostMR,
   CodeHostProject,
   CodeHostRemoteCommit,
+  CreateAutoRunFromTemplateResult,
   DispatchOrchestratorTaskResult,
   IntegrationConnection,
   IssueDetail,
@@ -1012,6 +1013,7 @@ export const api = {
     id: string,
     body: {
       inputs: Record<string, unknown>
+      batch_items?: Record<string, unknown>[]
       title_override?: string
       connection_id?: string
       workspace?: string
@@ -1034,6 +1036,8 @@ export const api = {
     id: string,
     body: {
       inputs: Record<string, unknown>
+      batch_items?: Record<string, unknown>[]
+      batch_mode?: 'parallel' | 'serial'
       title_override?: string
       task_id?: string
       runner_id?: string
@@ -1044,7 +1048,7 @@ export const api = {
       scheduled_at?: string
     },
   ) =>
-    request<{ rendered: RenderedWorkflowSpec; run: AutoRunDetail }>(
+    request<CreateAutoRunFromTemplateResult>(
       `/api/v1/runner/templates/${encodeURIComponent(id)}/create-run`,
       {
         method: 'POST',

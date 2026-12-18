@@ -2634,6 +2634,10 @@ async function syncKBTemplatesNow() {
 const contractDispatchTpl = ref<WorkflowTemplate | null>(null)
 const contractDispatchTarget = ref<'multica' | 'lagrangian_runner' | 'agent_direct'>('multica')
 const contractInputs = ref<Record<string, any>>({})
+const contractBatchEnabled = ref(false)
+const contractBatchMode = ref<'parallel' | 'serial'>('parallel')
+const contractBatchRows = ref<Record<string, any>[]>([])
+const contractBatchQuickPaste = ref('')
 const contractTitleOverride = ref('')
 const contractTaskId = ref('')
 const contractRunnerId = ref('')
@@ -2649,7 +2653,81 @@ const contractOrchParent = ref('')
 const contractRendered = ref<RenderedWorkflowSpec | null>(null)
 const contractIssues = ref<WorkflowValidationIssue[]>([])
 const contractBusy = ref(false)
-const contractResult = ref<{ msg: string; url?: string }>({ msg: '' })
+const contractResult = ref<{ msg: string; url?: string; links?: { label: string; url: string }[] }>({ msg: '' })
+
+const contractSharedFilledFields = computed(() => {
+  const filled = new Set<string>()
+  const tpl = contractDispatchTpl.value
+  for (const f of tpl?.contract_spec?.inputs || []) {
+    if (f.type === 'boolean') continue
+    const v = contractInputs.value[f.name]
+    if (v !== undefined && v !== null && String(v).trim() !== '') {
+      filled.add(f.name)
+    }
+  }
+  return filled
+})
+
+const contractBatchPrimaryField = computed(() => {
+  const inputs = contractDispatchTpl.value?.contract_spec?.inputs || []
+  return (
+    inputs.find((f) => f.required && f.type === 'string' && !contractSharedFilledFields.value.has(f.name)) ||
+    inputs.find((f) => f.required && f.type === 'string') ||
+    inputs.find((f) => f.type === 'string') ||
+    null
+  )
+})
+
+function makeEmptyBatchRow(tpl: WorkflowTemplate | null): Record<string, any> {
+  const row: Record<string, any> = {}
+  for (const f of tpl?.contract_spec?.inputs || []) {
+    if (f.type !== 'boolean') {
+      row[f.name] = ''
+    }
+  }
+  return row
+}
+
+function toggleContractBatch(enabled: boolean) {
+  contractBatchEnabled.value = enabled
+  if (enabled && contractBatchRows.value.length === 0) {
+    contractBatchRows.value = [makeEmptyBatchRow(contractDispatchTpl.value)]
+  }
+}
+
+function addContractBatchRow() {
+  contractBatchRows.value.push(makeEmptyBatchRow(contractDispatchTpl.value))
+}
+
+function removeContractBatchRow(idx: number) {
+  if (contractBatchRows.value.length <= 1) return
+  contractBatchRows.value.splice(idx, 1)
+}
+
+function applyBatchQuickPaste() {
+  const primary = contractBatchPrimaryField.value
+  if (!primary) return
+  const lines = contractBatchQuickPaste.value
+    .split(/[\r\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (!lines.length) return
+  const tpl = contractDispatchTpl.value
+  const generated = lines.map((line) => {
+    const row = makeEmptyBatchRow(tpl)
+    row[primary.name] = line
+    return row
+  })
+  const hasOnlyOneBlankRow =
+    contractBatchRows.value.length === 1 &&
+    Object.values(contractBatchRows.value[0]).every((v) => String(v || '').trim() === '')
+  if (hasOnlyOneBlankRow) {
+    contractBatchRows.value = generated
+  } else {
+    contractBatchRows.value.push(...generated)
+  }
+  contractBatchQuickPaste.value = ''
+}
 
 const activeOrchConn = computed(() =>
   contractOrchTargets.value.find((c) => c.connection_id === contractOrchConnId.value) ||
@@ -2676,6 +2754,10 @@ async function openContractDispatch(tpl: WorkflowTemplate) {
   contractRendered.value = null
   contractIssues.value = []
   contractResult.value = { msg: '' }
+  contractBatchEnabled.value = false
+  contractBatchMode.value = 'parallel'
+  contractBatchRows.value = [makeEmptyBatchRow(tpl)]
+  contractBatchQuickPaste.value = ''
   contractTitleOverride.value = ''
   contractTaskId.value = ''
   contractRepoPath.value = ''
@@ -2732,23 +2814,48 @@ async function openContractDispatch(tpl: WorkflowTemplate) {
   }
 }
 
-function buildNormalizedContractInputs(): Record<string, unknown> {
+function normalizeContractInputRecord(
+  source: Record<string, any>,
+  omitEmpty: boolean,
+): Record<string, unknown> {
   const tpl = contractDispatchTpl.value
   const out: Record<string, unknown> = {}
   for (const f of tpl?.contract_spec?.inputs || []) {
-    const raw = contractInputs.value[f.name]
+    const raw = source[f.name]
     if (f.type === 'string_list') {
-      out[f.name] = String(raw || '')
+      const list = String(raw || '')
         .split(/[\n,;]+/)
         .map((s) => s.trim())
         .filter(Boolean)
+      if (!omitEmpty || list.length > 0) {
+        out[f.name] = list
+      }
     } else if (f.type === 'number') {
-      out[f.name] = raw === '' || raw === null || raw === undefined ? '' : Number(raw)
+      if (raw === '' || raw === null || raw === undefined) {
+        if (!omitEmpty) out[f.name] = ''
+      } else {
+        out[f.name] = Number(raw)
+      }
+    } else if (f.type === 'boolean') {
+      if (raw !== undefined) {
+        out[f.name] = Boolean(raw)
+      }
     } else {
-      out[f.name] = raw
+      const text = raw === null || raw === undefined ? '' : String(raw)
+      if (!omitEmpty || text.trim() !== '') {
+        out[f.name] = text
+      }
     }
   }
   return out
+}
+
+function buildNormalizedContractInputs(): Record<string, unknown> {
+  return normalizeContractInputRecord(contractInputs.value, false)
+}
+
+function buildNormalizedBatchItems(): Record<string, unknown>[] {
+  return contractBatchRows.value.map((row) => normalizeContractInputRecord(row, true))
 }
 
 async function previewContractRender() {
@@ -2758,9 +2865,14 @@ async function previewContractRender() {
   contractIssues.value = []
   contractResult.value = { msg: '' }
   try {
+    const shared = buildNormalizedContractInputs()
+    const previewInputs =
+      contractBatchEnabled.value && contractBatchRows.value.length > 0
+        ? { ...shared, ...normalizeContractInputRecord(contractBatchRows.value[0], true) }
+        : shared
     const res = await api.renderWorkflowTemplate(tpl.id, {
       target: contractDispatchTarget.value,
-      inputs: buildNormalizedContractInputs(),
+      inputs: previewInputs,
       title_override: contractTitleOverride.value.trim() || undefined,
       allow_unverified: tpl.verification_status !== 'verified',
     })
@@ -2796,9 +2908,11 @@ async function submitContractDispatch() {
   contractResult.value = { msg: '' }
   try {
     const inputs = buildNormalizedContractInputs()
+    const batchItems = contractBatchEnabled.value ? buildNormalizedBatchItems() : undefined
     if (contractDispatchTarget.value === 'multica') {
       const res = await api.dispatchWorkflowToOrchestrator(tpl.id, {
         inputs,
+        batch_items: batchItems,
         title_override: contractTitleOverride.value.trim() || undefined,
         connection_id: contractOrchConnId.value || undefined,
         workspace: contractOrchWorkspace.value.trim() || undefined,
@@ -2808,15 +2922,29 @@ async function submitContractDispatch() {
         task_id: contractTaskId.value || undefined,
       })
       contractRendered.value = res.rendered
-      contractResult.value = {
-        msg: `已下发至 Multica：${res.dispatched.external_key || res.dispatched.external_issue_id}（${res.dispatched.title}）`,
-        url: res.dispatched.web_url,
+      if (res.batch_count && res.items?.length) {
+        contractResult.value = {
+          msg: `已批量下发 ${res.batch_count} 条独立任务至 Multica`,
+          links: res.items
+            .filter((it) => it.dispatched.web_url)
+            .map((it) => ({
+              label: it.dispatched.external_key || it.dispatched.title,
+              url: it.dispatched.web_url!,
+            })),
+        }
+      } else {
+        contractResult.value = {
+          msg: `已下发至 Multica：${res.dispatched.external_key || res.dispatched.external_issue_id}（${res.dispatched.title}）`,
+          url: res.dispatched.web_url,
+        }
       }
       notice.value = contractResult.value.msg
       await loadAll()
     } else if (contractDispatchTarget.value === 'lagrangian_runner') {
       const res = await api.createAutoRunFromTemplate(tpl.id, {
         inputs,
+        batch_items: batchItems,
+        batch_mode: batchItems ? contractBatchMode.value : undefined,
         title_override: contractTitleOverride.value.trim() || undefined,
         task_id: contractTaskId.value || undefined,
         runner_id: contractRunnerId.value || undefined,
@@ -2824,8 +2952,15 @@ async function submitContractDispatch() {
         base_branch: contractBaseBranch.value.trim() || undefined,
       })
       contractRendered.value = res.rendered
-      contractResult.value = {
-        msg: `已入队 Lagrangian 自动执行：${res.rendered.title || res.run.run.id}`,
+      if (res.batch_count && res.batch_count > 0) {
+        const modeLabel = res.batch_mode === 'serial' ? '整批串行' : '改码并行 + 环境锁串行'
+        contractResult.value = {
+          msg: `已批量拆单入队 ${res.batch_count} 条独立任务（批次 ${res.batch_id} · ${modeLabel}）`,
+        }
+      } else {
+        contractResult.value = {
+          msg: `已入队 Lagrangian 自动执行：${res.rendered.title || res.run.run.id}`,
+        }
       }
       notice.value = contractResult.value.msg
       await loadAll()
@@ -5084,10 +5219,49 @@ async function jumpToRunById(runId: string) {
                 </select>
               </label>
               <label class="field" style="min-width: 220px; flex: 1">
-                <span>关联 Lagrangian 任务（可选）</span>
+                <span>
+                  关联 Lagrangian 任务
+                  <span v-if="contractDispatchTarget === 'lagrangian_runner'" style="color: #f85149; margin-left: 4px">* 必填</span>
+                  <span v-else>（可选）</span>
+                </span>
                 <select v-model="contractTaskId">
-                  <option value="">（不指定，交由自动归类关联）</option>
+                  <option value="">
+                    {{ contractDispatchTarget === 'lagrangian_runner' ? '（请选择关联任务）' : '（不指定，交由自动归类关联）' }}
+                  </option>
                   <option v-for="tk in tasks" :key="tk.id" :value="tk.id">{{ tk.title }}</option>
+                </select>
+              </label>
+            </div>
+
+            <!-- Single vs Batch Dispatch Mode -->
+            <div v-if="contractDispatchTpl.contract_spec?.inputs?.length" class="row" style="gap: 10px; align-items: center; flex-wrap: wrap">
+              <div class="row" style="gap: 6px">
+                <button
+                  type="button"
+                  :class="contractBatchEnabled ? 'ghost' : 'primary'"
+                  style="padding: 4px 10px; font-size: 12px"
+                  @click="toggleContractBatch(false)"
+                >
+                  单条发起
+                </button>
+                <button
+                  type="button"
+                  :class="contractBatchEnabled ? 'primary' : 'ghost'"
+                  style="padding: 4px 10px; font-size: 12px"
+                  @click="toggleContractBatch(true)"
+                >
+                  批量拆单（混排多条独立任务）
+                </button>
+              </div>
+              <label
+                v-if="contractBatchEnabled && contractDispatchTarget === 'lagrangian_runner'"
+                class="row"
+                style="gap: 6px; font-size: 12px"
+              >
+                <span class="muted">批次执行策略：</span>
+                <select v-model="contractBatchMode" style="width: auto; padding: 4px 8px; font-size: 12px">
+                  <option value="parallel">改码并行 + 环境锁串行（默认）</option>
+                  <option value="serial">整批串行</option>
                 </select>
               </label>
             </div>
@@ -5099,7 +5273,9 @@ async function jumpToRunById(runId: string) {
 
             <!-- Dynamic typed inputs from contract_spec.inputs -->
             <div v-if="contractDispatchTpl.contract_spec?.inputs?.length" class="sub-card stack" style="gap: 10px">
-              <strong>模板必填/可选入参（提交前强校验）</strong>
+              <strong>
+                {{ contractBatchEnabled ? '公共共享入参（整批复用；留空字段在下方逐条填写）' : '模板必填/可选入参（提交前强校验）' }}
+              </strong>
               <div
                 v-for="field in contractDispatchTpl.contract_spec.inputs"
                 :key="field.name"
@@ -5108,7 +5284,8 @@ async function jumpToRunById(runId: string) {
                 <span>
                   {{ field.label || field.name }}
                   <code style="font-size: 11px; margin-left: 4px">{{ field.name }}</code>
-                  <span v-if="field.required" style="color: #f85149; margin-left: 4px">* 必填</span>
+                  <span v-if="field.required && !contractBatchEnabled" style="color: #f85149; margin-left: 4px">* 必填</span>
+                  <span v-else-if="field.required && contractBatchEnabled" class="muted" style="font-size: 11px; margin-left: 4px">（公共留空则逐条必填）</span>
                 </span>
                 <select v-if="field.type === 'enum'" v-model="contractInputs[field.name]">
                   <option value="">（请选择）</option>
@@ -5139,6 +5316,100 @@ async function jumpToRunById(runId: string) {
                 <span v-if="field.description && field.type !== 'boolean'" class="muted" style="font-size: 11.5px">
                   {{ field.description }}
                 </span>
+              </div>
+            </div>
+
+            <!-- Batch Items Per-Row Editor -->
+            <div v-if="contractBatchEnabled && contractDispatchTpl.contract_spec?.inputs?.length" class="sub-card stack" style="gap: 10px">
+              <div class="row" style="justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px">
+                <strong>逐条任务明细（共 {{ contractBatchRows.length }} 条 · 原子校验后拆成独立子任务）</strong>
+                <button type="button" class="ghost" style="padding: 4px 10px; font-size: 12px" @click="addContractBatchRow">
+                  + 添加一条
+                </button>
+              </div>
+              <div v-if="contractBatchPrimaryField" class="row" style="gap: 8px; align-items: flex-end">
+                <label class="field" style="flex: 1">
+                  <span style="font-size: 12px">快捷批量生成（每行 1 个「{{ contractBatchPrimaryField.label || contractBatchPrimaryField.name }}」）</span>
+                  <textarea
+                    v-model="contractBatchQuickPaste"
+                    rows="2"
+                    :placeholder="`每行粘贴一个，例如：\n${contractBatchPrimaryField.placeholder || 'ITEM-1'}`"
+                  />
+                </label>
+                <button
+                  type="button"
+                  class="ghost"
+                  style="padding: 6px 10px; font-size: 12px; white-space: nowrap"
+                  @click="applyBatchQuickPaste"
+                >
+                  按行生成明细
+                </button>
+              </div>
+              <div
+                v-for="(row, rIdx) in contractBatchRows"
+                :key="rIdx"
+                class="card stack"
+                style="gap: 8px; padding: 10px"
+              >
+                <div class="row" style="justify-content: space-between; align-items: center">
+                  <strong style="font-size: 12.5px">第 {{ rIdx + 1 }} 条</strong>
+                  <button
+                    v-if="contractBatchRows.length > 1"
+                    type="button"
+                    class="ghost"
+                    style="padding: 2px 8px; font-size: 11.5px; color: #f85149"
+                    @click="removeContractBatchRow(rIdx)"
+                  >
+                    删除
+                  </button>
+                </div>
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px">
+                  <div
+                    v-for="field in contractDispatchTpl.contract_spec.inputs.filter((f) => f.type !== 'boolean' && !contractSharedFilledFields.has(f.name))"
+                    :key="field.name"
+                    class="field"
+                  >
+                    <span style="font-size: 12px">
+                      {{ field.label || field.name }}
+                      <span v-if="field.required" style="color: #f85149; margin-left: 2px">*</span>
+                    </span>
+                    <select v-if="field.type === 'enum'" v-model="row[field.name]">
+                      <option value="">（沿用公共/默认）</option>
+                      <option v-for="opt in field.options || []" :key="opt" :value="opt">{{ opt }}</option>
+                    </select>
+                    <textarea
+                      v-else-if="field.type === 'string_list'"
+                      v-model="row[field.name]"
+                      rows="1"
+                      :placeholder="field.placeholder || '留空沿用公共入参'"
+                    />
+                    <input
+                      v-else-if="field.type === 'number'"
+                      v-model="row[field.name]"
+                      type="number"
+                      :placeholder="field.placeholder || '留空沿用公共入参'"
+                    />
+                    <input
+                      v-else
+                      v-model="row[field.name]"
+                      type="text"
+                      :placeholder="field.placeholder || '留空沿用公共入参'"
+                    />
+                  </div>
+                </div>
+                <details v-if="contractSharedFilledFields.size > 0" style="font-size: 12px">
+                  <summary class="muted" style="cursor: pointer">覆盖已填公共入参（{{ contractSharedFilledFields.size }} 项）</summary>
+                  <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px; margin-top: 8px">
+                    <div
+                      v-for="field in contractDispatchTpl.contract_spec.inputs.filter((f) => f.type !== 'boolean' && contractSharedFilledFields.has(f.name))"
+                      :key="field.name"
+                      class="field"
+                    >
+                      <span style="font-size: 11.5px">{{ field.label || field.name }}</span>
+                      <input v-model="row[field.name]" type="text" placeholder="留空沿用公共入参" />
+                    </div>
+                  </div>
+                </details>
               </div>
             </div>
 
@@ -5248,11 +5519,24 @@ async function jumpToRunById(runId: string) {
             <!-- Dispatch Success -->
             <div
               v-if="contractResult.msg"
-              class="card row"
-              style="border-color: rgba(63,185,80,0.6); background: rgba(63,185,80,0.08); justify-content: space-between"
+              class="card stack"
+              style="border-color: rgba(63,185,80,0.6); background: rgba(63,185,80,0.08); gap: 6px"
             >
-              <span style="color: #7ee787; font-size: 12.5px">{{ contractResult.msg }}</span>
-              <a v-if="contractResult.url" :href="contractResult.url" target="_blank" rel="noopener">打开 Multica 任务 →</a>
+              <div class="row" style="justify-content: space-between; gap: 8px; flex-wrap: wrap">
+                <span style="color: #7ee787; font-size: 12.5px">{{ contractResult.msg }}</span>
+                <a v-if="contractResult.url" :href="contractResult.url" target="_blank" rel="noopener">打开 Multica 任务 →</a>
+              </div>
+              <div v-if="contractResult.links?.length" class="row" style="gap: 8px; flex-wrap: wrap; font-size: 12px">
+                <a
+                  v-for="(lk, lIdx) in contractResult.links"
+                  :key="lIdx"
+                  :href="lk.url"
+                  target="_blank"
+                  rel="noopener"
+                >
+                  {{ lk.label }} →
+                </a>
+              </div>
             </div>
 
             <!-- Rendered preview -->
@@ -5266,7 +5550,7 @@ async function jumpToRunById(runId: string) {
 
             <div class="row" style="justify-content: flex-end; gap: 8px">
               <button class="ghost" :disabled="contractBusy" @click="previewContractRender">
-                {{ contractBusy ? '校验中...' : '校验并预览标准单' }}
+                {{ contractBusy ? '校验中...' : contractBatchEnabled ? '校验并预览第 1 条' : '校验并预览标准单' }}
               </button>
               <button
                 v-if="contractDispatchTarget !== 'agent_direct'"
@@ -5278,8 +5562,12 @@ async function jumpToRunById(runId: string) {
                   contractBusy
                     ? '下发中...'
                     : contractDispatchTarget === 'multica'
-                      ? '校验并直接下发到 Multica'
-                      : '校验并启动 Lagrangian 执行'
+                      ? contractBatchEnabled
+                        ? `校验并批量下发 ${contractBatchRows.length} 条至 Multica`
+                        : '校验并直接下发到 Multica'
+                      : contractBatchEnabled
+                        ? `校验并批量拆单入队 ${contractBatchRows.length} 条`
+                        : '校验并启动 Lagrangian 执行'
                 }}
               </button>
             </div>

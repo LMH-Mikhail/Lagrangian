@@ -1075,6 +1075,21 @@ export interface DispatchOrchestratorTaskResult {
   }
   external_run_id?: string
   task_id?: string
+  batch_count?: number
+  items?: DispatchOrchestratorTaskResult[]
+}
+
+export interface CreateAutoRunFromTemplateResult {
+  rendered: RenderedWorkflowSpec
+  run: AutoRunDetail
+  batch_id?: string
+  batch_mode?: 'parallel' | 'serial' | string
+  batch_count?: number
+  items?: Array<{
+    index: number
+    rendered: RenderedWorkflowSpec
+    run: AutoRunDetail
+  }>
 }
 
 export interface WorkflowTemplate {

@@ -307,3 +307,209 @@ inputs:
 		t.Fatalf("expected dispatched external run to sync deterministic subtask, err=%v subs=%+v", err, subs)
 	}
 }
+
+func TestCreateAutoRunFromTemplateMixedBatchAndEnvLock(t *testing.T) {
+	ctx := context.Background()
+	svc := setupAutoLinkTestService(t)
+
+	kbDir := t.TempDir()
+	wfDir := filepath.Join(kbDir, "Workflows")
+	if err := os.MkdirAll(wfDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tplDoc := `---
+id: bugfix-batch-test
+name: 缺陷修复测试模板
+status: current
+verification_status: verified
+targets:
+  - agent_direct
+  - multica
+  - lagrangian_runner
+title_template: "缺陷修复｜{{issue_key}} {{defect_summary}}（基线 {{base_branch}}）"
+inputs:
+  - name: issue_key
+    label: 工单编号
+    type: string
+    required: true
+  - name: base_branch
+    label: 基线分支
+    type: string
+    required: true
+  - name: test_env_web
+    label: 测试环境白屏地址
+    type: string
+    required: true
+    pattern: "^https?://.+"
+  - name: defect_summary
+    label: 缺陷现象简述
+    type: string
+    required: false
+guardrails:
+  concurrency_lock: "env:{{test_env_web}}"
+runner_defaults:
+  workspace_mode: worktree
+  max_diff_files: 60
+  max_diff_lines: 5000
+  timeout_sec: 7200
+  delivery_policy: auto_push_branch
+  steps:
+    - id: step-reproduce
+      name: 环境复现
+      kind: agent_prompt
+      prompt: "复现 {{issue_key}} 于 {{test_env_web}}"
+      require_env_lock: true
+      on_failure: abort
+      enabled: true
+    - id: step-fix
+      name: 架构契合修复
+      kind: agent_prompt
+      prompt: "修复 {{issue_key}}（{{defect_summary}}）"
+      on_failure: abort
+      enabled: true
+    - id: step-retest
+      name: 换镜像重测
+      kind: agent_prompt
+      prompt: "验证 {{issue_key}}"
+      require_env_lock: true
+      on_failure: abort
+      enabled: true
+  edges:
+    - id: e1
+      from: step-reproduce
+      to: step-fix
+      kind: always
+    - id: e2
+      from: step-fix
+      to: step-retest
+      kind: always
+    - id: e3
+      from: step-retest
+      to: step-fix
+      kind: on_failure
+      is_loop: true
+      max_iterations: 3
+      on_limit: ask_human
+---
+
+# 缺陷修复测试模板
+
+执行修复 {{issue_key}}。
+`
+	if err := os.WriteFile(filepath.Join(wfDir, "bugfix-batch-test.md"), []byte(tplDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	kb, err := svc.CreateKnowledgeBase(ctx, CreateKnowledgeBaseInput{
+		Name:       "BatchKB",
+		SourceType: "local_dir",
+		Location:   kbDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wcfg := config.WorkflowTemplateSyncConfig{
+		Enabled:               true,
+		KnowledgeBaseID:       kb.ID,
+		PathPrefix:            "Workflows/",
+		RequireVerifiedStatus: true,
+	}
+	if _, err := svc.UpdateSystemConfig(SystemConfigPatch{WorkflowTemplateSync: &wcfg}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SyncWorkflowTemplatesFromKB(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify YAML tags on WorkflowStep and WorkflowEdge parsed cleanly
+	store, _, _ := svc.requireStore()
+	savedTpl, err := store.GetWorkflowTemplate(ctx, "bugfix-batch-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(savedTpl.Steps) != 3 || !savedTpl.Steps[0].RequireEnvLock || savedTpl.Steps[1].RequireEnvLock || !savedTpl.Steps[2].RequireEnvLock {
+		t.Fatalf("expected require_env_lock preserved on steps 0 & 2, got %+v", savedTpl.Steps)
+	}
+	if savedTpl.Steps[0].OnFailure != "abort" {
+		t.Fatalf("expected on_failure=abort, got %q", savedTpl.Steps[0].OnFailure)
+	}
+	if len(savedTpl.Edges) != 3 || !savedTpl.Edges[2].IsLoop || savedTpl.Edges[2].MaxIterations != 3 || savedTpl.Edges[2].OnLimit != "ask_human" {
+		t.Fatalf("expected edge YAML fields preserved, got %+v", savedTpl.Edges)
+	}
+
+	task, err := svc.CreateTask(ctx, CreateTaskInput{Title: "QDM 缺陷修复批次", Status: "in_progress"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Atomic validation failure: item #2 missing issue_key must create 0 runs
+	_, badIssues, err := svc.CreateAutoRunFromTemplate(ctx, CreateAutoRunFromTemplateRequest{
+		TemplateID: "bugfix-batch-test",
+		TaskID:     task.ID,
+		Inputs: map[string]any{
+			"base_branch":  "dev-4.2.0",
+			"test_env_web": "http://example-host:21080",
+		},
+		BatchItems: []map[string]any{
+			{"issue_key": "DEMO-101"},
+			{"defect_summary": "缺少工单号"},
+		},
+	})
+	if err == nil || len(badIssues) == 0 || !strings.Contains(badIssues[0].Message, "第 2 条") {
+		t.Fatalf("expected atomic batch validation failure on item 2, got err=%v issues=%+v", err, badIssues)
+	}
+	runsAfterFail, err := store.ListAutoRuns(ctx, "", "", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runsAfterFail) != 0 {
+		t.Fatalf("expected 0 runs after failed batch validation, got %d", len(runsAfterFail))
+	}
+
+	// Mixed batch: 1 real Jira issue (no summary) + 2 no-issue items with distinct summaries
+	res, issues, err := svc.CreateAutoRunFromTemplate(ctx, CreateAutoRunFromTemplateRequest{
+		TemplateID: "bugfix-batch-test",
+		TaskID:     task.ID,
+		Inputs: map[string]any{
+			"base_branch":  "dev-4.2.0",
+			"test_env_web": "http://example-host:21080",
+		},
+		BatchItems: []map[string]any{
+			{"issue_key": "DEMO-101"},
+			{"issue_key": "QDM-000", "defect_summary": "告警列表分页错乱"},
+			{"issue_key": "QDM-000", "defect_summary": "报告导出乱码"},
+		},
+	})
+	if err != nil || len(issues) != 0 {
+		t.Fatalf("expected mixed batch creation success, got err=%v issues=%+v", err, issues)
+	}
+	if res.BatchID == "" || res.BatchMode != "parallel" || res.BatchCount != 3 || len(res.Items) != 3 {
+		t.Fatalf("unexpected batch metadata: id=%q mode=%q count=%d items=%d", res.BatchID, res.BatchMode, res.BatchCount, len(res.Items))
+	}
+	if res.Items[0].Rendered.Title != "缺陷修复｜DEMO-101（基线 dev-4.2.0）" {
+		t.Fatalf("unexpected title for Jira item with omitted summary: %q", res.Items[0].Rendered.Title)
+	}
+	if res.Items[1].Rendered.Title != "缺陷修复｜QDM-000 告警列表分页错乱（基线 dev-4.2.0）" {
+		t.Fatalf("unexpected title for -000 item 1: %q", res.Items[1].Rendered.Title)
+	}
+	if res.Items[2].Rendered.Title != "缺陷修复｜QDM-000 报告导出乱码（基线 dev-4.2.0）" {
+		t.Fatalf("unexpected title for -000 item 2: %q", res.Items[2].Rendered.Title)
+	}
+	for i, it := range res.Items {
+		c := it.Run.Run.Contract
+		if c.BatchID != res.BatchID || c.BatchMode != "parallel" {
+			t.Fatalf("item %d missing batch metadata: %+v", i, c)
+		}
+		if c.TargetEnv != "env:http://example-host:21080" {
+			t.Fatalf("item %d unexpected TargetEnv: %q", i, c.TargetEnv)
+		}
+		if len(c.Steps) != 3 || !c.Steps[0].RequireEnvLock || !c.Steps[2].RequireEnvLock {
+			t.Fatalf("item %d missing interpolated env-locked steps: %+v", i, c.Steps)
+		}
+		if strings.Contains(c.Steps[0].Prompt, "{{issue_key}}") {
+			t.Fatalf("item %d step prompt not interpolated: %q", i, c.Steps[0].Prompt)
+		}
+		if len(c.Edges) != 3 || !c.Edges[2].IsLoop {
+			t.Fatalf("item %d missing edges: %+v", i, c.Edges)
+		}
+	}
+}

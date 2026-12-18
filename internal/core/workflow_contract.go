@@ -158,7 +158,7 @@ func (s *Service) ValidateAndRenderWorkflowTemplate(
 	// Interpolate placeholders & catch unresolved variables
 	var unresolved []string
 	seenUnresolved := map[string]bool{}
-	interpolate := func(text string) string {
+	interpolateWithOptional := func(text, optionalFallback string) string {
 		if text == "" {
 			return ""
 		}
@@ -172,7 +172,7 @@ func (s *Service) ValidateAndRenderWorkflowTemplate(
 				return val
 			}
 			if optionalDeclared[key] {
-				return "（未指定）"
+				return optionalFallback
 			}
 			// Ignore known internal Runner template tokens when rendering for lagrangian_runner
 			if target == "lagrangian_runner" && isRunnerBuiltinVar(key) {
@@ -185,6 +185,9 @@ func (s *Service) ValidateAndRenderWorkflowTemplate(
 			return match
 		})
 	}
+	interpolate := func(text string) string {
+		return interpolateWithOptional(text, "（未指定）")
+	}
 
 	title := strings.TrimSpace(req.TitleOverride)
 	if title == "" {
@@ -193,7 +196,7 @@ func (s *Service) ValidateAndRenderWorkflowTemplate(
 			tplTitle = strings.TrimSpace(spec.MulticaDefaults.TitleTemplate)
 		}
 		if tplTitle != "" {
-			title = interpolate(tplTitle)
+			title = cleanRenderedTitle(interpolateWithOptional(tplTitle, ""))
 		}
 	}
 	if title == "" {
@@ -210,6 +213,22 @@ func (s *Service) ValidateAndRenderWorkflowTemplate(
 	writebackRules := interpolate(spec.OutputContract.WritebackRules)
 	summaryFmt := interpolate(spec.OutputContract.SummaryFormat)
 	renderedBodyCore := interpolate(tpl.PromptTemplate)
+	var renderedSteps []domain.WorkflowStep
+	if len(tpl.Steps) > 0 {
+		renderedSteps = make([]domain.WorkflowStep, 0, len(tpl.Steps))
+		for _, st := range tpl.Steps {
+			stCopy := st
+			stCopy.Prompt = interpolate(st.Prompt)
+			if stCopy.EnvLockKey != "" {
+				stCopy.EnvLockKey = interpolate(stCopy.EnvLockKey)
+			}
+			renderedSteps = append(renderedSteps, stCopy)
+		}
+	}
+	var renderedEdges []domain.WorkflowEdge
+	if len(tpl.Edges) > 0 {
+		renderedEdges = append([]domain.WorkflowEdge(nil), tpl.Edges...)
+	}
 
 	if len(unresolved) > 0 {
 		for _, u := range unresolved {
@@ -319,6 +338,8 @@ func (s *Service) ValidateAndRenderWorkflowTemplate(
 		Title:              title,
 		ResolvedInputs:     resolved,
 		RenderedBody:       strings.TrimSpace(b.String()),
+		RenderedSteps:      renderedSteps,
+		RenderedEdges:      renderedEdges,
 		ConcurrencyLock:    lockStr,
 		MulticaHints:       multicaHints,
 	}
@@ -480,4 +501,14 @@ func hasGuardrails(g domain.WorkflowGuardrails, lockStr string) bool {
 func escapeMarkdownPipe(s string) string {
 	s = strings.ReplaceAll(s, "\n", " ")
 	return strings.ReplaceAll(s, "|", "\\|")
+}
+
+func cleanRenderedTitle(s string) string {
+	s = strings.TrimSpace(s)
+	for strings.Contains(s, "  ") {
+		s = strings.ReplaceAll(s, "  ", " ")
+	}
+	s = strings.ReplaceAll(s, " （", "（")
+	s = strings.ReplaceAll(s, "｜ ", "｜")
+	return strings.TrimSpace(s)
 }
