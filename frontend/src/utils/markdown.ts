@@ -5,6 +5,7 @@ import type { KnowledgeDoc } from '../types/models'
 export interface FrontmatterField {
   key: string
   value: string | string[]
+  block?: string
 }
 
 export interface TocItem {
@@ -95,15 +96,47 @@ export function parseFrontmatter(raw: string): {
     }
 
     if (rest === '') {
-      const items: string[] = []
-      while (i + 1 < lines.length && /^\s*-\s+/.test(lines[i + 1])) {
-        i++
-        items.push(lines[i].replace(/^\s*-\s+/, '').trim().replace(/^["']|["']$/g, ''))
+      const rawBlock: string[] = []
+      while (i + 1 < lines.length) {
+        const nextLine = lines[i + 1]
+        if (nextLine.trim() === '') {
+          rawBlock.push(nextLine)
+          i++
+          continue
+        }
+        if (/^\s+/.test(nextLine)) {
+          rawBlock.push(nextLine)
+          i++
+          continue
+        }
+        break
       }
-      if (items.length > 0) {
+      while (rawBlock.length > 0 && rawBlock[rawBlock.length - 1].trim() === '') {
+        rawBlock.pop()
+      }
+      const nonEmpty = rawBlock.filter((l) => l.trim() !== '' && !l.trim().startsWith('#'))
+      if (nonEmpty.length === 0) {
+        fields.push({ key, value: '' })
+        continue
+      }
+      const minIndent = nonEmpty.reduce((min, l) => {
+        const ind = l.match(/^(\s*)/)?.[1].length ?? 0
+        return Math.min(min, ind)
+      }, Infinity)
+      const dedented = rawBlock.map((l) => (l.length >= minIndent ? l.slice(minIndent) : l.trimStart()))
+      const isSimpleScalarList = nonEmpty.every((l) => {
+        const trimmed = l.slice(minIndent)
+        if (!/^-\s+/.test(trimmed)) return false
+        const itemBody = trimmed.replace(/^-\s+/, '').trim()
+        return !/^[A-Za-z0-9_\-]+\s*:(\s|$)/.test(itemBody)
+      })
+      if (isSimpleScalarList) {
+        const items = nonEmpty.map((l) =>
+          l.slice(minIndent).replace(/^-\s+/, '').trim().replace(/^["']|["']$/g, ''),
+        )
         fields.push({ key, value: items })
       } else {
-        fields.push({ key, value: '' })
+        fields.push({ key, value: '', block: dedented.join('\n') })
       }
       continue
     }

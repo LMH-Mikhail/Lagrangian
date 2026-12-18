@@ -247,9 +247,13 @@ onUnmounted(() => {
           </button>
           <div v-if="showFrontmatter" class="fm-grid">
             <template v-for="field in rendered.frontmatter" :key="field.key">
-              <span class="fm-key">{{ field.key }}</span>
+              <span class="fm-key" :title="field.key">{{ field.key }}</span>
               <span class="fm-val">
-                <template v-if="Array.isArray(field.value)">
+                <details v-if="field.block" class="fm-block">
+                  <summary class="fm-block-summary">展开结构化配置 ({{ field.block.split('\n').length }} 行)</summary>
+                  <pre class="fm-code">{{ field.block }}</pre>
+                </details>
+                <template v-else-if="Array.isArray(field.value)">
                   <span v-for="item in field.value" :key="item" class="fm-pill">{{ item }}</span>
                   <span v-if="field.value.length === 0" class="muted">-</span>
                 </template>
@@ -463,21 +467,54 @@ onUnmounted(() => {
 }
 .fm-grid {
   display: grid;
-  grid-template-columns: 120px 1fr;
-  gap: 8px 14px;
+  grid-template-columns: minmax(150px, 210px) minmax(0, 1fr);
+  gap: 8px 16px;
   margin-top: 10px;
   font-size: 13px;
+  align-items: start;
 }
 .fm-key {
   color: var(--text-muted);
   font-family: var(--font-mono);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.45;
 }
 .fm-val {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
   color: var(--text-primary);
-  word-break: break-all;
+  min-width: 0;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+.fm-block {
+  width: 100%;
+  min-width: 0;
+}
+.fm-block-summary {
+  cursor: pointer;
+  color: var(--accent-primary);
+  font-size: 12px;
+  user-select: none;
+}
+.fm-code {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--hairline);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: auto;
+  max-height: 280px;
+  overflow-y: auto;
 }
 .fm-pill {
   font-size: 12px;
