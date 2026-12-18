@@ -567,13 +567,20 @@ function clearRemoteBranchSearch() {
   remoteBranchSearchHits.value = null
 }
 
+function displayRepoBranch(r: WorkspaceRepo): string {
+  if (resolveSourceMode(r) === 'remote_host') {
+    return r.default_branch || r.branch || 'main'
+  }
+  return r.branch || r.default_branch || 'HEAD'
+}
+
 watch(selectedRepo, (r) => {
   previewJob.value = null
   remoteBranchQuery.value = ''
   remoteBranchSearchHits.value = null
   resetCodeBrowserState(r)
   if (!r) return
-  bindForm.branch_name = r.branch || ''
+  bindForm.branch_name = displayRepoBranch(r)
   mainBranchDraft.value = r.default_branch || r.branch || 'main'
   mainBranchCustomMode.value = false
   switchTarget.value = ''
@@ -711,7 +718,7 @@ const flatCodeTreeRows = computed<FlatCodeTreeRow[]>(() => {
 })
 
 function resetCodeBrowserState(r: WorkspaceRepo | null) {
-  codeBrowseRef.value = r ? r.branch || r.default_branch || 'main' : ''
+  codeBrowseRef.value = r ? displayRepoBranch(r) : ''
   codeTreeFilter.value = ''
   codeTreeCache.value = {}
   codeTreeLoading.value = {}
@@ -1428,7 +1435,7 @@ onBeforeUnmount(stopPolling)
               </span>
             </div>
             <div class="row" style="justify-content: space-between; gap: 6px; font-size: 12px">
-              <code class="branch-pill">{{ g.primary.branch || g.primary.default_branch || 'HEAD' }}</code>
+              <code class="branch-pill">{{ displayRepoBranch(g.primary) }}</code>
               <span class="muted tabular">
                 <template v-if="resolveSourceMode(g.primary) === 'remote_host'">
                   {{ g.totalRemoteBranches }} 分支
@@ -1474,7 +1481,7 @@ onBeforeUnmount(stopPolling)
               <div class="stack" style="gap: 4px">
                 <div class="row" style="gap: 8px; flex-wrap: wrap">
                   <h2 style="margin: 0">{{ selectedRepo.name }}</h2>
-                  <code>{{ selectedRepo.branch || 'HEAD' }}</code>
+                  <code>{{ displayRepoBranch(selectedRepo) }}</code>
                   <span class="badge">
                     {{ sourceModeLabel(resolveSourceMode(selectedRepo)) }}
                   </span>
@@ -1564,7 +1571,7 @@ onBeforeUnmount(stopPolling)
                   @click="selectedId = inst.id"
                 >
                   <span>{{ instanceTabLabel(inst) }}</span>
-                  <code>{{ inst.branch || inst.default_branch || 'HEAD' }}</code>
+                  <code>{{ displayRepoBranch(inst) }}</code>
                   <span
                     v-if="resolveSourceMode(inst) === 'remote_host'"
                     class="pill st-remote"
@@ -1604,7 +1611,14 @@ onBeforeUnmount(stopPolling)
               </div>
               <div v-else>
                 <span class="muted">默认分支：</span>
-                <code>{{ selectedRepo.branch || 'main' }}</code>
+                <code>{{ selectedRepo.default_branch || selectedRepo.branch || 'main' }}</code>
+                <span
+                  v-if="selectedRepo.default_branch_source === 'manual' && selectedRepo.branch && selectedRepo.branch !== selectedRepo.default_branch"
+                  class="muted"
+                  style="font-size: 11.5px; margin-left: 6px"
+                >
+                  （远端默认：<code>{{ selectedRepo.branch }}</code>）
+                </span>
               </div>
               <div>
                 <span class="muted">分支数量：</span>

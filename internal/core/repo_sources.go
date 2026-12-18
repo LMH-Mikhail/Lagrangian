@@ -404,7 +404,27 @@ func (s *Service) fetchRemoteHostSourceRepos(ctx context.Context, src domain.Rep
 		for _, sp := range src.SelectedProjects {
 			if hit, ok := byPath[strings.ToLower(sp)]; ok {
 				targets = append(targets, hit)
-			} else {
+				continue
+			}
+			// Targeted project metadata lookup when global 500-item list didn't include sp.
+			matched := false
+			if base := strings.TrimSpace(filepath.Base(sp)); base != "" {
+				if subProjs, serr := client.ListProjects(ctx, base, 50); serr == nil {
+					for _, p := range subProjs {
+						if strings.EqualFold(p.PathWithNamespace, sp) {
+							targets = append(targets, remoteProj{
+								Name:          p.Name,
+								FullPath:      p.PathWithNamespace,
+								DefaultBranch: p.DefaultBranch,
+								WebURL:        p.WebURL,
+							})
+							matched = true
+							break
+						}
+					}
+				}
+			}
+			if !matched {
 				targets = append(targets, remoteProj{
 					Name:     filepath.Base(sp),
 					FullPath: sp,
@@ -461,16 +481,50 @@ func (s *Service) fetchRemoteHostSourceRepos(ctx context.Context, src domain.Rep
 				wr.Error = berr.Error()
 			} else {
 				names := make([]string, 0, len(branches))
+				applyBranchCommit := func(b components.CodeHostBranch) {
+					wr.LastCommitSHA = b.CommitSHA
+					if b.CommitDate != "" {
+						wr.LastCommitDate = b.CommitDate
+					}
+					if b.CommitSubject != "" {
+						wr.LastCommitSubject = b.CommitSubject
+					}
+				}
 				for _, b := range branches {
 					names = append(names, b.Name)
-					if b.Default || (wr.Branch == "" && len(names) == 1) || b.Name == wr.Branch {
+					if b.Default {
 						wr.Branch = b.Name
-						wr.LastCommitSHA = b.CommitSHA
-						if b.CommitDate != "" {
-							wr.LastCommitDate = b.CommitDate
+						applyBranchCommit(b)
+					} else if wr.Branch != "" && b.Name == wr.Branch {
+						applyBranchCommit(b)
+					}
+				}
+				// Never treat an arbitrary recently-updated feature branch as the repo default branch.
+				if wr.Branch == "" {
+					for _, want := range []string{"main", "master"} {
+						for _, b := range branches {
+							if b.Name == want {
+								wr.Branch = b.Name
+								applyBranchCommit(b)
+								break
+							}
 						}
-						if b.CommitSubject != "" {
-							wr.LastCommitSubject = b.CommitSubject
+						if wr.Branch != "" {
+							break
+						}
+					}
+				}
+				// If the repo default branch wasn't in the top-N recent branches, look up its commit directly.
+				if wr.Branch != "" && wr.LastCommitSHA == "" {
+					if exactList, qerr := client.QueryBranches(ctx, proj.FullPath, components.BranchQueryOptions{
+						Search: wr.Branch,
+						Limit:  20,
+					}); qerr == nil {
+						for _, b := range exactList {
+							if b.Name == wr.Branch {
+								applyBranchCommit(b)
+								break
+							}
 						}
 					}
 				}
@@ -524,7 +578,10 @@ func (s *Service) executeRemoteHostBranchAction(ctx context.Context, wr domain.W
 	names := make([]string, 0, len(branches))
 	for _, b := range branches {
 		names = append(names, b.Name)
-		if b.Default || b.Name == wr.Branch {
+		if b.Default {
+			wr.Branch = b.Name
+		}
+		if b.Default || (wr.Branch != "" && b.Name == wr.Branch) {
 			wr.LastCommitSHA = b.CommitSHA
 			if b.CommitDate != "" {
 				wr.LastCommitDate = b.CommitDate
