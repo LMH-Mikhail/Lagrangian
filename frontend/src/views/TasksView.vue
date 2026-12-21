@@ -115,6 +115,15 @@ const autoLinkingTask = ref(false)
 const autoSyncingAll = ref(false)
 const digestingProgress = ref(false)
 const refreshingLiveState = ref(false)
+type DetailTab = 'overview' | 'progress' | 'code' | 'agents'
+const detailTab = ref<DetailTab>('overview')
+const liveSnapshotCollapsed = ref(false)
+function switchDetailTab(tab: DetailTab) {
+  detailTab.value = tab
+  if (typeof window !== 'undefined' && window.scrollY > 80) {
+    window.scrollTo({ top: 0 })
+  }
+}
 const subtaskFilter = ref<'open' | 'all' | 'done'>('open')
 const showAddSubtask = ref(false)
 const savingSubtask = ref(false)
@@ -130,6 +139,12 @@ const activeSubtaskTotal = computed(
 )
 const activeSubtaskDone = computed(
   () => allSubtasks.value.filter((s) => s.status === 'done').length,
+)
+const activeSubtaskOpen = computed(
+  () => allSubtasks.value.filter((s) => s.status !== 'done' && s.status !== 'canceled').length,
+)
+const codeTabCount = computed(
+  () => (detail.value?.remote_links?.length || 0) + (detail.value?.commits?.length || 0),
 )
 const filteredSubtasks = computed(() => {
   const list = allSubtasks.value
@@ -1901,27 +1916,16 @@ async function unlinkAgentThread(threadId: string) {
       </div>
 
       <template v-if="detail">
-        <div class="card stack">
-          <div class="row" style="justify-content: space-between; align-items: flex-start; gap: 12px">
-            <div style="flex: 1" class="stack">
-              <input
-                class="title-input"
-                :value="detail.task.title"
-                @change="patchCurrentTask({ title: ($event.target as HTMLInputElement).value })"
-              />
-              <div class="row" style="flex-wrap: wrap">
-                <button
-                  v-for="st in config.workflow.task_statuses"
-                  :key="st.key"
-                  :class="{ primary: detail.task.status === st.key }"
-                  style="padding: 3px 9px; font-size: 12px"
-                  @click="patchCurrentTask({ status: st.key })"
-                >
-                  {{ st.label }}
-                </button>
-              </div>
-            </div>
-            <div class="row" style="flex-wrap: wrap; gap: 6px; position: relative">
+        <!-- Sticky Compact Task Header + 4-Tab Bar -->
+        <div class="card stack task-sticky-header">
+          <div class="row" style="justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
+            <input
+              class="title-input"
+              style="flex: 1; min-width: 220px"
+              :value="detail.task.title"
+              @change="patchCurrentTask({ title: ($event.target as HTMLInputElement).value })"
+            />
+            <div class="row" style="flex-wrap: wrap; gap: 6px; position: relative; flex-shrink: 0">
               <div v-if="verifiedTemplates.length > 0" style="position: relative">
                 <button
                   class="primary"
@@ -1964,79 +1968,165 @@ async function unlinkAgentThread(threadId: string) {
             </div>
           </div>
 
-          <!-- Compact Task Meta Summary Strip -->
-          <div class="row task-meta-summary" style="flex-wrap: wrap; gap: 8px">
-            <span class="badge">{{ priorityLabel(detail.task.priority) }}</span>
-            <span v-if="detail.task.due_date" class="badge">截止 {{ detail.task.due_date }}</span>
-            <span
-              v-if="detail.task.auto_scope?.enabled"
-              class="badge"
-              style="color: var(--accent-primary)"
-            >
-              自动归集：{{
-                [
-                  ...(detail.task.auto_scope.issue_prefixes || []),
-                  ...(detail.task.auto_scope.title_keywords || []),
-                ].join(' / ') || '已开启'
-              }}（{{ autoScopeActionLabel(detail.task.auto_scope.action_mode) }}）
-            </span>
-            <span v-for="tag in detail.task.tags || []" :key="tag" class="badge">#{{ tag }}</span>
-          </div>
-          <div
-            v-if="detail.task.blocker && (!detail.task.live_snapshot || !(detail.task.live_snapshot.blockers?.length))"
-            style="
-              color: var(--accent-rose);
-              background: rgba(248, 81, 73, 0.08);
-              border: 1px solid rgba(248, 81, 73, 0.25);
-              border-radius: 8px;
-              padding: 6px 10px;
-              font-size: 12.5px;
-              line-height: 1.5;
-              white-space: normal;
-              overflow-wrap: anywhere;
-              word-break: break-word;
-            "
-          >
-            <strong>阻塞：</strong>{{ detail.task.blocker }}
-          </div>
-          <div
-            v-if="detail.task.next_action && !detail.task.live_snapshot"
-            class="muted"
-            style="font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere"
-          >
-            下一步：{{ detail.task.next_action }}
-          </div>
-          <p v-if="detail.task.description" class="task-desc-preview">
-            {{ detail.task.description }}
-          </p>
-        </div>
-
-        <!-- Live Panoramic Snapshot Card -->
-        <div class="card stack live-snapshot-card">
-          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-            <div class="row" style="gap: 8px; flex-wrap: wrap">
-              <strong>实时全景态</strong>
-              <span v-if="detail.task.live_snapshot" class="badge">
-                {{ detail.task.live_snapshot.used_ai ? 'AI 自动维护' : '规则汇总' }}
-              </span>
-              <span v-if="detail.task.live_snapshot?.updated_at" class="muted" style="font-size: 12px">
-                更新于 {{ formatSnapshotTime(detail.task.live_snapshot.updated_at) }}
-              </span>
+          <!-- Compact Status & Meta Single Strip -->
+          <div class="row task-header-meta-row">
+            <div class="row" style="flex-wrap: wrap; gap: 4px">
+              <button
+                v-for="st in config.workflow.task_statuses"
+                :key="st.key"
+                :class="detail.task.status === st.key ? 'primary' : 'ghost'"
+                style="padding: 2px 8px; font-size: 11.5px"
+                @click="patchCurrentTask({ status: st.key })"
+              >
+                {{ st.label }}
+              </button>
             </div>
+            <div class="row task-meta-summary" style="flex-wrap: wrap; gap: 6px">
+              <span class="badge">{{ priorityLabel(detail.task.priority) }}</span>
+              <span v-if="detail.task.due_date" class="badge">截止 {{ detail.task.due_date }}</span>
+              <span
+                v-if="detail.task.auto_scope?.enabled"
+                class="badge"
+                style="color: var(--accent-primary)"
+              >
+                自动归集：{{
+                  [
+                    ...(detail.task.auto_scope.issue_prefixes || []),
+                    ...(detail.task.auto_scope.title_keywords || []),
+                  ].join(' / ') || '已开启'
+                }}（{{ autoScopeActionLabel(detail.task.auto_scope.action_mode) }}）
+              </span>
+              <span v-for="tag in detail.task.tags || []" :key="tag" class="badge">#{{ tag }}</span>
+            </div>
+          </div>
+
+          <!-- 4-Section Detail Sub-Tabs (Preserved Across Task Switches) -->
+          <div class="detail-tabs" role="tablist">
             <button
               type="button"
-              class="ghost"
-              :disabled="refreshingLiveState"
-              title="同步 MR/工单/分支与近期 AI 对话结论，立即更新实时全景态与子任务进度"
-              @click="refreshCurrentLiveState"
+              role="tab"
+              class="detail-tab-btn"
+              :class="{ active: detailTab === 'overview' }"
+              @click="switchDetailTab('overview')"
             >
-              {{ refreshingLiveState ? '刷新中…' : '刷新态势' }}
+              <span>概览与待办</span>
+              <span v-if="activeSubtaskOpen > 0" class="detail-tab-badge detail-tab-badge-accent">
+                未完 {{ activeSubtaskOpen }}
+              </span>
+              <span v-else-if="activeSubtaskTotal > 0" class="detail-tab-badge">
+                {{ activeSubtaskDone }}/{{ activeSubtaskTotal }}
+              </span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="detail-tab-btn"
+              :class="{ active: detailTab === 'progress' }"
+              @click="switchDetailTab('progress')"
+            >
+              <span>工作进展</span>
+              <span class="detail-tab-badge">{{ detail.progress.length }}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="detail-tab-btn"
+              :class="{ active: detailTab === 'code' }"
+              @click="switchDetailTab('code')"
+            >
+              <span>工单与代码</span>
+              <span class="detail-tab-badge">{{ codeTabCount }}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="detail-tab-btn"
+              :class="{ active: detailTab === 'agents' }"
+              @click="switchDetailTab('agents')"
+            >
+              <span>AI 对话</span>
+              <span class="detail-tab-badge">{{ detail.agent_threads?.length || 0 }}</span>
             </button>
           </div>
+        </div>
 
-          <template v-if="detail.task.live_snapshot">
-            <p class="live-summary-text">{{ detail.task.live_snapshot.summary }}</p>
-            <div class="live-grid">
+        <!-- TAB 1: Overview & Open Subtasks -->
+        <template v-if="detailTab === 'overview'">
+          <div
+            v-if="
+              detail.task.description ||
+              (detail.task.blocker && (!detail.task.live_snapshot || !(detail.task.live_snapshot.blockers?.length))) ||
+              (detail.task.next_action && !detail.task.live_snapshot)
+            "
+            class="card stack"
+            style="gap: 8px; padding: 12px 16px"
+          >
+            <div
+              v-if="detail.task.blocker && (!detail.task.live_snapshot || !(detail.task.live_snapshot.blockers?.length))"
+              style="
+                color: var(--accent-rose);
+                background: rgba(248, 81, 73, 0.08);
+                border: 1px solid rgba(248, 81, 73, 0.25);
+                border-radius: 8px;
+                padding: 6px 10px;
+                font-size: 12.5px;
+                line-height: 1.5;
+                white-space: normal;
+                overflow-wrap: anywhere;
+                word-break: break-word;
+              "
+            >
+              <strong>阻塞：</strong>{{ detail.task.blocker }}
+            </div>
+            <div
+              v-if="detail.task.next_action && !detail.task.live_snapshot"
+              class="muted"
+              style="font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere"
+            >
+              下一步：{{ detail.task.next_action }}
+            </div>
+            <p v-if="detail.task.description" class="task-desc-preview" style="margin: 0">
+              {{ detail.task.description }}
+            </p>
+          </div>
+
+          <!-- Live Panoramic Snapshot Card -->
+          <div class="card stack live-snapshot-card">
+            <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+              <div class="row" style="gap: 8px; flex-wrap: wrap">
+                <strong>实时全景态</strong>
+                <span v-if="detail.task.live_snapshot" class="badge">
+                  {{ detail.task.live_snapshot.used_ai ? 'AI 自动维护' : '规则汇总' }}
+                </span>
+                <span v-if="detail.task.live_snapshot?.updated_at" class="muted" style="font-size: 12px">
+                  更新于 {{ formatSnapshotTime(detail.task.live_snapshot.updated_at) }}
+                </span>
+              </div>
+              <div class="row" style="gap: 6px">
+                <button
+                  v-if="detail.task.live_snapshot"
+                  type="button"
+                  class="ghost"
+                  style="padding: 3px 8px; font-size: 12px"
+                  @click="liveSnapshotCollapsed = !liveSnapshotCollapsed"
+                >
+                  {{ liveSnapshotCollapsed ? '展开四象限' : '收起四象限' }}
+                </button>
+                <button
+                  type="button"
+                  class="ghost"
+                  :disabled="refreshingLiveState"
+                  title="同步 MR/工单/分支与近期 AI 对话结论，立即更新实时全景态与子任务进度"
+                  @click="refreshCurrentLiveState"
+                >
+                  {{ refreshingLiveState ? '刷新中…' : '刷新态势' }}
+                </button>
+              </div>
+            </div>
+
+            <template v-if="detail.task.live_snapshot">
+              <p class="live-summary-text">{{ detail.task.live_snapshot.summary }}</p>
+              <div v-if="!liveSnapshotCollapsed" class="live-grid">
               <div class="live-quad">
                 <div class="live-quad-title live-done">已闭环事项 ({{ detail.task.live_snapshot.completed_items.length }})</div>
                 <ul v-if="detail.task.live_snapshot.completed_items.length > 0" class="live-list">
@@ -2205,7 +2295,10 @@ async function unlinkAgentThread(threadId: string) {
             {{ allSubtasks.length === 0 ? '暂无子任务；自动同步 MR/工单/对话后将自动生成，也可点击「+ 添加子项」手动补充。' : '当前筛选条件下无子任务。' }}
           </p>
         </div>
+        </template>
 
+        <!-- TAB 2: Progress & Attachments -->
+        <template v-else-if="detailTab === 'progress'">
         <div class="card stack">
           <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
             <strong>工作进展与证据附件 ({{ detail.progress.length }})</strong>
@@ -2434,7 +2527,10 @@ async function unlinkAgentThread(threadId: string) {
             </div>
           </div>
         </div>
+        </template>
 
+        <!-- TAB 3: Issues, MRs, Wiki, Repos & Commits -->
+        <template v-else-if="detailTab === 'code'">
         <div v-if="detail.remote_links?.length || detail.repos?.length || wikiConns.length" class="card stack">
           <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
             <strong>关联外部工单、MR 与 Wiki 需求文档 ({{ detail.remote_links.length }})</strong>
@@ -2674,7 +2770,10 @@ async function unlinkAgentThread(threadId: string) {
             </div>
           </div>
         </div>
+        </template>
 
+        <!-- TAB 4: Linked Agent Threads -->
+        <template v-else-if="detailTab === 'agents'">
         <div class="card stack">
           <div class="row" style="justify-content: space-between">
             <strong>关联 Agent 对话索引 ({{ detail.agent_threads?.length || 0 }})</strong>
@@ -2716,6 +2815,7 @@ async function unlinkAgentThread(threadId: string) {
             </div>
           </div>
         </div>
+        </template>
       </template>
 
       <div v-else class="card muted" style="text-align: center; padding: 48px">
@@ -4015,6 +4115,72 @@ async function unlinkAgentThread(threadId: string) {
   padding: 2px 6px;
   font-size: 11.5px;
 }
+.task-sticky-header {
+  position: sticky;
+  top: 68px;
+  z-index: 15;
+  gap: 10px;
+  padding: 14px 18px 0;
+  background: var(--bg-panel);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.06);
+}
+.task-header-meta-row {
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.detail-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+  border-top: 1px solid var(--hairline);
+  padding-top: 4px;
+  overflow-x: auto;
+}
+.detail-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 6px 6px 0 0;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+.detail-tab-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-subtle);
+}
+.detail-tab-btn.active {
+  color: var(--accent-primary);
+  border-bottom-color: var(--accent-primary);
+  font-weight: 600;
+}
+.detail-tab-badge {
+  font-size: 11px;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.detail-tab-btn.active .detail-tab-badge {
+  background: color-mix(in srgb, var(--accent-primary) 14%, transparent);
+  color: var(--accent-primary);
+}
+.detail-tab-badge-accent {
+  background: color-mix(in srgb, var(--accent-primary) 14%, transparent);
+  color: var(--accent-primary);
+}
 @media (max-width: 960px) {
   .tasks-layout,
   .grid-2,
@@ -4022,7 +4188,8 @@ async function unlinkAgentThread(threadId: string) {
   .live-grid {
     grid-template-columns: 1fr;
   }
-  .list-col {
+  .list-col,
+  .task-sticky-header {
     position: static;
     max-height: none;
   }
