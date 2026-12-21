@@ -848,7 +848,7 @@ function handleOrbitNavigate(
   width: 100%;
   max-width: none;
   margin: 0;
-  padding: 20px 28px 48px;
+  padding: 20px 28px 20px;
 }
 
 .main-content.full-bleed {

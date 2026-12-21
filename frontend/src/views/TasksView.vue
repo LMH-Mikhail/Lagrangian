@@ -139,6 +139,7 @@ const digestingProgress = ref(false)
 const refreshingLiveState = ref(false)
 type DetailTab = 'overview' | 'progress' | 'code' | 'agents'
 const detailTab = ref<DetailTab>('overview')
+const detailBodyRef = ref<HTMLElement | null>(null)
 const liveSnapshotCollapsed = ref(false)
 const descExpanded = ref(false)
 const isLongDescription = computed(() => {
@@ -148,8 +149,8 @@ const isLongDescription = computed(() => {
 })
 function switchDetailTab(tab: DetailTab) {
   detailTab.value = tab
-  if (typeof window !== 'undefined' && window.scrollY > 80) {
-    window.scrollTo({ top: 0 })
+  if (detailBodyRef.value) {
+    detailBodyRef.value.scrollTop = 0
   }
 }
 const subtaskFilter = ref<'open' | 'all' | 'done'>('open')
@@ -2220,6 +2221,8 @@ async function unlinkAgentThread(threadId: string) {
           </div>
         </div>
 
+        <!-- Scrollable / Viewport-Aligned Tab Body -->
+        <div ref="detailBodyRef" class="detail-body" :class="{ 'is-overview': detailTab === 'overview' }">
         <!-- TAB 1: Overview & Open Subtasks -->
         <template v-if="detailTab === 'overview'">
           <div
@@ -2228,8 +2231,8 @@ async function unlinkAgentThread(threadId: string) {
               (detail.task.blocker && (!detail.task.live_snapshot || !(detail.task.live_snapshot.blockers?.length))) ||
               (detail.task.next_action && !detail.task.live_snapshot)
             "
-            class="card stack"
-            style="gap: 8px; padding: 12px 16px"
+            class="card stack overview-desc-card"
+            style="gap: 8px; padding: 10px 16px"
           >
             <div
               v-if="detail.task.blocker && (!detail.task.live_snapshot || !(detail.task.live_snapshot.blockers?.length))"
@@ -2277,8 +2280,8 @@ async function unlinkAgentThread(threadId: string) {
 
           <div class="overview-split-grid">
           <!-- Live Panoramic Snapshot Card -->
-          <div class="card stack live-snapshot-card">
-            <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+          <div class="card stack live-snapshot-card overview-pane-card">
+            <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px; flex-shrink: 0">
               <div class="row" style="gap: 8px; flex-wrap: wrap">
                 <strong>实时全景态</strong>
                 <span v-if="detail.task.live_snapshot" class="badge">
@@ -2310,6 +2313,7 @@ async function unlinkAgentThread(threadId: string) {
               </div>
             </div>
 
+            <div class="overview-pane-scroll stack">
             <template v-if="detail.task.live_snapshot">
               <p class="live-summary-text">{{ detail.task.live_snapshot.summary }}</p>
               <div v-if="!liveSnapshotCollapsed" class="live-grid">
@@ -2354,11 +2358,12 @@ async function unlinkAgentThread(threadId: string) {
           <p v-else class="muted" style="font-size: 12.5px; margin: 0">
             暂无全景态快照；点击右上角「刷新态势」或等待系统下一次自动同步防抖触发后生成。
           </p>
+            </div>
         </div>
 
         <!-- Structured Subtasks Checklist Card -->
-        <div class="card stack">
-          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+        <div class="card stack overview-pane-card">
+          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px; flex-shrink: 0">
             <div class="row" style="gap: 8px; flex-wrap: wrap">
               <strong>子任务清单 ({{ activeSubtaskDone }}/{{ activeSubtaskTotal }})</strong>
               <div
@@ -2443,7 +2448,7 @@ async function unlinkAgentThread(threadId: string) {
             <input v-model="newSubtask.detail" placeholder="补充说明或阻塞原因（可选）" />
           </div>
 
-          <div v-if="filteredSubtasks.length > 0" class="stack" style="gap: 6px">
+          <div v-if="filteredSubtasks.length > 0" class="overview-pane-scroll stack" style="gap: 6px">
             <div
               v-for="st in filteredSubtasks"
               :key="st.id"
@@ -3045,6 +3050,7 @@ async function unlinkAgentThread(threadId: string) {
           </div>
         </div>
         </template>
+        </div>
       </template>
 
       <div v-else class="card muted" style="text-align: center; padding: 48px">
@@ -3615,18 +3621,44 @@ async function unlinkAgentThread(threadId: string) {
 .tasks-layout {
   display: grid;
   grid-template-columns: 350px minmax(0, 1fr);
-  gap: 24px;
-  align-items: start;
+  gap: 18px;
+  height: calc(100vh - 98px);
+  align-items: stretch;
 }
 .detail-col {
   min-width: 0;
-}
-.list-col {
-  position: sticky;
-  top: 82px;
-  max-height: calc(100vh - 106px);
+  height: 100%;
+  min-height: 0;
   display: flex;
   flex-direction: column;
+  gap: 14px;
+}
+.list-col {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--hairline);
+}
+.detail-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-right: 2px;
+}
+.detail-body > .card {
+  border: 1px solid var(--hairline);
+}
+.detail-body.is-overview {
+  overflow: hidden;
+  padding-right: 0;
+}
+.overview-desc-card {
+  flex-shrink: 0;
+  border: 1px solid var(--hairline);
 }
 .task-list {
   flex: 1;
@@ -3945,17 +3977,47 @@ async function unlinkAgentThread(threadId: string) {
   overflow: hidden;
 }
 .overview-split-grid {
+  flex: 1;
+  min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1.25fr) minmax(360px, 0.95fr);
-  gap: 16px;
-  align-items: start;
+  grid-template-columns: minmax(0, 1.15fr) minmax(380px, 0.95fr);
+  gap: 14px;
+  align-items: stretch;
 }
 .overview-split-grid > * {
   min-width: 0;
 }
+.overview-pane-card {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--hairline);
+}
+.overview-pane-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+}
 @media (max-width: 1360px) {
+  .detail-body.is-overview {
+    overflow-y: auto;
+    padding-right: 2px;
+  }
   .overview-split-grid {
+    flex: none;
     grid-template-columns: 1fr;
+    align-items: start;
+  }
+  .overview-pane-card {
+    height: auto;
+    overflow: visible;
+  }
+  .overview-pane-scroll {
+    overflow: visible;
+    padding-right: 0;
   }
 }
 .form-modal-backdrop {
@@ -4460,13 +4522,13 @@ async function unlinkAgentThread(threadId: string) {
   font-size: 11.5px;
 }
 .task-sticky-header {
-  position: sticky;
-  top: 68px;
-  z-index: 15;
+  position: relative;
+  z-index: 20;
+  flex-shrink: 0;
   gap: 10px;
   padding: 14px 18px 0;
   background: var(--bg-panel);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.06);
+  border: 1px solid var(--hairline);
 }
 .task-header-meta-row {
   justify-content: space-between;
@@ -4532,10 +4594,14 @@ async function unlinkAgentThread(threadId: string) {
   .live-grid {
     grid-template-columns: 1fr;
   }
+  .tasks-layout {
+    height: auto;
+  }
   .list-col,
-  .task-sticky-header {
-    position: static;
-    max-height: none;
+  .detail-col,
+  .detail-body {
+    height: auto;
+    overflow: visible;
   }
 }
 </style>
