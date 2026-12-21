@@ -140,6 +140,12 @@ const refreshingLiveState = ref(false)
 type DetailTab = 'overview' | 'progress' | 'code' | 'agents'
 const detailTab = ref<DetailTab>('overview')
 const liveSnapshotCollapsed = ref(false)
+const descExpanded = ref(false)
+const isLongDescription = computed(() => {
+  const txt = (detail.value?.task.description || '').trim()
+  if (!txt) return false
+  return txt.split('\n').length > 2 || txt.length > 140
+})
 function switchDetailTab(tab: DetailTab) {
   detailTab.value = tab
   if (typeof window !== 'undefined' && window.scrollY > 80) {
@@ -407,6 +413,7 @@ const visibleAgentThreads = computed(() =>
 )
 
 watch(selectedId, () => {
+  descExpanded.value = false
   progressLimit.value = DEFAULT_SECTION_LIMIT
   commitsLimit.value = DEFAULT_SECTION_LIMIT
   threadsLimit.value = DEFAULT_SECTION_LIMIT
@@ -2248,11 +2255,27 @@ async function unlinkAgentThread(threadId: string) {
             >
               下一步：{{ detail.task.next_action }}
             </div>
-            <p v-if="detail.task.description" class="task-desc-preview" style="margin: 0">
-              {{ detail.task.description }}
-            </p>
+            <div v-if="detail.task.description" class="task-desc-row">
+              <p
+                class="task-desc-preview"
+                :class="{ 'is-clamped': isLongDescription && !descExpanded }"
+                style="margin: 0; flex: 1; min-width: 0"
+              >
+                {{ detail.task.description }}
+              </p>
+              <button
+                v-if="isLongDescription"
+                type="button"
+                class="ghost"
+                style="padding: 2px 8px; font-size: 11.5px; flex-shrink: 0; align-self: flex-start"
+                @click="descExpanded = !descExpanded"
+              >
+                {{ descExpanded ? '收起' : '展开全文' }}
+              </button>
+            </div>
           </div>
 
+          <div class="overview-split-grid">
           <!-- Live Panoramic Snapshot Card -->
           <div class="card stack live-snapshot-card">
             <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
@@ -2479,6 +2502,7 @@ async function unlinkAgentThread(threadId: string) {
             {{ allSubtasks.length === 0 ? '暂无子任务；自动同步 MR/工单/对话后将自动生成，也可点击「+ 添加子项」手动补充。' : '当前筛选条件下无子任务。' }}
           </p>
         </div>
+          </div>
         </template>
 
         <!-- TAB 2: Progress & Attachments -->
@@ -3901,6 +3925,11 @@ async function unlinkAgentThread(threadId: string) {
 .task-meta-summary {
   padding-top: 2px;
 }
+.task-desc-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
 .task-desc-preview {
   margin: 0;
   font-size: 13px;
@@ -3908,6 +3937,26 @@ async function unlinkAgentThread(threadId: string) {
   color: var(--text-secondary);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+.task-desc-preview.is-clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.overview-split-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(360px, 0.95fr);
+  gap: 16px;
+  align-items: start;
+}
+.overview-split-grid > * {
+  min-width: 0;
+}
+@media (max-width: 1360px) {
+  .overview-split-grid {
+    grid-template-columns: 1fr;
+  }
 }
 .form-modal-backdrop {
   position: fixed;
