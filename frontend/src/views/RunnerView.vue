@@ -3369,23 +3369,25 @@ async function jumpToRunById(runId: string) {
 </script>
 
 <template>
-  <div class="stack" style="gap: 20px">
-    <div class="view-header">
-      <div class="row" style="gap: 20px">
-        <h2 style="margin: 0">自动执行</h2>
+  <div class="runner-shell">
+    <div class="card view-header">
+      <div class="row" style="gap: 16px; flex-wrap: wrap">
         <div class="seg-tabs">
           <button class="seg-tab" :class="{ active: subTab === 'runs' }" @click="subTab = 'runs'">
-            执行记录（{{ totalRunsCount }}）
+            <span>执行记录</span>
+            <span class="seg-tab-count">{{ totalRunsCount }}</span>
           </button>
           <button class="seg-tab" :class="{ active: subTab === 'templates' }" @click="subTab = 'templates'">
-            执行模板（{{ templates.length }}）
+            <span>执行模板</span>
+            <span class="seg-tab-count">{{ templates.length }}</span>
           </button>
           <button class="seg-tab" :class="{ active: subTab === 'schedules' }" @click="subTab = 'schedules'">
-            定时编排（{{ schedules.length }}）
+            <span>定时编排</span>
+            <span class="seg-tab-count">{{ schedules.length }}</span>
           </button>
         </div>
       </div>
-      <div class="row" style="gap: 10px">
+      <div class="row" style="gap: 8px; flex-wrap: wrap">
         <button
           v-if="subTab === 'runs'"
           class="primary"
@@ -3409,7 +3411,7 @@ async function jumpToRunById(runId: string) {
           {{ syncingExternal ? '同步中…' : '同步外部记录' }}
         </button>
         <button class="ghost" @click="emit('open-settings')">
-          配置 AI 执行器（{{ runners.length }}）
+          执行器 ({{ runners.length }})
         </button>
         <button class="ghost" @click="loadAll" :disabled="loading">刷新</button>
       </div>
@@ -5100,12 +5102,11 @@ async function jumpToRunById(runId: string) {
 
     <!-- ==================== TAB 3: RECURRING CRON SCHEDULES (AUTOPILOT) ==================== -->
     <template v-else-if="subTab === 'schedules'">
-      <div class="card row" style="justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px">
-        <div>
+      <div class="runner-tab-scroll stack" style="gap: 14px">
+      <div class="card row runner-subhead-card" style="justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px">
+        <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
           <strong>周期定时编排（Autopilot · {{ schedules.length }}）</strong>
-          <div class="muted" style="font-size: 12px">
-            按 5 位 Cron 表达式周期自动创建并调度执行任务，默认开启重叠防堆积（上一轮未结束自动跳过）。
-          </div>
+          <span class="muted" style="font-size: 12px">按 Cron 周期自动调度，默认防重叠跳过</span>
         </div>
         <button class="primary" @click="openCreateSchedule">+ 新建定时编排</button>
       </div>
@@ -5160,16 +5161,16 @@ async function jumpToRunById(runId: string) {
           </div>
         </div>
       </div>
+      </div>
     </template>
 
     <!-- ==================== TAB 2: KB SSOT + BUILT-IN + CUSTOM TEMPLATES ==================== -->
     <template v-else-if="subTab === 'templates'">
-      <div class="card row" style="justify-content: space-between; gap: 12px; flex-wrap: wrap">
-        <div>
-          <strong>工作流执行模板（知识库唯一真源 + 强入参校验 + 四端复用）</strong>
-          <div class="muted" style="font-size: 12px">
-            知识库同步的模板为只读真源，仅 <code>status: verified</code> 允许下发；支持一键校验入参并下发到 Lagrangian Runner、Multica 或复制标准执行单供 Agent 直跑。
-          </div>
+      <div class="runner-tab-scroll stack" style="gap: 14px">
+      <div class="card row runner-subhead-card" style="justify-content: space-between; gap: 12px; flex-wrap: wrap">
+        <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+          <strong>工作流执行模板（{{ templates.length }}）</strong>
+          <span class="muted" style="font-size: 12px">知识库只读真源 · 仅 verified 允许下发</span>
         </div>
         <div class="row" style="gap: 8px">
           <button class="ghost" :disabled="syncingKBTemplates" @click="syncKBTemplatesNow">
@@ -5299,6 +5300,7 @@ async function jumpToRunById(runId: string) {
             </span>
           </div>
         </div>
+      </div>
       </div>
 
       <WorkflowTemplateModal
@@ -5916,35 +5918,74 @@ async function jumpToRunById(runId: string) {
 </template>
 
 <style scoped>
+.runner-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: calc(100vh - 98px);
+}
 .view-header {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 14px;
-  padding-bottom: 16px;
-  border-bottom: 1px solid var(--hairline);
+  gap: 12px;
+  padding: 10px 16px;
+  border: 1px solid var(--hairline);
 }
 .seg-tabs {
   display: inline-flex;
   align-items: center;
-  gap: 16px;
+  gap: 4px;
 }
 .seg-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   background: transparent;
-  padding: 4px 0;
-  border-radius: 0;
+  padding: 5px 11px;
+  border-radius: 7px;
   color: var(--text-secondary);
-  font-size: 14px;
-  border-bottom: 2px solid transparent;
+  font-size: 13px;
+  font-weight: 500;
+  border: none;
 }
 .seg-tab:hover {
-  background: transparent;
+  background: var(--bg-subtle);
   color: var(--text-primary);
 }
 .seg-tab.active {
-  color: var(--text-primary);
-  border-bottom-color: var(--text-primary);
+  background: var(--bg-active);
+  color: var(--accent-primary);
+  font-weight: 600;
+}
+.seg-tab-count {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.seg-tab.active .seg-tab-count {
+  background: color-mix(in srgb, var(--accent-primary) 18%, transparent);
+  color: var(--accent-primary);
+}
+.runner-tab-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 2px;
+}
+.runner-subhead-card {
+  flex-shrink: 0;
+  padding: 10px 16px;
+  border: 1px solid var(--hairline);
+}
+.tpl-grid > .card {
+  border: 1px solid var(--hairline);
 }
 .form-grid {
   display: grid;
@@ -5964,19 +6005,30 @@ async function jumpToRunById(runId: string) {
   grid-column: span 2;
 }
 .split-grid {
+  flex: 1;
+  min-height: 0;
   display: grid;
   grid-template-columns: 340px minmax(0, 1fr);
-  gap: 20px;
-  align-items: start;
+  gap: 16px;
+  align-items: stretch;
+  overflow: hidden;
 }
 .queue-card {
-  position: sticky;
-  top: 16px;
-  max-height: calc(100vh - 110px);
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   gap: 10px;
   padding: 14px 12px;
+  border: 1px solid var(--hairline);
+}
+.detail-card {
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  border: 1px solid var(--hairline);
 }
 .queue-header-wrap {
   display: flex;
@@ -7228,12 +7280,18 @@ async function jumpToRunById(runId: string) {
   text-align: right;
 }
 @media (max-width: 1024px) {
+  .runner-shell {
+    height: auto;
+  }
   .split-grid {
     grid-template-columns: 1fr;
+    overflow: visible;
   }
-  .queue-card {
-    position: static;
-    max-height: none;
+  .queue-card,
+  .detail-card,
+  .runner-tab-scroll {
+    height: auto;
+    overflow: visible;
   }
 }
 @media (max-width: 720px) {

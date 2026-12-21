@@ -1321,7 +1321,7 @@ onBeforeUnmount(stopPolling)
 </script>
 
 <template>
-  <div class="stack" style="gap: 16px">
+  <div class="repos-shell">
     <FloatingToast
       :error="errMsg"
       :notice="noticeMsg"
@@ -1329,15 +1329,34 @@ onBeforeUnmount(stopPolling)
       @clear-notice="noticeMsg = ''"
     />
 
-    <!-- Top Header & Sub-Tab Strip -->
-    <div class="card row" style="justify-content: space-between; flex-wrap: wrap; gap: 12px">
-      <div class="stack" style="gap: 4px">
-        <div class="row" style="gap: 10px; flex-wrap: wrap">
-          <h2 style="margin: 0">项目与分支</h2>
-          <span class="badge tabular">{{ sources.length }} 个来源</span>
-          <span class="badge tabular">
-            共 {{ stats.projects }} 项目<template v-if="stats.instances > stats.projects">（{{ stats.instances }} 副本）</template>
-          </span>
+    <!-- Compact Single-Row Top Bar -->
+    <div class="card repos-top-bar">
+      <div class="row" style="gap: 10px; flex-wrap: wrap; align-items: center">
+        <div class="repos-seg-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            class="repos-seg-btn"
+            :class="{ active: subTab === 'catalog' }"
+            @click="subTab = 'catalog'"
+          >
+            <span>仓库与分支</span>
+            <span class="repos-seg-count">{{ stats.projects }}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="repos-seg-btn"
+            :class="{ active: subTab === 'mrs' }"
+            @click="subTab = 'mrs'"
+          >
+            <span>合并请求 (MR / PR)</span>
+            <span v-if="codeHostConns.length" class="repos-seg-count">{{ codeHostConns.length }}</span>
+          </button>
+        </div>
+
+        <div class="row" style="gap: 6px; flex-wrap: wrap">
+          <span class="badge tabular">{{ sources.length }} 来源</span>
           <span
             class="badge tabular"
             :style="{ color: stats.dirty > 0 ? 'var(--accent-amber)' : 'var(--accent-emerald)' }"
@@ -1346,28 +1365,20 @@ onBeforeUnmount(stopPolling)
           </span>
           <span class="badge tabular">{{ stats.bound }} 已关联任务</span>
         </div>
-        <span class="muted" style="font-size: 13px">
-          统一聚合工作节点、服务节点与远端 GitLab / GitHub 仓库目录、安全分支操作及合并请求 (MR / PR)。
-        </span>
       </div>
-      <div class="row" style="gap: 8px; flex-wrap: wrap">
-        <button :class="{ primary: subTab === 'catalog' }" @click="subTab = 'catalog'">
-          仓库与分支
-        </button>
-        <button :class="{ primary: subTab === 'mrs' }" @click="subTab = 'mrs'">
-          合并请求 (MR / PR){{ codeHostConns.length ? ` (${codeHostConns.length})` : '' }}
-        </button>
-        <button @click="emit('open-settings')">
-          管理代码与来源
-        </button>
+
+      <div class="row" style="gap: 6px; flex-wrap: wrap">
         <template v-if="subTab === 'catalog'">
-          <button :disabled="syncingAll" @click="syncConfiguredSources">
+          <button class="ghost" :disabled="syncingAll" @click="syncConfiguredSources">
             {{ syncingAll ? '同步中…' : '同步来源' }}
           </button>
-          <button :disabled="loading" @click="loadAll">
+          <button class="ghost" :disabled="loading" @click="loadAll">
             {{ loading ? '刷新中…' : '刷新' }}
           </button>
         </template>
+        <button class="ghost" @click="emit('open-settings')">
+          管理来源
+        </button>
       </div>
     </div>
 
@@ -2164,13 +2175,14 @@ onBeforeUnmount(stopPolling)
           </label>
         </div>
 
-        <div class="row" style="justify-content: flex-end; gap: 8px">
+        <div class="row" style="justify-content: flex-end; gap: 8px; flex-shrink: 0">
           <button class="ghost" @click="loadSuggestedProjects">载入仓库建议</button>
           <button class="primary" :disabled="mrLoading" @click="queryCodeHostMRs">
             {{ mrLoading ? '查询中…' : '查询 MR / PR' }}
           </button>
         </div>
 
+        <div class="mr-list-scroll stack" style="gap: 10px">
         <div v-if="mergeRequests.length === 0" class="muted" style="text-align: center; padding: 28px 0">
           暂无 MR / PR 结果，请调整筛选条件后点击「查询 MR / PR」。
         </div>
@@ -2207,6 +2219,7 @@ onBeforeUnmount(stopPolling)
               关联到任务
             </button>
           </div>
+        </div>
         </div>
       </template>
     </section>
@@ -2250,23 +2263,108 @@ onBeforeUnmount(stopPolling)
 </template>
 
 <style scoped>
+.repos-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  height: calc(100vh - 98px);
+}
+.repos-top-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 16px;
+  border: 1px solid var(--hairline);
+}
+.repos-seg-tabs {
+  display: inline-flex;
+  gap: 4px;
+}
+.repos-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: transparent;
+  border: none;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.repos-seg-btn:hover {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+.repos-seg-btn.active {
+  background: var(--bg-active);
+  color: var(--accent-primary);
+  font-weight: 600;
+}
+.repos-seg-count {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.repos-seg-btn.active .repos-seg-count {
+  background: color-mix(in srgb, var(--accent-primary) 18%, transparent);
+  color: var(--accent-primary);
+}
 .repos-layout {
+  flex: 1;
+  min-height: 0;
   display: grid;
   grid-template-columns: 340px minmax(0, 1fr);
-  gap: 20px;
-  align-items: start;
+  gap: 16px;
+  align-items: stretch;
 }
 .list-col {
-  position: sticky;
-  top: 82px;
-  max-height: calc(100vh - 106px);
+  height: 100%;
+  min-height: 0;
   overflow: hidden;
   display: flex;
   flex-direction: column;
   gap: 10px;
+  border: 1px solid var(--hairline);
+}
+.detail-col {
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 2px;
+}
+.detail-col > .card {
+  border: 1px solid var(--hairline);
+}
+.repos-shell > section.card {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--hairline);
+}
+.mr-list-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 2px;
 }
 .repo-list {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -2556,7 +2654,8 @@ onBeforeUnmount(stopPolling)
   border-radius: 8px;
   background: var(--bg-surface);
   padding: 8px;
-  max-height: 640px;
+  height: calc(100vh - 340px);
+  min-height: 360px;
   overflow: hidden;
 }
 .code-tree-filter {
@@ -2620,7 +2719,8 @@ onBeforeUnmount(stopPolling)
   min-width: 0;
   display: flex;
   flex-direction: column;
-  max-height: 640px;
+  height: calc(100vh - 340px);
+  min-height: 360px;
 }
 .code-reader-head {
   display: flex;
@@ -2719,6 +2819,9 @@ onBeforeUnmount(stopPolling)
   line-height: 1.65;
 }
 @media (max-width: 960px) {
+  .repos-shell {
+    height: auto;
+  }
   .repos-layout,
   .ops-grid,
   .meta-grid,
@@ -2726,9 +2829,17 @@ onBeforeUnmount(stopPolling)
   .code-browser-split {
     grid-template-columns: 1fr;
   }
-  .list-col {
-    position: static;
-    max-height: none;
+  .list-col,
+  .detail-col,
+  .repos-shell > section.card,
+  .mr-list-scroll {
+    height: auto;
+    overflow: visible;
+  }
+  .code-tree-pane,
+  .code-reader-pane {
+    height: auto;
+    max-height: 520px;
   }
 }
 </style>

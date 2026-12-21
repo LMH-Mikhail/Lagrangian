@@ -117,10 +117,12 @@ function rateToneClass(rate: number, completed: number): string {
 
 <style scoped>
 .metrics-strip {
-  padding: 12px 16px;
+  flex-shrink: 0;
+  padding: 10px 16px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
+  border: 1px solid var(--hairline);
 }
 
 .metrics-strip-main {
