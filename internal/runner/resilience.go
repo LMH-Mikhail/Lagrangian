@@ -3,6 +3,7 @@ package runner
 import (
 	"errors"
 	"strings"
+	"time"
 )
 
 const (
@@ -55,7 +56,13 @@ func ClassifyExecutionError(errMsg, output string) string {
 		"connection reset by peer", "connection refused", "tls handshake timeout",
 		"i/o timeout", "temporary failure in name resolution", "no such host",
 		"unexpected eof", "broken pipe", "bad gateway", "service unavailable",
-		"gateway timeout", "http 502", "http 503", "http 504", "error sending request",
+		"gateway timeout", "http 502", "http 503", "http 504",
+		"status 502", "status 503", "status 504", "code 502", "code 503", "code 504",
+		"502 bad gateway", "503 service unavailable", "504 gateway timeout",
+		"overloaded", "overloaded_error", "server_error", "internal server error",
+		"econnreset", "etimedout", "socket hang up", "stream disconnected",
+		"connection closed", "try again later", "temporarily unavailable",
+		"upstream request timeout", "dial tcp", "error sending request",
 		"workspace routing discovery failed",
 	} {
 		if strings.Contains(combined, tok) {
@@ -78,6 +85,32 @@ func ShouldAutoRetry(category string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// RetryBackoffDuration returns a bounded exponential backoff delay before
+// automatically retrying a transient execution failure.
+func RetryBackoffDuration(category string, attemptCount int) time.Duration {
+	if attemptCount < 1 {
+		attemptCount = 1
+	}
+	if category == FailureNetworkError {
+		switch attemptCount {
+		case 1:
+			return 5 * time.Second
+		case 2:
+			return 15 * time.Second
+		default:
+			return 30 * time.Second
+		}
+	}
+	switch attemptCount {
+	case 1:
+		return 3 * time.Second
+	case 2:
+		return 10 * time.Second
+	default:
+		return 20 * time.Second
 	}
 }
 

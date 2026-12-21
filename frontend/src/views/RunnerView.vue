@@ -4,6 +4,8 @@ import { marked } from 'marked'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, runFileAccessURL } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
+import RunnerMetricsStrip from '../components/RunnerMetricsStrip.vue'
+import RunnerResumeModal from '../components/RunnerResumeModal.vue'
 import WorkflowFlowEditor, {
   PRESET_STAGES,
   type WorkflowFlowDraft,
@@ -33,6 +35,8 @@ import type {
   RunPreflightResult,
   RunRepoTarget,
   RunnerCheckItem,
+  RunnerMetricsSummary,
+  RunnerTemplateMetrics,
   Task,
   TemplateLaunchContext,
   WorkflowEdge,
@@ -92,10 +96,17 @@ const linkingExternalId = ref('')
 // Phase 1: Failure Checkpoint Resume modal state
 const showResumeModal = ref(false)
 const resumeBusy = ref(false)
-const resumeForm = ref({
-  run_id: '',
-  runner_id: '',
-  guidance: '',
+
+// Runner reliability & template metrics state
+const runnerMetrics = ref<RunnerMetricsSummary | null>(null)
+const metricsWindowDays = ref<number>(0)
+const metricsLoading = ref(false)
+const templateMetricsMap = computed<Record<string, RunnerTemplateMetrics>>(() => {
+  const m: Record<string, RunnerTemplateMetrics> = {}
+  for (const item of runnerMetrics.value?.templates || []) {
+    m[item.template_id] = item
+  }
+  return m
 })
 
 // Phase 2: Mid-run Live Steer state
@@ -1111,7 +1122,7 @@ async function loadAll() {
   loading.value = true
   error.value = ''
   try {
-    const [tRes, tplRes, rRes, llmRes, wrRes, connRes, orchRes, kbRes, schedRes] = await Promise.all([
+    const [tRes, tplRes, rRes, llmRes, wrRes, connRes, orchRes, kbRes, schedRes, metricsRes] = await Promise.all([
       api.listTasks({ include_archived: false }),
       api.listWorkflowTemplates(),
       api.listAgentRunners(),
@@ -1121,6 +1132,7 @@ async function loadAll() {
       api.listConnections('agent_orchestrator').catch(() => ({ connections: [] as IntegrationConnection[] })),
       api.listKnowledgeBases().catch(() => ({ knowledge_bases: [] as KnowledgeBase[] })),
       api.listAutoRunSchedules().catch(() => ({ schedules: [] as AutoRunSchedule[] })),
+      api.getRunnerMetrics(metricsWindowDays.value).catch(() => null),
     ])
     tasks.value = tRes.tasks || []
     templates.value = tplRes.templates || []
@@ -1131,6 +1143,7 @@ async function loadAll() {
     orchestratorConns.value = orchRes.connections || []
     knowledgeBases.value = kbRes.knowledge_bases || []
     schedules.value = schedRes.schedules || []
+    if (metricsRes) runnerMetrics.value = metricsRes
     if (!issueConnIdInput.value) {
       const firstIssueConn = issueTrackerConns.value.find((c) => c.enabled)
       if (firstIssueConn) issueConnIdInput.value = firstIssueConn.id
@@ -3138,29 +3151,56 @@ function eventKindMeta(kind: string): { label: string; cls: string } {
   }
 }
 
-function openResumeModal(run: AutoRun) {
-  resumeForm.value = {
-    run_id: run.id,
-    runner_id: run.active_runner_id || run.runner_id || runners.value[0]?.id || '',
-    guidance: '',
+function failureActionHint(cat?: string): string {
+  switch ((cat || '').trim()) {
+    case 'quota_exhausted':
+      return '建议切换备用执行器后从断点续跑'
+    case 'auth_expired':
+      return '建议重新登录 CLI 或切换备用执行器续跑'
+    case 'inactivity_timeout':
+      return '已保留前序步骤与工作区，可补充约束后从中断节点续跑'
+    case 'step_timeout':
+      return '可保留现场续跑并指示分批执行未完成部分'
+    case 'network_error':
+      return '上游/网络瞬态抖动，可直接保留现场断点续跑'
+    case 'interrupted':
+      return '进程中断但现场完好，可直接断点恢复'
+    default:
+      return ''
   }
+}
+
+async function changeMetricsWindow(days: number) {
+  metricsWindowDays.value = days
+  metricsLoading.value = true
+  try {
+    runnerMetrics.value = await api.getRunnerMetrics(days)
+  } catch {
+    // non-fatal
+  } finally {
+    metricsLoading.value = false
+  }
+}
+
+function openResumeModal(_run: AutoRun) {
   showResumeModal.value = true
 }
 
-async function submitResumeRun() {
-  if (!resumeForm.value.run_id) return
+async function submitResumeRun(payload: { run_id: string; runner_id: string; guidance: string }) {
+  if (!payload.run_id) return
   resumeBusy.value = true
   error.value = ''
   notice.value = ''
   try {
-    const det = await api.resumeAutoRun(resumeForm.value.run_id, {
-      runner_id: resumeForm.value.runner_id || undefined,
-      guidance: resumeForm.value.guidance.trim() || undefined,
+    const det = await api.resumeAutoRun(payload.run_id, {
+      runner_id: payload.runner_id || undefined,
+      guidance: payload.guidance || undefined,
     })
     showResumeModal.value = false
     selectedDetail.value = det
     notice.value = `已保留原工作区并从断点续跑任务 ${det.run.id}。`
     await loadRuns(false)
+    api.getRunnerMetrics(metricsWindowDays.value).then((m) => (runnerMetrics.value = m)).catch(() => {})
     emit('changed')
   } catch (err) {
     error.value = err instanceof Error ? err.message : '断点续跑失败'
@@ -3380,6 +3420,14 @@ async function jumpToRunById(runId: string) {
       :notice="notice"
       @clear-error="error = ''"
       @clear-notice="notice = ''"
+    />
+
+    <RunnerMetricsStrip
+      v-if="subTab !== 'schedules'"
+      :metrics="runnerMetrics"
+      :window-days="metricsWindowDays"
+      :loading="metricsLoading"
+      @change-window="changeMetricsWindow"
     />
 
     <!-- ==================== TAB 1: EXPLICIT QUEUE & LIVE RUNS ==================== -->
@@ -4577,11 +4625,31 @@ async function jumpToRunById(runId: string) {
               </div>
             </div>
 
-            <div v-if="selectedDetail.run.error_msg" class="error-banner">
-              <span v-if="failureCategoryLabel(selectedDetail.run.failure_category)" class="pill st-err" style="margin-right: 8px">
-                {{ failureCategoryLabel(selectedDetail.run.failure_category) }}
-              </span>
-              熔断/异常原因：{{ selectedDetail.run.error_msg }}
+            <div v-if="selectedDetail.run.error_msg" class="error-banner stack" style="gap: 6px">
+              <div class="row" style="justify-content: space-between; align-items: flex-start; gap: 10px; flex-wrap: wrap">
+                <div style="min-width: 0; flex: 1">
+                  <span v-if="failureCategoryLabel(selectedDetail.run.failure_category)" class="pill st-err" style="margin-right: 8px">
+                    {{ failureCategoryLabel(selectedDetail.run.failure_category) }}
+                  </span>
+                  <span>熔断/异常原因：{{ selectedDetail.run.error_msg }}</span>
+                </div>
+                <button
+                  v-if="['failed', 'canceled'].includes(selectedDetail.run.status)"
+                  type="button"
+                  class="primary"
+                  style="padding: 4px 10px; font-size: 12px; flex-shrink: 0"
+                  @click="openResumeModal(selectedDetail.run)"
+                >
+                  从中断节点续跑
+                </button>
+              </div>
+              <div
+                v-if="failureActionHint(selectedDetail.run.failure_category)"
+                class="muted"
+                style="font-size: 11.5px"
+              >
+                处置建议：{{ failureActionHint(selectedDetail.run.failure_category) }}
+              </div>
             </div>
 
             <!-- Metadata Panel: Multi-Branch Table or 3-Column Single KPI Strip + Worktree Path Bar -->
@@ -5205,6 +5273,31 @@ async function jumpToRunById(runId: string) {
             <span>自动修复：{{ t.max_fix_rounds }} 轮</span>
             <span>交付：{{ policyLabel(t.delivery_policy) }}</span>
           </div>
+          <div
+            v-if="templateMetricsMap[t.id]"
+            class="row tpl-metrics-row"
+          >
+            <span class="badge">历史执行 {{ templateMetricsMap[t.id].total_runs }} 次</span>
+            <span
+              v-if="templateMetricsMap[t.id].completed_runs > 0"
+              class="pill"
+              :class="
+                templateMetricsMap[t.id].success_rate >= 80
+                  ? 'st-ok'
+                  : templateMetricsMap[t.id].success_rate >= 55
+                    ? 'st-warn'
+                    : 'st-err'
+              "
+            >
+              成功率 {{ templateMetricsMap[t.id].success_rate.toFixed(1) }}%
+            </span>
+            <span v-if="templateMetricsMap[t.id].avg_duration_sec > 0" class="badge">
+              均耗 {{ fmtDurationSec(templateMetricsMap[t.id].avg_duration_sec) }}
+            </span>
+            <span v-if="templateMetricsMap[t.id].top_failure_label" class="pill st-err">
+              常见失败：{{ templateMetricsMap[t.id].top_failure_label }}
+            </span>
+          </div>
         </div>
       </div>
 
@@ -5614,39 +5707,15 @@ async function jumpToRunById(runId: string) {
       </div>
     </template>
 
-    <!-- Resume Failed/Canceled Run Modal (Phase 1) -->
-    <div v-if="showResumeModal" class="lg-modal-backdrop" @click.self="showResumeModal = false">
-      <div class="lg-modal-card" style="width: min(560px, 100%)">
-        <div class="lg-modal-head">
-          <h3>断点续跑（保留原 Worktree 与已完成步骤）</h3>
-          <button class="ghost" @click="showResumeModal = false">关闭</button>
-        </div>
-        <div class="lg-modal-body stack" style="gap: 12px">
-          <label class="field">
-            <span>执行器（可保持原执行器复用会话，或切换备用执行器）</span>
-            <select v-model="resumeForm.runner_id">
-              <option v-for="r in runners.filter((x) => x.enabled)" :key="r.id" :value="r.id">
-                {{ r.name }}（{{ r.driver }}）
-              </option>
-            </select>
-          </label>
-          <label class="field">
-            <span>补充指令或排障提示（可选）</span>
-            <textarea
-              v-model="resumeForm.guidance"
-              rows="3"
-              placeholder="例如：跳过已验证的步骤，直接修复单元测试失败并提交…"
-            />
-          </label>
-        </div>
-        <div class="lg-modal-foot">
-          <button class="ghost" @click="showResumeModal = false">取消</button>
-          <button class="primary" :disabled="resumeBusy" @click="submitResumeRun">
-            {{ resumeBusy ? '恢复中…' : '立即断点续跑' }}
-          </button>
-        </div>
-      </div>
-    </div>
+    <!-- Resume Failed/Canceled Run Modal (Extracted Modular Component) -->
+    <RunnerResumeModal
+      :open="showResumeModal"
+      :detail="selectedDetail"
+      :runners="runners"
+      :busy="resumeBusy"
+      @close="showResumeModal = false"
+      @submit="submitResumeRun"
+    />
 
     <!-- Create / Edit Recurring Schedule Modal (Phase 3) -->
     <div v-if="showScheduleModal" class="lg-modal-backdrop" @click.self="showScheduleModal = false">
@@ -7495,6 +7564,13 @@ async function jumpToRunById(runId: string) {
   border-radius: 8px;
   background: var(--bg-surface);
   border: 1px solid var(--hairline);
+}
+.tpl-metrics-row {
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  border-top: 1px dashed var(--hairline);
+  font-size: 11.5px;
 }
 .env-lock-badge {
   background: color-mix(in srgb, var(--accent-amber) 16%, transparent);

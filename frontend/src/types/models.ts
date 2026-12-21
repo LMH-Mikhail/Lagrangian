@@ -1438,6 +1438,54 @@ export interface AutoRunDetail {
   steers?: AutoRunSteer[]
 }
 
+export interface RunnerFailureBucket {
+  category: string
+  label: string
+  count: number
+}
+
+export interface RunnerStageMetrics {
+  stage: string
+  total: number
+  passed: number
+  failed: number
+  avg_duration_sec: number
+}
+
+export interface RunnerTemplateMetrics {
+  template_id: string
+  total_runs: number
+  completed_runs: number
+  succeeded: number
+  needs_review: number
+  failed: number
+  canceled: number
+  active: number
+  success_rate: number
+  avg_duration_sec: number
+  retried_runs: number
+  top_failure_category?: string
+  top_failure_label?: string
+  failure_breakdown: RunnerFailureBucket[]
+}
+
+export interface RunnerMetricsSummary {
+  window_days: number
+  total_runs: number
+  completed_runs: number
+  succeeded: number
+  needs_review: number
+  failed: number
+  canceled: number
+  active: number
+  success_rate: number
+  avg_duration_sec: number
+  retried_runs: number
+  failure_breakdown: RunnerFailureBucket[]
+  templates: RunnerTemplateMetrics[]
+  hotspot_stages: RunnerStageMetrics[]
+}
+
 // --- Workspace Git Repository Catalog & Branch Management ---
 
 export interface BoundTaskRef {

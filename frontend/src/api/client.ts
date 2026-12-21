@@ -10,6 +10,7 @@ import type {
   AutoRun,
   AutoRunDecision,
   AutoRunDetail,
+  RunnerMetricsSummary,
   AutoRunEvent,
   AutoRunSchedule,
   AutoRunSteer,
@@ -1143,6 +1144,10 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  getRunnerMetrics: (windowDays = 0) => {
+    const qs = windowDays > 0 ? `?window_days=${encodeURIComponent(String(windowDays))}` : ''
+    return request<RunnerMetricsSummary>(`/api/v1/runner/metrics${qs}`)
+  },
   listAutoRuns: (params?: { task_id?: string; status?: string; limit?: number }) => {
     const qs = new URLSearchParams()
     if (params?.task_id) qs.set('task_id', params.task_id)

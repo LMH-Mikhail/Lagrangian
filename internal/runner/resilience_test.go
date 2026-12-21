@@ -25,6 +25,8 @@ func TestClassifyExecutionError(t *testing.T) {
 		{"inactivity_timeout: 连续 600s 无输出", "", FailureInactivityTimeout},
 		{"执行超时（上限 1500s）", "", FailureStepTimeout},
 		{"connection reset by peer", "", FailureNetworkError},
+		{"upstream API returned status 503 overloaded_error", "", FailureNetworkError},
+		{"stream disconnected: socket hang up", "", FailureNetworkError},
 		{"exit status 1: compile error in main.go", "", FailureExecutionError},
 	}
 	for _, tc := range cases {
@@ -37,6 +39,18 @@ func TestClassifyExecutionError(t *testing.T) {
 	}
 	if !ShouldAutoRetry(FailureInactivityTimeout) || !ShouldAutoRetry(FailureNetworkError) {
 		t.Fatalf("inactivity and network failures should trigger auto retry")
+	}
+	if got := RetryBackoffDuration(FailureNetworkError, 1); got != 5*time.Second {
+		t.Fatalf("expected 5s network backoff for attempt 1, got %s", got)
+	}
+	if got := RetryBackoffDuration(FailureNetworkError, 2); got != 15*time.Second {
+		t.Fatalf("expected 15s network backoff for attempt 2, got %s", got)
+	}
+	if got := RetryBackoffDuration(FailureNetworkError, 4); got != 30*time.Second {
+		t.Fatalf("expected capped 30s network backoff, got %s", got)
+	}
+	if got := RetryBackoffDuration(FailureInactivityTimeout, 1); got != 3*time.Second {
+		t.Fatalf("expected 3s inactivity backoff for attempt 1, got %s", got)
 	}
 }
 

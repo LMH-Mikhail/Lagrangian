@@ -37,6 +37,7 @@ func (s *Server) registerPhase45Routes() {
 	s.mux.HandleFunc("POST /api/v1/runner/preflight", s.auth(s.handlePreflightAutoRun))
 
 	// Explicit Autonomous Runs Queue & Execution Control
+	s.mux.HandleFunc("GET /api/v1/runner/metrics", s.auth(s.handleGetRunnerMetrics))
 	s.mux.HandleFunc("GET /api/v1/runner/runs", s.auth(s.handleListAutoRuns))
 	s.mux.HandleFunc("POST /api/v1/runner/runs", s.auth(s.handleEnqueueAutoRun))
 	s.mux.HandleFunc("POST /api/v1/runner/runs/batch", s.auth(s.handleEnqueueAutoRunBatch))
@@ -243,6 +244,21 @@ func (s *Server) handlePreflightAutoRun(w http.ResponseWriter, r *http.Request) 
 }
 
 // --- Auto Runs ---
+
+func (s *Server) handleGetRunnerMetrics(w http.ResponseWriter, r *http.Request) {
+	windowDays := 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("window_days")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			windowDays = n
+		}
+	}
+	metrics, err := s.svc.GetRunnerMetrics(r.Context(), windowDays)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, metrics)
+}
 
 func (s *Server) handleListAutoRuns(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()

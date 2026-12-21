@@ -1128,17 +1128,23 @@ func (s *Service) ExecuteAutoRunNow(ctx context.Context, runID string) (domain.A
 				})
 				continue
 			}
-			if runner.ShouldAutoRetry(cat) && attemptCount < maxAttempts {
+			effectiveMax := maxAttempts
+			if cat == runner.FailureNetworkError && detail.Run.MaxAttempts <= 2 && effectiveMax < 3 {
+				effectiveMax = 3
+				maxAttempts = 3
+			}
+			if runner.ShouldAutoRetry(cat) && attemptCount < effectiveMax {
+				backoff := runner.RetryBackoffDuration(cat, attemptCount)
 				_, _ = store.AppendAutoRunEvent(context.Background(), domain.AutoRunEvent{
 					RunID: detail.Run.ID,
 					Stage: outcome.CurrentStage,
 					Kind:  "retry",
-					Title: fmt.Sprintf("自动断点重试（第 %d/%d 次）", attemptCount+1, maxAttempts),
-					Body:  fmt.Sprintf("原因（%s）：%s；保留原工作区现场重试当前步骤。", runner.FailureCategoryLabel(cat), outcome.ErrorMsg),
+					Title: fmt.Sprintf("自动断点重试（第 %d/%d 次）", attemptCount+1, effectiveMax),
+					Body:  fmt.Sprintf("原因（%s）：%s；等待 %s 后保留原工作区现场重试当前步骤。", runner.FailureCategoryLabel(cat), outcome.ErrorMsg, backoff.Round(time.Second)),
 				})
 				select {
 				case <-runCtx.Done():
-				case <-time.After(3 * time.Second):
+				case <-time.After(backoff):
 				}
 				if runCtx.Err() == nil {
 					continue
@@ -1250,6 +1256,9 @@ func (s *Service) ReportRemoteRun(ctx context.Context, runID string, in RemoteRu
 		return domain.AutoRunDetail{}, err
 	}
 	out := in.Outcome
+	if out.Status == "failed" && strings.TrimSpace(out.FailureCategory) == "" {
+		out.FailureCategory = runner.ClassifyExecutionError(out.ErrorMsg, out.OutputMD)
+	}
 	for _, st := range out.Stages {
 		st.RunID = detail.Run.ID
 		_ = store.UpsertAutoRunStage(ctx, st)
@@ -1378,7 +1387,10 @@ func (s *Service) finalizeAutoRun(ctx context.Context, runID string, out runner.
 		r.ReviewMD = out.ReviewMD
 		r.ReviewPassed = out.ReviewPassed
 		r.ErrorMsg = out.ErrorMsg
-		r.FailureCategory = out.FailureCategory
+		r.FailureCategory = strings.TrimSpace(out.FailureCategory)
+		if r.Status == "failed" && r.FailureCategory == "" && (r.ErrorMsg != "" || r.OutputMD != "") {
+			r.FailureCategory = runner.ClassifyExecutionError(r.ErrorMsg, r.OutputMD)
+		}
 		if out.CLISessionID != "" {
 			r.CLISessionID = out.CLISessionID
 		}
