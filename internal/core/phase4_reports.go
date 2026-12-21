@@ -279,6 +279,15 @@ func (s *Service) UpdateReportSnapshot(
 		if updated.FactCheck.Enabled && !updated.FactCheck.Passed {
 			return updated, nil, fmt.Errorf("%w: 当前报告仍有未核实引用，请先修正正文或确认放行后再推送", ErrValidation)
 		}
+		if strings.TrimSpace(in.BotID) == "" && strings.TrimSpace(in.Role) == "" {
+			if subRoutes := s.findReportSubscriptionRoutes(ctx, updated.ConfigID); len(subRoutes) > 0 {
+				dispatched, err = s.dispatchReportToRoutes(ctx, subRoutes, updated, false)
+				if err != nil {
+					return updated, nil, err
+				}
+				return updated, dispatched, nil
+			}
+		}
 		role := strings.TrimSpace(in.Role)
 		if role == "" && strings.TrimSpace(updated.ConfigID) != "" {
 			if cfg, cerr := store.GetReportConfig(ctx, updated.ConfigID); cerr == nil {
@@ -910,11 +919,21 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 		s.finishReportJobStep(jobID, "verify", "skipped", 94, "未开启事实核验")
 	}
 
-	dispatchRole := strings.TrimSpace(in.DispatchBotRole)
-	if dispatchRole == "" {
-		dispatchRole = strings.TrimSpace(cfg.BotRole)
+	triggerKind := strings.ToLower(strings.TrimSpace(in.Trigger))
+	explicitDispatchRole := strings.TrimSpace(in.DispatchBotRole)
+	var subRoutes []domain.BotRoute
+	var legacyRole string
+	if explicitDispatchRole != "" {
+		legacyRole = explicitDispatchRole
+	} else if triggerKind == "cron" {
+		subRoutes = s.findReportSubscriptionRoutes(ctx, cfg.ID)
+		if len(subRoutes) == 0 {
+			// Backward-compatible fallback for unmigrated configs still carrying BotRole.
+			legacyRole = strings.TrimSpace(cfg.BotRole)
+		}
 	}
-	if dispatchRole != "" && verifyFacts && !factCheck.Passed {
+	willAutoDispatch := len(subRoutes) > 0 || legacyRole != ""
+	if willAutoDispatch && verifyFacts && !factCheck.Passed {
 		factCheck.DispatchBlocked = true
 		factCheck.BlockedReason = fmt.Sprintf("发现 %d 条待核实引用，已阻断自动推送；请审阅微调或人工确认后放行", len(factCheck.Warnings))
 	}
@@ -941,19 +960,22 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 	}
 
 	saveDetail := "已保存快照 " + snap.ID
-	if dispatchRole != "" {
+	if len(subRoutes) > 0 {
+		queued, _ := s.dispatchReportToRoutes(ctx, subRoutes, snap, factCheck.DispatchBlocked)
 		if factCheck.DispatchBlocked {
-			var alertBody strings.Builder
-			alertBody.WriteString(fmt.Sprintf("⚠️ 定时/自动报告「%s」因事实核验未通过（%d 条待核实引用），**已自动阻断正式推送**，请前往工作报告页微调正文或人工确认放行：\n\n", snap.Title, len(factCheck.Warnings)))
-			for _, w := range factCheck.Warnings {
-				alertBody.WriteString("- " + w + "\n")
-			}
-			alertBody.WriteString(fmt.Sprintf("\n快照 ID：`%s`", snap.ID))
-			_, _ = s.EnqueueOutboxByRole(ctx, dispatchRole, "", "⚠️ [推送已阻断] "+snap.Title, alertBody.String(), "report_blocked:"+snap.ID)
+			saveDetail += fmt.Sprintf("（核验未通过，已阻断自动推送并向 %d 个订阅目标发送核查提醒）", len(queued))
+		} else {
+			saveDetail += fmt.Sprintf("（已按订阅规则推送至 %d 个机器人）", len(queued))
+		}
+	} else if legacyRole != "" {
+		if factCheck.DispatchBlocked {
+			_, _ = s.EnqueueOutboxByRole(ctx, legacyRole, "", "⚠️ [推送已阻断] "+snap.Title, buildReportBlockedAlertBody(snap), "report_blocked:"+snap.ID)
+			_, _ = s.FlushOutbox(ctx)
 			saveDetail += "（核验未通过，已阻断自动推送并发送核查提醒）"
 		} else {
-			_, _ = s.EnqueueOutboxByRole(ctx, dispatchRole, "", snap.Title, snap.RenderedMD, "report:"+snap.ID)
-			saveDetail += "（已入队推送机器人：" + dispatchRole + "）"
+			_, _ = s.EnqueueOutboxByRole(ctx, legacyRole, "", snap.Title, snap.RenderedMD, "report:"+snap.ID)
+			_, _ = s.FlushOutbox(ctx)
+			saveDetail += "（已入队推送机器人：" + legacyRole + "）"
 		}
 	}
 	s.finishReportJobStep(jobID, "save", "done", 100, saveDetail)

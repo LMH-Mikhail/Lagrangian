@@ -210,6 +210,10 @@ func (s *Service) CreateBotRoute(ctx context.Context, in BotRouteInput) (domain.
 		return domain.BotRoute{}, fmt.Errorf("%w: 不支持的路由事件类型 %q", ErrValidation, in.EventKind)
 	}
 	cronExpr := strings.TrimSpace(in.CronExpr)
+	if eventKind == "report" {
+		// Report routes are event-driven subscriptions triggered by ReportConfig's own schedule.
+		cronExpr = ""
+	}
 	if cronExpr != "" {
 		if err := ValidateCronExpr(cronExpr); err != nil {
 			return domain.BotRoute{}, fmt.Errorf("%w: %v", ErrValidation, err)
@@ -249,6 +253,9 @@ func (s *Service) UpdateBotRoute(ctx context.Context, id string, in BotRouteInpu
 			r.EventKind = ek
 		}
 		cronExpr := strings.TrimSpace(in.CronExpr)
+		if r.EventKind == "report" {
+			cronExpr = ""
+		}
 		if cronExpr != "" {
 			if err := ValidateCronExpr(cronExpr); err != nil {
 				return fmt.Errorf("%w: %v", ErrValidation, err)
@@ -287,22 +294,67 @@ func (s *Service) TriggerBotRoute(ctx context.Context, routeID string, dedupeSuf
 	}
 
 	var title, contentMD string
+	isCronRun := strings.TrimSpace(dedupeSuffix) != ""
+	silentWhenEmpty := filterFlagEnabled(r.Filter, "silent_when_empty", false)
 	switch r.EventKind {
 	case "inspection":
-		title, contentMD = s.buildInspectionMarkdown(ctx, r.Filter)
+		var hasItems bool
+		title, contentMD, hasItems = s.buildInspectionMarkdownDetailed(ctx, r.Filter)
+		if isCronRun && silentWhenEmpty && !hasItems {
+			_ = store.MarkBotRouteRan(ctx, r.ID, time.Now().UTC())
+			return nil, nil
+		}
 	case "nightly_digest":
 		title, contentMD = s.buildNightlyDigestMarkdown(ctx)
 	case "report":
-		snap, err := s.GenerateReport(ctx, GenerateReportInput{
-			ConfigID: r.Filter["report_config_id"],
-		})
-		if err != nil {
-			return nil, err
+		subIDs := botRouteSubscribedReportConfigIDs(r)
+		var snap domain.ReportSnapshot
+		var found bool
+		if len(subIDs) > 0 {
+			for _, cid := range subIDs {
+				if snaps, serr := store.ListReportSnapshots(ctx, cid, 1); serr == nil && len(snaps) > 0 {
+					snap = snaps[0]
+					found = true
+					break
+				}
+			}
+			if !found {
+				generated, gerr := s.GenerateReport(ctx, GenerateReportInput{
+					ConfigID: subIDs[0],
+					Trigger:  "bot",
+				})
+				if gerr != nil {
+					return nil, gerr
+				}
+				snap = generated
+			}
+		} else {
+			if snaps, serr := store.ListReportSnapshots(ctx, "", 1); serr == nil && len(snaps) > 0 {
+				snap = snaps[0]
+				found = true
+			}
+			if !found {
+				generated, gerr := s.GenerateReport(ctx, GenerateReportInput{Trigger: "bot"})
+				if gerr != nil {
+					return nil, gerr
+				}
+				snap = generated
+			}
 		}
-		title = snap.Title
-		contentMD = snap.RenderedMD
+		if snap.FactCheck.Enabled && !snap.FactCheck.Passed && !snap.FactCheck.ManuallyApproved {
+			title = "⚠️ [推送已阻断] " + snap.Title
+			contentMD = buildReportBlockedAlertBody(snap)
+		} else {
+			title = snap.Title
+			contentMD = snap.RenderedMD
+		}
 	case "task_alert":
-		title, contentMD = s.buildBlockedTaskAlertMarkdown(ctx)
+		var hasBlocked bool
+		title, contentMD, hasBlocked = s.buildBlockedTaskAlertMarkdownDetailed(ctx, r.Filter)
+		if isCronRun && silentWhenEmpty && !hasBlocked {
+			_ = store.MarkBotRouteRan(ctx, r.ID, time.Now().UTC())
+			return nil, nil
+		}
 	default:
 		title = r.Name
 		contentMD = fmt.Sprintf("**%s**\n触发时间：%s", r.Name, time.Now().Format("2006-01-02 15:04"))
@@ -1133,7 +1185,8 @@ func (s *Service) runCronTick(ctx context.Context, now time.Time) {
 	routes, err := store.ListBotRoutes(ctx)
 	if err == nil {
 		for _, r := range routes {
-			if !r.Enabled || strings.TrimSpace(r.CronExpr) == "" {
+			// Report routes subscribe to ReportConfig's own cron schedule; never double-fire from BotRoute.CronExpr.
+			if !r.Enabled || r.EventKind == "report" || strings.TrimSpace(r.CronExpr) == "" {
 				continue
 			}
 			if r.LastRunAt != nil && r.LastRunAt.In(now.Location()).Format("2006-01-02T15:04") == slotKey {
@@ -1248,9 +1301,14 @@ func filterFlagEnabled(filter map[string]string, key string, def bool) bool {
 }
 
 func (s *Service) buildInspectionMarkdown(ctx context.Context, filter map[string]string) (string, string) {
+	title, md, _ := s.buildInspectionMarkdownDetailed(ctx, filter)
+	return title, md
+}
+
+func (s *Service) buildInspectionMarkdownDetailed(ctx context.Context, filter map[string]string) (string, string, bool) {
 	store, _, err := s.requireStore()
 	if err != nil {
-		return "巡检失败", "系统未初始化"
+		return "巡检失败", "系统未初始化", false
 	}
 	includeTasks := filterFlagEnabled(filter, "include_tasks", true)
 	includeIssues := filterFlagEnabled(filter, "include_issues", true)
@@ -1410,9 +1468,8 @@ func (s *Service) buildInspectionMarkdown(ctx context.Context, filter map[string
 		scopeTags = append(scopeTags, "项目 "+projectFilter)
 	}
 
-	var b strings.Builder
-	b.WriteString(fmt.Sprintf("### 🧭 例行巡检 · %s\n\n", time.Now().Format("2006-01-02 15:04")))
-
+	hasItems := len(blocked) > 0 || activeRemoteIssues > 0 || openRemoteMRs > 0 || len(remoteErrLines) > 0
+	nowLabel := time.Now().Format("2006-01-02 15:04")
 	var kpiParts []string
 	if includeTasks {
 		if len(blocked) > 0 {
@@ -1427,14 +1484,40 @@ func (s *Service) buildInspectionMarkdown(ctx context.Context, filter map[string
 	if includeMRs {
 		kpiParts = append(kpiParts, fmt.Sprintf("**MR/PR**：%d 项待合并", openRemoteMRs))
 	}
+	filterHint := strings.Join(scopeTags, " · ")
+	if pausedRemoteIssues > 0 || paused > 0 {
+		filterHint += fmt.Sprintf("（已忽略搁置 %d 项）", max(pausedRemoteIssues, paused))
+	}
+
+	if customTpl := strings.TrimSpace(filter["template"]); customTpl != "" {
+		joinOrNone := func(lines []string) string {
+			if len(lines) == 0 {
+				return "无"
+			}
+			return strings.Join(lines, "\n")
+		}
+		replacer := strings.NewReplacer(
+			"{{time}}", nowLabel,
+			"{{kpi}}", strings.Join(kpiParts, "　｜　"),
+			"{{filter}}", filterHint,
+			"{{tasks_count}}", fmt.Sprintf("%d", len(tasks)),
+			"{{blocked_count}}", fmt.Sprintf("%d", len(blocked)),
+			"{{issues_count}}", fmt.Sprintf("%d", activeRemoteIssues),
+			"{{mrs_count}}", fmt.Sprintf("%d", openRemoteMRs),
+			"{{blocked_tasks}}", joinOrNone(blocked),
+			"{{issues}}", joinOrNone(remoteIssueLines),
+			"{{mrs}}", joinOrNone(remoteMRLines),
+			"{{errors}}", joinOrNone(remoteErrLines),
+		)
+		return "例行巡检", strings.TrimSpace(replacer.Replace(customTpl)), hasItems
+	}
+
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("### 🧭 例行巡检 · %s\n\n", nowLabel))
 	if len(kpiParts) > 0 {
 		b.WriteString("> " + strings.Join(kpiParts, "　｜　") + "\n")
 	}
 	if includeIssues {
-		filterHint := strings.Join(scopeTags, " · ")
-		if pausedRemoteIssues > 0 || paused > 0 {
-			filterHint += fmt.Sprintf("（已忽略搁置 %d 项）", max(pausedRemoteIssues, paused))
-		}
 		b.WriteString("> **筛选**：" + filterHint + "\n")
 	}
 
@@ -1450,7 +1533,7 @@ func (s *Service) buildInspectionMarkdown(ctx context.Context, filter map[string
 	if len(remoteErrLines) > 0 {
 		b.WriteString("\n**⚠️ 远端巡检异常**\n" + strings.Join(remoteErrLines, "\n") + "\n")
 	}
-	return "例行巡检", strings.TrimSpace(b.String())
+	return "例行巡检", strings.TrimSpace(b.String()), hasItems
 }
 
 func (s *Service) buildNightlyDigestMarkdown(ctx context.Context) (string, string) {
@@ -1468,17 +1551,164 @@ func (s *Service) buildNightlyDigestMarkdown(ctx context.Context) (string, strin
 }
 
 func (s *Service) buildBlockedTaskAlertMarkdown(ctx context.Context) (string, string) {
-	store, _, _ := s.requireStore()
+	title, md, _ := s.buildBlockedTaskAlertMarkdownDetailed(ctx, nil)
+	return title, md
+}
+
+func (s *Service) buildBlockedTaskAlertMarkdownDetailed(ctx context.Context, filter map[string]string) (string, string, bool) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return "阻塞告警", "系统未初始化", false
+	}
 	tasks, _ := store.ListTasks(ctx, storage.TaskFilter{Status: "blocked", IncludeArchived: false})
-	if len(tasks) == 0 {
-		return "阻塞告警", "当前无阻塞中任务。"
-	}
-	var lines []string
-	lines = append(lines, fmt.Sprintf("**阻塞任务告警（%d 项）**", len(tasks)))
+	var itemLines []string
 	for _, t := range tasks {
-		lines = append(lines, fmt.Sprintf("- **%s**：%s（恢复条件：%s）", t.Title, t.Blocker, t.ResumeCondition))
+		itemLines = append(itemLines, fmt.Sprintf("- **%s**：%s（恢复条件：%s）", t.Title, t.Blocker, t.ResumeCondition))
 	}
-	return "阻塞任务告警", strings.Join(lines, "\n")
+	hasBlocked := len(tasks) > 0
+	if customTpl := strings.TrimSpace(filter["template"]); customTpl != "" {
+		blockedText := "当前无阻塞中任务。"
+		if len(itemLines) > 0 {
+			blockedText = strings.Join(itemLines, "\n")
+		}
+		replacer := strings.NewReplacer(
+			"{{time}}", time.Now().Format("2006-01-02 15:04"),
+			"{{count}}", fmt.Sprintf("%d", len(tasks)),
+			"{{blocked_tasks}}", blockedText,
+		)
+		return "阻塞任务告警", strings.TrimSpace(replacer.Replace(customTpl)), hasBlocked
+	}
+	if !hasBlocked {
+		return "阻塞告警", "当前无阻塞中任务。", false
+	}
+	lines := append([]string{fmt.Sprintf("**阻塞任务告警（%d 项）**", len(tasks))}, itemLines...)
+	return "阻塞任务告警", strings.Join(lines, "\n"), true
+}
+
+func botRouteSubscribedReportConfigIDs(r domain.BotRoute) []string {
+	if r.Filter == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	addList := func(raw string) {
+		for _, part := range strings.Split(raw, ",") {
+			if id := strings.TrimSpace(part); id != "" && !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+			}
+		}
+	}
+	addList(r.Filter["report_config_ids"])
+	addList(r.Filter["report_config_id"])
+	return out
+}
+
+func botRouteMatchesReportConfig(r domain.BotRoute, configID string) bool {
+	if !r.Enabled || r.EventKind != "report" {
+		return false
+	}
+	ids := botRouteSubscribedReportConfigIDs(r)
+	if len(ids) == 0 {
+		return true
+	}
+	configID = strings.TrimSpace(configID)
+	if configID == "" {
+		return false
+	}
+	for _, id := range ids {
+		if id == configID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) findReportSubscriptionRoutes(ctx context.Context, configID string) []domain.BotRoute {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return nil
+	}
+	routes, err := store.ListBotRoutes(ctx)
+	if err != nil {
+		return nil
+	}
+	var matched []domain.BotRoute
+	for _, r := range routes {
+		if botRouteMatchesReportConfig(r, configID) {
+			matched = append(matched, r)
+		}
+	}
+	return matched
+}
+
+func buildReportBlockedAlertBody(snap domain.ReportSnapshot) string {
+	var alertBody strings.Builder
+	alertBody.WriteString(fmt.Sprintf("⚠️ 定时/自动报告「%s」因事实核验未通过（%d 条待核实引用），**已自动阻断正式推送**，请前往工作报告页微调正文或人工确认放行：\n\n", snap.Title, len(snap.FactCheck.Warnings)))
+	for _, w := range snap.FactCheck.Warnings {
+		alertBody.WriteString("- " + w + "\n")
+	}
+	alertBody.WriteString(fmt.Sprintf("\n快照 ID：`%s`", snap.ID))
+	return alertBody.String()
+}
+
+func (s *Service) dispatchReportToRoutes(ctx context.Context, routes []domain.BotRoute, snap domain.ReportSnapshot, blocked bool) ([]domain.OutboxMessage, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return nil, err
+	}
+	title := snap.Title
+	body := snap.RenderedMD
+	dedupePrefix := "report:" + snap.ID
+	if blocked {
+		title = "⚠️ [推送已阻断] " + snap.Title
+		body = buildReportBlockedAlertBody(snap)
+		dedupePrefix = "report_blocked:" + snap.ID
+	}
+	sentBots := map[string]bool{}
+	var queued []domain.OutboxMessage
+	for _, r := range routes {
+		target := strings.TrimSpace(r.Filter["target"])
+		role := strings.TrimSpace(r.Role)
+		if role == "" {
+			role = "report"
+		}
+		if r.BotID != "" {
+			if sentBots[r.BotID] {
+				continue
+			}
+			sentBots[r.BotID] = true
+			if m, err := s.EnqueueOutboxForBot(ctx, r.BotID, role, target, title, body, dedupePrefix+":"+r.BotID); err == nil {
+				queued = append(queued, m)
+			}
+		} else {
+			if msgs, err := s.EnqueueOutboxByRole(ctx, role, target, title, body, dedupePrefix); err == nil {
+				for _, m := range msgs {
+					if !sentBots[m.BotID] {
+						sentBots[m.BotID] = true
+						queued = append(queued, m)
+					}
+				}
+			}
+		}
+		_ = store.MarkBotRouteRan(ctx, r.ID, time.Now().UTC())
+	}
+	if len(queued) > 0 {
+		_, _ = s.FlushOutbox(ctx)
+		for _, qm := range queued {
+			if botInst, berr := store.GetBotInstance(ctx, qm.BotID); berr == nil {
+				memSender := strings.TrimSpace(qm.Target)
+				if memSender == "" {
+					memSender = strings.TrimSpace(botInst.Options["owner_userid"])
+				}
+				if memSender != "" {
+					prefix := "[主动推送·" + title + "]"
+					_ = store.UpsertProactiveBotChatMessage(ctx, botInst.ID, memSender, prefix, prefix+"\n"+body, botMemoryLimit(botInst)*2)
+				}
+			}
+		}
+	}
+	return queued, nil
 }
 
 // --- 5-Field Standard Cron Validation & Matching (min hour dom mon dow) ---

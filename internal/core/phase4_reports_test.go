@@ -651,9 +651,10 @@ func TestReportFactCheckBlocksAutoDispatchAndManualApproveLoop(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Auto-dispatch must be BLOCKED when fact-check fails; only a block-alert goes to outbox
+	// 1. Auto-dispatch on cron must be BLOCKED when fact-check fails; only a block-alert goes to outbox
 	snap, err := svc.GenerateReport(ctx, GenerateReportInput{
 		ConfigID:    cfg.ID,
+		Trigger:     "cron",
 		PeriodStart: "2026-12-14",
 		PeriodEnd:   "2026-12-19",
 	})
@@ -683,9 +684,10 @@ func TestReportFactCheckBlocksAutoDispatchAndManualApproveLoop(t *testing.T) {
 		t.Fatalf("expected re-verification to pass after removing hallucinated ID, got %+v", editedSnap.FactCheck)
 	}
 
-	// 3. Generate a second blocked snapshot and test manual approve + immediate dispatch
+	// 3. Generate a second blocked snapshot on cron and test manual approve + immediate dispatch
 	snap2, err := svc.GenerateReport(ctx, GenerateReportInput{
 		ConfigID:    cfg.ID,
+		Trigger:     "cron",
 		PeriodStart: "2026-12-14",
 		PeriodEnd:   "2026-12-19",
 	})
@@ -706,4 +708,180 @@ func TestReportFactCheckBlocksAutoDispatchAndManualApproveLoop(t *testing.T) {
 	if len(msgs) != 1 || !strings.Contains(msgs[0].ContentMD, "周报正文：") {
 		t.Fatalf("expected approved report body dispatched to bot, got %+v", msgs)
 	}
+}
+
+func TestReportSubscriptionCronOnlyAndManualArchiveOnly(t *testing.T) {
+	ctx := context.Background()
+	svc := setupAutoLinkTestService(t)
+	store, _, err := svc.requireStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bot, err := store.CreateBotInstance(ctx, domain.BotInstance{
+		Name:    "订阅机器人",
+		Driver:  "generic_webhook",
+		Roles:   []string{"report"},
+		Options: map[string]string{"webhook_url": "http://127.0.0.1:1/unreachable"},
+		Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	task, err := svc.CreateTask(ctx, CreateTaskInput{Title: "模块 A", Status: "in_progress"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddProgress(ctx, task.ID, AddProgressInput{
+		OccurredOn: "2026-12-18",
+		Title:      "修复完成",
+		Body:       "完成 REAL-202 验证。",
+		Source:     "manual",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	verifyOn := true
+	cfg, err := svc.CreateReportConfig(ctx, ReportConfigInput{
+		Name:        "晚间小结模板",
+		PeriodType:  "daily",
+		Sources:     []string{"tasks"},
+		Template:    "小结：已完成 REAL-202。\n{{tasks}}",
+		VerifyFacts: &verifyOn,
+		CronExpr:    "30 23 * * 1-5",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create report subscription route (even if caller passes cron_expr, it must be stripped).
+	subRoute, err := svc.CreateBotRoute(ctx, BotRouteInput{
+		Name:      "订阅晚间小结",
+		BotID:     bot.ID,
+		Role:      "report",
+		EventKind: "report",
+		CronExpr:  "0 23 * * *",
+		Filter:    map[string]string{"report_config_ids": cfg.ID},
+	})
+	if err != nil {
+		t.Fatalf("CreateBotRoute: %v", err)
+	}
+	if subRoute.CronExpr != "" {
+		t.Fatalf("expected report subscription route cron_expr to be cleared, got %q", subRoute.CronExpr)
+	}
+
+	// 1. Manual generation must ONLY archive without dispatching to subscribed bot.
+	if _, err := svc.GenerateReport(ctx, GenerateReportInput{
+		ConfigID:    cfg.ID,
+		Trigger:     "manual",
+		PeriodStart: "2026-12-18",
+		PeriodEnd:   "2026-12-18",
+	}); err != nil {
+		t.Fatalf("manual GenerateReport: %v", err)
+	}
+	outbox, _ := store.ListOutboxMessages(ctx, "", 20)
+	if len(outbox) != 0 {
+		t.Fatalf("expected manual report generation not to auto-dispatch, got %d outbox msgs", len(outbox))
+	}
+
+	// 2. Cron generation must auto-dispatch to subscribed bot when fact check passes.
+	if _, err := svc.GenerateReport(ctx, GenerateReportInput{
+		ConfigID:    cfg.ID,
+		Trigger:     "cron",
+		PeriodStart: "2026-12-18",
+		PeriodEnd:   "2026-12-18",
+	}); err != nil {
+		t.Fatalf("cron GenerateReport: %v", err)
+	}
+	outbox, _ = store.ListOutboxMessages(ctx, "", 20)
+	if len(outbox) != 1 || outbox[0].BotID != bot.ID || !strings.Contains(outbox[0].ContentMD, "REAL-202") {
+		t.Fatalf("expected 1 subscribed outbox message for cron report, got %+v", outbox)
+	}
+}
+
+func TestInspectionAndTaskAlertCustomTemplateAndSilentWhenEmpty(t *testing.T) {
+	ctx := context.Background()
+	svc := setupAutoLinkTestService(t)
+	store, _, err := svc.requireStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bot, err := store.CreateBotInstance(ctx, domain.BotInstance{
+		Name:    "巡检机器人",
+		Driver:  "generic_webhook",
+		Roles:   []string{"inspection"},
+		Options: map[string]string{"webhook_url": "http://127.0.0.1:1/unreachable"},
+		Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty state: silent_when_empty=true should suppress cron-triggered alert.
+	alertRoute, err := svc.CreateBotRoute(ctx, BotRouteInput{
+		Name:      "阻塞告警",
+		BotID:     bot.ID,
+		Role:      "inspection",
+		EventKind: "task_alert",
+		CronExpr:  "0 * * * *",
+		Filter: map[string]string{
+			"silent_when_empty": "true",
+			"template":          "【自定义告警】数量={{count}}\n{{blocked_tasks}}",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queued, err := svc.TriggerBotRoute(ctx, alertRoute.ID, "2026-12-21T10:00")
+	if err != nil {
+		t.Fatalf("TriggerBotRoute silent empty: %v", err)
+	}
+	if len(queued) != 0 {
+		t.Fatalf("expected silent_when_empty to suppress cron alert when no blocked tasks, got %+v", queued)
+	}
+
+	// Add a blocked task and verify custom templates for both task_alert and inspection.
+	if _, err := svc.CreateTask(ctx, CreateTaskInput{
+		Title:           "镜像打包任务",
+		Status:          "blocked",
+		Blocker:         "等待基线合入",
+		ResumeCondition: "MR 合并完成",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	queued, err = svc.TriggerBotRoute(ctx, alertRoute.ID, "2026-12-21T11:00")
+	if err != nil {
+		t.Fatalf("TriggerBotRoute blocked custom template: %v", err)
+	}
+	if len(queued) != 1 || !strings.Contains(queued[0].ContentMD, "【自定义告警】数量=1") || !strings.Contains(queued[0].ContentMD, "镜像打包任务") {
+		t.Fatalf("expected custom task_alert template output, got %+v", queued)
+	}
+
+	inspRoute, err := svc.CreateBotRoute(ctx, BotRouteInput{
+		Name:      "自定义巡检",
+		BotID:     bot.ID,
+		Role:      "inspection",
+		EventKind: "inspection",
+		CronExpr:  "0 */2 * * *",
+		Filter: map[string]string{
+			"include_tasks":  "true",
+			"include_issues": "false",
+			"include_mrs":    "false",
+			"template":       "【定制巡检】阻塞={{blocked_count}}\n{{blocked_tasks}}",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inspMsgs, err := svc.TriggerBotRoute(ctx, inspRoute.ID, "2026-12-21T12:00")
+	if err != nil {
+		t.Fatalf("TriggerBotRoute inspection custom template: %v", err)
+	}
+	if len(inspMsgs) != 1 || !strings.Contains(inspMsgs[0].ContentMD, "【定制巡检】阻塞=1") || !strings.Contains(inspMsgs[0].ContentMD, "等待基线合入") {
+		t.Fatalf("expected custom inspection template output, got %+v", inspMsgs)
+	}
+	_ = store
 }

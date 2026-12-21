@@ -11,6 +11,7 @@ import type {
   LLMProfile,
   LLMRoute,
   OutboxMessage,
+  ReportConfig,
 } from '../types/models'
 
 const props = defineProps<{
@@ -65,8 +66,8 @@ function roleLabel(key: string): string {
 function eventKindLabel(k: string): string {
   const m: Record<string, string> = {
     inspection: '例行巡检',
-    nightly_digest: '每日小结',
-    report: '定时报告',
+    nightly_digest: '每日小结（旧版）',
+    report: '订阅工作报告',
     task_alert: '阻塞告警',
   }
   return m[k] || k
@@ -86,6 +87,7 @@ const llmProfiles = ref<LLMProfile[]>([])
 const llmRoutes = ref<LLMRoute[]>([])
 const bots = ref<BotInstance[]>([])
 const botRoutes = ref<BotRoute[]>([])
+const reportConfigs = ref<ReportConfig[]>([])
 const outbox = ref<OutboxMessage[]>([])
 const runners = ref<AgentRunner[]>([])
 const busy = ref(false)
@@ -134,11 +136,17 @@ const routeForm = reactive({
   role: 'inspection',
   event_kind: 'inspection',
   cron_expr: '0 * * * *',
+  include_tasks: true,
+  include_issues: true,
+  include_mrs: true,
+  silent_when_empty: false,
   issue_assignee: 'me',
   issue_exclude_done: true,
   project: '',
   issue_statuses: '',
   mr_scope: 'assigned_to_me,created_by_me',
+  template: '',
+  report_config_ids: [] as string[],
 })
 
 const inboundTest = reactive({
@@ -152,11 +160,12 @@ onMounted(loadData)
 
 async function loadData() {
   try {
-    const [pRes, rRes, bRes, brRes, obRes, rnRes] = await Promise.all([
+    const [pRes, rRes, bRes, brRes, rcRes, obRes, rnRes] = await Promise.all([
       api.listLLMProfiles().catch(() => ({ profiles: [] as LLMProfile[] })),
       api.listLLMRoutes().catch(() => ({ routes: [] as LLMRoute[] })),
       api.listBots().catch(() => ({ bots: [] as BotInstance[] })),
       api.listBotRoutes().catch(() => ({ routes: [] as BotRoute[] })),
+      api.listReportConfigs().catch(() => ({ configs: [] as ReportConfig[] })),
       api.listOutbox('', 40).catch(() => ({ messages: [] as OutboxMessage[] })),
       api.listAgentRunners().catch(() => ({ runners: [] as AgentRunner[] })),
     ])
@@ -164,6 +173,7 @@ async function loadData() {
     llmRoutes.value = rRes.routes || []
     bots.value = bRes.bots || []
     botRoutes.value = brRes.routes || []
+    reportConfigs.value = rcRes.configs || []
     outbox.value = obRes.messages || []
     runners.value = rnRes.runners || []
     if (!inboundTest.bot_id && bots.value.length > 0) {
@@ -467,11 +477,49 @@ function resetRouteForm() {
   routeForm.role = 'inspection'
   routeForm.event_kind = 'inspection'
   routeForm.cron_expr = '0 10-18/2 * * 1-5'
+  routeForm.include_tasks = true
+  routeForm.include_issues = true
+  routeForm.include_mrs = true
+  routeForm.silent_when_empty = false
   routeForm.issue_assignee = 'me'
   routeForm.issue_exclude_done = true
   routeForm.project = ''
   routeForm.issue_statuses = ''
   routeForm.mr_scope = 'assigned_to_me,created_by_me'
+  routeForm.template = ''
+  routeForm.report_config_ids = []
+}
+
+function toggleSubscribedReportConfig(id: string) {
+  const idx = routeForm.report_config_ids.indexOf(id)
+  if (idx >= 0) {
+    routeForm.report_config_ids.splice(idx, 1)
+  } else {
+    routeForm.report_config_ids.push(id)
+  }
+}
+
+function parseSubscribedConfigIDs(f?: Record<string, string>): string[] {
+  if (!f) return []
+  return [f.report_config_ids || '', f.report_config_id || '']
+    .join(',')
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s, idx, arr) => s.length > 0 && arr.indexOf(s) === idx)
+}
+
+function routeScheduleLabel(r: BotRoute): string {
+  if (r.event_kind === 'report') {
+    const ids = parseSubscribedConfigIDs(r.filter)
+    if (ids.length === 0) return '跟随全部报告模板的定时计划'
+    const matched = reportConfigs.value.filter((c) => ids.includes(c.id))
+    const scheds = matched
+      .filter((c) => c.cron_expr)
+      .map((c) => `${c.name}(${describeCronExpr(c.cron_expr)})`)
+    if (scheds.length > 0) return `跟随模板定时：${scheds.join('、')}`
+    return '所选报告模板暂未开启定时生成'
+  }
+  return describeCronExpr(r.cron_expr)
 }
 
 function openCreateRoute() {
@@ -487,11 +535,17 @@ function startEditRoute(r: BotRoute) {
   routeForm.event_kind = r.event_kind || 'inspection'
   routeForm.cron_expr = r.cron_expr || ''
   const f = r.filter || {}
+  routeForm.include_tasks = f.include_tasks !== 'false'
+  routeForm.include_issues = f.include_issues !== 'false'
+  routeForm.include_mrs = f.include_mrs !== 'false'
+  routeForm.silent_when_empty = f.silent_when_empty === 'true'
   routeForm.issue_assignee = f.issue_assignee || 'me'
   routeForm.issue_exclude_done = f.issue_exclude_done !== 'false'
   routeForm.project = f.project || ''
   routeForm.issue_statuses = f.issue_statuses || ''
   routeForm.mr_scope = f.mr_scope || 'assigned_to_me,created_by_me'
+  routeForm.template = f.template || ''
+  routeForm.report_config_ids = parseSubscribedConfigIDs(f)
   showRouteModal.value = true
 }
 
@@ -502,24 +556,39 @@ function cancelEditRoute() {
 
 async function saveBotRoute() {
   if (!routeForm.name.trim()) {
-    errMsg.value = '请填写定时推送规则名称。'
+    errMsg.value = '请填写主动推送规则名称。'
     return
   }
-  const cronTrimmed = routeForm.cron_expr.trim()
-  const cronErr = validateCronExpr(cronTrimmed)
-  if (cronErr) {
-    errMsg.value = `执行时间表有误：${cronErr}`
-    return
+  const isReportSub = routeForm.event_kind === 'report'
+  const cronTrimmed = isReportSub ? '' : routeForm.cron_expr.trim()
+  if (!isReportSub) {
+    const cronErr = validateCronExpr(cronTrimmed)
+    if (cronErr) {
+      errMsg.value = `执行时间表有误：${cronErr}`
+      return
+    }
   }
   busy.value = true
   try {
     const filter: Record<string, string> = {}
     if (routeForm.event_kind === 'inspection') {
+      filter.include_tasks = routeForm.include_tasks ? 'true' : 'false'
+      filter.include_issues = routeForm.include_issues ? 'true' : 'false'
+      filter.include_mrs = routeForm.include_mrs ? 'true' : 'false'
+      if (routeForm.silent_when_empty) filter.silent_when_empty = 'true'
       if (routeForm.issue_assignee.trim()) filter.issue_assignee = routeForm.issue_assignee.trim()
       filter.issue_exclude_done = routeForm.issue_exclude_done ? 'true' : 'false'
       if (routeForm.project.trim()) filter.project = routeForm.project.trim()
       if (routeForm.issue_statuses.trim()) filter.issue_statuses = routeForm.issue_statuses.trim()
       if (routeForm.mr_scope.trim()) filter.mr_scope = routeForm.mr_scope.trim()
+      if (routeForm.template.trim()) filter.template = routeForm.template.trim()
+    } else if (routeForm.event_kind === 'task_alert') {
+      if (routeForm.silent_when_empty) filter.silent_when_empty = 'true'
+      if (routeForm.template.trim()) filter.template = routeForm.template.trim()
+    } else if (isReportSub) {
+      if (routeForm.report_config_ids.length > 0) {
+        filter.report_config_ids = routeForm.report_config_ids.join(',')
+      }
     }
     const payload = {
       name: routeForm.name.trim(),
@@ -532,16 +601,16 @@ async function saveBotRoute() {
     }
     if (editingRouteId.value) {
       await api.updateBotRoute(editingRouteId.value, payload)
-      msg.value = `定时推送规则「${payload.name}」已更新。`
+      msg.value = `推送规则「${payload.name}」已更新。`
     } else {
       await api.createBotRoute(payload)
-      msg.value = `定时推送规则「${payload.name}」已创建。`
+      msg.value = `推送规则「${payload.name}」已创建。`
     }
     showRouteModal.value = false
     resetRouteForm()
     await loadData()
   } catch (err) {
-    errMsg.value = err instanceof Error ? err.message : '保存定时规则失败'
+    errMsg.value = err instanceof Error ? err.message : '保存推送规则失败'
   } finally {
     busy.value = false
   }
@@ -550,11 +619,26 @@ async function saveBotRoute() {
 function formatRouteFilter(r: BotRoute): string {
   const f = r.filter || {}
   const tags: string[] = []
+  if (r.event_kind === 'report') {
+    const ids = parseSubscribedConfigIDs(f)
+    if (ids.length === 0) {
+      tags.push('订阅全部报告模板')
+    } else {
+      const names = ids.map((id) => reportConfigs.value.find((c) => c.id === id)?.name || id)
+      tags.push(`订阅模板：${names.join('、')}`)
+    }
+    return tags.join(' · ')
+  }
+  if (f.include_tasks === 'false') tags.push('不含任务')
+  if (f.include_issues === 'false') tags.push('不含工单')
+  if (f.include_mrs === 'false') tags.push('不含MR')
   if (f.issue_assignee) tags.push(`指派=${f.issue_assignee}`)
   if (f.issue_exclude_done === 'false') tags.push('含已完成')
   if (f.project) tags.push(`项目=${f.project}`)
   if (f.issue_statuses) tags.push(`状态=${f.issue_statuses}`)
   if (f.mr_scope) tags.push(`MR=${f.mr_scope}`)
+  if (f.silent_when_empty === 'true') tags.push('空结果静默')
+  if (f.template) tags.push('自定义模板')
   return tags.join(' · ')
 }
 
@@ -800,29 +884,31 @@ async function runInboundTest() {
         </div>
       </div>
 
-      <!-- Bot Cron Routes -->
+      <!-- Bot Proactive Push Routes -->
       <div class="sub-card stack" style="gap: 12px">
         <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
           <div class="stack" style="gap: 2px">
-            <strong>定时推送规则 ({{ botRoutes.length }})</strong>
-            <span class="muted" style="font-size: 12px">按时间表自动执行巡检、晚间小结或工作报告，并推送至指定机器人。</span>
+            <strong>主动推送规则 ({{ botRoutes.length }})</strong>
+            <span class="muted" style="font-size: 12px">
+              结构化实时态/高频触发（例行巡检、阻塞告警）在此独立定时并可自定义模板；需总结与存档的报告在「工作报告」中定时，并在此添加「订阅工作报告」。
+            </span>
           </div>
-          <button class="primary" @click="openCreateRoute">+ 添加定时规则</button>
+          <button class="primary" @click="openCreateRoute">+ 添加推送规则</button>
         </div>
         <div v-if="botRoutes.length === 0" class="muted" style="font-size: 13px; padding: 8px 0">
-          暂无定时推送规则。不添加时机器人仍支持随时在聊天中手动触发对话与巡检。
+          暂无主动推送规则。不添加时机器人仍支持随时在聊天中手动触发对话与巡检，工作报告定时生成后仅存档不推送。
         </div>
         <div v-for="r in botRoutes" :key="r.id" class="item-row row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
           <div class="stack" style="gap: 2px">
             <strong>{{ r.name }}</strong>
-            <span class="muted" style="font-size: 12px" :title="r.cron_expr ? `Cron: ${r.cron_expr}` : '仅手动触发'">
-              类型：{{ eventKindLabel(r.event_kind) }} · 计划：<strong>{{ describeCronExpr(r.cron_expr) }}</strong>
-              <template v-if="formatRouteFilter(r)"> · 范围：{{ formatRouteFilter(r) }}</template>
+            <span class="muted" style="font-size: 12px" :title="r.cron_expr ? `Cron: ${r.cron_expr}` : '事件订阅 / 手动触发'">
+              类型：{{ eventKindLabel(r.event_kind) }} · 触发：<strong>{{ routeScheduleLabel(r) }}</strong>
+              <template v-if="formatRouteFilter(r)"> · {{ formatRouteFilter(r) }}</template>
             </span>
           </div>
           <div class="row" style="gap: 6px">
             <button :disabled="busy" @click="startEditRoute(r)">编辑</button>
-            <button :disabled="busy" @click="triggerRoute(r)">立即执行</button>
+            <button :disabled="busy" @click="triggerRoute(r)">{{ r.event_kind === 'report' ? '推送最新快照' : '立即执行' }}</button>
             <button class="danger" @click="removeRoute(r)">删除</button>
           </div>
         </div>
@@ -1005,26 +1091,28 @@ async function runInboundTest() {
         </div>
       </div>
 
-      <!-- Modal: Add / Edit Bot Cron Route -->
+      <!-- Modal: Add / Edit Bot Push Route -->
       <div v-if="showRouteModal" class="lg-modal-backdrop" @click.self="cancelEditRoute">
         <div class="lg-modal-card">
           <div class="lg-modal-head">
-            <h3>{{ editingRouteId ? '编辑定时推送规则' : '添加定时推送规则' }}</h3>
+            <h3>{{ editingRouteId ? '编辑主动推送规则' : '添加主动推送规则' }}</h3>
             <button class="ghost" @click="cancelEditRoute">关闭</button>
           </div>
           <div class="lg-modal-body">
             <div class="grid-2">
               <label class="field">
                 <span>规则名称</span>
-                <input v-model="routeForm.name" placeholder="例如：工作日早间巡检 / 晚间工作小结" />
+                <input v-model="routeForm.name" placeholder="例如：工作日例行巡检 / 周报自动推送" />
               </label>
               <label class="field">
                 <span>推送内容类型</span>
                 <select v-model="routeForm.event_kind">
-                  <option value="inspection">例行巡检（阻塞任务 / 工单 / 待合并代码）</option>
-                  <option value="nightly_digest">每日工作小结</option>
-                  <option value="report">定时工作报告</option>
-                  <option value="task_alert">阻塞任务告警</option>
+                  <option value="inspection">例行巡检（高频定时 · 任务 / 工单 / 待合并代码）</option>
+                  <option value="task_alert">阻塞任务告警（高频定时 · 仅阻塞项）</option>
+                  <option value="report">订阅工作报告（跟随报告模板定时 · 受核验阻断保护）</option>
+                  <option v-if="routeForm.event_kind === 'nightly_digest'" value="nightly_digest">
+                    每日工作小结（旧版，建议改用工作报告模板 + 订阅）
+                  </option>
                 </select>
               </label>
             </div>
@@ -1037,15 +1125,68 @@ async function runInboundTest() {
               </select>
             </label>
 
-            <div class="stack" style="gap: 6px">
+            <template v-if="routeForm.event_kind === 'report'">
+              <div class="stack" style="gap: 8px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--hairline); background: var(--bg-canvas)">
+                <span style="font-size: 12.5px; font-weight: 500">
+                  订阅的工作报告模板（全不选表示订阅全部模板）
+                </span>
+                <div v-if="reportConfigs.length === 0" class="muted" style="font-size: 12px">
+                  尚未创建工作报告模板，请先在「工作报告」页面新建并配置定时生成计划。
+                </div>
+                <div v-else class="stack" style="gap: 6px">
+                  <label
+                    v-for="rc in reportConfigs"
+                    :key="rc.id"
+                    class="row"
+                    style="cursor: pointer; font-size: 12.5px; gap: 8px"
+                  >
+                    <input
+                      type="checkbox"
+                      :checked="routeForm.report_config_ids.includes(rc.id)"
+                      style="width: auto"
+                      @change="toggleSubscribedReportConfig(rc.id)"
+                    />
+                    <span>
+                      <strong>{{ rc.name }}</strong>
+                      <span class="muted" style="margin-left: 6px">
+                        {{ rc.cron_expr ? `定时：${describeCronExpr(rc.cron_expr)}` : '暂未配置定时（仅手动生成）' }}
+                      </span>
+                    </span>
+                  </label>
+                </div>
+                <span class="muted" style="font-size: 11.5px">
+                  订阅规则无需重复配置 Cron：仅在所选报告模板定时生成完成后自动推送（手动生成仅存档不推送）；若事实核验未通过，将自动阻断正文并仅推送核查提醒。
+                </span>
+              </div>
+            </template>
+
+            <div v-else class="stack" style="gap: 6px">
               <span class="muted" style="font-size: 12.5px">执行时间表</span>
               <SchedulePicker v-model="routeForm.cron_expr" />
             </div>
 
             <template v-if="routeForm.event_kind === 'inspection'">
               <details class="lg-disclosure" open>
-                <summary>巡检筛选范围（默认仅看指派给你的未完成项）</summary>
+                <summary>巡检板块与筛选范围</summary>
                 <div class="lg-disclosure-body">
+                  <div class="row" style="gap: 14px; flex-wrap: wrap">
+                    <label class="row" style="cursor: pointer; font-size: 13px">
+                      <input v-model="routeForm.include_tasks" type="checkbox" style="width: auto" />
+                      <span>包含任务与阻塞</span>
+                    </label>
+                    <label class="row" style="cursor: pointer; font-size: 13px">
+                      <input v-model="routeForm.include_issues" type="checkbox" style="width: auto" />
+                      <span>包含待跟进工单</span>
+                    </label>
+                    <label class="row" style="cursor: pointer; font-size: 13px">
+                      <input v-model="routeForm.include_mrs" type="checkbox" style="width: auto" />
+                      <span>包含待合并 MR/PR</span>
+                    </label>
+                    <label class="row" style="cursor: pointer; font-size: 13px">
+                      <input v-model="routeForm.silent_when_empty" type="checkbox" style="width: auto" />
+                      <span>无阻塞且无待办时静默不推送</span>
+                    </label>
+                  </div>
                   <div class="grid-3">
                     <label class="field">
                       <span>工单指派人</span>
@@ -1075,6 +1216,42 @@ async function runInboundTest() {
                       </select>
                     </label>
                   </div>
+                </div>
+              </details>
+
+              <details class="lg-disclosure" :open="!!routeForm.template">
+                <summary>自定义巡检消息结构模板（可选，留空用默认排版）</summary>
+                <div class="lg-disclosure-body">
+                  <span class="muted" style="font-size: 11.5px">
+                    可用变量：<code>&#123;&#123;time&#125;&#125;</code>、<code>&#123;&#123;kpi&#125;&#125;</code>、<code>&#123;&#123;filter&#125;&#125;</code>、<code>&#123;&#123;tasks_count&#125;&#125;</code>、<code>&#123;&#123;blocked_count&#125;&#125;</code>、<code>&#123;&#123;issues_count&#125;&#125;</code>、<code>&#123;&#123;mrs_count&#125;&#125;</code>、<code>&#123;&#123;blocked_tasks&#125;&#125;</code>、<code>&#123;&#123;issues&#125;&#125;</code>、<code>&#123;&#123;mrs&#125;&#125;</code>、<code>&#123;&#123;errors&#125;&#125;</code>
+                  </span>
+                  <textarea
+                    v-model="routeForm.template"
+                    rows="5"
+                    style="font-family: var(--font-mono); font-size: 12px"
+                    placeholder="留空采用系统默认巡检卡片结构"
+                  />
+                </div>
+              </details>
+            </template>
+
+            <template v-else-if="routeForm.event_kind === 'task_alert'">
+              <label class="row" style="cursor: pointer; font-size: 13px">
+                <input v-model="routeForm.silent_when_empty" type="checkbox" style="width: auto" />
+                <span>当前无阻塞任务时静默不推送</span>
+              </label>
+              <details class="lg-disclosure" :open="!!routeForm.template">
+                <summary>自定义告警消息结构模板（可选，留空用默认排版）</summary>
+                <div class="lg-disclosure-body">
+                  <span class="muted" style="font-size: 11.5px">
+                    可用变量：<code>&#123;&#123;time&#125;&#125;</code>、<code>&#123;&#123;count&#125;&#125;</code>、<code>&#123;&#123;blocked_tasks&#125;&#125;</code>
+                  </span>
+                  <textarea
+                    v-model="routeForm.template"
+                    rows="4"
+                    style="font-family: var(--font-mono); font-size: 12px"
+                    placeholder="留空采用系统默认阻塞告警格式"
+                  />
                 </div>
               </details>
             </template>

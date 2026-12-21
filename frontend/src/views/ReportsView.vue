@@ -8,6 +8,7 @@ import SchedulePicker from '../components/SchedulePicker.vue'
 import { describeCronExpr } from '../utils/schedule'
 import type {
   BotInstance,
+  BotRoute,
   LLMProfile,
   ReportConfig,
   ReportGenerationJob,
@@ -139,6 +140,7 @@ const cancelingJobId = ref('')
 const nowTick = ref(Date.now())
 const llmProfiles = ref<LLMProfile[]>([])
 const bots = ref<BotInstance[]>([])
+const botRoutes = ref<BotRoute[]>([])
 const selectedSnapshot = ref<ReportSnapshot | null>(null)
 const showCreateConfig = ref(false)
 const editingConfigId = ref('')
@@ -246,8 +248,30 @@ const configForm = reactive({
   llm_profile_id: '',
   verify_facts: true,
   cron_expr: '',
-  bot_role: 'report',
+  bot_role: '',
 })
+
+function subscribedRoutesForConfig(configId: string): BotRoute[] {
+  const id = (configId || '').trim()
+  return botRoutes.value.filter((r) => {
+    if (!r.enabled || r.event_kind !== 'report') return false
+    const raw = [r.filter?.report_config_ids || '', r.filter?.report_config_id || '']
+      .join(',')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    if (raw.length === 0) return true
+    return id !== '' && raw.includes(id)
+  })
+}
+
+function routeBotTargetLabel(r: BotRoute): string {
+  if (r.bot_id) {
+    const found = bots.value.find((b) => b.id === r.bot_id)
+    return found ? found.name : r.bot_id
+  }
+  return '按职责匹配机器人'
+}
 
 function buildCurrentPeriodRule(): ReportPeriodRule | null {
   if (configForm.period_type !== 'custom') return null
@@ -355,11 +379,12 @@ async function pollReportJobs() {
 
 async function loadAll() {
   try {
-    const [cfgRes, snapRes, llmRes, botRes, jobRes, taskRes] = await Promise.all([
+    const [cfgRes, snapRes, llmRes, botRes, routeRes, jobRes, taskRes] = await Promise.all([
       api.listReportConfigs(),
       api.listReportSnapshots('', 30),
       api.listLLMProfiles().catch(() => ({ profiles: [] as LLMProfile[] })),
       api.listBots().catch(() => ({ bots: [] as BotInstance[] })),
+      api.listBotRoutes().catch(() => ({ routes: [] as BotRoute[] })),
       api.listReportJobs(15).catch(() => ({ jobs: [] as ReportGenerationJob[] })),
       api.listTasks({ include_archived: false }).catch(() => ({ tasks: [] as Task[] })),
     ])
@@ -367,6 +392,7 @@ async function loadAll() {
     snapshots.value = snapRes.snapshots || []
     llmProfiles.value = llmRes.profiles || []
     bots.value = botRes.bots || []
+    botRoutes.value = routeRes.routes || []
     reportJobs.value = jobRes.jobs || []
     allTasks.value = taskRes.tasks || []
     for (const j of reportJobs.value) {
@@ -440,7 +466,7 @@ function resetConfigForm() {
   configForm.llm_profile_id = ''
   configForm.verify_facts = true
   configForm.cron_expr = ''
-  configForm.bot_role = 'report'
+  configForm.bot_role = ''
   showCreateConfig.value = false
 }
 
@@ -465,7 +491,7 @@ async function createConfig() {
       llm_profile_id: configForm.llm_profile_id,
       verify_facts: configForm.verify_facts,
       cron_expr: configForm.cron_expr.trim(),
-      bot_role: configForm.bot_role.trim(),
+      bot_role: '',
       enabled: true,
     }
     if (editingConfigId.value) {
@@ -835,7 +861,7 @@ async function copyMarkdown() {
           </div>
 
           <details class="lg-disclosure">
-            <summary>高级选项（AI 模型、定时推送与自定义模板）</summary>
+            <summary>高级选项（AI 模型、定时生成与自定义模板）</summary>
             <div class="lg-disclosure-body">
               <label class="field">
                 <span>指定 AI 模型（留空使用系统默认）</span>
@@ -847,17 +873,30 @@ async function copyMarkdown() {
                 </select>
               </label>
               <div class="stack" style="gap: 6px">
-                <span class="muted" style="font-size: 12.5px">定时生成计划（可选）</span>
+                <span class="muted" style="font-size: 12.5px">定时生成计划（可选，仅控制何时自动生成存档）</span>
                 <SchedulePicker v-model="configForm.cron_expr" />
               </div>
-              <label class="field">
-                <span>生成后自动推送机器人类型（可选）</span>
-                <select v-model="configForm.bot_role">
-                  <option value="">仅存档，不自动推送</option>
-                  <option value="report">工作报告机器人 (report)</option>
-                  <option value="digest">每日小结机器人 (digest)</option>
-                </select>
-              </label>
+              <div class="custom-period-box stack" style="gap: 6px; font-size: 12px">
+                <div class="row" style="justify-content: space-between; gap: 8px; flex-wrap: wrap">
+                  <strong>机器人自动推送订阅</strong>
+                  <button type="button" class="ghost" style="padding: 2px 8px; font-size: 11px" @click="emit('open-settings')">
+                    前往聊天机器人配置订阅
+                  </button>
+                </div>
+                <template v-if="editingConfigId && subscribedRoutesForConfig(editingConfigId).length > 0">
+                  <span class="muted">
+                    定时生成并通过事实核验后，将自动推送至以下订阅规则（手动生成仅存档不推送）：
+                  </span>
+                  <div class="row" style="gap: 6px; flex-wrap: wrap">
+                    <span v-for="sr in subscribedRoutesForConfig(editingConfigId)" :key="sr.id" class="badge">
+                      {{ sr.name }} → {{ routeBotTargetLabel(sr) }}
+                    </span>
+                  </div>
+                </template>
+                <span v-else class="muted">
+                  当前无机器人订阅：定时生成后仅存档至历史快照，不会自动推送。如需自动推送，请在「设置 → 聊天机器人 → 主动推送规则」中新增「订阅工作报告」。
+                </span>
+              </div>
               <label class="row" style="cursor: pointer; font-size: 13px">
                 <input v-model="configForm.verify_facts" type="checkbox" style="width: auto" />
                 <span>开启事实核验（检查工单号与提交记录是否真实存在）</span>
@@ -958,7 +997,14 @@ async function copyMarkdown() {
               </div>
             </div>
             <span class="muted" style="font-size: 11px" :title="c.cron_expr ? `Cron: ${c.cron_expr}` : '仅手动生成'">
-              周期：{{ describePeriod(c.period_type, c.period_rule) }} · 源：{{ c.sources.join(', ') }} {{ c.cron_expr ? `· 定时：${describeCronExpr(c.cron_expr)}` : '' }}
+              周期：{{ describePeriod(c.period_type, c.period_rule) }} · 源：{{ c.sources.join(', ') }}
+              {{ c.cron_expr ? `· 定时：${describeCronExpr(c.cron_expr)}` : '' }}
+              <template v-if="subscribedRoutesForConfig(c.id).length > 0">
+                · 已订阅推送 ({{ subscribedRoutesForConfig(c.id).length }})
+              </template>
+              <template v-else-if="c.cron_expr">
+                · 仅定时存档
+              </template>
             </span>
           </div>
         </div>
