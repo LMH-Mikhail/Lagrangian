@@ -142,12 +142,55 @@ const llmProfiles = ref<LLMProfile[]>([])
 const bots = ref<BotInstance[]>([])
 const botRoutes = ref<BotRoute[]>([])
 const selectedSnapshot = ref<ReportSnapshot | null>(null)
+const leftTab = ref<'snapshots' | 'templates'>('snapshots')
+const showGenerateBox = ref(false)
+const snapshotQuery = ref('')
+const snapshotConfigFilter = ref('')
+const showDispatchMenu = ref(false)
+const showReportMoreMenu = ref(false)
+const reportScrollRef = ref<HTMLElement | null>(null)
+const activeHeadingId = ref('')
 const showCreateConfig = ref(false)
 const editingConfigId = ref('')
 const generating = ref(false)
 const dispatching = ref(false)
 const msg = ref('')
 const errMsg = ref('')
+
+function closeReportMenus() {
+  showDispatchMenu.value = false
+  showReportMoreMenu.value = false
+}
+
+const filteredSnapshots = computed(() => {
+  const q = snapshotQuery.value.trim().toLowerCase()
+  const cid = snapshotConfigFilter.value.trim()
+  return snapshots.value.filter((sn) => {
+    if (cid && (sn.config_id || '') !== cid) return false
+    if (!q) return true
+    return (
+      (sn.title || '').toLowerCase().includes(q) ||
+      (sn.period_start || '').toLowerCase().includes(q) ||
+      (sn.period_end || '').toLowerCase().includes(q) ||
+      (sn.llm_model || '').toLowerCase().includes(q)
+    )
+  })
+})
+
+function quickOpenGenerateForConfig(c: ReportConfig) {
+  genForm.config_id = c.id
+  const p = resolvePeriodPreview(c.period_type, c.period_rule)
+  genForm.period_start = p.start
+  genForm.period_end = p.end
+  leftTab.value = 'snapshots'
+  showGenerateBox.value = true
+}
+
+function dispatchToTarget(botId: string) {
+  dispatchTarget.bot_id = botId
+  showDispatchMenu.value = false
+  dispatchSelected()
+}
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let tickTimer: ReturnType<typeof setInterval> | null = null
@@ -310,13 +353,66 @@ watch(
   },
 )
 
-const renderedHTML = computed(() => {
+interface ReportHeading {
+  id: string
+  level: number
+  text: string
+}
+
+const renderedReport = computed<{ html: string; headings: ReportHeading[] }>(() => {
   const md = selectedSnapshot.value?.rendered_md || ''
-  if (!md) return ''
-  return DOMPurify.sanitize(marked.parse(md, { async: false }) as string)
+  if (!md) return { html: '', headings: [] }
+  const clean = DOMPurify.sanitize(marked.parse(md, { async: false }) as string)
+  const headings: ReportHeading[] = []
+  let idx = 0
+  const withIds = clean.replace(/<h([1-3])([^>]*)>([\s\S]*?)<\/h\1>/gi, (_m, lvlRaw, attrs, inner) => {
+    const level = Number(lvlRaw) || 2
+    const plain = String(inner).replace(/<[^>]+>/g, '').trim()
+    const id = `rep-h-${idx++}`
+    if (plain) {
+      headings.push({ id, level, text: plain })
+    }
+    return `<h${level}${attrs} id="${id}">${inner}</h${level}>`
+  })
+  return { html: withIds, headings }
 })
 
+const renderedHTML = computed(() => renderedReport.value.html)
+const reportHeadings = computed(() => renderedReport.value.headings)
+
+function scrollToHeading(id: string) {
+  activeHeadingId.value = id
+  const container = reportScrollRef.value
+  if (!container) return
+  const target = container.querySelector<HTMLElement>(`#${id}`)
+  if (!target) return
+  const top = target.offsetTop - 16
+  container.scrollTo({ top: Math.max(0, top), behavior: 'smooth' })
+}
+
+function onReportScroll() {
+  const container = reportScrollRef.value
+  if (!container || reportHeadings.value.length === 0) return
+  const scrollTop = container.scrollTop + 40
+  let current = reportHeadings.value[0]?.id || ''
+  for (const h of reportHeadings.value) {
+    const el = container.querySelector<HTMLElement>(`#${h.id}`)
+    if (el && el.offsetTop <= scrollTop) {
+      current = h.id
+    }
+  }
+  activeHeadingId.value = current
+}
+
+function onReportKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape') {
+    closeReportMenus()
+  }
+}
+
 onMounted(() => {
+  window.addEventListener('click', closeReportMenus)
+  window.addEventListener('keydown', onReportKeydown)
   loadAll()
   tickTimer = setInterval(() => {
     if (runningJobs.value.length > 0) {
@@ -326,6 +422,8 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  window.removeEventListener('click', closeReportMenus)
+  window.removeEventListener('keydown', onReportKeydown)
   if (pollTimer) {
     clearTimeout(pollTimer)
     pollTimer = null
@@ -540,6 +638,7 @@ async function runGenerate() {
     dismissedJobIds.value = nextDismissed
     reportJobs.value = [job, ...reportJobs.value.filter((j) => j.id !== job.id)]
     nowTick.value = Date.now()
+    showGenerateBox.value = false
     scheduleNextPoll()
     msg.value = `已启动后台报告生成任务「${job.title}」，右侧可实时查看各阶段进展。`
   } catch (err) {
@@ -580,6 +679,10 @@ const savingSnapshot = ref(false)
 
 watch(selectedSnapshot, () => {
   editingSnapshot.value = false
+  activeHeadingId.value = ''
+  if (reportScrollRef.value) {
+    reportScrollRef.value.scrollTop = 0
+  }
 })
 
 function startEditSnapshot() {
@@ -720,24 +823,7 @@ async function copyMarkdown() {
 </script>
 
 <template>
-  <div class="stack" style="gap: 14px">
-    <div class="card row" style="justify-content: space-between; flex-wrap: wrap; gap: 10px">
-      <div>
-        <div class="row" style="gap: 8px">
-          <h2 style="margin: 0; font-size: 16px">工作报告</h2>
-          <span class="badge">模板 {{ configs.length }}</span>
-          <span class="badge">历史报告 {{ snapshots.length }}</span>
-        </div>
-        <span class="muted">
-          自动汇总任务进展、代码提交、工单记录与知识库变更，支持按模板生成日报/周报并推送到聊天机器人。
-        </span>
-      </div>
-      <div class="row" style="gap: 8px">
-        <button class="primary" @click="showCreateConfig = true">+ 新建报告模板</button>
-        <button @click="emit('open-settings')">配置 AI 模型与机器人</button>
-      </div>
-    </div>
-
+  <div class="reports-root">
     <FloatingToast
       :error="errMsg"
       :notice="msg"
@@ -952,10 +1038,53 @@ async function copyMarkdown() {
     </div>
 
     <div class="reports-layout">
-      <!-- Left: Quick Generator + Templates + History -->
-      <aside class="stack" style="gap: 12px">
-        <div class="card stack" style="gap: 8px">
-          <strong>立即生成报告</strong>
+      <!-- Left: Viewport-Locked Sidebar (Snapshots / Templates Tabs + Collapsible Generator) -->
+      <aside class="card reports-sidebar">
+        <div class="sidebar-top-bar">
+          <div class="sidebar-tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              class="sidebar-tab-btn"
+              :class="{ active: leftTab === 'snapshots' }"
+              @click="leftTab = 'snapshots'"
+            >
+              <span>历史快照</span>
+              <span class="sidebar-tab-count">{{ snapshots.length }}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="sidebar-tab-btn"
+              :class="{ active: leftTab === 'templates' }"
+              @click="leftTab = 'templates'"
+            >
+              <span>报告模板</span>
+              <span class="sidebar-tab-count">{{ configs.length }}</span>
+            </button>
+          </div>
+          <button
+            v-if="leftTab === 'snapshots'"
+            type="button"
+            :class="showGenerateBox ? 'ghost' : 'primary'"
+            style="padding: 5px 10px; font-size: 12px; flex-shrink: 0"
+            @click="showGenerateBox = !showGenerateBox"
+          >
+            {{ showGenerateBox ? '收起' : '+ 生成' }}
+          </button>
+          <button
+            v-else
+            type="button"
+            class="primary"
+            style="padding: 5px 10px; font-size: 12px; flex-shrink: 0"
+            @click="showCreateConfig = true"
+          >
+            + 新建模板
+          </button>
+        </div>
+
+        <!-- Collapsible Inline Report Generator -->
+        <div v-if="showGenerateBox && leftTab === 'snapshots'" class="gen-drawer stack" style="gap: 8px">
           <label class="field">
             <span>选用报告模板</span>
             <select v-model="genForm.config_id">
@@ -981,70 +1110,132 @@ async function copyMarkdown() {
                 ? '正在提交生成任务…'
                 : runningJobs.length > 0
                   ? `生成报告快照（后台 ${runningJobs.length} 项运行中）`
-                  : '生成报告快照'
+                  : '立即生成快照'
             }}
           </button>
         </div>
 
-        <div v-if="configs.length > 0" class="card stack" style="gap: 8px">
-          <strong>已保存模板 ({{ configs.length }})</strong>
-          <div v-for="c in configs" :key="c.id" class="list-item stack" style="gap: 4px">
-            <div class="row" style="justify-content: space-between">
-              <strong>{{ c.name }}</strong>
-              <div class="row" style="gap: 4px">
-                <button style="padding: 2px 6px; font-size: 11px" @click="startEditConfig(c)">编辑</button>
-                <button class="danger" style="padding: 2px 6px; font-size: 11px" @click="removeConfig(c.id)">删除</button>
+        <!-- Left Tab 1: Historical Snapshots -->
+        <template v-if="leftTab === 'snapshots'">
+          <div class="sidebar-filter-row">
+            <input
+              v-model="snapshotQuery"
+              placeholder="搜索标题、日期或模型…"
+              style="flex: 1; min-width: 0; font-size: 12.5px"
+            />
+            <select
+              v-if="configs.length > 0"
+              v-model="snapshotConfigFilter"
+              style="width: 110px; flex-shrink: 0; font-size: 12px"
+              title="按报告模板筛选"
+            >
+              <option value="">全部模板</option>
+              <option v-for="c in configs" :key="c.id" :value="c.id">{{ c.name }}</option>
+            </select>
+          </div>
+
+          <div class="reports-list-scroll stack" style="gap: 4px">
+            <div v-if="filteredSnapshots.length === 0" class="muted" style="font-size: 12.5px; padding: 16px 4px; text-align: center">
+              {{ snapshots.length === 0 ? '暂无报告快照，点击右上角「+ 生成」创建。' : '当前筛选条件下无匹配快照。' }}
+            </div>
+            <div
+              v-for="sn in filteredSnapshots"
+              :key="sn.id"
+              class="list-item stack"
+              :class="{ selected: selectedSnapshot?.id === sn.id }"
+              style="gap: 4px; cursor: pointer"
+              @click="selectedSnapshot = sn"
+            >
+              <div class="row" style="justify-content: space-between; align-items: flex-start; gap: 6px">
+                <strong class="snap-item-title">{{ sn.title }}</strong>
+                <span
+                  class="badge snap-fact-badge"
+                  :style="{ color: snapshotFactBadge(sn).color }"
+                >
+                  {{ snapshotFactBadge(sn).text }}
+                </span>
+              </div>
+              <div class="row muted" style="justify-content: space-between; font-size: 11px; gap: 6px">
+                <span>{{ sn.period_start }} ~ {{ sn.period_end }}</span>
+                <span class="snap-model-tag">{{ sn.llm_model || '模板直出' }}</span>
               </div>
             </div>
-            <span class="muted" style="font-size: 11px" :title="c.cron_expr ? `Cron: ${c.cron_expr}` : '仅手动生成'">
-              周期：{{ describePeriod(c.period_type, c.period_rule) }} · 源：{{ c.sources.join(', ') }}
-              {{ c.cron_expr ? `· 定时：${describeCronExpr(c.cron_expr)}` : '' }}
-              <template v-if="subscribedRoutesForConfig(c.id).length > 0">
-                · 已订阅推送 ({{ subscribedRoutesForConfig(c.id).length }})
-              </template>
-              <template v-else-if="c.cron_expr">
-                · 仅定时存档
-              </template>
-            </span>
           </div>
-        </div>
+        </template>
 
-        <div class="card stack" style="gap: 8px">
-          <strong>历史快照 ({{ snapshots.length }})</strong>
-          <div v-if="snapshots.length === 0" class="muted" style="font-size: 12px">暂无报告快照，点击上方生成。</div>
-          <div
-            v-for="sn in snapshots"
-            :key="sn.id"
-            class="list-item stack"
-            :class="{ selected: selectedSnapshot?.id === sn.id }"
-            style="gap: 3px; cursor: pointer"
-            @click="selectedSnapshot = sn"
-          >
-            <div class="row" style="justify-content: space-between; gap: 6px">
-              <strong style="font-size: 13px">{{ sn.title }}</strong>
-              <span
-                class="badge"
-                :style="{ color: snapshotFactBadge(sn).color }"
-              >
-                {{ snapshotFactBadge(sn).text }}
-              </span>
-            </div>
-            <span class="muted" style="font-size: 11px">
-              {{ sn.period_start }} ~ {{ sn.period_end }} · {{ sn.llm_model || '模板直出' }}
-            </span>
+        <!-- Left Tab 2: Saved Report Templates -->
+        <template v-else>
+          <div class="row" style="justify-content: space-between; align-items: center; flex-shrink: 0">
+            <span class="muted" style="font-size: 12px">定时仅存档，推送由机器人订阅控制</span>
+            <button type="button" class="ghost" style="padding: 3px 8px; font-size: 11.5px" @click="emit('open-settings')">
+              模型与机器人
+            </button>
           </div>
-        </div>
+
+          <div class="reports-list-scroll stack" style="gap: 8px">
+            <div v-if="configs.length === 0" class="muted" style="font-size: 12.5px; padding: 16px 4px; text-align: center">
+              暂无报告模板，点击右上角「+ 新建模板」创建。
+            </div>
+            <div v-for="c in configs" :key="c.id" class="tpl-sidebar-card stack" style="gap: 6px">
+              <div class="row" style="justify-content: space-between; align-items: center; gap: 6px">
+                <strong style="font-size: 13.5px">{{ c.name }}</strong>
+                <div class="row" style="gap: 4px; flex-shrink: 0">
+                  <button
+                    type="button"
+                    class="ghost"
+                    style="padding: 2px 7px; font-size: 11.5px; color: var(--accent-primary)"
+                    @click="quickOpenGenerateForConfig(c)"
+                  >
+                    生成
+                  </button>
+                  <button
+                    type="button"
+                    class="ghost"
+                    style="padding: 2px 7px; font-size: 11.5px"
+                    @click="startEditConfig(c)"
+                  >
+                    编辑
+                  </button>
+                  <button
+                    type="button"
+                    class="ghost danger"
+                    style="padding: 2px 7px; font-size: 11.5px"
+                    @click="removeConfig(c.id)"
+                  >
+                    删除
+                  </button>
+                </div>
+              </div>
+              <div class="row" style="flex-wrap: wrap; gap: 4px">
+                <span class="badge">{{ describePeriod(c.period_type, c.period_rule) }}</span>
+                <span v-if="c.cron_expr" class="badge" :title="`Cron: ${c.cron_expr}`">
+                  定时：{{ describeCronExpr(c.cron_expr) }}
+                </span>
+                <span
+                  v-if="subscribedRoutesForConfig(c.id).length > 0"
+                  class="badge"
+                  style="color: var(--accent-emerald)"
+                >
+                  已订阅推送 ({{ subscribedRoutesForConfig(c.id).length }})
+                </span>
+                <span v-else-if="c.cron_expr" class="badge">仅定时存档</span>
+              </div>
+              <span class="muted" style="font-size: 11px">数据源：{{ c.sources.join(', ') }}</span>
+            </div>
+          </div>
+        </template>
       </aside>
 
-      <!-- Right: Live Progress + Snapshot Viewer -->
-      <div class="stack" style="gap: 12px; min-width: 0">
-        <section v-if="visibleJobs.length > 0" class="card stack report-job-panel" style="gap: 12px">
+      <!-- Right: Viewport-Locked Reader + Live Progress + TOC -->
+      <div class="reports-main">
+        <!-- Active Background Generation Jobs -->
+        <section v-if="visibleJobs.length > 0" class="card stack report-job-panel" style="gap: 10px; flex-shrink: 0">
           <div
             v-for="job in visibleJobs"
             :key="job.id"
             class="report-job-card stack"
             :class="`job-${job.status}`"
-            style="gap: 10px"
+            style="gap: 8px"
           >
             <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
               <div class="row" style="gap: 8px; flex-wrap: wrap">
@@ -1114,129 +1305,210 @@ async function copyMarkdown() {
           </div>
         </section>
 
-        <section class="card stack" style="gap: 12px; min-height: 520px">
         <template v-if="selectedSnapshot">
-          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-            <div>
-              <h3 style="margin: 0">{{ selectedSnapshot.title }}</h3>
-              <span class="muted" style="font-size: 12px">
-                周期：{{ selectedSnapshot.period_start }} ~ {{ selectedSnapshot.period_end }} ·
-                任务 {{ selectedSnapshot.evidence.tasks_count }} ·
-                进展 {{ selectedSnapshot.evidence.progress_count }} ·
-                提交 {{ selectedSnapshot.evidence.commits_count }} ·
-                工单/MR {{ selectedSnapshot.evidence.remote_links_count }} ·
-                对话 {{ selectedSnapshot.evidence.agent_threads_count }}
-              </span>
-            </div>
-            <div class="row" style="gap: 6px; flex-wrap: wrap">
-              <button v-if="!editingSnapshot" @click="startEditSnapshot">编辑正文</button>
-              <button @click="copyMarkdown">复制 Markdown</button>
-              <select v-model="dispatchTarget.bot_id" style="width: auto">
-                <option value="">按职责 role=report 群发</option>
-                <option v-for="b in bots" :key="b.id" :value="b.id">
-                  指定机器人：{{ b.name }}
-                </option>
-              </select>
-              <button class="primary" :disabled="dispatching" @click="dispatchSelected">
-                {{ dispatching ? '推送中…' : '推送至机器人' }}
-              </button>
-              <button class="danger" @click="removeSnapshot(selectedSnapshot.id)">删除</button>
-            </div>
-          </div>
-
-          <div
-            v-if="selectedSnapshot.fact_check?.enabled"
-            class="fact-box stack"
-            :class="{ warn: !selectedSnapshot.fact_check.passed }"
-            style="gap: 8px"
-          >
-            <div class="row" style="justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px">
-              <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
-                <strong>
-                  事实核验：{{
-                    selectedSnapshot.fact_check.manually_approved
-                      ? '已人工确认放行'
-                      : selectedSnapshot.fact_check.passed
-                        ? '通过'
-                        : '发现待核实引用'
-                  }}
-                  （已核对 {{ selectedSnapshot.fact_check.verified_items }} 项实体引用）
-                </strong>
-                <span
-                  v-if="selectedSnapshot.fact_check.dispatch_blocked"
-                  class="badge"
-                  style="color: var(--accent-rose); border-color: rgba(248,81,73,0.45)"
-                >
-                  已阻断自动推送
-                </span>
+          <!-- Fixed Top Reader Header -->
+          <div class="card report-reader-header stack" style="gap: 8px">
+            <div class="row" style="justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
+              <div class="stack" style="gap: 4px; min-width: 0; flex: 1">
+                <div class="row" style="gap: 8px; align-items: center; flex-wrap: wrap">
+                  <h2 style="margin: 0; font-size: 18px; line-height: 1.3">{{ selectedSnapshot.title }}</h2>
+                  <span
+                    v-if="selectedSnapshot.fact_check?.enabled && selectedSnapshot.fact_check.passed"
+                    class="badge fact-pass-pill"
+                    :title="`已核对 ${selectedSnapshot.fact_check.verified_items} 项实体引用`"
+                  >
+                    ✓ {{ selectedSnapshot.fact_check.manually_approved ? '已人工放行' : '核验通过' }} · {{ selectedSnapshot.fact_check.verified_items }} 项
+                  </span>
+                </div>
+                <div class="row muted" style="gap: 8px; font-size: 12px; flex-wrap: wrap">
+                  <span>{{ selectedSnapshot.period_start }} ~ {{ selectedSnapshot.period_end }}</span>
+                  <span>·</span>
+                  <span>任务 {{ selectedSnapshot.evidence.tasks_count }}</span>
+                  <span>进展 {{ selectedSnapshot.evidence.progress_count }}</span>
+                  <span>提交 {{ selectedSnapshot.evidence.commits_count }}</span>
+                  <span>工单/MR {{ selectedSnapshot.evidence.remote_links_count }}</span>
+                  <span>对话 {{ selectedSnapshot.evidence.agent_threads_count }}</span>
+                  <template v-if="selectedSnapshot.llm_model">
+                    <span>·</span>
+                    <span>{{ selectedSnapshot.llm_model }}</span>
+                  </template>
+                </div>
               </div>
-              <div v-if="!selectedSnapshot.fact_check.passed" class="row" style="gap: 6px; flex-wrap: wrap">
-                <button
-                  type="button"
-                  style="padding: 4px 10px; font-size: 12px"
-                  :disabled="savingSnapshot"
-                  @click="startEditSnapshot"
-                >
-                  编辑正文修正
+
+              <div class="row" style="gap: 6px; flex-wrap: wrap; flex-shrink: 0; position: relative">
+                <button v-if="!editingSnapshot" class="ghost" @click="startEditSnapshot">编辑正文</button>
+                <button class="ghost" @click="copyMarkdown">复制 Markdown</button>
+
+                <!-- Combined Push Dropdown -->
+                <div style="position: relative">
+                  <button
+                    type="button"
+                    class="primary"
+                    :disabled="dispatching"
+                    @click.stop="showDispatchMenu = !showDispatchMenu; showReportMoreMenu = false"
+                  >
+                    {{ dispatching ? '推送中…' : '推送 ▾' }}
+                  </button>
+                  <div v-if="showDispatchMenu" class="card stack report-dropdown-menu" @click.stop>
+                    <button
+                      type="button"
+                      class="ghost report-menu-item"
+                      @click="dispatchToTarget('')"
+                    >
+                      <span>按职责 role=report 群发</span>
+                    </button>
+                    <button
+                      v-for="b in bots"
+                      :key="b.id"
+                      type="button"
+                      class="ghost report-menu-item"
+                      @click="dispatchToTarget(b.id)"
+                    >
+                      <span>推送至：{{ b.name }}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <!-- More Menu (Settings + Delete) -->
+                <div style="position: relative">
+                  <button
+                    type="button"
+                    class="ghost"
+                    title="更多操作"
+                    aria-label="更多操作"
+                    style="padding: 6px 9px; font-weight: 700; letter-spacing: 1px"
+                    @click.stop="showReportMoreMenu = !showReportMoreMenu; showDispatchMenu = false"
+                  >
+                    ···
+                  </button>
+                  <div v-if="showReportMoreMenu" class="card stack report-dropdown-menu" @click.stop>
+                    <button
+                      type="button"
+                      class="ghost report-menu-item"
+                      @click="showReportMoreMenu = false; emit('open-settings')"
+                    >
+                      配置 AI 模型与机器人
+                    </button>
+                    <button
+                      type="button"
+                      class="ghost danger report-menu-item"
+                      @click="showReportMoreMenu = false; removeSnapshot(selectedSnapshot.id)"
+                    >
+                      删除此快照
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Fact-Check Warning Banner (Only Rendered When Unpassed / Blocked) -->
+            <div
+              v-if="selectedSnapshot.fact_check?.enabled && !selectedSnapshot.fact_check.passed"
+              class="fact-box warn stack"
+              style="gap: 8px"
+            >
+              <div class="row" style="justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px">
+                <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+                  <strong>
+                    事实核验：发现待核实引用（已核对 {{ selectedSnapshot.fact_check.verified_items }} 项实体引用）
+                  </strong>
+                  <span
+                    v-if="selectedSnapshot.fact_check.dispatch_blocked"
+                    class="badge"
+                    style="color: var(--accent-rose); border-color: rgba(248,81,73,0.45)"
+                  >
+                    已阻断自动推送
+                  </span>
+                </div>
+                <div class="row" style="gap: 6px; flex-wrap: wrap">
+                  <button
+                    type="button"
+                    style="padding: 4px 10px; font-size: 12px"
+                    :disabled="savingSnapshot"
+                    @click="startEditSnapshot"
+                  >
+                    编辑正文修正
+                  </button>
+                  <button
+                    type="button"
+                    style="padding: 4px 10px; font-size: 12px"
+                    :disabled="savingSnapshot"
+                    @click="approveSnapshot(false)"
+                  >
+                    人工确认放行
+                  </button>
+                  <button
+                    type="button"
+                    class="primary"
+                    style="padding: 4px 10px; font-size: 12px"
+                    :disabled="savingSnapshot"
+                    @click="approveSnapshot(true)"
+                  >
+                    确认放行并推送
+                  </button>
+                </div>
+              </div>
+              <div v-if="selectedSnapshot.fact_check.blocked_reason" style="font-size: 12px">
+                {{ selectedSnapshot.fact_check.blocked_reason }}
+              </div>
+              <ul v-if="selectedSnapshot.fact_check.warnings?.length" style="margin: 0 0 0 18px; padding: 0">
+                <li v-for="(w, idx) in selectedSnapshot.fact_check.warnings" :key="idx">{{ w }}</li>
+              </ul>
+            </div>
+          </div>
+
+          <!-- Full-Height Reader / Editor Panel -->
+          <section class="card report-reader-card">
+            <div v-if="editingSnapshot" class="report-editor-wrap">
+              <label class="field" style="flex-shrink: 0">
+                <span>报告标题</span>
+                <input v-model="snapshotEditTitle" type="text" />
+              </label>
+              <label class="field report-editor-area">
+                <span>Markdown 正文（保存后自动重新执行事实核验）</span>
+                <textarea
+                  v-model="snapshotEditMD"
+                  class="report-editor-textarea"
+                />
+              </label>
+              <div class="row" style="justify-content: flex-end; gap: 8px; flex-wrap: wrap; flex-shrink: 0">
+                <button type="button" class="ghost" :disabled="savingSnapshot" @click="cancelEditSnapshot">
+                  取消
                 </button>
-                <button
-                  type="button"
-                  style="padding: 4px 10px; font-size: 12px"
-                  :disabled="savingSnapshot"
-                  @click="approveSnapshot(false)"
-                >
-                  人工确认放行
+                <button type="button" :disabled="savingSnapshot" @click="saveEditedSnapshot(false)">
+                  {{ savingSnapshot ? '保存中…' : '保存并重新核验' }}
                 </button>
-                <button
-                  type="button"
-                  class="primary"
-                  style="padding: 4px 10px; font-size: 12px"
-                  :disabled="savingSnapshot"
-                  @click="approveSnapshot(true)"
-                >
-                  确认放行并推送
+                <button type="button" class="primary" :disabled="savingSnapshot" @click="saveEditedSnapshot(true)">
+                  {{ savingSnapshot ? '处理中…' : '保存、放行并推送' }}
                 </button>
               </div>
             </div>
-            <div v-if="selectedSnapshot.fact_check.blocked_reason" style="font-size: 12px">
-              {{ selectedSnapshot.fact_check.blocked_reason }}
-            </div>
-            <ul v-if="selectedSnapshot.fact_check.warnings?.length" style="margin: 0 0 0 18px; padding: 0">
-              <li v-for="(w, idx) in selectedSnapshot.fact_check.warnings" :key="idx">{{ w }}</li>
-            </ul>
-          </div>
 
-          <div v-if="editingSnapshot" class="stack" style="gap: 10px">
-            <label class="field">
-              <span>报告标题</span>
-              <input v-model="snapshotEditTitle" type="text" />
-            </label>
-            <label class="field">
-              <span>Markdown 正文（保存后自动重新执行事实核验）</span>
-              <textarea
-                v-model="snapshotEditMD"
-                rows="18"
-                style="font-family: var(--font-mono); font-size: 12.5px; line-height: 1.55"
-              />
-            </label>
-            <div class="row" style="justify-content: flex-end; gap: 8px; flex-wrap: wrap">
-              <button type="button" class="ghost" :disabled="savingSnapshot" @click="cancelEditSnapshot">
-                取消
-              </button>
-              <button type="button" :disabled="savingSnapshot" @click="saveEditedSnapshot(false)">
-                {{ savingSnapshot ? '保存中…' : '保存并重新核验' }}
-              </button>
-              <button type="button" class="primary" :disabled="savingSnapshot" @click="saveEditedSnapshot(true)">
-                {{ savingSnapshot ? '处理中…' : '保存、放行并推送' }}
-              </button>
+            <div v-else class="report-reader-split" :class="{ 'has-toc': reportHeadings.length >= 2 }">
+              <div ref="reportScrollRef" class="report-md-scroll" @scroll="onReportScroll">
+                <article class="markdown-body" v-html="renderedHTML"></article>
+              </div>
+              <nav v-if="reportHeadings.length >= 2" class="report-toc" aria-label="报告章节目录">
+                <div class="report-toc-title">章节目录</div>
+                <button
+                  v-for="h in reportHeadings"
+                  :key="h.id"
+                  type="button"
+                  class="report-toc-item"
+                  :class="[`toc-lvl-${h.level}`, { active: activeHeadingId === h.id }]"
+                  @click="scrollToHeading(h.id)"
+                >
+                  {{ h.text }}
+                </button>
+              </nav>
             </div>
-          </div>
-
-          <div v-else class="markdown-body" v-html="renderedHTML"></div>
+          </section>
         </template>
-        <div v-else class="muted" style="padding: 40px; text-align: center">
-          请从左侧选择历史报告快照，或点击「生成报告快照」。
-        </div>
+
+        <section v-else class="card report-reader-card report-empty-state">
+          <div class="muted" style="text-align: center; font-size: 13.5px">
+            请从左侧选择历史报告快照，或点击左上角「+ 生成」创建新报告。
+          </div>
         </section>
       </div>
     </div>
@@ -1244,11 +1516,263 @@ async function copyMarkdown() {
 </template>
 
 <style scoped>
+.reports-root {
+  display: flex;
+  flex-direction: column;
+}
 .reports-layout {
   display: grid;
-  grid-template-columns: 330px minmax(0, 1fr);
+  grid-template-columns: 340px minmax(0, 1fr);
+  gap: 18px;
+  height: calc(100vh - 98px);
+  align-items: stretch;
+}
+.reports-sidebar {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: hidden;
+  border: 1px solid var(--hairline);
+}
+.sidebar-top-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--hairline);
+}
+.sidebar-tabs {
+  display: inline-flex;
+  gap: 4px;
+}
+.sidebar-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: transparent;
+  border: none;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.sidebar-tab-btn:hover {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+.sidebar-tab-btn.active {
+  background: var(--bg-active);
+  color: var(--accent-primary);
+  font-weight: 600;
+}
+.sidebar-tab-count {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.sidebar-tab-btn.active .sidebar-tab-count {
+  background: color-mix(in srgb, var(--accent-primary) 18%, transparent);
+  color: var(--accent-primary);
+}
+.gen-drawer {
+  flex-shrink: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+}
+.sidebar-filter-row {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.reports-list-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 2px;
+}
+.snap-item-title {
+  font-size: 13px;
+  line-height: 1.4;
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+.snap-fact-badge {
+  flex-shrink: 0;
+  font-size: 10.5px;
+}
+.snap-model-tag {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 110px;
+}
+.tpl-sidebar-card {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+}
+.reports-main {
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   gap: 14px;
-  align-items: start;
+}
+.report-job-panel {
+  border: 1px solid var(--hairline);
+}
+.report-reader-header {
+  position: relative;
+  z-index: 20;
+  flex-shrink: 0;
+  padding: 14px 18px;
+  border: 1px solid var(--hairline);
+}
+.fact-pass-pill {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.report-dropdown-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 40;
+  min-width: 196px;
+  padding: 5px;
+  gap: 2px;
+  border: 1px solid var(--hairline-strong);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+}
+.report-menu-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  text-align: left;
+  padding: 7px 10px;
+  font-size: 12.5px;
+}
+.report-reader-card {
+  flex: 1;
+  min-height: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--hairline);
+}
+.report-empty-state {
+  align-items: center;
+  justify-content: center;
+  padding: 40px;
+}
+.report-editor-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 20px;
+}
+.report-editor-area {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.report-editor-textarea {
+  flex: 1;
+  min-height: 260px;
+  resize: none;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.65;
+}
+.report-reader-split {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.report-reader-split.has-toc {
+  grid-template-columns: minmax(0, 1fr) 230px;
+}
+.report-md-scroll {
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 22px 28px 36px;
+}
+.report-toc {
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 16px 12px;
+  border-left: 1px solid var(--hairline);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.report-toc-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 2px 8px 8px;
+  letter-spacing: 0.02em;
+}
+.report-toc-item {
+  width: 100%;
+  text-align: left;
+  justify-content: flex-start;
+  background: transparent;
+  border: none;
+  border-left: 2px solid transparent;
+  border-radius: 0 6px 6px 0;
+  padding: 5px 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.report-toc-item.toc-lvl-2 {
+  padding-left: 14px;
+}
+.report-toc-item.toc-lvl-3 {
+  padding-left: 22px;
+  font-size: 11.5px;
+}
+.report-toc-item:hover {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+.report-toc-item.active {
+  border-left-color: var(--accent-primary);
+  background: var(--bg-active);
+  color: var(--accent-primary);
+  font-weight: 600;
 }
 .grid-3 {
   display: grid;
@@ -1256,7 +1780,7 @@ async function copyMarkdown() {
   gap: 10px;
 }
 .list-item {
-  padding: 12px 12px;
+  padding: 10px 10px;
   border-radius: 8px;
   border: none;
   border-bottom: 1px solid var(--hairline);
@@ -1374,29 +1898,105 @@ async function copyMarkdown() {
   word-break: break-word;
 }
 .fact-box {
-  padding: 12px 14px;
+  padding: 10px 14px;
   border-radius: 8px;
-  font-size: 13px;
-  border: none;
+  font-size: 12.5px;
+  border: 1px solid transparent;
   background: var(--ok-bg);
   color: var(--ok-text);
 }
 .fact-box.warn {
   background: var(--warn-bg);
+  border-color: color-mix(in srgb, var(--accent-amber) 30%, transparent);
   color: var(--warn-text);
 }
 .markdown-body {
-  padding: 18px 22px;
-  border-radius: 10px;
-  border: none;
-  background: var(--bg-surface);
+  max-width: 920px;
+  color: var(--prose-body);
+  font-size: 14px;
   line-height: 1.75;
+  overflow-wrap: anywhere;
+}
+.markdown-body :deep(h1),
+.markdown-body :deep(h2) {
+  margin: 22px 0 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--hairline);
+  color: var(--prose-heading);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.markdown-body :deep(h3) {
+  margin: 16px 0 8px;
+  padding-left: 9px;
+  border-left: 3px solid var(--accent-primary);
+  color: var(--prose-heading);
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.markdown-body :deep(> :first-child) {
+  margin-top: 0;
+}
+.markdown-body :deep(ul),
+.markdown-body :deep(ol) {
+  margin: 6px 0 12px;
+  padding-left: 22px;
+}
+.markdown-body :deep(li) {
+  margin: 5px 0;
+}
+.markdown-body :deep(pre) {
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--bg-code);
+  border: 1px solid var(--hairline);
   overflow-x: auto;
+}
+.markdown-body :deep(table) {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  margin: 10px 0;
+  font-size: 13px;
+}
+.markdown-body :deep(th),
+.markdown-body :deep(td) {
+  border: 1px solid var(--hairline);
+  padding: 6px 10px;
+  text-align: left;
+}
+.markdown-body :deep(th) {
+  background: var(--prose-table-head-bg);
+  color: var(--text-primary);
+}
+@media (max-width: 1280px) {
+  .report-reader-split.has-toc {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .report-toc {
+    display: none;
+  }
 }
 @media (max-width: 960px) {
   .reports-layout,
   .grid-3 {
     grid-template-columns: 1fr;
+  }
+  .reports-layout {
+    height: auto;
+  }
+  .reports-sidebar,
+  .reports-main,
+  .report-reader-card {
+    height: auto;
+    overflow: visible;
+  }
+  .reports-list-scroll,
+  .report-md-scroll {
+    overflow: visible;
   }
 }
 </style>
