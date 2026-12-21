@@ -317,12 +317,30 @@ func (s *Store) UpsertAgentThreadWithEvidence(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var existingID string
-	var existingIgnored int
+	var (
+		existingID        string
+		existingIgnored   int
+		existingTitle     string
+		existingWorkspace string
+		existingSummary   string
+		existingMsgCount  int
+		existingRedacted  int
+		existingUpdatedAt string
+		existingEvCount   int
+		existingMsgRows   int
+	)
 	err = tx.QueryRowContext(ctx, `
-		SELECT id, ignored FROM agent_threads
-		WHERE workstation_id = ? AND source = ? AND external_id = ?
-	`, thread.WorkstationID, thread.Source, thread.ExternalID).Scan(&existingID, &existingIgnored)
+		SELECT
+			at.id, at.ignored, at.title, at.workspace, at.summary,
+			at.message_count, at.redacted, at.updated_at,
+			(SELECT COUNT(1) FROM evidence_items ev WHERE ev.thread_id = at.id),
+			(SELECT COUNT(1) FROM agent_messages am WHERE am.thread_id = at.id)
+		FROM agent_threads at
+		WHERE at.workstation_id = ? AND at.source = ? AND at.external_id = ?
+	`, thread.WorkstationID, thread.Source, thread.ExternalID).Scan(
+		&existingID, &existingIgnored, &existingTitle, &existingWorkspace, &existingSummary,
+		&existingMsgCount, &existingRedacted, &existingUpdatedAt, &existingEvCount, &existingMsgRows,
+	)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return domain.AgentThread{}, 0, false, err
 	}
@@ -344,6 +362,27 @@ func (s *Store) UpsertAgentThreadWithEvidence(
 	}
 	if thread.SyncedAt.IsZero() {
 		thread.SyncedAt = now
+	}
+
+	updatedAtStr := thread.UpdatedAt.UTC().Format(time.RFC3339Nano)
+	syncedAtStr := thread.SyncedAt.UTC().Format(time.RFC3339Nano)
+	if existingID != "" &&
+		existingTitle == thread.Title &&
+		existingWorkspace == thread.Workspace &&
+		existingSummary == thread.Summary &&
+		existingMsgCount == thread.MessageCount &&
+		existingRedacted == boolToInt(thread.Redacted) &&
+		existingUpdatedAt == updatedAtStr &&
+		existingEvCount == len(evidence) &&
+		existingMsgRows == len(messages) {
+		if _, err := tx.ExecContext(ctx, `UPDATE agent_threads SET synced_at = ? WHERE id = ?`, syncedAtStr, thread.ID); err != nil {
+			return domain.AgentThread{}, 0, false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return domain.AgentThread{}, 0, false, err
+		}
+		thread.EvidenceCount = existingEvCount
+		return thread, existingEvCount, false, nil
 	}
 
 	_, err = tx.ExecContext(ctx, `
@@ -700,7 +739,7 @@ func (s *Store) UnlinkTaskAgentThread(ctx context.Context, taskID, threadID stri
 }
 
 func (s *Store) ListTaskAgentThreads(ctx context.Context, taskID string) ([]domain.AgentThread, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT
 			at.id, at.workstation_id, COALESCE(w.name, at.workstation_id),
 			at.source, at.external_id, at.title, at.workspace, at.summary,

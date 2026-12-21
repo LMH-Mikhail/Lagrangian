@@ -135,7 +135,7 @@ func (s *Store) ListTaskSubtasks(ctx context.Context, taskID string, includeDele
 			END,
 			sort_order ASC,
 			updated_at DESC`
-	rows, err := s.db.QueryContext(ctx, query, taskID)
+	rows, err := s.reader().QueryContext(ctx, query, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -153,7 +153,7 @@ func (s *Store) ListTaskSubtasks(ctx context.Context, taskID string, includeDele
 }
 
 func (s *Store) GetTaskSubtask(ctx context.Context, taskID, subtaskID string) (domain.TaskSubtask, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.reader().QueryRowContext(ctx, `
 		SELECT id, task_id, dedup_key, title, category, status, detail, source, source_ref,
 		       manual_locked, deleted, sort_order, created_at, updated_at, completed_at
 		FROM task_subtasks

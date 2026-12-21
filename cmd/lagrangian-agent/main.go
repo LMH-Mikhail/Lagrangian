@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -222,6 +223,9 @@ func main() {
 		}
 	}
 
+	syncState := agentclient.NewSyncState()
+	syncHTTPClient := &http.Client{Timeout: 30 * time.Second}
+
 	run := func(isFirst bool) error {
 		runCfg := cfg
 		// Only allow override-sources on the very first sync tick after launch;
@@ -229,7 +233,11 @@ func main() {
 		if !isFirst {
 			runCfg.OverrideSources = false
 		}
-		detail, warnings, err := agentclient.SyncOnceWithDetail(ctx, runCfg, nil)
+		var state *agentclient.SyncState
+		if !runOnceOnly {
+			state = syncState
+		}
+		detail, warnings, err := agentclient.SyncOnceWithState(ctx, runCfg, syncHTTPClient, state)
 		for _, w := range warnings {
 			log.Printf("[warn] %s", w)
 		}
@@ -245,9 +253,9 @@ func main() {
 		if originLabel == "" {
 			originLabel = detail.ConfigOrigin
 		}
-		log.Printf("[sync] node=%s (%s/%s) config=%s threads=%d evidence=%d repos=%d ws_repos=%d commits=%d reconciled=%d pending_branch_jobs=%d",
+		log.Printf("[sync] node=%s (%s/%s) config=%s threads=%d skipped=%d evidence=%d repos=%d ws_repos=%d commits=%d reconciled=%d pending_branch_jobs=%d",
 			res.Workstation.ID, res.Workstation.OS, res.Workstation.Arch,
-			originLabel, res.ThreadsSynced, res.EvidenceSynced,
+			originLabel, res.ThreadsSynced, detail.ThreadsSkippedUnchanged, res.EvidenceSynced,
 			res.ReposProcessed, res.WorkspaceReposSynced, res.CommitsSynced, res.CommitsReconciled, res.PendingBranchJobs)
 		for _, st := range detail.SourceStats {
 			if !st.Enabled {

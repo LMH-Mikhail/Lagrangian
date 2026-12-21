@@ -46,6 +46,12 @@ func NewServer(svc *core.Service) *Server {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if shouldAttemptGzip(r) {
+		gw := &gzipResponseWriter{ResponseWriter: w}
+		defer gw.Close()
+		s.mux.ServeHTTP(gw, r)
+		return
+	}
 	s.mux.ServeHTTP(w, r)
 }
 

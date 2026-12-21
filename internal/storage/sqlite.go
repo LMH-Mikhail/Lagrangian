@@ -32,6 +32,7 @@ var (
 
 type Store struct {
 	db             *sql.DB
+	readDB         *sql.DB
 	attachmentsDir string
 }
 
@@ -51,30 +52,62 @@ func Open(dbPath, attachmentsDir string) (*Store, error) {
 		return nil, fmt.Errorf("create attachments dir: %w", err)
 	}
 
-	dsn := dbPath + "?_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)"
+	dsn := dbPath + "?_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 	db.SetMaxOpenConns(1)
 
-	s := &Store{db: db, attachmentsDir: attachmentsDir}
+	readDB := db
+	trimmedPath := strings.TrimSpace(dbPath)
+	if trimmedPath != ":memory:" && !strings.HasPrefix(trimmedPath, "file::memory:") {
+		readDSN := dbPath + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=query_only(ON)"
+		rdb, rerr := sql.Open("sqlite", readDSN)
+		if rerr != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("open sqlite reader: %w", rerr)
+		}
+		rdb.SetMaxOpenConns(8)
+		rdb.SetMaxIdleConns(4)
+		readDB = rdb
+	}
+
+	s := &Store{db: db, readDB: readDB, attachmentsDir: attachmentsDir}
 	if err := s.migrate(context.Background()); err != nil {
-		_ = db.Close()
+		_ = s.Close()
 		return nil, err
 	}
 	if err := s.EnsureBuiltinWorkflowTemplates(context.Background()); err != nil {
-		_ = db.Close()
+		_ = s.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
+func (s *Store) reader() *sql.DB {
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
+}
+
 func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
 		return nil
 	}
-	return s.db.Close()
+	var firstErr error
+	if s.readDB != nil && s.readDB != s.db {
+		if err := s.readDB.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if s.db != nil {
+		if err := s.db.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func (s *Store) AttachmentsDir() string {
@@ -305,7 +338,7 @@ func (s *Store) DeleteTask(ctx context.Context, id string) error {
 }
 
 func (s *Store) GetTask(ctx context.Context, id string) (domain.Task, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.reader().QueryRowContext(ctx, `
 		SELECT
 			t.id, t.title, t.description, t.status, t.priority, t.next_action,
 			t.blocker, t.resume_condition, t.tags_json, t.due_date, t.product_line, t.auto_scope_json,
@@ -370,7 +403,7 @@ func (s *Store) ListTasks(ctx context.Context, f TaskFilter) ([]domain.Task, err
 		ORDER BY t.archived ASC, t.updated_at DESC
 	`, where)
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -457,7 +490,7 @@ func (s *Store) UpsertProgressByDedupKey(ctx context.Context, p domain.ProgressE
 }
 
 func (s *Store) ListProgress(ctx context.Context, taskID string) ([]domain.ProgressEntry, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT id, task_id, title, body, occurred_on, source, dedup_key, evidence_fingerprint, created_at, updated_at
 		FROM task_progress
 		WHERE task_id = ?
@@ -585,7 +618,7 @@ func (s *Store) SaveAttachment(ctx context.Context, att domain.Attachment, conte
 }
 
 func (s *Store) ListAttachments(ctx context.Context, taskID string) ([]domain.Attachment, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT id, task_id, COALESCE(progress_id, ''), filename, mime_type, size_bytes, sha256, storage_rel_path, created_at
 		FROM attachments
 		WHERE task_id = ?
@@ -673,7 +706,7 @@ func (s *Store) CreateRepoBinding(ctx context.Context, b domain.RepoBinding) (do
 }
 
 func (s *Store) ListRepoBindings(ctx context.Context, taskID string) ([]domain.RepoBinding, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT id, task_id, workstation_id, repo_name, repo_path, branch_name, remote_url, created_at
 		FROM repo_bindings WHERE task_id = ? ORDER BY created_at DESC
 	`, taskID)
@@ -696,7 +729,7 @@ func (s *Store) ListRepoBindings(ctx context.Context, taskID string) ([]domain.R
 }
 
 func (s *Store) ListAllRepoBindings(ctx context.Context) ([]domain.RepoBinding, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT id, task_id, workstation_id, repo_name, repo_path, branch_name, remote_url, created_at
 		FROM repo_bindings ORDER BY created_at DESC
 	`)
@@ -788,7 +821,7 @@ func (s *Store) ListCommitLinks(ctx context.Context, taskID string, includeSuper
 	if !includeSuperseded {
 		cond += " AND superseded_by = ''"
 	}
-	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
+	rows, err := s.reader().QueryContext(ctx, fmt.Sprintf(`
 		SELECT id, task_id, repo_name, branch_name, sha, title, author,
 		       committed_at, patch_id, source, superseded_by, created_at
 		FROM commit_links

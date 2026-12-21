@@ -172,7 +172,7 @@ func (s *Store) UpsertRemoteLink(ctx context.Context, l domain.RemoteLink) (doma
 }
 
 func (s *Store) ListRemoteLinks(ctx context.Context, taskID string) ([]domain.RemoteLink, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT id, task_id, connection_id, remote_kind, remote_key, title, remote_state, state_category, web_url, synced_at, state_changed_at, created_at
 		FROM remote_links WHERE task_id = ? ORDER BY created_at DESC
 	`, taskID)
@@ -193,7 +193,7 @@ func (s *Store) ListRemoteLinks(ctx context.Context, taskID string) ([]domain.Re
 }
 
 func (s *Store) ListAllRemoteLinks(ctx context.Context) ([]domain.RemoteLink, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT id, task_id, connection_id, remote_kind, remote_key, title, remote_state, state_category, web_url, synced_at, state_changed_at, created_at
 		FROM remote_links ORDER BY created_at DESC
 	`)

@@ -6,6 +6,8 @@ package agentclient
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,9 +55,55 @@ type SourceSyncStat struct {
 
 // SyncDetail enriches WorkstationSyncResult with client-side per-source scan stats.
 type SyncDetail struct {
-	Result       domain.WorkstationSyncResult
-	ConfigOrigin string // "server" | "cli_init" | "cli_override"
-	SourceStats  []SourceSyncStat
+	Result                  domain.WorkstationSyncResult
+	ConfigOrigin            string // "server" | "cli_init" | "cli_override"
+	SourceStats             []SourceSyncStat
+	ThreadsSkippedUnchanged int
+}
+
+// SyncState retains per-thread content fingerprints across daemon sync ticks
+// so unchanged threads are skipped instead of re-uploading full transcripts
+// every minute, with periodic full reconciliation as a safety net.
+type SyncState struct {
+	ThreadFingerprints map[string]string
+	LastFullSyncAt     time.Time
+	FullSyncInterval   time.Duration
+}
+
+func NewSyncState() *SyncState {
+	return &SyncState{
+		ThreadFingerprints: map[string]string{},
+		FullSyncInterval:   30 * time.Minute,
+	}
+}
+
+func threadSyncKey(t domain.PushedAgentThread) string {
+	return strings.ToLower(strings.TrimSpace(t.Source)) + "|" + strings.TrimSpace(t.ExternalID)
+}
+
+func threadFingerprint(t domain.PushedAgentThread) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%s|%s|%s|%d|%v|%s|%s|%s|%d|%d",
+		strings.ToLower(strings.TrimSpace(t.Source)),
+		strings.TrimSpace(t.ExternalID),
+		t.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		t.MessageCount,
+		t.Redacted,
+		t.Title,
+		t.Workspace,
+		t.Summary,
+		len(t.Evidence),
+		len(t.Messages),
+	)
+	if n := len(t.Messages); n > 0 {
+		last := t.Messages[n-1]
+		fmt.Fprintf(h, "|m:%d:%s:%d:%s", last.Seq, last.Role, len(last.Content), last.OccurredAt.UTC().Format(time.RFC3339Nano))
+	}
+	if n := len(t.Evidence); n > 0 {
+		last := t.Evidence[n-1]
+		fmt.Fprintf(h, "|e:%s:%d:%d", last.Kind, len(last.Title), len(last.Snippet))
+	}
+	return hex.EncodeToString(h.Sum(nil)[:12])
 }
 
 type Config struct {
@@ -361,6 +409,14 @@ func BuildPayload(ctx context.Context, cfg Config) (domain.WorkstationSyncPayloa
 // (unless OverrideSources is true or first connect), scans local sources, pushes
 // the redacted payload, and returns detailed per-source scan metrics.
 func SyncOnceWithDetail(ctx context.Context, cfg Config, httpClient *http.Client) (SyncDetail, []string, error) {
+	return SyncOnceWithState(ctx, cfg, httpClient, nil)
+}
+
+// SyncOnceWithState executes a sync cycle with optional incremental thread
+// deduplication state. When state is non-nil, threads whose fingerprint has not
+// changed since the last successful push are skipped (while still sending a
+// lightweight heartbeat/workspace payload), with periodic full reconciliation.
+func SyncOnceWithState(ctx context.Context, cfg Config, httpClient *http.Client, state *SyncState) (SyncDetail, []string, error) {
 	cfg.Normalize()
 	if cfg.ServerURL == "" {
 		return SyncDetail{}, nil, errors.New("server_url is required")
@@ -426,11 +482,62 @@ func SyncOnceWithDetail(ctx context.Context, cfg Config, httpClient *http.Client
 		payload.WorkspaceCatalogSet = true
 	}
 
+	// Incremental thread filtering across daemon ticks to avoid re-uploading
+	// unchanged full transcripts over the network every cycle.
+	skippedUnchanged := 0
+	forceFull := state == nil || cfg.OverrideSources
+	if state != nil && !forceFull {
+		if state.ThreadFingerprints == nil {
+			state.ThreadFingerprints = map[string]string{}
+		}
+		fullInterval := state.FullSyncInterval
+		if fullInterval <= 0 {
+			fullInterval = 30 * time.Minute
+		}
+		if state.LastFullSyncAt.IsZero() || time.Since(state.LastFullSyncAt) >= fullInterval {
+			forceFull = true
+		}
+	}
+	pushedFingerprints := make(map[string]string, len(payload.Threads))
+	if state != nil && !forceFull {
+		filtered := make([]domain.PushedAgentThread, 0, len(payload.Threads))
+		for _, th := range payload.Threads {
+			k := threadSyncKey(th)
+			fp := threadFingerprint(th)
+			if prev, ok := state.ThreadFingerprints[k]; ok && prev == fp {
+				skippedUnchanged++
+				continue
+			}
+			pushedFingerprints[k] = fp
+			filtered = append(filtered, th)
+		}
+		payload.Threads = filtered
+	} else if state != nil {
+		for _, th := range payload.Threads {
+			pushedFingerprints[threadSyncKey(th)] = threadFingerprint(th)
+		}
+	}
+
 	// Push threads in clean batches (15 per request) so large full-transcript syncs
 	// never hit HTTP payload limits or timeouts.
 	const batchSize = 15
 	totalThreads := len(payload.Threads)
 	var aggResult domain.WorkstationSyncResult
+
+	recordBatchSuccess := func(threads []domain.PushedAgentThread) {
+		if state == nil {
+			return
+		}
+		if state.ThreadFingerprints == nil {
+			state.ThreadFingerprints = map[string]string{}
+		}
+		for _, th := range threads {
+			k := threadSyncKey(th)
+			if fp, ok := pushedFingerprints[k]; ok {
+				state.ThreadFingerprints[k] = fp
+			}
+		}
+	}
 
 	sendBatch := func(batchPayload domain.WorkstationSyncPayload) (domain.WorkstationSyncResult, error) {
 		body, err := json.Marshal(batchPayload)
@@ -451,7 +558,10 @@ func SyncOnceWithDetail(ctx context.Context, cfg Config, httpClient *http.Client
 		}
 		defer resp.Body.Close()
 
-		respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		if err != nil {
+			return domain.WorkstationSyncResult{}, fmt.Errorf("read sync response: %w", err)
+		}
 		if resp.StatusCode >= 300 {
 			return domain.WorkstationSyncResult{}, fmt.Errorf("server returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
 		}
@@ -467,6 +577,7 @@ func SyncOnceWithDetail(ctx context.Context, cfg Config, httpClient *http.Client
 		if err != nil {
 			return SyncDetail{}, warnings, err
 		}
+		recordBatchSuccess(payload.Threads)
 		aggResult = r
 	} else {
 		for start := 0; start < totalThreads; start += batchSize {
@@ -491,6 +602,7 @@ func SyncOnceWithDetail(ctx context.Context, cfg Config, httpClient *http.Client
 			if err != nil {
 				return SyncDetail{}, warnings, err
 			}
+			recordBatchSuccess(bp.Threads)
 			aggResult.Workstation = r.Workstation
 			aggResult.EffectiveSources = r.EffectiveSources
 			aggResult.EffectiveWorkspaceRoots = r.EffectiveWorkspaceRoots
@@ -508,10 +620,15 @@ func SyncOnceWithDetail(ctx context.Context, cfg Config, httpClient *http.Client
 		}
 	}
 
+	if state != nil && forceFull {
+		state.LastFullSyncAt = time.Now()
+	}
+
 	return SyncDetail{
-		Result:       aggResult,
-		ConfigOrigin: configOrigin,
-		SourceStats:  stats,
+		Result:                  aggResult,
+		ConfigOrigin:            configOrigin,
+		SourceStats:             stats,
+		ThreadsSkippedUnchanged: skippedUnchanged,
 	}, warnings, nil
 }
 

@@ -218,7 +218,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  getTaskDetail: (id: string) => request<TaskDetail>(`/api/v1/tasks/${id}`),
+  getTaskDetail: (id: string, signal?: AbortSignal) =>
+    request<TaskDetail>(`/api/v1/tasks/${id}`, { signal }),
   updateTask: (id: string, patch: Partial<Task>) =>
     request<Task>(`/api/v1/tasks/${id}`, {
       method: 'PATCH',

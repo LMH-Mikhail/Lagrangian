@@ -39,6 +39,21 @@ const emit = defineEmits<{
 const tasks = ref<Task[]>([])
 const selectedId = ref<string>(props.initialTaskId || '')
 const detail = ref<TaskDetail | null>(null)
+const detailLoading = ref(false)
+const detailRefreshing = ref(false)
+const detailCache = new Map<string, TaskDetail>()
+const DETAIL_CACHE_MAX = 50
+let detailAbortController: AbortController | null = null
+let detailRequestSeq = 0
+
+function setCachedDetail(id: string, data: TaskDetail) {
+  detailCache.delete(id)
+  detailCache.set(id, data)
+  if (detailCache.size > DETAIL_CACHE_MAX) {
+    const oldest = detailCache.keys().next().value
+    if (oldest) detailCache.delete(oldest)
+  }
+}
 const statusFilter = ref('')
 const searchQuery = ref('')
 const includeArchived = ref(false)
@@ -737,24 +752,67 @@ async function loadTasks() {
 
 async function loadDetail(id: string) {
   if (!id) {
+    detailAbortController?.abort()
+    detailAbortController = null
+    detailRequestSeq++
+    detailLoading.value = false
+    detailRefreshing.value = false
     detail.value = null
     return
   }
+
+  detailAbortController?.abort()
+  const controller = new AbortController()
+  detailAbortController = controller
+  const seq = ++detailRequestSeq
   errorMsg.value = ''
+
+  // Stale-while-revalidate: render cached detail immediately on switch, then refresh silently.
+  const cached = detailCache.get(id)
+  if (cached) {
+    if (detail.value?.task.id !== id) {
+      detail.value = cached
+      syncProgressExpandState(id, cached.progress || [])
+      showCandidates.value = false
+    }
+    detailLoading.value = false
+    detailRefreshing.value = true
+  } else {
+    detailLoading.value = true
+    detailRefreshing.value = false
+  }
+
   try {
-    detail.value = await api.getTaskDetail(id)
-    syncProgressExpandState(id, detail.value.progress || [])
+    const fresh = await api.getTaskDetail(id, controller.signal)
+    if (seq !== detailRequestSeq || selectedId.value !== id) {
+      return
+    }
+    setCachedDetail(id, fresh)
+    detail.value = fresh
+    syncProgressExpandState(id, fresh.progress || [])
     showCandidates.value = false
     // Background non-blocking refresh of bound issue states & branch MRs (60s throttle per task)
     const hasRemoteTargets =
-      (detail.value.remote_links?.length || 0) > 0 || (detail.value.repos?.length || 0) > 0
+      (fresh.remote_links?.length || 0) > 0 || (fresh.repos?.length || 0) > 0
     const prevSync = lastRemoteSyncAt.get(id) || 0
     if (hasRemoteTargets && Date.now() - prevSync > AUTO_SYNC_TTL_MS) {
       const discover = !unlinkedMRInSession.has(id)
       void syncRemoteLinks(id, discover, true)
     }
   } catch (err) {
+    if (
+      seq !== detailRequestSeq ||
+      (err instanceof DOMException && err.name === 'AbortError') ||
+      (err instanceof Error && err.name === 'AbortError')
+    ) {
+      return
+    }
     errorMsg.value = err instanceof Error ? err.message : '加载任务详情失败'
+  } finally {
+    if (seq === detailRequestSeq) {
+      detailLoading.value = false
+      detailRefreshing.value = false
+    }
   }
 }
 
@@ -773,10 +831,15 @@ async function syncRemoteLinks(taskId?: string, discoverMRs = true, silent = fal
     }
     const res = await api.syncTaskRemoteLinks(id, discoverMRs)
     if (detail.value && detail.value.task.id === id) {
-      detail.value = {
+      const updated = {
         ...detail.value,
         remote_links: res.remote_links || [],
       }
+      detail.value = updated
+      setCachedDetail(id, updated)
+    } else if (detailCache.has(id)) {
+      const prev = detailCache.get(id)!
+      setCachedDetail(id, { ...prev, remote_links: res.remote_links || [] })
     }
     if (!silent) {
       const parts: string[] = []
@@ -1139,7 +1202,9 @@ async function removeCurrentTask() {
     danger: true,
   })
   if (!ok) return
-  await api.deleteTask(detail.value.task.id)
+  const deletedId = detail.value.task.id
+  await api.deleteTask(deletedId)
+  detailCache.delete(deletedId)
   detail.value = null
   selectedId.value = ''
   await loadTasks()
@@ -1500,6 +1565,8 @@ watch(
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onTasksKeydown)
+  detailAbortController?.abort()
+  detailAbortController = null
   if (remoteBranchTimer) {
     clearTimeout(remoteBranchTimer)
     remoteBranchTimer = null
@@ -1776,6 +1843,14 @@ async function unlinkAgentThread(threadId: string) {
         @clear-error="errorMsg = ''"
         @clear-notice="noticeMsg = ''"
       />
+
+      <div
+        v-if="detailLoading && (!detail || detail.task.id !== selectedId)"
+        class="card row muted"
+        style="padding: 10px 14px; font-size: 12px; gap: 8px"
+      >
+        <span>正在切换并加载任务详情…</span>
+      </div>
 
       <template v-if="detail">
         <div class="card stack">
