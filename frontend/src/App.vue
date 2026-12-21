@@ -840,9 +840,9 @@ function handleOrbitNavigate(
 .main-content {
   flex: 1;
   width: 100%;
-  max-width: 1440px;
-  margin: 0 auto;
-  padding: 26px 32px 48px;
+  max-width: none;
+  margin: 0;
+  padding: 20px 28px 48px;
 }
 
 .main-content.full-bleed {
