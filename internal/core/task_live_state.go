@@ -172,7 +172,7 @@ func (s *Service) SyncTaskDeterministicSubtasks(ctx context.Context, taskID stri
 	// 1. MRs / PRs -> deterministic code_mr subtasks
 	for _, rl := range detail.RemoteLinks {
 		kind := strings.ToLower(strings.TrimSpace(rl.RemoteKind))
-		if kind == "mr" || kind == "pr" {
+		if kind == "merge_request" || kind == "mr" || kind == "pr" {
 			key := strings.TrimSpace(rl.RemoteKey)
 			if key == "" {
 				continue
@@ -211,9 +211,15 @@ func (s *Service) SyncTaskDeterministicSubtasks(ctx context.Context, taskID stri
 			}); uerr == nil && !skipped {
 				synced++
 			}
-			// Track repo key prefix to avoid duplicate branch subtask when MR exists
+			// Track both full repo slug and basename to avoid duplicate branch subtask when MR exists
 			if idx := strings.LastIndexAny(key, "!#"); idx > 0 {
-				mrCoveredBranches[strings.ToLower(strings.TrimSpace(key[:idx]))] = true
+				prefix := strings.ToLower(strings.TrimSpace(key[:idx]))
+				if prefix != "" {
+					mrCoveredBranches[prefix] = true
+					if slash := strings.LastIndex(prefix, "/"); slash >= 0 && slash+1 < len(prefix) {
+						mrCoveredBranches[prefix[slash+1:]] = true
+					}
+				}
 			}
 			continue
 		}
@@ -256,6 +262,7 @@ func (s *Service) SyncTaskDeterministicSubtasks(ctx context.Context, taskID stri
 	}
 
 	// 3. Bound non-public feature branches without any MR on the same repo
+	activeBranchKeys := map[string]bool{}
 	for _, rb := range detail.Repos {
 		br := strings.TrimSpace(rb.BranchName)
 		rn := strings.TrimSpace(rb.RepoName)
@@ -265,9 +272,11 @@ func (s *Service) SyncTaskDeterministicSubtasks(ctx context.Context, taskID stri
 		if mrCoveredBranches[strings.ToLower(rn)] || mrCoveredBranches[strings.ToLower(strings.TrimSpace(rb.RepoPath))] {
 			continue
 		}
+		dedupKey := "branch:" + strings.ToLower(rn) + ":" + br
+		activeBranchKeys[dedupKey] = true
 		if _, skipped, uerr := store.UpsertAutoTaskSubtask(ctx, domain.TaskSubtask{
 			TaskID:   detail.Task.ID,
-			DedupKey: "branch:" + strings.ToLower(rn) + ":" + br,
+			DedupKey: dedupKey,
 			Title:    fmt.Sprintf("分支 %s:%s（待提 MR / 合入）", rn, br),
 			Category: "code_mr",
 			Status:   "in_progress",
@@ -282,6 +291,9 @@ func (s *Service) SyncTaskDeterministicSubtasks(ctx context.Context, taskID stri
 		}); uerr == nil && !skipped {
 			synced++
 		}
+	}
+	if pruned, perr := store.PruneOrphanedAutoRuleSubtasksByPrefix(ctx, detail.Task.ID, "branch:", activeBranchKeys); perr == nil {
+		synced += pruned
 	}
 
 	// 4. Recent External Runs -> deterministic verification subtasks

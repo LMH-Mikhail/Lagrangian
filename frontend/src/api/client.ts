@@ -29,6 +29,8 @@ import type {
   CodeHostRemoteCommit,
   CreateAutoRunFromTemplateResult,
   DispatchOrchestratorTaskResult,
+  GlobalSearchHit,
+  GlobalSearchResult,
   IntegrationConnection,
   IssueDetail,
   IssueFollowup,
@@ -204,6 +206,12 @@ export const api = {
     }),
   listComponents: () => request<{ components: ComponentStatus[] }>('/api/v1/components'),
   orbitSnapshot: () => request<OrbitSnapshot>('/api/v1/system/orbit'),
+  globalSearch: (q: string, limit = 6) => {
+    const qs = new URLSearchParams()
+    qs.set('q', q)
+    qs.set('limit', String(limit))
+    return request<GlobalSearchResult>(`/api/v1/search?${qs.toString()}`)
+  },
 
   listTasks: (params?: { status?: string; q?: string; include_archived?: boolean }) => {
     const qs = new URLSearchParams()
@@ -692,6 +700,7 @@ export const api = {
     source?: string
     q?: string
     ignored?: 'exclude' | 'only' | 'all'
+    unlinked_only?: boolean
     limit?: number
   }) => {
     const qs = new URLSearchParams()
@@ -699,10 +708,20 @@ export const api = {
     if (params?.source) qs.set('source', params.source)
     if (params?.q) qs.set('q', params.q)
     if (params?.ignored) qs.set('ignored', params.ignored)
+    if (params?.unlinked_only) qs.set('unlinked_only', '1')
     if (params?.limit) qs.set('limit', String(params.limit))
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
     return request<{ items: AgentThread[] }>(`/api/v1/agents/threads${suffix}`)
   },
+  batchAgentThreadAction: (body: {
+    action: 'ignore' | 'link' | 'reconcile'
+    thread_ids?: string[]
+    task_id?: string
+  }) =>
+    request<{ action: string; processed: number; reconciled?: number }>('/api/v1/agents/threads/batch', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   getAgentThread: (id: string) =>
     request<AgentThreadDetail>(`/api/v1/agents/threads/${encodeURIComponent(id)}`),
   ignoreAgentThread: (id: string) =>

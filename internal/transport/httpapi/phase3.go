@@ -25,6 +25,7 @@ func (s *Server) registerPhase3Routes() {
 
 	// Agent conversation threads & local direct scan
 	s.mux.HandleFunc("GET /api/v1/agents/threads", s.auth(s.handleListAgentThreads))
+	s.mux.HandleFunc("POST /api/v1/agents/threads/batch", s.auth(s.handleBatchAgentThreadAction))
 	s.mux.HandleFunc("GET /api/v1/agents/threads/{id}", s.auth(s.handleGetAgentThread))
 	s.mux.HandleFunc("POST /api/v1/agents/threads/{id}/ignore", s.auth(s.handleIgnoreAgentThread))
 	s.mux.HandleFunc("POST /api/v1/agents/threads/{id}/restore", s.auth(s.handleRestoreAgentThread))
@@ -167,11 +168,13 @@ func (s *Server) handleListAgentThreads(w http.ResponseWriter, r *http.Request) 
 			limit = parsed
 		}
 	}
+	unlinkedOnly := strings.TrimSpace(r.URL.Query().Get("unlinked_only"))
 	items, err := s.svc.ListAgentThreads(r.Context(), storage.AgentThreadFilter{
 		WorkstationID: r.URL.Query().Get("workstation_id"),
 		Source:        r.URL.Query().Get("source"),
 		Search:        r.URL.Query().Get("q"),
 		Ignored:       r.URL.Query().Get("ignored"),
+		UnlinkedOnly:  unlinkedOnly == "1" || strings.EqualFold(unlinkedOnly, "true"),
 		Limit:         limit,
 	})
 	if err != nil {
@@ -179,6 +182,20 @@ func (s *Server) handleListAgentThreads(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleBatchAgentThreadAction(w http.ResponseWriter, r *http.Request) {
+	var in core.BatchAgentThreadActionInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	res, err := s.svc.BatchAgentThreadAction(r.Context(), in)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleGetAgentThread(w http.ResponseWriter, r *http.Request) {

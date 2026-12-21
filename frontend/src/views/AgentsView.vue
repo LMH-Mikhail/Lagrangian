@@ -33,6 +33,9 @@ const filterWorkstation = ref(props.initialWorkstationId || '')
 const filterSource = ref('')
 const searchQuery = ref('')
 const showIgnored = ref(false)
+const unlinkedOnly = ref(false)
+const selectedThreadIds = ref<string[]>([])
+const batchBusy = ref(false)
 const bindTaskId = ref('')
 const detailTab = ref<'messages' | 'summary'>('messages')
 const msgFilter = ref('')
@@ -104,6 +107,7 @@ async function loadAll() {
         source: filterSource.value || undefined,
         q: searchQuery.value.trim() || undefined,
         ignored: showIgnored.value ? 'only' : 'exclude',
+        unlinked_only: !showIgnored.value && unlinkedOnly.value ? true : undefined,
         limit: 120,
       }),
       api.listTasks({ include_archived: false }),
@@ -138,9 +142,13 @@ async function refreshThreads() {
       source: filterSource.value || undefined,
       q: searchQuery.value.trim() || undefined,
       ignored: showIgnored.value ? 'only' : 'exclude',
+      unlinked_only: !showIgnored.value && unlinkedOnly.value ? true : undefined,
       limit: 120,
     })
     threads.value = res.items || []
+    selectedThreadIds.value = selectedThreadIds.value.filter((id) =>
+      threads.value.some((t) => t.id === id),
+    )
     if (selectedId.value && threads.value.some((t) => t.id === selectedId.value)) {
       await selectThread(selectedId.value)
     } else if (threads.value.length > 0) {
@@ -158,9 +166,68 @@ async function refreshThreads() {
 
 function toggleShowIgnored() {
   showIgnored.value = !showIgnored.value
+  selectedThreadIds.value = []
   selectedId.value = ''
   detail.value = null
   refreshThreads()
+}
+
+function toggleThreadSelect(id: string) {
+  if (selectedThreadIds.value.includes(id)) {
+    selectedThreadIds.value = selectedThreadIds.value.filter((x) => x !== id)
+  } else {
+    selectedThreadIds.value = [...selectedThreadIds.value, id]
+  }
+}
+
+function toggleSelectAllVisibleThreads() {
+  if (selectedThreadIds.value.length === threads.value.length && threads.value.length > 0) {
+    selectedThreadIds.value = []
+  } else {
+    selectedThreadIds.value = threads.value.map((t) => t.id)
+  }
+}
+
+async function runBatchThreadAction(action: 'ignore' | 'link' | 'reconcile') {
+  if (batchBusy.value) return
+  if (action !== 'reconcile' && selectedThreadIds.value.length === 0) return
+  if (action === 'link' && !bindTaskId.value) {
+    errMsg.value = '请先在批量操作栏选择要关联的目标任务'
+    return
+  }
+  if (action === 'ignore') {
+    const ok = await askConfirm({
+      title: '批量移除并屏蔽会话',
+      message: `确认移除并屏蔽已选的 ${selectedThreadIds.value.length} 条会话？后续同步将不再导入。`,
+      confirmText: '确认批量移除',
+      danger: true,
+    })
+    if (!ok) return
+  }
+  batchBusy.value = true
+  errMsg.value = ''
+  msg.value = ''
+  try {
+    const res = await api.batchAgentThreadAction({
+      action,
+      thread_ids: action === 'reconcile' ? undefined : selectedThreadIds.value,
+      task_id: action === 'link' ? bindTaskId.value : undefined,
+    })
+    selectedThreadIds.value = []
+    if (action === 'reconcile') {
+      msg.value = `已完成归类状态校准：修复 ${res.reconciled || 0} 条历史状态不一致记录。`
+    } else if (action === 'ignore') {
+      msg.value = `已批量移除并屏蔽 ${res.processed} 条会话。`
+    } else {
+      msg.value = `已批量关联 ${res.processed} 条会话到目标任务。`
+    }
+    await refreshThreads()
+    emit('changed')
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : '批量处理失败'
+  } finally {
+    batchBusy.value = false
+  }
 }
 
 async function selectThread(id: string) {
@@ -398,6 +465,21 @@ function formatTime(ts?: string): string {
           </span>
         </div>
         <div class="row">
+          <button
+            v-if="!showIgnored"
+            :class="{ primary: unlinkedOnly }"
+            @click="unlinkedOnly = !unlinkedOnly; refreshThreads()"
+          >
+            {{ unlinkedOnly ? '仅看未关联（开）' : '仅看未关联' }}
+          </button>
+          <button
+            class="ghost"
+            :disabled="batchBusy"
+            title="修复历史已忽略或已关联会话的 triage_state 状态一致性"
+            @click="runBatchThreadAction('reconcile')"
+          >
+            校准归类状态
+          </button>
           <button :class="{ primary: showIgnored }" @click="toggleShowIgnored">
             {{ showIgnored ? '返回正常会话' : '查看已屏蔽会话' }}
           </button>
@@ -437,6 +519,43 @@ function formatTime(ts?: string): string {
     <div class="agents-layout">
       <!-- Left: Thread List -->
       <section class="card stack list-pane">
+        <div
+          v-if="!showIgnored && threads.length > 0"
+          class="row"
+          style="justify-content: space-between; gap: 6px; padding-bottom: 6px; border-bottom: 1px solid var(--border); flex-wrap: wrap"
+        >
+          <label class="row muted" style="font-size: 12px; cursor: pointer; gap: 6px">
+            <input
+              type="checkbox"
+              style="width: auto"
+              :checked="threads.length > 0 && selectedThreadIds.length === threads.length"
+              @change="toggleSelectAllVisibleThreads"
+            />
+            <span>已选 {{ selectedThreadIds.length }}/{{ threads.length }}</span>
+          </label>
+          <div v-if="selectedThreadIds.length > 0" class="row" style="gap: 6px; flex-wrap: wrap">
+            <select v-model="bindTaskId" style="max-width: 150px; padding: 3px 6px; font-size: 11.5px">
+              <option v-for="tk in tasks" :key="tk.id" :value="tk.id">{{ tk.title }}</option>
+            </select>
+            <button
+              class="primary"
+              style="padding: 3px 8px; font-size: 11.5px"
+              :disabled="batchBusy || !bindTaskId"
+              @click="runBatchThreadAction('link')"
+            >
+              批量关联
+            </button>
+            <button
+              class="ghost danger"
+              style="padding: 3px 8px; font-size: 11.5px"
+              :disabled="batchBusy"
+              @click="runBatchThreadAction('ignore')"
+            >
+              批量移除
+            </button>
+          </div>
+        </div>
+
         <div v-if="loading && threads.length === 0" class="muted" style="padding: 18px; text-align: center">
           正在加载会话列表…
         </div>
@@ -456,6 +575,14 @@ function formatTime(ts?: string): string {
         >
           <div class="row" style="justify-content: space-between; gap: 6px">
             <div class="row" style="gap: 5px; flex-wrap: wrap">
+              <input
+                v-if="!showIgnored"
+                type="checkbox"
+                style="width: auto; margin: 0"
+                :checked="selectedThreadIds.includes(t.id)"
+                @click.stop
+                @change="toggleThreadSelect(t.id)"
+              />
               <span class="badge source-badge" :class="t.source">{{ t.source }}</span>
               <span class="badge">{{ t.workstation_name || t.workstation_id }}</span>
             </div>

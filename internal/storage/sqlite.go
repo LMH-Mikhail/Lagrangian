@@ -351,7 +351,7 @@ func (s *Store) GetTask(ctx context.Context, id string) (domain.Task, error) {
 			(SELECT COUNT(1) FROM task_subtasks st WHERE st.task_id = t.id AND st.deleted = 0 AND st.status != 'canceled'),
 			(SELECT COUNT(1) FROM task_subtasks st WHERE st.task_id = t.id AND st.deleted = 0 AND st.status = 'done'),
 			(SELECT COUNT(1) FROM task_subtasks st WHERE st.task_id = t.id AND st.deleted = 0 AND st.status = 'blocked'),
-			(SELECT COUNT(1) FROM remote_links rl WHERE rl.task_id = t.id AND rl.remote_kind IN ('mr', 'pr') AND LOWER(rl.remote_state) IN ('opened', 'open'))
+			(SELECT COUNT(1) FROM remote_links rl WHERE rl.task_id = t.id AND rl.remote_kind IN ('merge_request', 'mr', 'pr') AND LOWER(rl.remote_state) IN ('opened', 'open'))
 		FROM tasks t
 		WHERE t.id = ?
 	`, id)
@@ -397,7 +397,7 @@ func (s *Store) ListTasks(ctx context.Context, f TaskFilter) ([]domain.Task, err
 			(SELECT COUNT(1) FROM task_subtasks st WHERE st.task_id = t.id AND st.deleted = 0 AND st.status != 'canceled'),
 			(SELECT COUNT(1) FROM task_subtasks st WHERE st.task_id = t.id AND st.deleted = 0 AND st.status = 'done'),
 			(SELECT COUNT(1) FROM task_subtasks st WHERE st.task_id = t.id AND st.deleted = 0 AND st.status = 'blocked'),
-			(SELECT COUNT(1) FROM remote_links rl WHERE rl.task_id = t.id AND rl.remote_kind IN ('mr', 'pr') AND LOWER(rl.remote_state) IN ('opened', 'open'))
+			(SELECT COUNT(1) FROM remote_links rl WHERE rl.task_id = t.id AND rl.remote_kind IN ('merge_request', 'mr', 'pr') AND LOWER(rl.remote_state) IN ('opened', 'open'))
 		FROM tasks t
 		%s
 		ORDER BY t.archived ASC, t.updated_at DESC

@@ -121,6 +121,9 @@ func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriag
 		taskByID[t.ID] = t
 	}
 
+	// Reconcile historical ignored/linked threads before collecting pending candidates.
+	_, _ = store.ReconcileAgentThreadTriageStates(ctx)
+
 	// 1. Collect candidate threads whose triage fingerprint changed
 	recentThreads, terr := store.ListThreadsForAutoTriage(ctx, time.Now().AddDate(0, 0, -7), 30)
 	if terr != nil {

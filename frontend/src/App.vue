@@ -12,8 +12,15 @@ import {
 import { APIError, api, saveToken } from './api/client'
 import FloatingToast from './components/FloatingToast.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
+import CommandPalette from './components/CommandPalette.vue'
 import { useTheme, type ThemePreference } from './utils/theme'
-import type { AppConfig, OrbitSnapshot, RunIssueRef } from './types/models'
+import type {
+  AppConfig,
+  GlobalSearchHit,
+  OrbitSnapshot,
+  RunIssueRef,
+  TemplateLaunchContext,
+} from './types/models'
 
 const OrbitView = defineAsyncComponent(() => import('./views/OrbitView.vue'))
 const AgentsView = defineAsyncComponent(() => import('./views/AgentsView.vue'))
@@ -123,11 +130,57 @@ const focusKB = ref<string>(initialRoute.kb)
 const focusWS = ref<string>(initialRoute.ws)
 const createTaskTrigger = ref(0)
 const pendingBatchIssues = ref<RunIssueRef[]>([])
+const pendingTemplateLaunch = ref<TemplateLaunchContext | null>(null)
+const showCommandPalette = ref(false)
 const settingsSection = ref<string>(initialRoute.section)
 
 function launchBatchRunnerFromIssues(issues: RunIssueRef[]) {
   pendingBatchIssues.value = issues.map((x) => ({ ...x }))
   navigateTo('runner')
+}
+
+function launchTemplateFromTask(ctx: TemplateLaunchContext) {
+  pendingTemplateLaunch.value = { ...ctx, default_inputs: { ...ctx.default_inputs } }
+  navigateTo('runner')
+}
+
+function handleGlobalKeydown(ev: KeyboardEvent) {
+  if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
+    ev.preventDefault()
+    if (appConfig.value && !needAuth.value) {
+      showCommandPalette.value = !showCommandPalette.value
+    }
+  }
+}
+
+function handleGlobalSearchSelect(hit: GlobalSearchHit) {
+  switch (hit.kind) {
+    case 'task':
+      navigateTo('tasks', { taskId: hit.task_id || hit.id })
+      break
+    case 'remote_link':
+      if (hit.task_id) {
+        navigateTo('tasks', { taskId: hit.task_id })
+      } else if (hit.web_url) {
+        window.open(hit.web_url, '_blank', 'noopener')
+      }
+      break
+    case 'repo':
+      navigateTo('repos', { repo: hit.repo_name || hit.title })
+      break
+    case 'knowledge_doc':
+      navigateTo('knowledge', { kb: hit.kb_id || '' })
+      break
+    case 'agent_thread':
+      navigateTo('agents', { ws: hit.workstation_id || '' })
+      break
+    case 'auto_run':
+    case 'external_run':
+      navigateTo('runner')
+      break
+    default:
+      navigateTo('orbit')
+  }
 }
 const needAuth = ref(false)
 const tokenInput = ref('')
@@ -208,6 +261,7 @@ onMounted(() => {
     }
     window.addEventListener('popstate', syncFromLocation)
     window.addEventListener('click', handleDocClick)
+    window.addEventListener('keydown', handleGlobalKeydown)
   }
   bootstrap()
 })
@@ -216,6 +270,7 @@ onUnmounted(() => {
   if (typeof window !== 'undefined') {
     window.removeEventListener('popstate', syncFromLocation)
     window.removeEventListener('click', handleDocClick)
+    window.removeEventListener('keydown', handleGlobalKeydown)
   }
 })
 
@@ -396,6 +451,15 @@ function handleOrbitNavigate(
       </nav>
 
       <div class="top-actions">
+        <button
+          class="ghost"
+          style="padding: 5px 10px; font-size: 12px; border: 1px solid var(--border); gap: 6px"
+          title="全局跨实体检索（快捷键 ⌘K / Ctrl+K）"
+          @click="showCommandPalette = true"
+        >
+          <span>搜索</span>
+          <span class="muted" style="font-size: 11px">⌘K</span>
+        </button>
         <button class="primary cta-btn" @click="triggerQuickNewTask">
           <PhPlus :size="15" weight="bold" />
           <span>新建任务</span>
@@ -489,6 +553,7 @@ function handleOrbitNavigate(
         :initial-task-id="focusTaskId"
         :create-trigger="createTaskTrigger"
         @changed="refreshOrbit"
+        @launch-template="launchTemplateFromTask"
       />
 
       <ReposView
@@ -527,7 +592,9 @@ function handleOrbitNavigate(
       <RunnerView
         v-else-if="activeTab === 'runner'"
         :initial-batch-issues="pendingBatchIssues"
+        :initial-template-launch="pendingTemplateLaunch"
         @consumed-batch-issues="pendingBatchIssues = []"
+        @consumed-template-launch="pendingTemplateLaunch = null"
         @changed="refreshOrbit"
         @open-task="openTask"
         @open-settings="openSettings('auto_runner')"
@@ -555,6 +622,11 @@ function handleOrbitNavigate(
   </div>
 
   <ConfirmDialog />
+  <CommandPalette
+    :open="showCommandPalette"
+    @close="showCommandPalette = false"
+    @select="handleGlobalSearchSelect"
+  />
 </template>
 
 <style scoped>

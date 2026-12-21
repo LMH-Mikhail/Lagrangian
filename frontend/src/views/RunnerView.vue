@@ -34,6 +34,7 @@ import type {
   RunRepoTarget,
   RunnerCheckItem,
   Task,
+  TemplateLaunchContext,
   WorkflowEdge,
   WorkflowStep,
   WorkflowTemplate,
@@ -43,6 +44,7 @@ import type {
 
 const props = defineProps<{
   initialBatchIssues?: RunIssueRef[]
+  initialTemplateLaunch?: TemplateLaunchContext | null
 }>()
 
 const emit = defineEmits<{
@@ -50,6 +52,7 @@ const emit = defineEmits<{
   (e: 'open-task', taskId: string): void
   (e: 'open-settings'): void
   (e: 'consumed-batch-issues'): void
+  (e: 'consumed-template-launch'): void
 }>()
 
 type SubTab = 'runs' | 'templates' | 'schedules'
@@ -291,6 +294,7 @@ let pollTimer: number | null = null
 onMounted(async () => {
   await loadAll()
   applyIncomingBatchIssues(props.initialBatchIssues)
+  void applyIncomingTemplateLaunch(props.initialTemplateLaunch)
   pollTimer = window.setInterval(async () => {
     if (subTab.value === 'runs' && hasActiveRuns.value) {
       await loadRuns(true)
@@ -612,6 +616,40 @@ watch(
   (next) => {
     if (next && next.length > 0 && !loading.value) {
       applyIncomingBatchIssues(next)
+    }
+  },
+)
+
+async function applyIncomingTemplateLaunch(incoming?: TemplateLaunchContext | null) {
+  if (!incoming || !incoming.template_id) return
+  const tpl = templates.value.find((t) => t.id === incoming.template_id)
+  if (!tpl) return
+  subTab.value = 'templates'
+  await openContractDispatch(tpl)
+  contractTaskId.value = incoming.task_id || ''
+  if (incoming.primary_repo) {
+    contractRepoPath.value = incoming.primary_repo
+  }
+  if (incoming.primary_branch && !contractBaseBranch.value) {
+    contractBaseBranch.value = incoming.primary_branch
+  }
+  const merged = { ...contractInputs.value }
+  for (const field of tpl.contract_spec?.inputs || []) {
+    const candidate = incoming.default_inputs?.[field.name]
+    if (candidate && (!merged[field.name] || String(merged[field.name]).trim() === '')) {
+      merged[field.name] = candidate
+    }
+  }
+  contractInputs.value = merged
+  notice.value = `已从任务「${incoming.task_title}」预填模板「${tpl.name}」上下文，核对入参后即可下发。`
+  emit('consumed-template-launch')
+}
+
+watch(
+  () => props.initialTemplateLaunch,
+  (next) => {
+    if (next && !loading.value) {
+      void applyIncomingTemplateLaunch(next)
     }
   },
 )

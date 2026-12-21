@@ -20,6 +20,7 @@ import type {
   TaskAutoScope,
   TaskDetail,
   TaskSubtask,
+  TemplateLaunchContext,
   WikiPage,
   WikiPageSummary,
   WorkflowTemplate,
@@ -34,7 +35,54 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'changed'): void
+  (e: 'launch-template', ctx: TemplateLaunchContext): void
 }>()
+
+const verifiedTemplates = ref<WorkflowTemplate[]>([])
+const showLaunchTplMenu = ref(false)
+
+async function loadVerifiedTemplates() {
+  try {
+    const res = await api.listWorkflowTemplates()
+    verifiedTemplates.value = (res.templates || []).filter(
+      (t) => t.enabled && (t.verification_status === 'verified' || (t.source_kind === 'kb' && t.verification_status !== 'deprecated' && t.verification_status !== 'draft')),
+    )
+  } catch {
+    // non-fatal
+  }
+}
+
+function launchTemplateForCurrentTask(tpl: WorkflowTemplate) {
+  if (!detail.value) return
+  showLaunchTplMenu.value = false
+  const d = detail.value
+  const repos = d.repos || []
+  const primaryBinding = repos.find((r) => r.branch_name && !['main', 'master', 'develop', 'dev'].includes(r.branch_name.toLowerCase())) || repos[0]
+  const repoNames = Array.from(new Set(repos.map((r) => r.repo_name).filter(Boolean)))
+  const realIssues = (d.remote_links || []).filter(
+    (rl) => rl.remote_kind === 'issue' && rl.remote_key && !/^[A-Z][A-Z0-9]+-0+$/i.test(rl.remote_key.trim()),
+  )
+  const openIssue = realIssues.find((rl) => (rl.state_category || '').toLowerCase() !== 'done') || realIssues[0]
+
+  const defaultInputs: Record<string, string> = {
+    writeback_target: d.task.id,
+    verify_title: d.task.title,
+    audit_title: d.task.title,
+    repo_name: repoNames.join(', '),
+    target_ref: primaryBinding?.branch_name || '',
+    issue_key: openIssue?.remote_key || '',
+    issue_summary: openIssue?.title || d.task.title,
+    requirement_scope: d.task.live_snapshot?.summary || d.task.description || d.task.title,
+  }
+  emit('launch-template', {
+    template_id: tpl.id,
+    task_id: d.task.id,
+    task_title: d.task.title,
+    primary_repo: primaryBinding?.repo_path || primaryBinding?.repo_name || '',
+    primary_branch: primaryBinding?.branch_name || '',
+    default_inputs: defaultInputs,
+  })
+}
 
 const tasks = ref<Task[]>([])
 const selectedId = ref<string>(props.initialTaskId || '')
@@ -609,7 +657,7 @@ function onTasksKeydown(ev: KeyboardEvent) {
 onMounted(async () => {
   window.addEventListener('keydown', onTasksKeydown)
   newTask.status = props.config.workflow.task_statuses[0]?.key || 'backlog'
-  await Promise.all([loadTasks(), loadGitLabConnections(), loadWorkspaceRepos()])
+  await Promise.all([loadTasks(), loadGitLabConnections(), loadWorkspaceRepos(), loadVerifiedTemplates()])
   if (selectedId.value) {
     await loadDetail(selectedId.value)
   } else if (tasks.value.length > 0) {
@@ -1873,7 +1921,34 @@ async function unlinkAgentThread(threadId: string) {
                 </button>
               </div>
             </div>
-            <div class="row" style="flex-wrap: wrap; gap: 6px">
+            <div class="row" style="flex-wrap: wrap; gap: 6px; position: relative">
+              <div v-if="verifiedTemplates.length > 0" style="position: relative">
+                <button
+                  class="primary"
+                  title="带当前任务的仓库、分支、工单与任务 ID 上下文，一键预填工作流模板并发起执行"
+                  @click.stop="showLaunchTplMenu = !showLaunchTplMenu"
+                >
+                  发起模板 ▾
+                </button>
+                <div
+                  v-if="showLaunchTplMenu"
+                  class="card stack"
+                  style="position: absolute; right: 0; top: calc(100% + 6px); z-index: 40; min-width: 260px; padding: 6px; gap: 4px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28)"
+                  @click.stop
+                >
+                  <button
+                    v-for="tpl in verifiedTemplates"
+                    :key="tpl.id"
+                    type="button"
+                    class="ghost"
+                    style="text-align: left; justify-content: flex-start; padding: 7px 10px; display: flex; flex-direction: column; align-items: flex-start; gap: 2px"
+                    @click="launchTemplateForCurrentTask(tpl)"
+                  >
+                    <span style="font-size: 12.5px; font-weight: 600">{{ tpl.name }}</span>
+                    <span class="muted" style="font-size: 11px">{{ tpl.id }}</span>
+                  </button>
+                </div>
+              </div>
               <button
                 :disabled="autoLinkingTask"
                 title="反写自动执行分支/工单、跨仓补齐本人同名分支、按真实工单吸附本人分支与 MR"

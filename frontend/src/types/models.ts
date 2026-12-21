@@ -1557,3 +1557,36 @@ export interface BranchActionJob {
   updated_at: string
   finished_at?: string
 }
+
+export interface GlobalSearchHit {
+  kind: 'task' | 'remote_link' | 'repo' | 'knowledge_doc' | 'agent_thread' | 'auto_run' | 'external_run' | string
+  id: string
+  title: string
+  subtitle?: string
+  badge?: string
+  task_id?: string
+  kb_id?: string
+  workstation_id?: string
+  repo_name?: string
+  rel_path?: string
+  web_url?: string
+}
+
+export interface GlobalSearchResult {
+  query: string
+  tasks: GlobalSearchHit[]
+  remote_links: GlobalSearchHit[]
+  repos: GlobalSearchHit[]
+  knowledge_docs: GlobalSearchHit[]
+  agent_threads: GlobalSearchHit[]
+  runs: GlobalSearchHit[]
+}
+
+export interface TemplateLaunchContext {
+  template_id: string
+  task_id: string
+  task_title: string
+  primary_repo?: string
+  primary_branch?: string
+  default_inputs: Record<string, string>
+}

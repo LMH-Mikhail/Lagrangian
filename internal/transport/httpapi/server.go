@@ -67,6 +67,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/components", s.auth(s.handleListComponents))
 	s.mux.HandleFunc("GET /api/v1/workstations", s.auth(s.handleListWorkstations))
 	s.mux.HandleFunc("GET /api/v1/system/orbit", s.auth(s.handleOrbitSnapshot))
+	s.mux.HandleFunc("GET /api/v1/search", s.auth(s.handleGlobalSearch))
 
 	s.mux.HandleFunc("GET /api/v1/tasks", s.auth(s.handleListTasks))
 	s.mux.HandleFunc("POST /api/v1/tasks", s.auth(s.handleCreateTask))
@@ -216,6 +217,21 @@ func (s *Server) handleOrbitSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleGlobalSearch(w http.ResponseWriter, r *http.Request) {
+	limit := 6
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	res, err := s.svc.GlobalSearch(r.Context(), r.URL.Query().Get("q"), limit)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {

@@ -16,6 +16,7 @@ type AgentThreadFilter struct {
 	Source        string
 	Search        string
 	Ignored       string // "" or "exclude" (default) | "only" | "all"
+	UnlinkedOnly  bool
 	Limit         int
 }
 
@@ -487,7 +488,7 @@ func (s *Store) IgnoreAgentThread(ctx context.Context, threadID string) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	res, err := tx.ExecContext(ctx, `UPDATE agent_threads SET ignored = 1 WHERE id = ?`, threadID)
+	res, err := tx.ExecContext(ctx, `UPDATE agent_threads SET ignored = 1, triage_state = 'ignored' WHERE id = ?`, threadID)
 	if err != nil {
 		return err
 	}
@@ -508,7 +509,15 @@ func (s *Store) IgnoreAgentThread(ctx context.Context, threadID string) error {
 }
 
 func (s *Store) RestoreAgentThread(ctx context.Context, threadID string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE agent_threads SET ignored = 0 WHERE id = ?`, threadID)
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE agent_threads
+		SET ignored = 0,
+		    triage_state = CASE
+		      WHEN EXISTS (SELECT 1 FROM task_agent_threads tat WHERE tat.thread_id = agent_threads.id) THEN 'linked'
+		      ELSE 'pending'
+		    END
+		WHERE id = ?
+	`, threadID)
 	if err != nil {
 		return err
 	}
@@ -517,6 +526,28 @@ func (s *Store) RestoreAgentThread(ctx context.Context, threadID string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// ReconcileAgentThreadTriageStates aligns legacy triage_state values with
+// actual ignored flags and task_agent_threads links.
+func (s *Store) ReconcileAgentThreadTriageStates(ctx context.Context) (int64, error) {
+	var total int64
+	if res, err := s.db.ExecContext(ctx, `UPDATE agent_threads SET triage_state = 'ignored' WHERE ignored = 1 AND triage_state != 'ignored'`); err != nil {
+		return 0, err
+	} else if n, _ := res.RowsAffected(); n > 0 {
+		total += n
+	}
+	if res, err := s.db.ExecContext(ctx, `
+		UPDATE agent_threads
+		SET triage_state = 'linked'
+		WHERE ignored = 0 AND triage_state = 'pending'
+		  AND EXISTS (SELECT 1 FROM task_agent_threads tat WHERE tat.thread_id = agent_threads.id)
+	`); err != nil {
+		return total, err
+	} else if n, _ := res.RowsAffected(); n > 0 {
+		total += n
+	}
+	return total, nil
 }
 
 func (s *Store) ListAgentThreads(ctx context.Context, f AgentThreadFilter) ([]domain.AgentThread, error) {
@@ -539,6 +570,9 @@ func (s *Store) ListAgentThreads(ctx context.Context, f AgentThreadFilter) ([]do
 	if src := strings.TrimSpace(f.Source); src != "" {
 		where = append(where, "at.source = ?")
 		args = append(args, src)
+	}
+	if f.UnlinkedOnly {
+		where = append(where, "NOT EXISTS (SELECT 1 FROM task_agent_threads tat WHERE tat.thread_id = at.id)")
 	}
 	if q := strings.TrimSpace(f.Search); q != "" {
 		like := "%" + strings.ToLower(q) + "%"
@@ -721,7 +755,11 @@ func (s *Store) LinkTaskAgentThread(ctx context.Context, taskID, threadID string
 		VALUES (?, ?, ?, ?)
 		ON CONFLICT(task_id, thread_id) DO NOTHING
 	`, uuid.NewString(), taskID, threadID, now)
-	return err
+	if err != nil {
+		return err
+	}
+	_, _ = s.db.ExecContext(ctx, `UPDATE agent_threads SET triage_state = 'linked' WHERE id = ? AND ignored = 0 AND triage_state = 'pending'`, threadID)
+	return nil
 }
 
 func (s *Store) UnlinkTaskAgentThread(ctx context.Context, taskID, threadID string) error {
