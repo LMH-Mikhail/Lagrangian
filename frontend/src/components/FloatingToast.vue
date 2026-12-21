@@ -5,12 +5,14 @@ const props = withDefaults(
   defineProps<{
     error?: string
     notice?: string
+    noticeActionLabel?: string
     errorDuration?: number
     noticeDuration?: number
   }>(),
   {
     error: '',
     notice: '',
+    noticeActionLabel: '',
     errorDuration: 6000,
     noticeDuration: 3500,
   },
@@ -19,6 +21,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   (e: 'clear-error'): void
   (e: 'clear-notice'): void
+  (e: 'notice-action'): void
 }>()
 
 let errTimer: ReturnType<typeof setTimeout> | null = null
@@ -53,14 +56,15 @@ watch(
 )
 
 watch(
-  () => props.notice,
-  (val) => {
+  () => [props.notice, props.noticeActionLabel] as const,
+  ([val, actionLabel]) => {
     clearNoticeTimer()
     if (val && props.noticeDuration > 0) {
+      const dur = actionLabel ? Math.max(props.noticeDuration, 5000) : props.noticeDuration
       noticeTimer = setTimeout(() => {
         emit('clear-notice')
         noticeTimer = null
-      }, props.noticeDuration)
+      }, dur)
     }
   },
   { immediate: true },
@@ -81,6 +85,14 @@ onBeforeUnmount(() => {
       </div>
       <div v-if="notice" class="lagrangian-toast lagrangian-toast-ok">
         <span class="lagrangian-toast-text">{{ notice }}</span>
+        <button
+          v-if="noticeActionLabel"
+          type="button"
+          class="lagrangian-toast-action"
+          @click="emit('notice-action')"
+        >
+          {{ noticeActionLabel }}
+        </button>
         <button class="lagrangian-toast-close" aria-label="关闭" @click="emit('clear-notice')">×</button>
       </div>
     </div>
@@ -116,6 +128,21 @@ onBeforeUnmount(() => {
   animation: toastSlideIn 0.18s ease-out;
 }
 
+.lagrangian-toast-action {
+  flex-shrink: 0;
+  padding: 2px 10px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--accent-primary) 45%, transparent);
+  background: color-mix(in srgb, var(--accent-primary) 14%, transparent);
+  color: var(--accent-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  line-height: 1.5;
+}
+.lagrangian-toast-action:hover {
+  background: color-mix(in srgb, var(--accent-primary) 24%, transparent);
+}
 @keyframes toastSlideIn {
   from {
     opacity: 0;

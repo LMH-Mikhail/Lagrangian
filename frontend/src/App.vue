@@ -123,6 +123,8 @@ const appConfig = ref<AppConfig | null>(null)
 const orbit = ref<OrbitSnapshot | null>(null)
 const activeTab = ref<Tab>(initialRoute.tab)
 const focusTaskId = ref<string>(initialRoute.taskId)
+const focusTaskTab = ref<'overview' | 'progress' | 'code' | 'agents' | ''>('')
+const focusTaskTabSeq = ref(0)
 const focusRepo = ref<string>(initialRoute.repo)
 const focusConn = ref<string>(initialRoute.conn)
 const focusIssue = ref<string>(initialRoute.issue)
@@ -160,6 +162,8 @@ function handleGlobalSearchSelect(hit: GlobalSearchHit) {
       break
     case 'remote_link':
       if (hit.task_id) {
+        focusTaskTab.value = 'code'
+        focusTaskTabSeq.value++
         navigateTo('tasks', { taskId: hit.task_id })
       } else if (hit.web_url) {
         window.open(hit.web_url, '_blank', 'noopener')
@@ -551,6 +555,8 @@ function handleOrbitNavigate(
         v-else-if="activeTab === 'tasks'"
         :config="appConfig"
         :initial-task-id="focusTaskId"
+        :initial-detail-tab="focusTaskTab"
+        :initial-detail-tab-seq="focusTaskTabSeq"
         :create-trigger="createTaskTrigger"
         @changed="refreshOrbit"
         @launch-template="launchTemplateFromTask"

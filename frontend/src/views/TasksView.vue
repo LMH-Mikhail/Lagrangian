@@ -30,6 +30,8 @@ import type {
 const props = defineProps<{
   config: AppConfig
   initialTaskId?: string
+  initialDetailTab?: 'overview' | 'progress' | 'code' | 'agents' | ''
+  initialDetailTabSeq?: number
   createTrigger?: number
 }>()
 
@@ -40,6 +42,26 @@ const emit = defineEmits<{
 
 const verifiedTemplates = ref<WorkflowTemplate[]>([])
 const showLaunchTplMenu = ref(false)
+const showMoreActionsMenu = ref(false)
+const showStatusMenu = ref(false)
+
+function closeHeaderMenus() {
+  showLaunchTplMenu.value = false
+  showMoreActionsMenu.value = false
+  showStatusMenu.value = false
+}
+
+async function copyText(text: string, label: string) {
+  const val = (text || '').trim()
+  if (!val) return
+  try {
+    await navigator.clipboard.writeText(val)
+    pendingUndoSubtask.value = null
+    noticeMsg.value = `已复制${label}：${val}`
+  } catch {
+    errorMsg.value = `复制${label}失败`
+  }
+}
 
 async function loadVerifiedTemplates() {
   try {
@@ -143,9 +165,41 @@ const activeSubtaskDone = computed(
 const activeSubtaskOpen = computed(
   () => allSubtasks.value.filter((s) => s.status !== 'done' && s.status !== 'canceled').length,
 )
+const subtaskSegments = computed(() => {
+  const active = allSubtasks.value.filter((s) => s.status !== 'canceled')
+  const total = active.length
+  const counts = { done: 0, in_progress: 0, blocked: 0, todo: 0 }
+  for (const s of active) {
+    if (s.status === 'done') counts.done++
+    else if (s.status === 'blocked') counts.blocked++
+    else if (s.status === 'in_progress') counts.in_progress++
+    else counts.todo++
+  }
+  const pct = (n: number) => (total > 0 ? Math.round((n * 1000) / total) / 10 : 0)
+  const parts: string[] = []
+  if (counts.done > 0) parts.push(`已完成 ${counts.done}`)
+  if (counts.in_progress > 0) parts.push(`进行中 ${counts.in_progress}`)
+  if (counts.blocked > 0) parts.push(`阻塞 ${counts.blocked}`)
+  if (counts.todo > 0) parts.push(`待处理 ${counts.todo}`)
+  return {
+    counts,
+    donePct: pct(counts.done),
+    inProgressPct: pct(counts.in_progress),
+    blockedPct: pct(counts.blocked),
+    todoPct: pct(counts.todo),
+    tooltip: parts.join(' · ') || '暂无子任务',
+  }
+})
 const codeTabCount = computed(
   () => (detail.value?.remote_links?.length || 0) + (detail.value?.commits?.length || 0),
 )
+const pendingUndoSubtask = ref<{
+  taskId: string
+  subtaskId: string
+  prevStatus: string
+  title: string
+} | null>(null)
+let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null
 const filteredSubtasks = computed(() => {
   const list = allSubtasks.value
   if (subtaskFilter.value === 'open') {
@@ -247,14 +301,44 @@ async function createSubtaskItem() {
 
 async function toggleSubtaskDone(st: TaskSubtask) {
   if (!detail.value) return
+  const taskId = detail.value.task.id
+  const prevStatus = st.status
   const nextStatus = st.status === 'done' ? 'in_progress' : 'done'
   try {
-    await api.updateTaskSubtask(detail.value.task.id, st.id, { status: nextStatus })
+    await api.updateTaskSubtask(taskId, st.id, { status: nextStatus })
     await loadTasks()
-    await loadDetail(detail.value.task.id)
+    await loadDetail(taskId)
     emit('changed')
+    if (nextStatus === 'done') {
+      pendingUndoSubtask.value = {
+        taskId,
+        subtaskId: st.id,
+        prevStatus: prevStatus || 'todo',
+        title: st.title,
+      }
+      noticeMsg.value = `已完成「${st.title}」`
+    } else {
+      pendingUndoSubtask.value = null
+    }
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '更新子任务状态失败'
+  }
+}
+
+async function undoLastSubtaskToggle() {
+  const target = pendingUndoSubtask.value
+  if (!target) return
+  pendingUndoSubtask.value = null
+  try {
+    await api.updateTaskSubtask(target.taskId, target.subtaskId, { status: target.prevStatus })
+    await loadTasks()
+    if (detail.value?.task.id === target.taskId) {
+      await loadDetail(target.taskId)
+    }
+    emit('changed')
+    noticeMsg.value = `已撤销完成「${target.title}」`
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '撤销子任务状态失败'
   }
 }
 
@@ -663,14 +747,36 @@ watch(
   },
 )
 
+watch(
+  () => props.initialDetailTabSeq,
+  () => {
+    if (props.initialDetailTab) {
+      detailTab.value = props.initialDetailTab
+    }
+  },
+  { immediate: true },
+)
+
+watch(searchQuery, () => {
+  if (searchDebounceTimer) clearTimeout(searchDebounceTimer)
+  searchDebounceTimer = setTimeout(() => {
+    searchDebounceTimer = null
+    loadTasks()
+  }, 250)
+})
+
 function onTasksKeydown(ev: KeyboardEvent) {
-  if (ev.key === 'Escape' && lightboxAttachment.value) {
-    lightboxAttachment.value = null
+  if (ev.key === 'Escape') {
+    if (lightboxAttachment.value) {
+      lightboxAttachment.value = null
+    }
+    closeHeaderMenus()
   }
 }
 
 onMounted(async () => {
   window.addEventListener('keydown', onTasksKeydown)
+  window.addEventListener('click', closeHeaderMenus)
   newTask.status = props.config.workflow.task_statuses[0]?.key || 'backlog'
   await Promise.all([loadTasks(), loadGitLabConnections(), loadWorkspaceRepos(), loadVerifiedTemplates()])
   if (selectedId.value) {
@@ -1628,8 +1734,13 @@ watch(
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onTasksKeydown)
+  window.removeEventListener('click', closeHeaderMenus)
   detailAbortController?.abort()
   detailAbortController = null
+  if (searchDebounceTimer) {
+    clearTimeout(searchDebounceTimer)
+    searchDebounceTimer = null
+  }
   if (remoteBranchTimer) {
     clearTimeout(remoteBranchTimer)
     remoteBranchTimer = null
@@ -1785,8 +1896,8 @@ async function unlinkAgentThread(threadId: string) {
           >
             {{ autoSyncingAll ? '同步中…' : '自动同步' }}
           </button>
-          <button class="primary" @click="showNewTask = !showNewTask">
-            {{ showNewTask ? '收起' : '+ 新建任务' }}
+          <button v-if="showNewTask" class="ghost" @click="showNewTask = false">
+            收起
           </button>
         </div>
       </div>
@@ -1903,8 +2014,10 @@ async function unlinkAgentThread(threadId: string) {
       <FloatingToast
         :error="errorMsg"
         :notice="noticeMsg"
+        :notice-action-label="pendingUndoSubtask ? '撤销' : ''"
         @clear-error="errorMsg = ''"
-        @clear-notice="noticeMsg = ''"
+        @clear-notice="() => { noticeMsg = ''; pendingUndoSubtask = null }"
+        @notice-action="undoLastSubtaskToggle"
       />
 
       <div
@@ -1930,7 +2043,7 @@ async function unlinkAgentThread(threadId: string) {
                 <button
                   class="primary"
                   title="带当前任务的仓库、分支、工单与任务 ID 上下文，一键预填工作流模板并发起执行"
-                  @click.stop="showLaunchTplMenu = !showLaunchTplMenu"
+                  @click.stop="showLaunchTplMenu = !showLaunchTplMenu; showMoreActionsMenu = false; showStatusMenu = false"
                 >
                   发起模板 ▾
                 </button>
@@ -1961,25 +2074,75 @@ async function unlinkAgentThread(threadId: string) {
                 {{ autoLinkingTask ? '关联中…' : '自动关联' }}
               </button>
               <button @click="openTaskMetaModal">任务配置</button>
-              <button @click="patchCurrentTask({ archived: !detail.task.archived })">
-                {{ detail.task.archived ? '恢复归档' : '归档' }}
-              </button>
-              <button class="danger" @click="removeCurrentTask">删除</button>
+              <div style="position: relative">
+                <button
+                  type="button"
+                  class="ghost"
+                  title="更多操作"
+                  aria-label="更多操作"
+                  style="padding: 6px 9px; font-weight: 700; letter-spacing: 1px"
+                  @click.stop="showMoreActionsMenu = !showMoreActionsMenu; showLaunchTplMenu = false; showStatusMenu = false"
+                >
+                  ···
+                </button>
+                <div
+                  v-if="showMoreActionsMenu"
+                  class="card stack header-dropdown-menu"
+                  @click.stop
+                >
+                  <button
+                    type="button"
+                    class="ghost header-menu-item"
+                    @click="showMoreActionsMenu = false; patchCurrentTask({ archived: !detail.task.archived })"
+                  >
+                    {{ detail.task.archived ? '恢复归档' : '归档任务' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="ghost danger header-menu-item"
+                    @click="showMoreActionsMenu = false; removeCurrentTask()"
+                  >
+                    删除任务
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
 
-          <!-- Compact Status & Meta Single Strip -->
+          <!-- Compact Status Dropdown & Meta Single Strip -->
           <div class="row task-header-meta-row">
-            <div class="row" style="flex-wrap: wrap; gap: 4px">
+            <div style="position: relative">
               <button
-                v-for="st in config.workflow.task_statuses"
-                :key="st.key"
-                :class="detail.task.status === st.key ? 'primary' : 'ghost'"
-                style="padding: 2px 8px; font-size: 11.5px"
-                @click="patchCurrentTask({ status: st.key })"
+                type="button"
+                class="status-pill-trigger"
+                @click.stop="showStatusMenu = !showStatusMenu; showLaunchTplMenu = false; showMoreActionsMenu = false"
               >
-                {{ st.label }}
+                <span
+                  class="dot"
+                  :style="{ background: statusMap.get(detail.task.status)?.color || '#64748b' }"
+                ></span>
+                <span>{{ statusMap.get(detail.task.status)?.label || detail.task.status }}</span>
+                <span class="muted" style="font-size: 10px">▾</span>
               </button>
+              <div
+                v-if="showStatusMenu"
+                class="card stack header-dropdown-menu"
+                style="left: 0; right: auto; min-width: 148px"
+                @click.stop
+              >
+                <button
+                  v-for="st in config.workflow.task_statuses"
+                  :key="st.key"
+                  type="button"
+                  class="ghost header-menu-item"
+                  :class="{ active: detail.task.status === st.key }"
+                  @click="showStatusMenu = false; patchCurrentTask({ status: st.key })"
+                >
+                  <span class="dot" :style="{ background: st.color || '#64748b' }"></span>
+                  <span style="flex: 1">{{ st.label }}</span>
+                  <span v-if="detail.task.status === st.key" style="color: var(--accent-primary)">✓</span>
+                </button>
+              </div>
             </div>
             <div class="row task-meta-summary" style="flex-wrap: wrap; gap: 6px">
               <span class="badge">{{ priorityLabel(detail.task.priority) }}</span>
@@ -2175,10 +2338,31 @@ async function unlinkAgentThread(threadId: string) {
           <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
             <div class="row" style="gap: 8px; flex-wrap: wrap">
               <strong>子任务清单 ({{ activeSubtaskDone }}/{{ activeSubtaskTotal }})</strong>
-              <div v-if="activeSubtaskTotal > 0" class="task-progress-track" style="width: 96px">
+              <div
+                v-if="activeSubtaskTotal > 0"
+                class="task-progress-track segmented"
+                style="width: 120px"
+                :title="subtaskSegments.tooltip"
+              >
                 <div
-                  class="task-progress-fill"
-                  :style="{ width: `${subtaskPercent(activeSubtaskDone, activeSubtaskTotal)}%` }"
+                  v-if="subtaskSegments.donePct > 0"
+                  class="seg-done"
+                  :style="{ width: `${subtaskSegments.donePct}%` }"
+                ></div>
+                <div
+                  v-if="subtaskSegments.inProgressPct > 0"
+                  class="seg-in-progress"
+                  :style="{ width: `${subtaskSegments.inProgressPct}%` }"
+                ></div>
+                <div
+                  v-if="subtaskSegments.blockedPct > 0"
+                  class="seg-blocked"
+                  :style="{ width: `${subtaskSegments.blockedPct}%` }"
+                ></div>
+                <div
+                  v-if="subtaskSegments.todoPct > 0"
+                  class="seg-todo"
+                  :style="{ width: `${subtaskSegments.todoPct}%` }"
                 ></div>
               </div>
             </div>
@@ -2576,7 +2760,13 @@ async function unlinkAgentThread(threadId: string) {
             >
               {{ rl.remote_key }}
             </a>
-            <code v-else style="white-space: nowrap">{{ rl.remote_key }}</code>
+            <code
+              v-else
+              class="copyable-code"
+              title="点击复制标识"
+              style="white-space: nowrap"
+              @click="copyText(rl.remote_key, '标识')"
+            >{{ rl.remote_key }}</code>
             <span style="flex: 1; min-width: 0">{{ rl.title }}</span>
             <span class="badge" :style="remoteStateBadgeStyle(rl.remote_kind, rl.remote_state, rl.state_category)">
               {{ remoteStateLabel(rl.remote_kind, rl.remote_state) }}
@@ -2709,7 +2899,12 @@ async function unlinkAgentThread(threadId: string) {
 
           <div v-if="detail.repos.length" class="row" style="flex-wrap: wrap">
             <span v-for="r in detail.repos" :key="r.id" class="badge">
-              {{ r.repo_name }} @ {{ r.branch_name }}
+              <span>{{ r.repo_name }} @ </span>
+              <span
+                class="copyable-inline"
+                title="点击复制分支名"
+                @click="copyText(r.branch_name, '分支名')"
+              >{{ r.branch_name }}</span>
               <button class="ghost" style="padding: 0 4px" @click="unbindRepo(r.id)">×</button>
             </span>
           </div>
@@ -2742,10 +2937,20 @@ async function unlinkAgentThread(threadId: string) {
           </div>
 
           <div v-for="c in visibleCommits" :key="c.id" class="row commit-row">
-            <code>{{ c.sha.slice(0, 8) }}</code>
+            <code
+              class="copyable-code"
+              :title="`点击复制完整 SHA (${c.sha})`"
+              @click="copyText(c.sha, 'Commit SHA')"
+            >{{ c.sha.slice(0, 8) }}</code>
             <span style="flex: 1">{{ c.title }}</span>
             <span class="badge">{{ c.repo_name }}</span>
-            <span v-if="c.branch_name" class="muted" style="font-size: 11px">{{ c.branch_name }}</span>
+            <span
+              v-if="c.branch_name"
+              class="muted copyable-inline"
+              style="font-size: 11px"
+              title="点击复制分支名"
+              @click="copyText(c.branch_name, '分支名')"
+            >{{ c.branch_name }}</span>
             <button class="ghost danger" @click="unbindCommit(c.id)">解绑</button>
           </div>
 
@@ -4109,6 +4314,96 @@ async function unlinkAgentThread(threadId: string) {
 .subtask-actions {
   flex-shrink: 0;
   align-items: center;
+  opacity: 0.32;
+  transition: opacity 0.14s ease;
+}
+.subtask-row:hover .subtask-actions,
+.subtask-row:focus-within .subtask-actions {
+  opacity: 1;
+}
+@media (hover: none) {
+  .subtask-actions {
+    opacity: 1;
+  }
+}
+.task-progress-track.segmented {
+  display: flex;
+  overflow: hidden;
+  gap: 1px;
+}
+.task-progress-track.segmented .seg-done {
+  background: var(--accent-emerald);
+  height: 100%;
+  transition: width 0.2s ease;
+}
+.task-progress-track.segmented .seg-in-progress {
+  background: var(--accent-primary);
+  height: 100%;
+  transition: width 0.2s ease;
+}
+.task-progress-track.segmented .seg-blocked {
+  background: var(--accent-rose);
+  height: 100%;
+  transition: width 0.2s ease;
+}
+.task-progress-track.segmented .seg-todo {
+  background: var(--hairline-strong);
+  height: 100%;
+  transition: width 0.2s ease;
+}
+.header-dropdown-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 40;
+  min-width: 140px;
+  padding: 5px;
+  gap: 2px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
+}
+.header-menu-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: flex-start;
+  text-align: left;
+  padding: 6px 10px;
+  font-size: 12.5px;
+}
+.header-menu-item.active {
+  background: var(--bg-active);
+  color: var(--accent-primary);
+  font-weight: 600;
+}
+.status-pill-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  border: 1px solid var(--hairline);
+}
+.status-pill-trigger:hover {
+  background: var(--bg-subtle-hover);
+  border-color: var(--hairline-strong);
+}
+.copyable-code,
+.copyable-inline {
+  cursor: pointer;
+  transition: color 0.14s ease, background 0.14s ease;
+}
+.copyable-code:hover {
+  color: var(--accent-primary);
+  background: var(--bg-active);
+}
+.copyable-inline:hover {
+  color: var(--accent-primary);
+  text-decoration: underline;
 }
 .subtask-status-select {
   width: auto;
