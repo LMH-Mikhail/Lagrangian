@@ -2222,7 +2222,7 @@ async function unlinkAgentThread(threadId: string) {
         </div>
 
         <!-- Scrollable / Viewport-Aligned Tab Body -->
-        <div ref="detailBodyRef" class="detail-body" :class="{ 'is-overview': detailTab === 'overview' }">
+        <div ref="detailBodyRef" class="detail-body is-locked">
         <!-- TAB 1: Overview & Open Subtasks -->
         <template v-if="detailTab === 'overview'">
           <div
@@ -2512,8 +2512,8 @@ async function unlinkAgentThread(threadId: string) {
 
         <!-- TAB 2: Progress & Attachments -->
         <template v-else-if="detailTab === 'progress'">
-        <div class="card stack">
-          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+        <div class="card stack overview-pane-card">
+          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px; flex-shrink: 0">
             <strong>工作进展与证据附件 ({{ detail.progress.length }})</strong>
             <div class="row" style="gap: 8px; flex-wrap: wrap">
               <button
@@ -2536,6 +2536,7 @@ async function unlinkAgentThread(threadId: string) {
             </div>
           </div>
 
+          <div class="overview-pane-scroll stack">
           <div v-if="detail.progress.length === 0" class="muted" style="font-size: 12.5px">
             暂无进展记录。同步到新提交/MR/工单/AI 对话时将自动汇总当日草稿，也可点击「AI 提炼进展」立即总结或手动记录。
           </div>
@@ -2739,13 +2740,21 @@ async function unlinkAgentThread(threadId: string) {
               </button>
             </div>
           </div>
+          </div>
         </div>
         </template>
 
         <!-- TAB 3: Issues, MRs, Wiki, Repos & Commits -->
         <template v-else-if="detailTab === 'code'">
-        <div v-if="detail.remote_links?.length || detail.repos?.length || wikiConns.length" class="card stack">
-          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+        <div
+          class="overview-split-grid code-split-grid"
+          :class="{ 'single-col': !(detail.remote_links?.length || detail.repos?.length || wikiConns.length) }"
+        >
+        <div
+          v-if="detail.remote_links?.length || detail.repos?.length || wikiConns.length"
+          class="card stack overview-pane-card"
+        >
+          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px; flex-shrink: 0">
             <strong>关联外部工单、MR 与 Wiki 需求文档 ({{ detail.remote_links.length }})</strong>
             <div class="row" style="gap: 6px; flex-wrap: wrap">
               <button
@@ -2764,6 +2773,7 @@ async function unlinkAgentThread(threadId: string) {
               </button>
             </div>
           </div>
+          <div class="overview-pane-scroll stack" style="gap: 6px">
           <div v-if="!detail.remote_links.length" class="muted" style="font-size: 13px">
             暂无已关联的外部工单、MR / PR 或 Wiki 需求文档；可点击「+ 关联 Wiki 需求」粘贴 Confluence 链接绑定，或点击「同步远端状态与版本」。
           </div>
@@ -2810,12 +2820,13 @@ async function unlinkAgentThread(threadId: string) {
             </button>
             <button class="ghost danger" @click="unlinkRemote(rl.id)">解绑</button>
           </div>
+          </div>
         </div>
 
-        <div class="card stack">
-          <div class="row" style="justify-content: space-between; flex-wrap: wrap">
+        <div class="card stack overview-pane-card">
+          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px; flex-shrink: 0">
             <strong>关联仓库分支与 Git 提交 ({{ detail.commits.length }})</strong>
-            <div class="row" style="flex-wrap: wrap">
+            <div class="row" style="flex-wrap: wrap; gap: 6px">
               <button class="primary" @click="openBindRepoModal">+ 绑定分支</button>
               <button v-if="detail.repos.length" :disabled="preparingBranches" @click="previewPrepareTaskBranches">
                 一键切齐分支
@@ -2827,6 +2838,8 @@ async function unlinkAgentThread(threadId: string) {
               <button @click="runRebaseReconcile">核验 Rebase 归并</button>
             </div>
           </div>
+
+          <div class="overview-pane-scroll stack">
 
           <div v-if="showRemoteCommits" class="candidates-box stack">
             <div class="row" style="justify-content: space-between; flex-wrap: wrap">
@@ -3003,16 +3016,19 @@ async function unlinkAgentThread(threadId: string) {
               </button>
             </div>
           </div>
+          </div>
+        </div>
         </div>
         </template>
 
         <!-- TAB 4: Linked Agent Threads -->
         <template v-else-if="detailTab === 'agents'">
-        <div class="card stack">
-          <div class="row" style="justify-content: space-between">
+        <div class="card stack overview-pane-card">
+          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px; flex-shrink: 0">
             <strong>关联 Agent 对话索引 ({{ detail.agent_threads?.length || 0 }})</strong>
             <span class="muted" style="font-size: 12px">在「Agent 对话」视图可绑定更多 Codex / Antigravity 会话</span>
           </div>
+          <div class="overview-pane-scroll stack" style="gap: 8px">
           <div v-if="!detail.agent_threads || detail.agent_threads.length === 0" class="muted" style="font-size: 12px">
             暂未关联 Agent 对话索引。
           </div>
@@ -3047,6 +3063,7 @@ async function unlinkAgentThread(threadId: string) {
                 收起
               </button>
             </div>
+          </div>
           </div>
         </div>
         </template>
@@ -3652,7 +3669,7 @@ async function unlinkAgentThread(threadId: string) {
 .detail-body > .card {
   border: 1px solid var(--hairline);
 }
-.detail-body.is-overview {
+.detail-body.is-locked {
   overflow: hidden;
   padding-right: 0;
 }
@@ -3984,10 +4001,17 @@ async function unlinkAgentThread(threadId: string) {
   gap: 14px;
   align-items: stretch;
 }
+.overview-split-grid.code-split-grid {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+.overview-split-grid.single-col {
+  grid-template-columns: 1fr;
+}
 .overview-split-grid > * {
   min-width: 0;
 }
 .overview-pane-card {
+  flex: 1;
   height: 100%;
   min-height: 0;
   display: flex;
@@ -4002,16 +4026,18 @@ async function unlinkAgentThread(threadId: string) {
   padding-right: 4px;
 }
 @media (max-width: 1360px) {
-  .detail-body.is-overview {
+  .detail-body.is-locked {
     overflow-y: auto;
     padding-right: 2px;
   }
-  .overview-split-grid {
+  .overview-split-grid,
+  .overview-split-grid.code-split-grid {
     flex: none;
     grid-template-columns: 1fr;
     align-items: start;
   }
   .overview-pane-card {
+    flex: none;
     height: auto;
     overflow: visible;
   }
