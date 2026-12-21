@@ -115,7 +115,7 @@ const autoLinkingTask = ref(false)
 const autoSyncingAll = ref(false)
 const digestingProgress = ref(false)
 const refreshingLiveState = ref(false)
-const subtaskFilter = ref<'open' | 'all' | 'done'>('all')
+const subtaskFilter = ref<'open' | 'all' | 'done'>('open')
 const showAddSubtask = ref(false)
 const savingSubtask = ref(false)
 const newSubtask = reactive({
@@ -2095,8 +2095,7 @@ async function unlinkAgentThread(threadId: string) {
             <div class="row" style="gap: 6px; flex-wrap: wrap">
               <button
                 type="button"
-                class="ghost"
-                :class="{ primary: subtaskFilter === 'open' }"
+                :class="subtaskFilter === 'open' ? 'primary' : 'ghost'"
                 style="padding: 3px 8px; font-size: 12px"
                 @click="subtaskFilter = 'open'"
               >
@@ -2104,8 +2103,7 @@ async function unlinkAgentThread(threadId: string) {
               </button>
               <button
                 type="button"
-                class="ghost"
-                :class="{ primary: subtaskFilter === 'all' }"
+                :class="subtaskFilter === 'all' ? 'primary' : 'ghost'"
                 style="padding: 3px 8px; font-size: 12px"
                 @click="subtaskFilter = 'all'"
               >
@@ -2113,8 +2111,7 @@ async function unlinkAgentThread(threadId: string) {
               </button>
               <button
                 type="button"
-                class="ghost"
-                :class="{ primary: subtaskFilter === 'done' }"
+                :class="subtaskFilter === 'done' ? 'primary' : 'ghost'"
                 style="padding: 3px 8px; font-size: 12px"
                 @click="subtaskFilter = 'done'"
               >
