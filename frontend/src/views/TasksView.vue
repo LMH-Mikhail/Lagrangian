@@ -3660,6 +3660,7 @@ async function unlinkAgentThread(threadId: string) {
 .detail-body {
   flex: 1;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -3680,6 +3681,7 @@ async function unlinkAgentThread(threadId: string) {
 .task-list {
   flex: 1;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   padding-right: 4px;
 }
@@ -3760,7 +3762,7 @@ async function unlinkAgentThread(threadId: string) {
   user-select: none;
   border-radius: 8px;
   padding: 4px 6px;
-  margin: -4px -6px;
+  margin: -4px 0;
   transition: background 0.14s ease;
 }
 .progress-item-head:hover {
@@ -4022,6 +4024,7 @@ async function unlinkAgentThread(threadId: string) {
 .overview-pane-scroll {
   flex: 1;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   padding-right: 4px;
 }
