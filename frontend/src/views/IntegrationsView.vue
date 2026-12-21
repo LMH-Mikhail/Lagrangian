@@ -230,22 +230,7 @@ async function linkJiraIssue(issue: TrackedIssueWithFollowup) {
 </script>
 
 <template>
-  <div class="stack">
-    <div class="card row" style="justify-content: space-between; flex-wrap: wrap">
-      <div>
-        <div class="row" style="gap: 8px; flex-wrap: wrap">
-          <h2 style="margin: 0; font-size: 16px">工单跟踪</h2>
-          <span class="badge tabular">已连接 {{ jiraConns.length }} 个系统</span>
-        </div>
-        <span class="muted">
-          查看指派给你的外部工单，标记跟踪/搁置/待复测状态，并关联到对应任务。
-        </span>
-      </div>
-      <div class="row">
-        <button class="ghost" @click="emit('open-settings')">管理工单系统</button>
-      </div>
-    </div>
-
+  <div class="issues-shell">
     <FloatingToast
       :error="errMsg"
       :notice="noticeMsg"
@@ -253,49 +238,50 @@ async function linkJiraIssue(issue: TrackedIssueWithFollowup) {
       @clear-notice="noticeMsg = ''"
     />
 
-    <section class="card stack">
-      <div v-if="jiraConns.length === 0" class="stack" style="align-items: center; padding: 32px 12px">
-        <p class="muted" style="margin: 0">尚未连接外部工单系统。</p>
-        <button class="primary" @click="emit('open-settings')">前往「接入与设置 → 工单系统」添加连接</button>
-      </div>
+    <section v-if="jiraConns.length === 0" class="card stack issues-empty-card">
+      <p class="muted" style="margin: 0">尚未连接外部工单系统。</p>
+      <button class="primary" @click="emit('open-settings')">前往「接入与设置 → 工单系统」添加连接</button>
+    </section>
 
-      <template v-else>
-        <div class="filter-grid">
-          <label class="field">
-            <span>工单系统</span>
-            <select v-model="selectedJiraId">
-              <option v-for="c in jiraConns" :key="c.id" :value="c.id">
-                {{ c.name }} ({{ c.base_url }})
-              </option>
-            </select>
+    <template v-else>
+      <!-- Fixed Compact Filter + State Tabs Header -->
+      <div class="card stack issues-header-card">
+        <div class="filter-bar-row">
+          <select v-model="selectedJiraId" style="width: 220px; flex-shrink: 0" title="工单系统">
+            <option v-for="c in jiraConns" :key="c.id" :value="c.id">
+              {{ c.name }} ({{ c.base_url }})
+            </option>
+          </select>
+          <input
+            v-model="jiraFilter.project"
+            style="width: 150px; flex-shrink: 0"
+            :placeholder="activeJiraConn?.options?.default_project || '项目 Key（可选）'"
+            @keyup.enter="queryJira"
+          />
+          <input
+            v-model="jiraFilter.statuses"
+            style="width: 200px; flex-shrink: 0"
+            :placeholder="activeJiraConn?.options?.inspection_statuses || '状态筛选（逗号分隔）'"
+            @keyup.enter="queryJira"
+          />
+          <input
+            v-model="jiraFilter.q"
+            style="flex: 1; min-width: 160px"
+            placeholder="搜索标题或工单号…"
+            @keyup.enter="queryJira"
+          />
+          <label class="row muted" style="cursor: pointer; font-size: 12.5px; gap: 5px; flex-shrink: 0">
+            <input v-model="jiraFilter.onlyMe" type="checkbox" style="width: auto" />
+            <span>仅指派给我</span>
           </label>
-          <label class="field">
-            <span>项目 Key（可选）</span>
-            <input
-              v-model="jiraFilter.project"
-              :placeholder="activeJiraConn?.options?.default_project || '留空不限项目'"
-            />
-          </label>
-          <label class="field">
-            <span>状态筛选（可选，逗号分隔）</span>
-            <input
-              v-model="jiraFilter.statuses"
-              :placeholder="activeJiraConn?.options?.inspection_statuses || '留空使用默认筛选'"
-            />
-          </label>
-          <label class="field">
-            <span>关键词 / 工单号</span>
-            <input v-model="jiraFilter.q" placeholder="搜索标题或工单号…" @keyup.enter="queryJira" />
-          </label>
+          <button class="primary" :disabled="loading" @click="queryJira">
+            {{ loading ? '查询中…' : '查询工单' }}
+          </button>
+          <button class="ghost" @click="emit('open-settings')">管理</button>
         </div>
 
-        <div class="row" style="justify-content: space-between; flex-wrap: wrap">
-          <div class="row" style="flex-wrap: wrap">
-            <label class="row" style="cursor: pointer">
-              <input v-model="jiraFilter.onlyMe" type="checkbox" style="width: auto" />
-              <span>仅看指派给我</span>
-            </label>
-            <span class="muted">| 本地状态筛选：</span>
+        <div class="issues-subbar">
+          <div class="issues-tabs" role="tablist">
             <button
               v-for="opt in [
                 { key: '', label: '全部' },
@@ -305,177 +291,237 @@ async function linkJiraIssue(issue: TrackedIssueWithFollowup) {
                 { key: 'verified', label: '已验收' },
               ]"
               :key="opt.key"
-              :class="{ primary: localStateFilter === opt.key }"
-              style="padding: 3px 8px; font-size: 12px"
+              type="button"
+              role="tab"
+              class="detail-tab-btn"
+              :class="{ active: localStateFilter === opt.key }"
               @click="localStateFilter = opt.key"
             >
-              {{ opt.label }}
+              <span>{{ opt.label }}</span>
+              <span v-if="localStateFilter === opt.key" class="detail-tab-badge">{{ filteredJiraIssues.length }}</span>
             </button>
           </div>
-          <button class="primary" :disabled="loading" @click="queryJira">
-            {{ loading ? '查询中…' : '查询工单' }}
-          </button>
-        </div>
 
-        <div v-if="filteredJiraIssues.length === 0" class="muted" style="text-align: center; padding: 24px 0">
-          暂无工单结果，请调整筛选条件后点击「查询工单」。
-        </div>
-
-        <div
-          v-if="filteredJiraIssues.length > 0"
-          class="batch-select-bar row"
-          style="justify-content: space-between; flex-wrap: wrap; gap: 10px"
-        >
-          <div class="row" style="gap: 10px; align-items: center; flex-wrap: wrap">
-            <label class="row" style="gap: 6px; cursor: pointer; font-size: 13px">
+          <div v-if="filteredJiraIssues.length > 0" class="row" style="gap: 8px; flex-wrap: wrap; align-items: center; padding-bottom: 4px">
+            <label class="row muted" style="gap: 5px; cursor: pointer; font-size: 12px">
               <input
                 type="checkbox"
                 style="width: auto"
                 :checked="allVisibleSelected"
                 @change="toggleSelectAllVisible"
               />
-              <span>全选当前列表（{{ filteredJiraIssues.length }}）</span>
+              <span>全选 ({{ filteredJiraIssues.length }})</span>
             </label>
-            <span v-if="selectedIssueKeys.length > 0" class="badge">
-              已选 {{ selectedIssueKeys.length }} 个工单
-            </span>
-          </div>
-          <div class="row" style="gap: 8px; flex-wrap: wrap">
             <button
               v-if="selectedIssueKeys.length > 0"
               class="ghost"
+              style="padding: 3px 8px; font-size: 12px"
               @click="selectedIssueKeys = []"
             >
-              清空选择
+              清空 ({{ selectedIssueKeys.length }})
             </button>
             <button
-              class="primary"
+              :class="selectedIssueKeys.length > 0 ? 'primary' : 'ghost'"
+              style="padding: 4px 10px; font-size: 12px"
               :disabled="selectedIssueKeys.length === 0"
               @click="launchBatchAutoRun"
             >
               {{
-                selectedIssueKeys.length > 1
-                  ? `批量提交自动执行（${selectedIssueKeys.length} 条独立任务）`
-                  : selectedIssueKeys.length === 1
-                    ? '提交自动执行（1 个工单）'
-                    : '勾选工单后批量提交自动执行'
+                selectedIssueKeys.length > 0
+                  ? `提交自动执行（${selectedIssueKeys.length} 个工单）`
+                  : '勾选后批量自动执行'
               }}
             </button>
           </div>
         </div>
+      </div>
 
-        <div
-          v-for="issue in filteredJiraIssues"
-          :key="issue.key"
-          class="item-card stack"
-          :class="{ 'item-selected': selectedIssueSet.has(issue.key) }"
-        >
-          <div class="row" style="justify-content: space-between; flex-wrap: wrap">
-            <div class="row" style="flex-wrap: wrap; align-items: center; gap: 8px">
-              <input
-                type="checkbox"
-                style="width: auto; cursor: pointer"
-                :checked="selectedIssueSet.has(issue.key)"
-                @change="toggleIssueSelected(issue.key)"
-              />
-              <a
-                v-if="issue.web_url"
-                :href="issue.web_url"
-                target="_blank"
-                rel="noopener"
-                class="remote-key"
-              >
-                {{ issue.key }}
-              </a>
-              <code v-else>{{ issue.key }}</code>
-              <strong>{{ issue.title }}</strong>
-            </div>
-            <div class="row">
-              <span class="badge">远端：{{ issue.status || '-' }}</span>
-              <span v-if="issue.assignee" class="badge">指派：{{ issue.assignee }}</span>
-              <span
-                class="badge"
-                :style="{ color: localStateMeta[issue.local_state]?.color || 'var(--accent-cyan)' }"
-              >
-                本地：{{ localStateMeta[issue.local_state]?.label || issue.local_state }}
-              </span>
-            </div>
+      <!-- Full-Height Independently Scrollable Issues List -->
+      <section class="card issues-list-card">
+        <div class="issues-scroll stack" style="gap: 10px">
+          <div v-if="filteredJiraIssues.length === 0" class="muted" style="text-align: center; padding: 48px 12px; font-size: 13.5px">
+            暂无工单结果，请调整筛选条件后点击「查询工单」。
           </div>
 
-          <div class="action-bar">
-            <div class="row" style="flex: 1; flex-wrap: wrap">
-              <select
-                v-if="followupDrafts[issue.key]"
-                v-model="followupDrafts[issue.key].state"
-                style="width: 130px"
-              >
-                <option value="active">跟踪中 (active)</option>
-                <option value="paused">本地搁置 (paused)</option>
-                <option value="pending_retest">待复测 (pending_retest)</option>
-                <option value="verified">已验收 (verified)</option>
-              </select>
-              <input
-                v-if="followupDrafts[issue.key]"
-                v-model="followupDrafts[issue.key].reason"
-                placeholder="本地备注 / 搁置原因（仅本地留存，不回写远端）"
-                style="flex: 1; min-width: 180px"
-              />
-              <button @click="saveFollowup(issue)">保存本地状态</button>
+          <div
+            v-for="issue in filteredJiraIssues"
+            :key="issue.key"
+            class="item-card stack"
+            :class="{ 'item-selected': selectedIssueSet.has(issue.key) }"
+          >
+            <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+              <div class="row" style="flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; flex: 1">
+                <input
+                  type="checkbox"
+                  style="width: auto; cursor: pointer"
+                  :checked="selectedIssueSet.has(issue.key)"
+                  @change="toggleIssueSelected(issue.key)"
+                />
+                <a
+                  v-if="issue.web_url"
+                  :href="issue.web_url"
+                  target="_blank"
+                  rel="noopener"
+                  class="remote-key"
+                >
+                  {{ issue.key }}
+                </a>
+                <code v-else>{{ issue.key }}</code>
+                <strong style="font-size: 14px">{{ issue.title }}</strong>
+              </div>
+              <div class="row" style="gap: 6px; flex-shrink: 0">
+                <span class="badge">远端：{{ issue.status || '-' }}</span>
+                <span v-if="issue.assignee" class="badge">指派：{{ issue.assignee }}</span>
+                <span
+                  class="badge"
+                  :style="{ color: localStateMeta[issue.local_state]?.color || 'var(--accent-cyan)' }"
+                >
+                  {{ localStateMeta[issue.local_state]?.label || issue.local_state }}
+                </span>
+              </div>
             </div>
 
-            <div class="row" style="flex-wrap: wrap">
-              <select v-model="linkTaskMap[issue.key]" style="width: 190px">
-                <option value="" disabled>选择目标任务…</option>
-                <option v-for="t in tasks" :key="t.id" :value="t.id">{{ t.title }}</option>
-              </select>
-              <button class="primary" :disabled="!tasks.length" @click="linkJiraIssue(issue)">
-                关联到任务
-              </button>
+            <div class="action-bar">
+              <div class="row" style="flex: 1; flex-wrap: wrap; gap: 6px">
+                <select
+                  v-if="followupDrafts[issue.key]"
+                  v-model="followupDrafts[issue.key].state"
+                  style="width: 130px; font-size: 12px"
+                >
+                  <option value="active">跟踪中 (active)</option>
+                  <option value="paused">本地搁置 (paused)</option>
+                  <option value="pending_retest">待复测 (pending_retest)</option>
+                  <option value="verified">已验收 (verified)</option>
+                </select>
+                <input
+                  v-if="followupDrafts[issue.key]"
+                  v-model="followupDrafts[issue.key].reason"
+                  placeholder="本地备注 / 搁置原因（仅本地留存，不回写远端）"
+                  style="flex: 1; min-width: 180px; font-size: 12.5px"
+                />
+                <button class="ghost" style="font-size: 12px" @click="saveFollowup(issue)">保存状态</button>
+              </div>
+
+              <div class="row" style="flex-wrap: wrap; gap: 6px">
+                <select v-model="linkTaskMap[issue.key]" style="width: 200px; font-size: 12px">
+                  <option value="" disabled>选择目标任务…</option>
+                  <option v-for="t in tasks" :key="t.id" :value="t.id">{{ t.title }}</option>
+                </select>
+                <button style="font-size: 12px" :disabled="!tasks.length" @click="linkJiraIssue(issue)">
+                  关联到任务
+                </button>
+              </div>
             </div>
           </div>
         </div>
-      </template>
-    </section>
+      </section>
+    </template>
   </div>
 </template>
 
 <style scoped>
-.filter-grid {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 10px;
-}
-.field {
+.issues-shell {
   display: flex;
   flex-direction: column;
+  gap: 14px;
+  height: calc(100vh - 98px);
+}
+.issues-empty-card {
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--hairline);
+}
+.issues-header-card {
+  flex-shrink: 0;
+  gap: 10px;
+  padding: 14px 18px 0;
+  border: 1px solid var(--hairline);
+}
+.filter-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.issues-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--hairline);
+  padding-top: 4px;
+}
+.issues-tabs {
+  display: flex;
+  align-items: center;
   gap: 4px;
 }
-.field span {
-  font-size: 12px;
+.detail-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  font-size: 13px;
+  font-weight: 500;
   color: var(--text-secondary);
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 6px 6px 0 0;
+  cursor: pointer;
+}
+.detail-tab-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-subtle);
+}
+.detail-tab-btn.active {
+  color: var(--accent-primary);
+  border-bottom-color: var(--accent-primary);
+  font-weight: 600;
+}
+.detail-tab-badge {
+  font-size: 11px;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent-primary) 14%, transparent);
+  color: var(--accent-primary);
+  font-variant-numeric: tabular-nums;
+}
+.issues-list-card {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--hairline);
+}
+.issues-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 4px;
 }
 .item-card {
-  border: 1px solid transparent;
-  border-bottom: 1px solid var(--hairline);
-  border-radius: 8px;
-  padding: 14px 16px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  padding: 12px 14px;
   background: var(--bg-surface);
+  gap: 10px;
 }
 .item-card.item-selected {
-  border-color: color-mix(in srgb, var(--accent-primary) 45%, var(--hairline));
-  background: color-mix(in srgb, var(--accent-primary) 6%, var(--bg-surface));
-}
-.batch-select-bar {
-  padding: 10px 14px;
-  border-radius: 8px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--hairline);
+  border-color: color-mix(in srgb, var(--accent-primary) 50%, var(--hairline));
+  background: color-mix(in srgb, var(--accent-primary) 7%, var(--bg-surface));
 }
 .remote-key {
   font-family: var(--font-mono);
   font-weight: 600;
   color: var(--accent-link);
   text-decoration: none;
+  white-space: nowrap;
 }
 .remote-key:hover {
   text-decoration: underline;
@@ -487,11 +533,15 @@ async function linkJiraIssue(issue: TrackedIssueWithFollowup) {
   gap: 12px;
   flex-wrap: wrap;
   border-top: 1px solid var(--hairline);
-  padding-top: 12px;
+  padding-top: 10px;
 }
 @media (max-width: 960px) {
-  .filter-grid {
-    grid-template-columns: 1fr;
+  .issues-shell {
+    height: auto;
+  }
+  .issues-list-card,
+  .issues-scroll {
+    overflow: visible;
   }
 }
 </style>

@@ -974,36 +974,10 @@ function clearSearch() {
 </script>
 
 <template>
-  <div class="stack">
-    <!-- Top FTS5 Search Bar -->
-    <div class="card stack">
-      <div class="row" style="justify-content: space-between; flex-wrap: wrap">
-        <div>
-          <h2 style="margin: 0; font-size: 16px">知识库与全文检索</h2>
-          <span class="muted">
-            统一检索所有本地与远端 Git 知识库；支持 Markdown 排版阅读、Frontmatter 属性卡、大纲 TOC、[[双链]] 跳转与每库独立关系图谱。
-          </span>
-        </div>
-        <div class="row">
-          <button
-            v-if="activeKB"
-            :class="{ primary: workspaceMode === 'doc' }"
-            @click="workspaceMode = 'doc'"
-          >
-            文档阅读
-          </button>
-          <button
-            v-if="activeKB"
-            :class="{ primary: workspaceMode === 'graph' }"
-            @click="workspaceMode = 'graph'"
-          >
-            关系图谱 ({{ kbGraph?.edges.length || 0 }})
-          </button>
-          <button class="ghost" @click="emit('open-settings')">管理知识库</button>
-        </div>
-      </div>
-
-      <div class="row" style="flex-wrap: wrap; gap: 8px">
+  <div class="kb-shell">
+    <!-- Compact Single-Row Top Search & Mode Bar -->
+    <div class="card stack kb-top-bar">
+      <div class="row" style="flex-wrap: wrap; gap: 8px; align-items: center">
         <div v-if="wikiConnections.length > 0" class="mode-switch">
           <button :class="{ active: searchMode === 'local' }" @click="searchMode = 'local'">本地索引</button>
           <button :class="{ active: searchMode === 'wiki' }" @click="searchMode = 'wiki'">Wiki 在线</button>
@@ -1012,35 +986,45 @@ function clearSearch() {
           v-model="searchQuery"
           :placeholder="
             searchMode === 'wiki'
-              ? '输入关键词在线检索 Confluence，或直接粘贴页面 URL / Page ID 打开…'
-              : '输入关键词进行跨知识库全文检索（支持中英文）…'
+              ? '输入关键词在线检索 Confluence，或粘贴页面 URL / Page ID 打开…'
+              : '跨知识库全文检索（支持中英文）…'
           "
-          style="flex: 1; min-width: 240px"
+          style="flex: 1; min-width: 220px"
           @keyup.enter="searchMode === 'wiki' ? runWikiSearchOrOpen() : runSearch()"
         />
         <template v-if="searchMode === 'local'">
-          <select v-model="searchKBScope" style="width: 200px">
+          <select v-model="searchKBScope" style="width: 170px">
             <option value="">全部知识库</option>
             <option v-for="kb in bases" :key="kb.id" :value="kb.id">{{ kb.name }}</option>
           </select>
           <button class="primary" @click="runSearch">全文检索</button>
         </template>
         <template v-else>
-          <select v-if="wikiConnections.length > 1" v-model="selectedWikiConnId" style="width: 160px">
+          <select v-if="wikiConnections.length > 1" v-model="selectedWikiConnId" style="width: 150px">
             <option v-for="wc in wikiConnections" :key="wc.id" :value="wc.id">{{ wc.name }}</option>
           </select>
           <input
             v-model="wikiSearchSpace"
             placeholder="空间 Key（可选）"
-            style="width: 130px"
+            style="width: 120px"
             @keyup.enter="runWikiSearchOrOpen"
           />
           <button class="primary" :disabled="wikiSearching" @click="runWikiSearchOrOpen">
             {{ wikiSearching ? '检索中…' : '在线检索/打开' }}
           </button>
-          <button type="button" @click="openCreateWikiPageModal">+ 新建 Wiki 页</button>
+          <button type="button" @click="openCreateWikiPageModal">+ 新建 Wiki</button>
         </template>
-        <button v-if="hasSearched || wikiHasSearched" class="ghost" @click="clearSearch">清除结果</button>
+        <button v-if="hasSearched || wikiHasSearched" class="ghost" @click="clearSearch">清除</button>
+
+        <div v-if="activeKB" class="mode-switch" style="margin-left: auto">
+          <button :class="{ active: workspaceMode === 'doc' }" @click="workspaceMode = 'doc'">
+            文档阅读
+          </button>
+          <button :class="{ active: workspaceMode === 'graph' }" @click="workspaceMode = 'graph'">
+            关系图谱 ({{ kbGraph?.edges.length || 0 }})
+          </button>
+        </div>
+        <button class="ghost" @click="emit('open-settings')">管理</button>
       </div>
 
       <div v-if="searchMode === 'wiki' && wikiHasSearched" class="search-panel stack">
@@ -1661,19 +1645,41 @@ function clearSearch() {
 </template>
 
 <style scoped>
+.kb-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  height: calc(100vh - 98px);
+}
+.kb-top-bar {
+  flex-shrink: 0;
+  padding: 12px 16px;
+  border: 1px solid var(--hairline);
+}
 .kb-layout {
+  flex: 1;
+  min-height: 0;
   display: grid;
   grid-template-columns: 320px minmax(0, 1fr);
-  gap: 14px;
-  align-items: start;
+  gap: 16px;
+  align-items: stretch;
 }
 .sidebar-col {
+  height: 100%;
+  min-height: 0;
   gap: 8px;
+  overflow: hidden;
+  border: 1px solid var(--hairline);
 }
 .doc-main-col {
   min-width: 0;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid var(--hairline);
 }
 .doc-header {
+  flex-shrink: 0;
   justify-content: space-between;
   align-items: flex-start;
   flex-wrap: wrap;
@@ -1730,8 +1736,10 @@ function clearSearch() {
   white-space: nowrap;
 }
 .doc-tree {
-  max-height: 620px;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -1831,25 +1839,32 @@ function clearSearch() {
 
 /* Reader + TOC Layout */
 .reader-grid {
+  flex: 1;
+  min-height: 0;
   display: grid;
   grid-template-columns: 1fr;
   gap: 16px;
-  align-items: start;
+  align-items: stretch;
+  overflow: hidden;
 }
 .reader-grid.with-toc {
   grid-template-columns: minmax(0, 1fr) 228px;
 }
 .reader-body {
   min-width: 0;
-  max-height: 680px;
+  height: 100%;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding-right: 6px;
 }
 .toc-rail {
   border-left: 1px solid var(--border-subtle);
   padding: 2px 0 6px 12px;
-  max-height: 680px;
+  height: 100%;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -2038,21 +2053,25 @@ function clearSearch() {
 
 /* Split Editor + Live Preview */
 .split-grid {
+  flex: 1;
+  min-height: 0;
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 12px;
-  height: 640px;
 }
 .split-editor {
   height: 100%;
+  min-height: 0;
   resize: none;
 }
 .split-preview {
   height: 100%;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 14px 18px;
   border-radius: 8px;
-  border: none;
+  border: 1px solid var(--hairline);
   background: var(--bg-surface);
 }
 
@@ -2273,31 +2292,49 @@ function clearSearch() {
   border-bottom-color: var(--hairline-strong);
 }
 .md-editor {
+  flex: 1;
+  min-height: 0;
   width: 100%;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 13px;
   line-height: 1.55;
-  resize: vertical;
+  resize: none;
 }
 .md-readonly {
+  flex: 1;
+  min-height: 0;
   margin: 0;
   padding: 16px;
   border-radius: 8px;
-  border: none;
+  border: 1px solid var(--hairline);
   background: var(--bg-surface);
   white-space: pre-wrap;
   word-break: break-word;
   font-family: var(--font-mono);
   font-size: 13px;
   line-height: 1.65;
-  max-height: 640px;
   overflow-y: auto;
+  overflow-x: hidden;
 }
 @media (max-width: 1080px) {
+  .kb-shell {
+    height: auto;
+  }
   .kb-layout,
   .reader-grid.with-toc,
   .split-grid {
     grid-template-columns: 1fr;
+  }
+  .sidebar-col,
+  .doc-main-col,
+  .reader-grid,
+  .reader-body,
+  .toc-rail {
+    height: auto;
+    overflow: visible;
+  }
+  .doc-tree {
+    max-height: 360px;
   }
   .split-grid {
     height: auto;

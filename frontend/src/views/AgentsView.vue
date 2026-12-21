@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import DOMPurify from 'dompurify'
 import { marked } from 'marked'
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
 import { askConfirm } from '../utils/confirm'
@@ -33,6 +33,26 @@ const filterWorkstation = ref(props.initialWorkstationId || '')
 const filterSource = ref('')
 const searchQuery = ref('')
 const showIgnored = ref(false)
+const showAgentMoreMenu = ref(false)
+
+function closeAgentMenus() {
+  showAgentMoreMenu.value = false
+}
+
+function onAgentKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape') {
+    closeAgentMenus()
+  }
+}
+
+function setShowIgnoredMode(val: boolean) {
+  if (showIgnored.value === val) return
+  showIgnored.value = val
+  selectedThreadIds.value = []
+  selectedId.value = ''
+  detail.value = null
+  refreshThreads()
+}
 const unlinkedOnly = ref(false)
 const selectedThreadIds = ref<string[]>([])
 const batchBusy = ref(false)
@@ -94,7 +114,16 @@ const filteredMessages = computed<AgentMessage[]>(() => {
   )
 })
 
-onMounted(loadAll)
+onMounted(() => {
+  window.addEventListener('click', closeAgentMenus)
+  window.addEventListener('keydown', onAgentKeydown)
+  loadAll()
+})
+
+onUnmounted(() => {
+  window.removeEventListener('click', closeAgentMenus)
+  window.removeEventListener('keydown', onAgentKeydown)
+})
 
 async function loadAll() {
   loading.value = true
@@ -449,66 +478,7 @@ function formatTime(ts?: string): string {
 </script>
 
 <template>
-  <div class="stack">
-    <div class="card stack">
-      <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 10px">
-        <div>
-          <div class="row">
-            <h2 style="margin: 0; font-size: 16px">
-              {{ showIgnored ? '已屏蔽的 Agent 会话' : 'Agent 对话与完整记录' }}
-            </h2>
-            <span class="badge">节点 {{ workstations.length }}（在线 {{ onlineCount }}）</span>
-            <span class="badge">{{ showIgnored ? '已屏蔽' : '会话' }} {{ threads.length }}</span>
-          </div>
-          <span class="muted">
-            汇聚本机与跨工作节点同步的 Codex / Antigravity 完整人机对话正文，支持任务绑定与屏蔽无用会话。
-          </span>
-        </div>
-        <div class="row">
-          <button
-            v-if="!showIgnored"
-            :class="{ primary: unlinkedOnly }"
-            @click="unlinkedOnly = !unlinkedOnly; refreshThreads()"
-          >
-            {{ unlinkedOnly ? '仅看未关联（开）' : '仅看未关联' }}
-          </button>
-          <button
-            class="ghost"
-            :disabled="batchBusy"
-            title="修复历史已忽略或已关联会话的 triage_state 状态一致性"
-            @click="runBatchThreadAction('reconcile')"
-          >
-            校准归类状态
-          </button>
-          <button :class="{ primary: showIgnored }" @click="toggleShowIgnored">
-            {{ showIgnored ? '返回正常会话' : '查看已屏蔽会话' }}
-          </button>
-          <button @click="openScanModal">扫描节点对话</button>
-          <button class="ghost" @click="emit('open-settings')">配置同步源与节点</button>
-        </div>
-      </div>
-
-      <div class="filter-bar">
-        <select v-model="filterWorkstation" @change="refreshThreads">
-          <option value="">全部工作节点 ({{ workstations.length }})</option>
-          <option v-for="ws in workstations" :key="ws.id" :value="ws.id">
-            {{ ws.name }} ({{ ws.os }}/{{ ws.arch }} · {{ ws.online ? '在线' : '离线' }})
-          </option>
-        </select>
-        <select v-model="filterSource" @change="refreshThreads">
-          <option value="">全部来源 (Codex / Antigravity)</option>
-          <option value="codex">Codex</option>
-          <option value="antigravity">Antigravity</option>
-        </select>
-        <input
-          v-model="searchQuery"
-          placeholder="搜索对话标题、工作区目录或摘要关键词…"
-          @keyup.enter="refreshThreads"
-        />
-        <button class="primary" :disabled="loading" @click="refreshThreads">检索</button>
-      </div>
-    </div>
-
+  <div class="agents-root">
     <FloatingToast
       :error="errMsg"
       :notice="msg"
@@ -517,14 +487,118 @@ function formatTime(ts?: string): string {
     />
 
     <div class="agents-layout">
-      <!-- Left: Thread List -->
-      <section class="card stack list-pane">
+      <!-- Left: Viewport-Locked Sidebar (Active / Ignored Tabs + Filters + Thread List) -->
+      <aside class="card list-pane">
+        <div class="sidebar-top-bar">
+          <div class="sidebar-tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              class="sidebar-tab-btn"
+              :class="{ active: !showIgnored }"
+              @click="setShowIgnoredMode(false)"
+            >
+              <span>对话</span>
+              <span v-if="!showIgnored" class="sidebar-tab-count">{{ threads.length }}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="sidebar-tab-btn"
+              :class="{ active: showIgnored }"
+              @click="setShowIgnoredMode(true)"
+            >
+              <span>已屏蔽</span>
+              <span v-if="showIgnored" class="sidebar-tab-count">{{ threads.length }}</span>
+            </button>
+          </div>
+
+          <div class="row" style="gap: 4px; position: relative; flex-shrink: 0">
+            <button
+              v-if="!showIgnored"
+              type="button"
+              :class="unlinkedOnly ? 'primary' : 'ghost'"
+              style="padding: 4px 8px; font-size: 11.5px"
+              title="仅展示尚未关联任务的会话"
+              @click="unlinkedOnly = !unlinkedOnly; refreshThreads()"
+            >
+              仅未关联
+            </button>
+            <button
+              type="button"
+              class="ghost"
+              title="更多操作"
+              aria-label="更多操作"
+              style="padding: 4px 8px; font-weight: 700; letter-spacing: 1px"
+              @click.stop="showAgentMoreMenu = !showAgentMoreMenu"
+            >
+              ···
+            </button>
+            <div v-if="showAgentMoreMenu" class="card stack agent-dropdown-menu" @click.stop>
+              <button
+                type="button"
+                class="ghost agent-menu-item"
+                @click="showAgentMoreMenu = false; openScanModal()"
+              >
+                扫描节点对话（在线 {{ onlineCount }}/{{ workstations.length }}）
+              </button>
+              <button
+                type="button"
+                class="ghost agent-menu-item"
+                :disabled="batchBusy"
+                @click="showAgentMoreMenu = false; runBatchThreadAction('reconcile')"
+              >
+                校准历史归类状态
+              </button>
+              <button
+                type="button"
+                class="ghost agent-menu-item"
+                @click="showAgentMoreMenu = false; emit('open-settings')"
+              >
+                配置同步源与节点
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="sidebar-filters stack" style="gap: 6px; flex-shrink: 0">
+          <div class="row" style="gap: 6px">
+            <input
+              v-model="searchQuery"
+              style="flex: 1; min-width: 0; font-size: 12.5px"
+              placeholder="搜索标题、目录或关键词…"
+              @keyup.enter="refreshThreads"
+            />
+            <button
+              type="button"
+              class="ghost"
+              style="padding: 5px 9px; font-size: 12px; flex-shrink: 0"
+              :disabled="loading"
+              @click="refreshThreads"
+            >
+              检索
+            </button>
+          </div>
+          <div class="row" style="gap: 6px">
+            <select v-model="filterWorkstation" style="flex: 1; min-width: 0; font-size: 12px" @change="refreshThreads">
+              <option value="">全部节点 ({{ workstations.length }})</option>
+              <option v-for="ws in workstations" :key="ws.id" :value="ws.id">
+                {{ ws.name }} ({{ ws.online ? '在线' : '离线' }})
+              </option>
+            </select>
+            <select v-model="filterSource" style="width: 112px; flex-shrink: 0; font-size: 12px" @change="refreshThreads">
+              <option value="">全部来源</option>
+              <option value="codex">Codex</option>
+              <option value="antigravity">Antigravity</option>
+            </select>
+          </div>
+        </div>
+
         <div
           v-if="!showIgnored && threads.length > 0"
-          class="row"
-          style="justify-content: space-between; gap: 6px; padding-bottom: 6px; border-bottom: 1px solid var(--border); flex-wrap: wrap"
+          class="row batch-bar"
         >
-          <label class="row muted" style="font-size: 12px; cursor: pointer; gap: 6px">
+          <label class="row muted" style="font-size: 11.5px; cursor: pointer; gap: 6px">
             <input
               type="checkbox"
               style="width: auto"
@@ -533,243 +607,262 @@ function formatTime(ts?: string): string {
             />
             <span>已选 {{ selectedThreadIds.length }}/{{ threads.length }}</span>
           </label>
-          <div v-if="selectedThreadIds.length > 0" class="row" style="gap: 6px; flex-wrap: wrap">
-            <select v-model="bindTaskId" style="max-width: 150px; padding: 3px 6px; font-size: 11.5px">
+          <div v-if="selectedThreadIds.length > 0" class="row" style="gap: 5px; flex-wrap: wrap">
+            <select v-model="bindTaskId" style="max-width: 128px; padding: 2px 6px; font-size: 11px">
               <option v-for="tk in tasks" :key="tk.id" :value="tk.id">{{ tk.title }}</option>
             </select>
             <button
               class="primary"
-              style="padding: 3px 8px; font-size: 11.5px"
+              style="padding: 2px 7px; font-size: 11px"
               :disabled="batchBusy || !bindTaskId"
               @click="runBatchThreadAction('link')"
             >
-              批量关联
+              关联
             </button>
             <button
               class="ghost danger"
-              style="padding: 3px 8px; font-size: 11.5px"
+              style="padding: 2px 7px; font-size: 11px"
               :disabled="batchBusy"
               @click="runBatchThreadAction('ignore')"
-            >
-              批量移除
-            </button>
-          </div>
-        </div>
-
-        <div v-if="loading && threads.length === 0" class="muted" style="padding: 18px; text-align: center">
-          正在加载会话列表…
-        </div>
-        <div v-else-if="threads.length === 0" class="muted stack" style="padding: 20px; text-align: center">
-          <span>{{ showIgnored ? '当前没有已屏蔽的会话。' : '暂无已同步的 Agent 对话。' }}</span>
-          <span v-if="!showIgnored" style="font-size: 12px">
-            可在「接入与设置 → AI 对话同步」添加电脑节点并运行 <code>lagrangian-agent</code> 同步。
-          </span>
-        </div>
-
-        <div
-          v-for="t in threads"
-          :key="t.id"
-          class="thread-item"
-          :class="{ selected: selectedId === t.id }"
-          @click="selectThread(t.id)"
-        >
-          <div class="row" style="justify-content: space-between; gap: 6px">
-            <div class="row" style="gap: 5px; flex-wrap: wrap">
-              <input
-                v-if="!showIgnored"
-                type="checkbox"
-                style="width: auto; margin: 0"
-                :checked="selectedThreadIds.includes(t.id)"
-                @click.stop
-                @change="toggleThreadSelect(t.id)"
-              />
-              <span class="badge source-badge" :class="t.source">{{ t.source }}</span>
-              <span class="badge">{{ t.workstation_name || t.workstation_id }}</span>
-            </div>
-            <button
-              v-if="showIgnored"
-              class="ghost"
-              style="padding: 2px 6px; font-size: 11px; color: var(--accent-emerald)"
-              :disabled="busyThreadId === t.id"
-              @click.stop="restoreThread(t)"
-            >
-              恢复
-            </button>
-            <button
-              v-else
-              class="ghost danger"
-              style="padding: 2px 6px; font-size: 11px"
-              title="移除并屏蔽该会话（下次同步不再导入）"
-              :disabled="busyThreadId === t.id"
-              @click.stop="ignoreThread(t)"
             >
               移除
             </button>
           </div>
-          <div class="thread-title">{{ t.title }}</div>
-          <div v-if="t.workspace" class="muted mono-ellipsis">{{ t.workspace }}</div>
-          <div class="row muted" style="font-size: 11px; justify-content: space-between">
-            <span>消息 {{ t.message_count }} · 关联任务 {{ t.linked_task_count || 0 }}</span>
-            <span>{{ formatTime(t.updated_at) }}</span>
-          </div>
         </div>
-      </section>
 
-      <!-- Right: Thread Detail & Complete Conversation -->
-      <section class="card stack detail-pane">
-        <template v-if="detail">
-          <div class="row" style="justify-content: space-between; align-items: flex-start; gap: 10px; flex-wrap: wrap">
-            <div class="stack" style="gap: 6px; flex: 1">
-              <div class="row" style="flex-wrap: wrap; gap: 6px">
-                <span class="badge source-badge" :class="detail.thread.source">{{ detail.thread.source }}</span>
-                <span class="badge">{{ detail.thread.workstation_name || detail.thread.workstation_id }}</span>
-                <span class="badge">ID: <code>{{ detail.thread.external_id }}</code></span>
-                <span v-if="detail.thread.redacted" class="badge">已脱敏</span>
-              </div>
-              <h3 style="margin: 2px 0 0; font-size: 17px">{{ detail.thread.title }}</h3>
-              <div class="muted" style="font-size: 12px">
-                <span v-if="detail.thread.workspace">工作目录：<code>{{ detail.thread.workspace }}</code> · </span>
-                <span>消息数：{{ detail.messages?.length || detail.thread.message_count }} · </span>
-                <span>更新时间：{{ formatTime(detail.thread.updated_at) }}</span>
-              </div>
-            </div>
+        <div class="threads-scroll stack" style="gap: 4px">
+          <div v-if="loading && threads.length === 0" class="muted" style="padding: 18px; text-align: center; font-size: 12.5px">
+            正在加载会话列表…
+          </div>
+          <div v-else-if="threads.length === 0" class="muted stack" style="padding: 20px 8px; text-align: center; font-size: 12.5px">
+            <span>{{ showIgnored ? '当前没有已屏蔽的会话。' : '暂无已同步的 Agent 对话。' }}</span>
+            <span v-if="!showIgnored" style="font-size: 11.5px">
+              可在右上角 <code>···</code> 中扫描节点对话或前往设置配置同步源。
+            </span>
+          </div>
 
-            <div class="row">
+          <div
+            v-for="t in threads"
+            :key="t.id"
+            class="thread-item"
+            :class="{ selected: selectedId === t.id }"
+            @click="selectThread(t.id)"
+          >
+            <div class="row" style="justify-content: space-between; gap: 6px">
+              <div class="row" style="gap: 5px; flex-wrap: wrap">
+                <input
+                  v-if="!showIgnored"
+                  type="checkbox"
+                  style="width: auto; margin: 0"
+                  :checked="selectedThreadIds.includes(t.id)"
+                  @click.stop
+                  @change="toggleThreadSelect(t.id)"
+                />
+                <span class="badge source-badge" :class="t.source">{{ t.source }}</span>
+                <span class="badge">{{ t.workstation_name || t.workstation_id }}</span>
+              </div>
               <button
-                v-if="detail.thread.ignored"
-                class="primary"
-                :disabled="busyThreadId === detail.thread.id"
-                @click="restoreThread(detail.thread)"
+                v-if="showIgnored"
+                class="ghost"
+                style="padding: 2px 6px; font-size: 11px; color: var(--accent-emerald)"
+                :disabled="busyThreadId === t.id"
+                @click.stop="restoreThread(t)"
               >
-                恢复显示
+                恢复
               </button>
               <button
                 v-else
-                class="danger"
-                :disabled="busyThreadId === detail.thread.id"
-                @click="ignoreThread(detail.thread)"
+                class="ghost danger thread-row-action"
+                style="padding: 2px 6px; font-size: 11px"
+                title="移除并屏蔽该会话（下次同步不再导入）"
+                :disabled="busyThreadId === t.id"
+                @click.stop="ignoreThread(t)"
               >
-                移除并屏蔽会话
+                移除
               </button>
             </div>
+            <div class="thread-title">{{ t.title }}</div>
+            <div v-if="t.workspace" class="muted mono-ellipsis">{{ t.workspace }}</div>
+            <div class="row muted" style="font-size: 11px; justify-content: space-between">
+              <span>消息 {{ t.message_count }} · 关联任务 {{ t.linked_task_count || 0 }}</span>
+              <span>{{ formatTime(t.updated_at) }}</span>
+            </div>
           </div>
+        </div>
+      </aside>
 
-          <!-- Task Binding (for active threads) -->
-          <div v-if="!detail.thread.ignored" class="sub-card stack" style="gap: 8px">
-            <div class="row" style="justify-content: space-between; flex-wrap: wrap">
-              <strong style="font-size: 13px">关联任务台账 ({{ detail.linked_task_ids.length }})</strong>
-              <div v-if="tasks.length" class="row" style="gap: 6px">
-                <select v-model="bindTaskId" style="min-width: 220px">
+      <!-- Right: Fixed Header + Viewport-Locked Conversation Stream -->
+      <div class="detail-pane">
+        <template v-if="detail">
+          <div class="card stack agent-detail-header" style="gap: 10px">
+            <div class="row" style="justify-content: space-between; align-items: flex-start; gap: 10px; flex-wrap: wrap">
+              <div class="stack" style="gap: 4px; flex: 1; min-width: 0">
+                <div class="row" style="flex-wrap: wrap; gap: 6px; align-items: center">
+                  <h2 style="margin: 0; font-size: 17px; line-height: 1.3">{{ detail.thread.title }}</h2>
+                  <span class="badge source-badge" :class="detail.thread.source">{{ detail.thread.source }}</span>
+                  <span class="badge">{{ detail.thread.workstation_name || detail.thread.workstation_id }}</span>
+                  <span v-if="detail.thread.redacted" class="badge">已脱敏</span>
+                </div>
+                <div class="muted" style="font-size: 12px">
+                  <span v-if="detail.thread.workspace">目录：<code>{{ detail.thread.workspace }}</code> · </span>
+                  <span>ID：<code>{{ detail.thread.external_id }}</code> · </span>
+                  <span>消息 {{ detail.messages?.length || detail.thread.message_count }} · </span>
+                  <span>{{ formatTime(detail.thread.updated_at) }}</span>
+                </div>
+              </div>
+
+              <div class="row" style="gap: 6px; flex-shrink: 0">
+                <button
+                  v-if="detail.thread.ignored"
+                  class="primary"
+                  :disabled="busyThreadId === detail.thread.id"
+                  @click="restoreThread(detail.thread)"
+                >
+                  恢复显示
+                </button>
+                <button
+                  v-else
+                  class="ghost danger"
+                  :disabled="busyThreadId === detail.thread.id"
+                  @click="ignoreThread(detail.thread)"
+                >
+                  移除并屏蔽
+                </button>
+              </div>
+            </div>
+
+            <!-- Compact Task Binding Bar -->
+            <div v-if="!detail.thread.ignored" class="row agent-bind-row">
+              <div class="row" style="gap: 6px; flex-wrap: wrap; flex: 1; min-width: 0">
+                <span class="muted" style="font-size: 12px">关联任务：</span>
+                <span v-for="tid in detail.linked_task_ids" :key="tid" class="badge task-chip">
+                  <a href="#" @click.prevent="emit('open-task', tid)">
+                    {{ taskMap.get(tid)?.title || tid }}
+                  </a>
+                  <button class="ghost" style="padding: 0 4px" @click="unbindTask(tid)">×</button>
+                </span>
+                <span v-if="detail.linked_task_ids.length === 0" class="muted" style="font-size: 12px">未关联</span>
+              </div>
+              <div v-if="tasks.length" class="row" style="gap: 6px; flex-shrink: 0">
+                <select v-model="bindTaskId" style="min-width: 200px; max-width: 260px; font-size: 12px; padding: 4px 8px">
                   <option v-for="task in tasks" :key="task.id" :value="task.id">
                     {{ task.title }} ({{ task.status }})
                   </option>
                 </select>
-                <button class="primary" :disabled="binding || !bindTaskId" @click="bindToTask">
-                  绑定到任务
+                <button class="primary" style="padding: 4px 10px; font-size: 12px" :disabled="binding || !bindTaskId" @click="bindToTask">
+                  绑定
                 </button>
               </div>
-              <span v-else class="muted" style="font-size: 12px">暂无可绑定任务</span>
             </div>
 
-            <div v-if="detail.linked_task_ids.length" class="row" style="flex-wrap: wrap; gap: 6px">
-              <span v-for="tid in detail.linked_task_ids" :key="tid" class="badge task-chip">
-                <a href="#" @click.prevent="emit('open-task', tid)">
-                  {{ taskMap.get(tid)?.title || tid }}
-                </a>
-                <button class="ghost" style="padding: 0 4px" @click="unbindTask(tid)">×</button>
-              </span>
-            </div>
-          </div>
-
-          <!-- Sub-tabs: Full Messages vs Summary & Evidence -->
-          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-            <div class="row" style="gap: 6px">
-              <button :class="{ primary: detailTab === 'messages' }" @click="detailTab = 'messages'">
-                完整对话 ({{ detail.messages?.length || 0 }})
-              </button>
-              <button :class="{ primary: detailTab === 'summary' }" @click="detailTab = 'summary'">
-                摘要与证据 ({{ detail.evidence.length }})
-              </button>
-            </div>
-            <input
-              v-if="detailTab === 'messages' && (detail.messages?.length || 0) > 0"
-              v-model="msgFilter"
-              style="width: 240px"
-              placeholder="在当前对话中过滤关键词…"
-            />
-          </div>
-
-          <!-- Tab 1: Complete Human-AI Conversation -->
-          <div v-if="detailTab === 'messages'" class="messages-stream stack">
-            <div v-if="!(detail.messages?.length)" class="muted" style="padding: 20px; text-align: center; font-size: 13px">
-              {{
-                detail.thread.ignored
-                  ? '该会话已屏蔽并清空正文缓存；点击右上角「恢复显示」后下次同步将重新拉取完整正文。'
-                  : '当前会话尚未包含完整对话正文，请使用新版 lagrangian-agent 重新同步一次。'
-              }}
-            </div>
-            <div
-              v-else-if="filteredMessages.length === 0"
-              class="muted"
-              style="padding: 20px; text-align: center; font-size: 13px"
-            >
-              未匹配到包含「{{ msgFilter }}」的消息。
-            </div>
-
-            <div
-              v-for="m in filteredMessages"
-              :key="m.id"
-              class="msg-card stack"
-              :class="m.role === 'user' ? 'msg-user' : 'msg-assistant'"
-            >
-              <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 6px">
-                <div class="row" style="gap: 6px">
-                  <span class="badge" :class="m.role === 'user' ? 'role-user' : 'role-assistant'">
-                    {{ m.role === 'user' ? '用户' : 'Agent' }}
-                  </span>
-                  <span class="muted" style="font-size: 11px">#{{ m.seq }}</span>
-                  <span v-if="m.tool_summary" class="badge tool-badge" :title="m.tool_summary">
-                    工具: {{ m.tool_summary }}
-                  </span>
-                </div>
-                <span class="muted" style="font-size: 11px">{{ formatTime(m.occurred_at) }}</span>
+            <!-- Embedded Sub-Tabs + Inline Message Filter -->
+            <div class="agent-subtabs-bar">
+              <div class="agent-subtabs" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  class="detail-tab-btn"
+                  :class="{ active: detailTab === 'messages' }"
+                  @click="detailTab = 'messages'"
+                >
+                  <span>完整对话</span>
+                  <span class="detail-tab-badge">{{ detail.messages?.length || 0 }}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  class="detail-tab-btn"
+                  :class="{ active: detailTab === 'summary' }"
+                  @click="detailTab = 'summary'"
+                >
+                  <span>摘要与证据</span>
+                  <span class="detail-tab-badge">{{ detail.evidence.length }}</span>
+                </button>
               </div>
-              <pre v-if="m.role === 'user'" class="user-text">{{ m.content }}</pre>
-              <!-- eslint-disable-next-line vue/no-v-html -->
-              <div v-else class="md-body" v-html="renderMarkdown(m.content)"></div>
+              <input
+                v-if="detailTab === 'messages' && (detail.messages?.length || 0) > 0"
+                v-model="msgFilter"
+                style="width: 220px; font-size: 12px; padding: 4px 8px"
+                placeholder="在当前对话中过滤关键词…"
+              />
             </div>
           </div>
 
-          <!-- Tab 2: Summary & Structured Evidence -->
-          <div v-else class="stack" style="gap: 10px">
-            <div v-if="detail.thread.summary" class="sub-card stack" style="gap: 4px">
-              <strong style="font-size: 12px; color: var(--accent-cyan)">对话摘要</strong>
-              <pre class="summary-pre">{{ detail.thread.summary }}</pre>
-            </div>
-
-            <div class="stack" style="gap: 8px">
-              <strong style="font-size: 13px">结构化证据线索 ({{ detail.evidence.length }})</strong>
-              <div v-if="detail.evidence.length === 0" class="muted" style="font-size: 12px">
-                该对话暂无额外提取的结构化证据条目。
+          <section class="card agent-detail-body">
+            <!-- Tab 1: Complete Human-AI Conversation -->
+            <div v-if="detailTab === 'messages'" class="messages-stream stack">
+              <div v-if="!(detail.messages?.length)" class="muted" style="padding: 32px 12px; text-align: center; font-size: 13px">
+                {{
+                  detail.thread.ignored
+                    ? '该会话已屏蔽并清空正文缓存；点击右上角「恢复显示」后下次同步将重新拉取完整正文。'
+                    : '当前会话尚未包含完整对话正文，请使用新版 lagrangian-agent 重新同步一次。'
+                }}
               </div>
-              <div v-for="ev in detail.evidence" :key="ev.id" class="evidence-item stack">
-                <div class="row" style="justify-content: space-between">
+              <div
+                v-else-if="filteredMessages.length === 0"
+                class="muted"
+                style="padding: 32px 12px; text-align: center; font-size: 13px"
+              >
+                未匹配到包含「{{ msgFilter }}」的消息。
+              </div>
+
+              <div
+                v-for="m in filteredMessages"
+                :key="m.id"
+                class="msg-card stack"
+                :class="m.role === 'user' ? 'msg-user' : 'msg-assistant'"
+              >
+                <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 6px">
                   <div class="row" style="gap: 6px">
-                    <span class="badge ev-kind" :class="ev.kind">{{ evidenceLabel(ev.kind) }}</span>
-                    <strong style="font-size: 13px">{{ ev.title }}</strong>
+                    <span class="badge" :class="m.role === 'user' ? 'role-user' : 'role-assistant'">
+                      {{ m.role === 'user' ? '用户' : 'Agent' }}
+                    </span>
+                    <span class="muted" style="font-size: 11px">#{{ m.seq }}</span>
+                    <span v-if="m.tool_summary" class="badge tool-badge" :title="m.tool_summary">
+                      工具: {{ m.tool_summary }}
+                    </span>
                   </div>
-                  <span class="muted" style="font-size: 11px">{{ formatTime(ev.occurred_at) }}</span>
+                  <span class="muted" style="font-size: 11px">{{ formatTime(m.occurred_at) }}</span>
                 </div>
-                <pre class="ev-snippet">{{ ev.snippet }}</pre>
+                <pre v-if="m.role === 'user'" class="user-text">{{ m.content }}</pre>
+                <!-- eslint-disable-next-line vue/no-v-html -->
+                <div v-else class="md-body" v-html="renderMarkdown(m.content)"></div>
               </div>
             </div>
-          </div>
+
+            <!-- Tab 2: Summary & Structured Evidence -->
+            <div v-else class="messages-stream stack" style="gap: 12px">
+              <div v-if="detail.thread.summary" class="sub-card stack" style="gap: 6px">
+                <strong style="font-size: 12.5px; color: var(--accent-cyan)">对话摘要</strong>
+                <pre class="summary-pre">{{ detail.thread.summary }}</pre>
+              </div>
+
+              <div class="stack" style="gap: 8px">
+                <strong style="font-size: 13px">结构化证据线索 ({{ detail.evidence.length }})</strong>
+                <div v-if="detail.evidence.length === 0" class="muted" style="font-size: 12.5px">
+                  该对话暂无额外提取的结构化证据条目。
+                </div>
+                <div v-for="ev in detail.evidence" :key="ev.id" class="evidence-item stack">
+                  <div class="row" style="justify-content: space-between">
+                    <div class="row" style="gap: 6px">
+                      <span class="badge ev-kind" :class="ev.kind">{{ evidenceLabel(ev.kind) }}</span>
+                      <strong style="font-size: 13px">{{ ev.title }}</strong>
+                    </div>
+                    <span class="muted" style="font-size: 11px">{{ formatTime(ev.occurred_at) }}</span>
+                  </div>
+                  <pre class="ev-snippet">{{ ev.snippet }}</pre>
+                </div>
+              </div>
+            </div>
+          </section>
         </template>
 
-        <div v-else class="muted" style="text-align: center; padding: 48px 12px">
-          从左侧选择一条 Agent 对话以查看完整人机对话正文并绑定至任务。
-        </div>
-      </section>
+        <section v-else class="card agent-detail-body agent-empty-state">
+          <div class="muted" style="text-align: center; font-size: 13.5px">
+            从左侧选择一条 Agent 对话以查看完整人机对话正文并绑定至任务。
+          </div>
+        </section>
+      </div>
     </div>
 
     <!-- Modal: Scan Node Conversations -->
@@ -902,33 +995,210 @@ function formatTime(ts?: string): string {
 </template>
 
 <style scoped>
-.filter-bar {
-  display: grid;
-  grid-template-columns: 240px 210px 1fr auto;
-  gap: 8px;
+.agents-root {
+  display: flex;
+  flex-direction: column;
 }
 .agents-layout {
   display: grid;
-  grid-template-columns: 360px minmax(0, 1fr);
-  gap: 14px;
-  align-items: start;
+  grid-template-columns: 350px minmax(0, 1fr);
+  gap: 18px;
+  height: calc(100vh - 98px);
+  align-items: stretch;
 }
 .list-pane {
-  max-height: calc(100vh - 230px);
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: visible;
+  border: 1px solid var(--hairline);
+}
+.sidebar-top-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--hairline);
+}
+.sidebar-tabs {
+  display: inline-flex;
+  gap: 4px;
+}
+.sidebar-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: transparent;
+  border: none;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.sidebar-tab-btn:hover {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+.sidebar-tab-btn.active {
+  background: var(--bg-active);
+  color: var(--accent-primary);
+  font-weight: 600;
+}
+.sidebar-tab-count {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.sidebar-tab-btn.active .sidebar-tab-count {
+  background: color-mix(in srgb, var(--accent-primary) 18%, transparent);
+  color: var(--accent-primary);
+}
+.agent-dropdown-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 40;
+  min-width: 210px;
+  padding: 5px;
+  gap: 2px;
+  border: 1px solid var(--hairline-strong);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+}
+.agent-menu-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  text-align: left;
+  padding: 7px 10px;
+  font-size: 12.5px;
+}
+.batch-bar {
+  justify-content: space-between;
+  gap: 6px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--hairline);
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+.threads-scroll {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 2px;
+}
+.thread-row-action {
+  opacity: 0.35;
+  transition: opacity 0.14s ease;
+}
+.thread-item:hover .thread-row-action {
+  opacity: 1;
 }
 .detail-pane {
   min-width: 0;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.agent-detail-header {
+  flex-shrink: 0;
+  padding: 14px 18px 0;
+  border: 1px solid var(--hairline);
+}
+.agent-bind-row {
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+}
+.agent-subtabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--hairline);
+  padding-top: 4px;
+}
+.agent-subtabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.detail-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 6px 6px 0 0;
+  cursor: pointer;
+}
+.detail-tab-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-subtle);
+}
+.detail-tab-btn.active {
+  color: var(--accent-primary);
+  border-bottom-color: var(--accent-primary);
+  font-weight: 600;
+}
+.detail-tab-badge {
+  font-size: 11px;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.detail-tab-btn.active .detail-tab-badge {
+  background: color-mix(in srgb, var(--accent-primary) 14%, transparent);
+  color: var(--accent-primary);
+}
+.agent-detail-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--hairline);
+}
+.agent-empty-state {
+  align-items: center;
+  justify-content: center;
+  padding: 40px;
 }
 .thread-item {
   border: none;
   border-bottom: 1px solid var(--hairline);
   border-radius: 8px;
-  padding: 12px 12px;
+  padding: 10px 10px;
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
   background: transparent;
   transition: background 0.14s ease;
 }
@@ -940,12 +1210,13 @@ function formatTime(ts?: string): string {
 }
 .thread-title {
   font-weight: 500;
-  font-size: 14px;
+  font-size: 13.5px;
   line-height: 1.45;
+  word-break: break-word;
 }
 .mono-ellipsis {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 11.5px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -958,13 +1229,15 @@ function formatTime(ts?: string): string {
 }
 .sub-card {
   background: var(--bg-surface);
-  border: none;
+  border: 1px solid var(--hairline);
   border-radius: 10px;
   padding: 14px 16px;
 }
 .messages-stream {
-  max-height: calc(100vh - 360px);
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding-right: 4px;
   gap: 12px;
 }
@@ -1120,9 +1393,19 @@ function formatTime(ts?: string): string {
   white-space: pre;
 }
 @media (max-width: 960px) {
-  .filter-bar,
   .agents-layout {
     grid-template-columns: 1fr;
+    height: auto;
+  }
+  .list-pane,
+  .detail-pane,
+  .agent-detail-body {
+    height: auto;
+    overflow: visible;
+  }
+  .threads-scroll,
+  .messages-stream {
+    overflow: visible;
   }
 }
 </style>
