@@ -766,6 +766,8 @@ export interface ReportConfig {
   period_type: 'daily' | 'weekly' | 'custom' | string
   period_rule?: ReportPeriodRule | null
   sources: string[]
+  exclude_task_ids?: string[]
+  exclude_tags?: string[]
   template: string
   llm_profile_id: string
   verify_facts: boolean

@@ -53,19 +53,21 @@ type ReportPeriodRule struct {
 }
 
 type ReportConfig struct {
-	ID           string            `json:"id"`
-	Name         string            `json:"name"`
-	PeriodType   string            `json:"period_type"` // "daily" | "weekly" | "custom"
-	PeriodRule   *ReportPeriodRule `json:"period_rule,omitempty"`
-	Sources      []string          `json:"sources"` // "tasks" | "commits" | "remote_links" | "agent_threads" | "knowledge"
-	Template     string            `json:"template"`
-	LLMProfileID string            `json:"llm_profile_id"`
-	VerifyFacts  bool              `json:"verify_facts"`
-	CronExpr     string            `json:"cron_expr"`
-	BotRole      string            `json:"bot_role"`
-	Enabled      bool              `json:"enabled"`
-	CreatedAt    time.Time         `json:"created_at"`
-	UpdatedAt    time.Time         `json:"updated_at"`
+	ID             string            `json:"id"`
+	Name           string            `json:"name"`
+	PeriodType     string            `json:"period_type"` // "daily" | "weekly" | "custom"
+	PeriodRule     *ReportPeriodRule `json:"period_rule,omitempty"`
+	Sources        []string          `json:"sources"` // "tasks" | "commits" | "remote_links" | "agent_threads" | "knowledge"
+	ExcludeTaskIDs []string          `json:"exclude_task_ids,omitempty"`
+	ExcludeTags    []string          `json:"exclude_tags,omitempty"`
+	Template       string            `json:"template"`
+	LLMProfileID   string            `json:"llm_profile_id"`
+	VerifyFacts    bool              `json:"verify_facts"`
+	CronExpr       string            `json:"cron_expr"`
+	BotRole        string            `json:"bot_role"`
+	Enabled        bool              `json:"enabled"`
+	CreatedAt      time.Time         `json:"created_at"`
+	UpdatedAt      time.Time         `json:"updated_at"`
 }
 
 type ReportEvidenceSummary struct {

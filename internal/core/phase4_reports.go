@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -38,16 +39,18 @@ const DefaultReportTemplate = `### 📊 {{title}}
 `
 
 type ReportConfigInput struct {
-	Name         string                   `json:"name"`
-	PeriodType   string                   `json:"period_type"`
-	PeriodRule   *domain.ReportPeriodRule `json:"period_rule,omitempty"`
-	Sources      []string                 `json:"sources"`
-	Template     string                   `json:"template"`
-	LLMProfileID string                   `json:"llm_profile_id"`
-	VerifyFacts  *bool                    `json:"verify_facts"`
-	CronExpr     string                   `json:"cron_expr"`
-	BotRole      string                   `json:"bot_role"`
-	Enabled      *bool                    `json:"enabled"`
+	Name           string                   `json:"name"`
+	PeriodType     string                   `json:"period_type"`
+	PeriodRule     *domain.ReportPeriodRule `json:"period_rule,omitempty"`
+	Sources        []string                 `json:"sources"`
+	ExcludeTaskIDs []string                 `json:"exclude_task_ids"`
+	ExcludeTags    []string                 `json:"exclude_tags"`
+	Template       string                   `json:"template"`
+	LLMProfileID   string                   `json:"llm_profile_id"`
+	VerifyFacts    *bool                    `json:"verify_facts"`
+	CronExpr       string                   `json:"cron_expr"`
+	BotRole        string                   `json:"bot_role"`
+	Enabled        *bool                    `json:"enabled"`
 }
 
 type GenerateReportInput struct {
@@ -57,6 +60,8 @@ type GenerateReportInput struct {
 	PeriodStart     string   `json:"period_start"`      // YYYY-MM-DD
 	PeriodEnd       string   `json:"period_end"`        // YYYY-MM-DD
 	Sources         []string `json:"sources"`
+	ExcludeTaskIDs  []string `json:"exclude_task_ids,omitempty"`
+	ExcludeTags     []string `json:"exclude_tags,omitempty"`
 	Template        string   `json:"template"`
 	LLMProfileID    string   `json:"llm_profile_id"`
 	VerifyFacts     *bool    `json:"verify_facts"`
@@ -105,17 +110,19 @@ func (s *Service) CreateReportConfig(ctx context.Context, in ReportConfigInput) 
 		periodRule = normalizeReportPeriodRule(in.PeriodRule)
 	}
 	return store.CreateReportConfig(ctx, domain.ReportConfig{
-		ID:           "rpt-" + uuid.NewString()[:8],
-		Name:         name,
-		PeriodType:   periodType,
-		PeriodRule:   periodRule,
-		Sources:      sources,
-		Template:     tpl,
-		LLMProfileID: strings.TrimSpace(in.LLMProfileID),
-		VerifyFacts:  verifyFacts,
-		CronExpr:     cronExpr,
-		BotRole:      strings.TrimSpace(in.BotRole),
-		Enabled:      enabled,
+		ID:             "rpt-" + uuid.NewString()[:8],
+		Name:           name,
+		PeriodType:     periodType,
+		PeriodRule:     periodRule,
+		Sources:        sources,
+		ExcludeTaskIDs: cleanStrings(in.ExcludeTaskIDs),
+		ExcludeTags:    cleanStrings(in.ExcludeTags),
+		Template:       tpl,
+		LLMProfileID:   strings.TrimSpace(in.LLMProfileID),
+		VerifyFacts:    verifyFacts,
+		CronExpr:       cronExpr,
+		BotRole:        strings.TrimSpace(in.BotRole),
+		Enabled:        enabled,
 	})
 }
 
@@ -138,6 +145,12 @@ func (s *Service) UpdateReportConfig(ctx context.Context, id string, in ReportCo
 		}
 		if len(in.Sources) > 0 {
 			c.Sources = normalizeReportSources(in.Sources)
+		}
+		if in.ExcludeTaskIDs != nil {
+			c.ExcludeTaskIDs = cleanStrings(in.ExcludeTaskIDs)
+		}
+		if in.ExcludeTags != nil {
+			c.ExcludeTags = cleanStrings(in.ExcludeTags)
 		}
 		if strings.TrimSpace(in.Template) != "" {
 			c.Template = in.Template
@@ -302,9 +315,56 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 	}
 
 	allTasks, _ := store.ListTasks(ctx, storage.TaskFilter{IncludeArchived: true})
+	excludeTaskIDs := cfg.ExcludeTaskIDs
+	if in.ExcludeTaskIDs != nil {
+		excludeTaskIDs = in.ExcludeTaskIDs
+	}
+	excludeTags := cfg.ExcludeTags
+	if in.ExcludeTags != nil {
+		excludeTags = in.ExcludeTags
+	}
+	excludedTaskIDSet := map[string]bool{}
+	for _, id := range excludeTaskIDs {
+		if tid := strings.TrimSpace(id); tid != "" {
+			excludedTaskIDSet[tid] = true
+		}
+	}
+	excludedTagSet := map[string]bool{}
+	for _, tg := range excludeTags {
+		if norm := strings.ToLower(strings.TrimSpace(tg)); norm != "" {
+			excludedTagSet[norm] = true
+		}
+	}
+	isTaskExcluded := func(t domain.Task) bool {
+		if excludedTaskIDSet[t.ID] {
+			return true
+		}
+		for _, tg := range t.Tags {
+			if excludedTagSet[strings.ToLower(strings.TrimSpace(tg))] {
+				return true
+			}
+		}
+		return false
+	}
+	effectiveExcludedTaskIDs := map[string]bool{}
+	for _, t := range allTasks {
+		if isTaskExcluded(t) {
+			effectiveExcludedTaskIDs[t.ID] = true
+		}
+	}
+
 	var taskLines, blockedIdleLines, commitLines, remoteLines, linkedThreadLines, extRunLines []string
 	seenSHAs := map[string]bool{}
 	seenRemoteKeys := map[string]bool{}
+	seenKnownRemoteKeys := map[string]bool{}
+	addKnownRemoteKey := func(k string) {
+		k = strings.TrimSpace(k)
+		if k == "" || seenKnownRemoteKeys[k] {
+			return
+		}
+		seenKnownRemoteKeys[k] = true
+		evidence.KnownRemoteKeys = append(evidence.KnownRemoteKeys, k)
+	}
 	seenLinkedThreadIDs := map[string]bool{}
 
 	// Collect in-period external agent runs (e.g. Multica) upfront so linked runs
@@ -313,6 +373,9 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 	var inPeriodExtRuns []domain.ExternalRun
 	if allExtRuns, err := store.ListExternalRuns(ctx, storage.ExternalRunFilter{Limit: 300}); err == nil {
 		for _, er := range allExtRuns {
+			if er.TaskID != "" && effectiveExcludedTaskIDs[er.TaskID] {
+				continue
+			}
 			dStart := localDateOfRFC3339(er.StartedAt, er.CreatedAt)
 			dComp := localDateOfRFC3339(er.CompletedAt, time.Time{})
 			if !dateInRange(dStart, startDate, endDate) && (dComp == "" || !dateInRange(dComp, startDate, endDate)) {
@@ -322,16 +385,20 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 			if er.TaskID != "" {
 				extRunsByTask[er.TaskID] = append(extRunsByTask[er.TaskID], er)
 			}
-			if er.ExternalKey != "" {
-				evidence.KnownRemoteKeys = append(evidence.KnownRemoteKeys, er.ExternalKey)
-			}
-			if er.ParentKey != "" {
-				evidence.KnownRemoteKeys = append(evidence.KnownRemoteKeys, er.ParentKey)
-			}
+			addKnownRemoteKey(er.ExternalKey)
+			addKnownRemoteKey(er.ParentKey)
 		}
 	}
 
 	for _, t := range allTasks {
+		if effectiveExcludedTaskIDs[t.ID] {
+			if detail, err := s.GetTaskDetail(ctx, t.ID); err == nil {
+				for _, th := range detail.AgentThreads {
+					seenLinkedThreadIDs[th.ID] = true
+				}
+			}
+			continue
+		}
 		detail, err := s.GetTaskDetail(ctx, t.ID)
 		if err != nil {
 			continue
@@ -342,6 +409,12 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 				inPeriodProg = append(inPeriodProg, p)
 			}
 		}
+		sort.SliceStable(inPeriodProg, func(i, j int) bool {
+			if inPeriodProg[i].OccurredOn != inPeriodProg[j].OccurredOn {
+				return inPeriodProg[i].OccurredOn < inPeriodProg[j].OccurredOn
+			}
+			return inPeriodProg[i].CreatedAt.Before(inPeriodProg[j].CreatedAt)
+		})
 		var inPeriodCommits []domain.CommitLink
 		for _, c := range detail.Commits {
 			if strings.TrimSpace(c.SupersededBy) != "" {
@@ -371,6 +444,27 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 				evidence.ProgressCount += len(inPeriodProg)
 				evidence.KnownTaskTitles = append(evidence.KnownTaskTitles, t.Title)
 				line := fmt.Sprintf("- **[%s] %s**（优先级：%s）", t.Status, t.Title, t.Priority)
+				if snap := detail.Task.LiveSnapshot; snap != nil {
+					var snapParts []string
+					if sSum := strings.TrimSpace(snap.Summary); sSum != "" {
+						snapParts = append(snapParts, "摘要："+truncateRunes(strings.ReplaceAll(sSum, "\n", " "), 260))
+					}
+					if len(snap.CompletedItems) > 0 {
+						snapParts = append(snapParts, "已闭环："+strings.Join(snap.CompletedItems, "；"))
+					}
+					if len(snap.PendingItems) > 0 {
+						snapParts = append(snapParts, "待收尾："+strings.Join(snap.PendingItems, "；"))
+					}
+					if len(snap.Blockers) > 0 {
+						snapParts = append(snapParts, "当前阻塞："+strings.Join(snap.Blockers, "；"))
+					}
+					if len(snap.NextActions) > 0 {
+						snapParts = append(snapParts, "下一步："+strings.Join(snap.NextActions, "；"))
+					}
+					if len(snapParts) > 0 {
+						line += fmt.Sprintf("\n  - 【当前最新全景态（最高优先级事实基准，若与早期进展冲突以此为准）】%s", strings.Join(snapParts, " ｜ "))
+					}
+				}
 				if t.Blocker != "" {
 					line += fmt.Sprintf("\n  - 阻塞：%s", t.Blocker)
 				}
@@ -440,12 +534,13 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 				}
 				seenRemoteKeys[rl.RemoteKey] = true
 				evidence.RemoteLinksCount++
-				evidence.KnownRemoteKeys = append(evidence.KnownRemoteKeys, rl.RemoteKey)
+				addKnownRemoteKey(rl.RemoteKey)
 				remoteLines = append(remoteLines, fmt.Sprintf("- [%s] `%s` %s（状态：%s · 关联任务：%s）",
 					rl.RemoteKind, rl.RemoteKey, rl.Title, rl.RemoteState, t.Title))
 			}
 			// Include current live status of cross-period remote links explicitly
-			// referenced by this task's in-period progress or commits.
+			// referenced by this task's in-period progress or commits, marked clearly
+			// as historical context so LLM does not double-count them as new deliveries.
 			if taskActiveInPeriod && (len(inPeriodProg) > 0 || len(inPeriodCommits) > 0) {
 				refCorpus := buildTaskPeriodRefCorpus(inPeriodProg, inPeriodCommits)
 				for _, rl := range detail.RemoteLinks {
@@ -457,8 +552,8 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 					}
 					seenRemoteKeys[rl.RemoteKey] = true
 					evidence.RemoteLinksCount++
-					evidence.KnownRemoteKeys = append(evidence.KnownRemoteKeys, rl.RemoteKey)
-					remoteLines = append(remoteLines, fmt.Sprintf("- [%s] `%s` %s（跨周期引用 · 当前最新状态：%s · 关联任务：%s）",
+					addKnownRemoteKey(rl.RemoteKey)
+					remoteLines = append(remoteLines, fmt.Sprintf("- [%s] `%s` %s（跨周期引用，非本周期新建/合入 · 当前最新状态：%s · 关联任务：%s；仅作状态核对，勿作为本周期新成果重复列报）",
 						rl.RemoteKind, rl.RemoteKey, rl.Title, rl.RemoteState, t.Title))
 				}
 			}
@@ -488,7 +583,7 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 			threads, _ := store.ListAgentThreads(ctx, storage.AgentThreadFilter{Limit: 100})
 			var lines []string
 			for _, th := range threads {
-				if th.Ignored || th.MessageCount < 4 {
+				if th.Ignored || th.MessageCount < 4 || seenLinkedThreadIDs[th.ID] {
 					continue
 				}
 				snippet, activeDays, ok := extractThreadPeriodHighlights(ctx, store, th, startDate, endDate, 4, 260, 900)
@@ -696,7 +791,7 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 	factCheck := domain.FactCheckResult{Enabled: verifyFacts, Passed: true}
 	if verifyFacts {
 		s.startReportJobStep(jobID, "verify", 90, "核对工单号、提交哈希与任务标题…")
-		factCheck = verifyReportFacts(renderedMD, evidence)
+		factCheck = verifyReportFacts(renderedMD, evidence, evidenceMD)
 		if factCheck.Passed {
 			s.finishReportJobStep(jobID, "verify", "done", 94, fmt.Sprintf("核验通过（已验证 %d 项）", factCheck.VerifiedItems))
 		} else {
@@ -771,24 +866,56 @@ func (s *Service) DispatchReportSnapshot(ctx context.Context, snapshotID, botID,
 }
 
 var (
-	reIssueKey  = regexp.MustCompile(`\b[A-Z][A-Z0-9_]{1,10}-\d+\b`)
-	reCommitSHA = regexp.MustCompile("`([0-9a-f]{7,40})`")
+	reIssueKey     = regexp.MustCompile(`\b[A-Z][A-Z0-9_]{1,10}-\d+\b`)
+	reCommitSHA    = regexp.MustCompile("`([0-9a-f]{7,40})`")
+	reEvidenceHex  = regexp.MustCompile(`\b([0-9a-f]{7,40})\b`)
 )
 
-func verifyReportFacts(markdown string, ev domain.ReportEvidenceSummary) domain.FactCheckResult {
+func verifyReportFacts(markdown string, ev domain.ReportEvidenceSummary, evidenceCorpus ...string) domain.FactCheckResult {
 	res := domain.FactCheckResult{Enabled: true, Passed: true}
 	knownKeys := map[string]bool{}
 	for _, k := range ev.KnownRemoteKeys {
 		knownKeys[k] = true
+		knownKeys[strings.ToUpper(k)] = true
 	}
 	knownSHAs := map[string]bool{}
+	addKnownSHA := func(sha string) {
+		sha = strings.ToLower(strings.TrimSpace(sha))
+		if len(sha) < 7 {
+			return
+		}
+		knownSHAs[sha] = true
+		if len(sha) > 8 {
+			knownSHAs[sha[:8]] = true
+		}
+		if len(sha) > 7 {
+			knownSHAs[sha[:7]] = true
+		}
+	}
 	for _, sha := range ev.KnownCommitSHAs {
-		knownSHAs[strings.ToLower(sha)] = true
+		addKnownSHA(sha)
+	}
+	// Also whitelist entity keys & commit SHAs genuinely present in the collected
+	// evidence corpus (progress entries, live snapshots, agent threads, external runs)
+	// so legitimate references are not falsely flagged while hallucinated IDs still fail.
+	for _, corpus := range evidenceCorpus {
+		if strings.TrimSpace(corpus) == "" {
+			continue
+		}
+		for _, k := range reIssueKey.FindAllString(corpus, -1) {
+			knownKeys[k] = true
+			knownKeys[strings.ToUpper(k)] = true
+		}
+		for _, m := range reEvidenceHex.FindAllStringSubmatch(strings.ToLower(corpus), -1) {
+			if len(m) >= 2 {
+				addKnownSHA(m[1])
+			}
+		}
 	}
 
 	seenWarn := map[string]bool{}
 	for _, k := range reIssueKey.FindAllString(markdown, -1) {
-		if knownKeys[k] {
+		if knownKeys[k] || knownKeys[strings.ToUpper(k)] {
 			res.VerifiedItems++
 		} else if !seenWarn["key:"+k] {
 			seenWarn["key:"+k] = true
@@ -801,7 +928,8 @@ func verifyReportFacts(markdown string, ev domain.ReportEvidenceSummary) domain.
 		if len(short) > 8 {
 			short = short[:8]
 		}
-		if knownSHAs[sha] || knownSHAs[short] {
+		short7 := sha[:7]
+		if knownSHAs[sha] || knownSHAs[short] || knownSHAs[short7] {
 			res.VerifiedItems++
 		} else if !seenWarn["sha:"+short] {
 			seenWarn["sha:"+short] = true
@@ -855,7 +983,7 @@ func buildReportSynthesisPrompt(isCustomTemplate bool, rawTpl, title, startDate,
 			"1. 严格保留模板中的固定抬头、章节结构、标题格式、编号样式与行文语气，禁止改写为默认卡片式结构或增删固定抬头内容。\n"+
 			"2. 所有动态内容必须完全来源于下方【本周期事实证据】，严禁编造任何未出现在证据中的项目、版本号、提交哈希、工单号、量化数字或现场验收结论；严格区分「本地测试通过」「已提交/已合并」与「已完成现场验证」。\n"+
 			"3. 严格执行模板中标注的可选章节与裁剪规则（如无阻断时省略问题小节、无对应进展时省略专项并顺延编号）；输出最终正文时不要残留模板注释、编写说明或未替换占位符，也不要在整篇输出外层包裹 ```markdown 代码块。\n"+
-			"4. 若任务的静态「登记下一步」与本周期最新日期的进展或最新 MR/工单状态存在冲突，以最新日期的进展和最新状态为准；「持续阻塞项」小节仅用于填写工作问题/阻塞，严禁将其描述为本周完成工作。\n\n"+
+			"4. 严格执行「新态覆写旧态」原则：同一事项在周期内出现多条按日进展时，必须以任务的「当前最新全景态」、较晚日期进展以及最新 MR/工单状态为准覆写早期中间态，严禁在同一份报告中同时写出前半周的“尚未提交/阻塞”与后半周的“已提交/已关闭”造成前后矛盾；标注为「历史关联」的跨周期旧 MR/工单仅作背景核对，严禁作为本周期新交付成果重复列报；「持续阻塞项」小节仅用于填写工作问题/阻塞，严禁将其描述为本周完成工作。\n\n"+
 			"--- 目标输出模板 ---\n%s\n\n"+
 			"--- 本周期事实证据（%s ~ %s） ---\n%s",
 		tplSpec, startDate, endDate, evidenceMD)

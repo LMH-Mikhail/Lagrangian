@@ -203,8 +203,8 @@ func scanLLMProfile(row mcpRowScanner) (domain.LLMProfile, error) {
 
 func (s *Store) ListReportConfigs(ctx context.Context) ([]domain.ReportConfig, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, period_type, period_rule_json, sources_json, template, llm_profile_id,
-		       verify_facts, cron_expr, bot_role, enabled, created_at, updated_at
+		SELECT id, name, period_type, period_rule_json, sources_json, exclude_task_ids_json, exclude_tags_json,
+		       template, llm_profile_id, verify_facts, cron_expr, bot_role, enabled, created_at, updated_at
 		FROM report_configs ORDER BY created_at ASC
 	`)
 	if err != nil {
@@ -224,8 +224,8 @@ func (s *Store) ListReportConfigs(ctx context.Context) ([]domain.ReportConfig, e
 
 func (s *Store) GetReportConfig(ctx context.Context, id string) (domain.ReportConfig, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, period_type, period_rule_json, sources_json, template, llm_profile_id,
-		       verify_facts, cron_expr, bot_role, enabled, created_at, updated_at
+		SELECT id, name, period_type, period_rule_json, sources_json, exclude_task_ids_json, exclude_tags_json,
+		       template, llm_profile_id, verify_facts, cron_expr, bot_role, enabled, created_at, updated_at
 		FROM report_configs WHERE id = ?
 	`, id)
 	c, err := scanReportConfig(row)
@@ -248,12 +248,13 @@ func (s *Store) CreateReportConfig(ctx context.Context, c domain.ReportConfig) (
 	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO report_configs (
-			id, name, period_type, period_rule_json, sources_json, template, llm_profile_id,
-			verify_facts, cron_expr, bot_role, enabled, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			id, name, period_type, period_rule_json, sources_json, exclude_task_ids_json, exclude_tags_json,
+			template, llm_profile_id, verify_facts, cron_expr, bot_role, enabled, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
-		c.ID, c.Name, c.PeriodType, periodRuleJSON, marshalJSON(c.Sources, "[]"), c.Template, c.LLMProfileID,
-		boolToInt(c.VerifyFacts), c.CronExpr, c.BotRole, boolToInt(c.Enabled),
+		c.ID, c.Name, c.PeriodType, periodRuleJSON, marshalJSON(c.Sources, "[]"),
+		marshalJSON(c.ExcludeTaskIDs, "[]"), marshalJSON(c.ExcludeTags, "[]"),
+		c.Template, c.LLMProfileID, boolToInt(c.VerifyFacts), c.CronExpr, c.BotRole, boolToInt(c.Enabled),
 		c.CreatedAt.UTC().Format(time.RFC3339Nano),
 		c.UpdatedAt.UTC().Format(time.RFC3339Nano),
 	)
@@ -278,12 +279,13 @@ func (s *Store) UpdateReportConfig(ctx context.Context, id string, fn func(*doma
 	}
 	_, err = s.db.ExecContext(ctx, `
 		UPDATE report_configs
-		SET name = ?, period_type = ?, period_rule_json = ?, sources_json = ?, template = ?, llm_profile_id = ?,
-		    verify_facts = ?, cron_expr = ?, bot_role = ?, enabled = ?, updated_at = ?
+		SET name = ?, period_type = ?, period_rule_json = ?, sources_json = ?, exclude_task_ids_json = ?, exclude_tags_json = ?,
+		    template = ?, llm_profile_id = ?, verify_facts = ?, cron_expr = ?, bot_role = ?, enabled = ?, updated_at = ?
 		WHERE id = ?
 	`,
-		c.Name, c.PeriodType, periodRuleJSON, marshalJSON(c.Sources, "[]"), c.Template, c.LLMProfileID,
-		boolToInt(c.VerifyFacts), c.CronExpr, c.BotRole, boolToInt(c.Enabled),
+		c.Name, c.PeriodType, periodRuleJSON, marshalJSON(c.Sources, "[]"),
+		marshalJSON(c.ExcludeTaskIDs, "[]"), marshalJSON(c.ExcludeTags, "[]"),
+		c.Template, c.LLMProfileID, boolToInt(c.VerifyFacts), c.CronExpr, c.BotRole, boolToInt(c.Enabled),
 		c.UpdatedAt.UTC().Format(time.RFC3339Nano), c.ID,
 	)
 	if err != nil {
@@ -388,11 +390,11 @@ func (s *Store) DeleteReportSnapshot(ctx context.Context, id string) error {
 
 func scanReportConfig(row mcpRowScanner) (domain.ReportConfig, error) {
 	var c domain.ReportConfig
-	var periodRuleRaw, sourcesRaw, createdRaw, updatedRaw string
+	var periodRuleRaw, sourcesRaw, excludeTaskIDsRaw, excludeTagsRaw, createdRaw, updatedRaw string
 	var verifyFacts, enabled int
 	if err := row.Scan(
-		&c.ID, &c.Name, &c.PeriodType, &periodRuleRaw, &sourcesRaw, &c.Template, &c.LLMProfileID,
-		&verifyFacts, &c.CronExpr, &c.BotRole, &enabled, &createdRaw, &updatedRaw,
+		&c.ID, &c.Name, &c.PeriodType, &periodRuleRaw, &sourcesRaw, &excludeTaskIDsRaw, &excludeTagsRaw,
+		&c.Template, &c.LLMProfileID, &verifyFacts, &c.CronExpr, &c.BotRole, &enabled, &createdRaw, &updatedRaw,
 	); err != nil {
 		return domain.ReportConfig{}, err
 	}
@@ -403,6 +405,8 @@ func scanReportConfig(row mcpRowScanner) (domain.ReportConfig, error) {
 		}
 	}
 	c.Sources = unmarshalStringSlice(sourcesRaw)
+	c.ExcludeTaskIDs = unmarshalStringSlice(excludeTaskIDsRaw)
+	c.ExcludeTags = unmarshalStringSlice(excludeTagsRaw)
 	c.VerifyFacts = verifyFacts != 0
 	c.Enabled = enabled != 0
 	c.CreatedAt = parseTime(createdRaw)

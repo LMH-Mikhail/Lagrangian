@@ -815,6 +815,8 @@ export const api = {
     period_type: string
     period_rule?: import('../types/models').ReportPeriodRule | null
     sources: string[]
+    exclude_task_ids?: string[]
+    exclude_tags?: string[]
     template?: string
     llm_profile_id?: string
     verify_facts?: boolean

@@ -14,6 +14,7 @@ import type {
   ReportGenerationStep,
   ReportPeriodRule,
   ReportSnapshot,
+  Task,
 } from '../types/models'
 
 const emit = defineEmits<{
@@ -228,6 +229,8 @@ const dispatchTarget = reactive({
   role: 'report',
 })
 
+const allTasks = ref<Task[]>([])
+
 const configForm = reactive({
   name: '',
   period_type: 'daily',
@@ -237,6 +240,8 @@ const configForm = reactive({
   period_start_weekday: 1,
   period_end_weekday: 6,
   sources: ['tasks', 'commits', 'remote_links', 'agent_threads'] as string[],
+  exclude_task_ids: [] as string[],
+  exclude_tags_text: '',
   template: '',
   llm_profile_id: '',
   verify_facts: true,
@@ -350,18 +355,20 @@ async function pollReportJobs() {
 
 async function loadAll() {
   try {
-    const [cfgRes, snapRes, llmRes, botRes, jobRes] = await Promise.all([
+    const [cfgRes, snapRes, llmRes, botRes, jobRes, taskRes] = await Promise.all([
       api.listReportConfigs(),
       api.listReportSnapshots('', 30),
       api.listLLMProfiles().catch(() => ({ profiles: [] as LLMProfile[] })),
       api.listBots().catch(() => ({ bots: [] as BotInstance[] })),
       api.listReportJobs(15).catch(() => ({ jobs: [] as ReportGenerationJob[] })),
+      api.listTasks({ include_archived: false }).catch(() => ({ tasks: [] as Task[] })),
     ])
     configs.value = cfgRes.configs || []
     snapshots.value = snapRes.snapshots || []
     llmProfiles.value = llmRes.profiles || []
     bots.value = botRes.bots || []
     reportJobs.value = jobRes.jobs || []
+    allTasks.value = taskRes.tasks || []
     for (const j of reportJobs.value) {
       if (j.status === 'running') {
         trackedRunningIds.value = { ...trackedRunningIds.value, [j.id]: true }
@@ -388,6 +395,15 @@ function toggleSource(key: string) {
   }
 }
 
+function toggleExcludeTask(taskId: string) {
+  const idx = configForm.exclude_task_ids.indexOf(taskId)
+  if (idx >= 0) {
+    configForm.exclude_task_ids.splice(idx, 1)
+  } else {
+    configForm.exclude_task_ids.push(taskId)
+  }
+}
+
 function startEditConfig(c: ReportConfig) {
   editingConfigId.value = c.id
   configForm.name = c.name
@@ -398,6 +414,8 @@ function startEditConfig(c: ReportConfig) {
   configForm.period_start_weekday = c.period_rule?.start_weekday || 1
   configForm.period_end_weekday = c.period_rule?.end_weekday ?? 6
   configForm.sources = [...(c.sources || [])]
+  configForm.exclude_task_ids = [...(c.exclude_task_ids || [])]
+  configForm.exclude_tags_text = (c.exclude_tags || []).join(', ')
   configForm.template = c.template || ''
   configForm.llm_profile_id = c.llm_profile_id || ''
   configForm.verify_facts = c.verify_facts
@@ -416,6 +434,8 @@ function resetConfigForm() {
   configForm.period_start_weekday = 1
   configForm.period_end_weekday = 6
   configForm.sources = ['tasks', 'commits', 'remote_links', 'agent_threads']
+  configForm.exclude_task_ids = []
+  configForm.exclude_tags_text = ''
   configForm.template = ''
   configForm.llm_profile_id = ''
   configForm.verify_facts = true
@@ -430,11 +450,17 @@ async function createConfig() {
     return
   }
   try {
+    const excludeTags = configForm.exclude_tags_text
+      .split(/[,，;\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
     const body = {
       name: configForm.name.trim(),
       period_type: configForm.period_type,
       period_rule: buildCurrentPeriodRule(),
       sources: [...configForm.sources],
+      exclude_task_ids: [...configForm.exclude_task_ids],
+      exclude_tags: excludeTags,
       template: configForm.template.trim(),
       llm_profile_id: configForm.llm_profile_id,
       verify_facts: configForm.verify_facts,
@@ -734,6 +760,40 @@ async function copyMarkdown() {
               <label class="row" style="cursor: pointer; font-size: 13px">
                 <input v-model="configForm.verify_facts" type="checkbox" style="width: auto" />
                 <span>开启事实核验（检查工单号与提交记录是否真实存在）</span>
+              </label>
+              <div class="stack" style="gap: 6px">
+                <span class="muted" style="font-size: 12.5px">
+                  排除以下任务（不计入本报告，已选 {{ configForm.exclude_task_ids.length }} 项）：
+                </span>
+                <div
+                  v-if="allTasks.length"
+                  style="display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 6px; max-height: 150px; overflow-y: auto; padding: 8px; border: 1px solid var(--hairline); border-radius: 8px; background: var(--bg-canvas)"
+                >
+                  <label
+                    v-for="tk in allTasks"
+                    :key="tk.id"
+                    class="row"
+                    style="cursor: pointer; font-size: 12px; gap: 6px"
+                  >
+                    <input
+                      type="checkbox"
+                      :checked="configForm.exclude_task_ids.includes(tk.id)"
+                      style="width: auto"
+                      @change="toggleExcludeTask(tk.id)"
+                    />
+                    <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap" :title="tk.title">
+                      {{ tk.title }}
+                    </span>
+                  </label>
+                </div>
+              </div>
+              <label class="field">
+                <span>排除任务标签（可选，逗号分隔，如 internal, personal）</span>
+                <input
+                  v-model="configForm.exclude_tags_text"
+                  type="text"
+                  placeholder="例如：internal, personal, research"
+                />
               </label>
               <label class="field">
                 <span>自定义 Markdown 格式模板（留空使用标准模板）</span>

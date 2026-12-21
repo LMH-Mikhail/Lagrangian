@@ -492,3 +492,114 @@ func TestGenerateReportExtractsMultiDayHighlightsFromLongRunningThread(t *testin
 		t.Fatalf("unlinked noise thread leaked into report:\n%s", snap.RenderedMD)
 	}
 }
+
+func TestReportExcludeFilterLiveSnapshotAndFactCheckCorpus(t *testing.T) {
+	ctx := context.Background()
+	svc := setupAutoLinkTestService(t)
+	store, _, err := svc.requireStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Task 1: kept product task with LiveSnapshot and progress containing non-Jira IDs & deploy SHA
+	prodTask, err := svc.CreateTask(ctx, CreateTaskInput{
+		Title:  "产品适配任务",
+		Status: "in_progress",
+		Tags:   []string{"product"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveTaskLiveSnapshot(ctx, prodTask.ID, domain.TaskLiveSnapshot{
+		Summary:        "已完成全部验证",
+		CompletedItems: []string{"合入最终修复提交", "完成 TC-005875 与 E2E-3 验证"},
+		PendingItems:   []string{},
+		Blockers:       []string{},
+		NextActions:    []string{"等待发布"},
+		UpdatedAt:      "2026-12-18T10:00:00Z",
+	}, "等待发布", "", "", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddProgress(ctx, prodTask.ID, AddProgressInput{
+		OccurredOn: "2026-12-16",
+		Title:      "实测进展",
+		Body:       "在测试环境部署镜像 `020de526d` 完成验证，TC-005875 与 E2E-3 均已核实。",
+		Source:     "manual",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Task 2: excluded by explicit task ID (internal tooling)
+	toolTask, err := svc.CreateTask(ctx, CreateTaskInput{
+		Title:  "个人内部工具维护",
+		Status: "in_progress",
+		Tags:   []string{"tooling"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddProgress(ctx, toolTask.ID, AddProgressInput{
+		OccurredOn: "2026-12-16",
+		Title:      "修复内部工具",
+		Body:       "修复内部看板样式与同步脚本。",
+		Source:     "manual",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Task 3: excluded by tag
+	researchTask, err := svc.CreateTask(ctx, CreateTaskInput{
+		Title:  "私人技术调研",
+		Status: "in_progress",
+		Tags:   []string{"personal-research"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddProgress(ctx, researchTask.ID, AddProgressInput{
+		OccurredOn: "2026-12-16",
+		Title:      "调研笔记",
+		Body:       "阅读开源论文。",
+		Source:     "manual",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := svc.CreateReportConfig(ctx, ReportConfigInput{
+		Name:           "对外周报",
+		PeriodType:     "weekly",
+		Sources:        []string{"tasks", "commits", "remote_links"},
+		ExcludeTaskIDs: []string{toolTask.ID},
+		ExcludeTags:    []string{"personal-research"},
+	})
+	if err != nil {
+		t.Fatalf("CreateReportConfig: %v", err)
+	}
+	if len(cfg.ExcludeTaskIDs) != 1 || cfg.ExcludeTaskIDs[0] != toolTask.ID || len(cfg.ExcludeTags) != 1 {
+		t.Fatalf("expected exclude filters persisted, got %+v", cfg)
+	}
+
+	snap, err := svc.GenerateReport(ctx, GenerateReportInput{
+		ConfigID:    cfg.ID,
+		PeriodStart: "2026-12-14",
+		PeriodEnd:   "2026-12-19",
+	})
+	if err != nil {
+		t.Fatalf("GenerateReport: %v", err)
+	}
+	if !strings.Contains(snap.RenderedMD, "产品适配任务") || !strings.Contains(snap.RenderedMD, "当前最新全景态") {
+		t.Fatalf("expected product task and live snapshot in report, got:\n%s", snap.RenderedMD)
+	}
+	if strings.Contains(snap.RenderedMD, "个人内部工具维护") || strings.Contains(snap.RenderedMD, "私人技术调研") {
+		t.Fatalf("excluded tasks leaked into report:\n%s", snap.RenderedMD)
+	}
+	if !snap.FactCheck.Passed || len(snap.FactCheck.Warnings) != 0 {
+		t.Fatalf("expected zero false-positive warnings for evidence-backed TC-005875/E2E-3/020de526d, got %+v", snap.FactCheck)
+	}
+
+	// Verify truly hallucinated IDs still fail fact check
+	badCheck := verifyReportFacts("修复了 FAKE-9999 并合入 `deadbeef1`。", snap.Evidence, snap.RenderedMD)
+	if badCheck.Passed || len(badCheck.Warnings) != 2 {
+		t.Fatalf("expected 2 warnings for hallucinated IDs, got %+v", badCheck)
+	}
+}
