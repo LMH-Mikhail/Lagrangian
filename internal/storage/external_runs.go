@@ -37,12 +37,29 @@ func (s *Store) UpsertExternalRun(ctx context.Context, run domain.ExternalRun) (
 		run.RunStatus = "queued"
 	}
 
-	var existingID, existingTaskID, existingLinkSource, existingCreated string
+	var (
+		existingID, existingProvider, existingWorkspace, existingIssueID, existingKey string
+		existingParentKey, existingProject, existingAgent, existingTitle              string
+		existingIssueStatus, existingRunStatus, existingStarted, existingCompleted    string
+		existingDuration                                                              int
+		existingSummary, existingErrMsg, existingWebURL                               string
+		existingTaskID, existingLinkSource, existingCreated, existingSynced           string
+	)
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, task_id, link_source, created_at
+		SELECT id, provider, workspace_name, external_issue_id, external_key,
+		       parent_key, project_name, agent_name, title,
+		       issue_status, run_status, started_at, completed_at,
+		       duration_sec, result_summary, error_message, web_url,
+		       task_id, link_source, created_at, synced_at
 		FROM external_runs
 		WHERE connection_id = ? AND external_run_id = ?
-	`, run.ConnectionID, run.ExternalRunID).Scan(&existingID, &existingTaskID, &existingLinkSource, &existingCreated)
+	`, run.ConnectionID, run.ExternalRunID).Scan(
+		&existingID, &existingProvider, &existingWorkspace, &existingIssueID, &existingKey,
+		&existingParentKey, &existingProject, &existingAgent, &existingTitle,
+		&existingIssueStatus, &existingRunStatus, &existingStarted, &existingCompleted,
+		&existingDuration, &existingSummary, &existingErrMsg, &existingWebURL,
+		&existingTaskID, &existingLinkSource, &existingCreated, &existingSynced,
+	)
 
 	if err == nil {
 		// Preserve manual task link unconditionally, and keep an existing auto link
@@ -56,6 +73,29 @@ func (s *Store) UpsertExternalRun(ctx context.Context, run domain.ExternalRun) (
 		}
 		run.ID = existingID
 		run.CreatedAt = parseTime(existingCreated)
+
+		// Skip redundant SQLite UPDATE when all business fields are identical.
+		if existingProvider == run.Provider &&
+			existingWorkspace == run.WorkspaceName &&
+			existingIssueID == run.ExternalIssueID &&
+			existingKey == run.ExternalKey &&
+			existingParentKey == run.ParentKey &&
+			existingProject == run.ProjectName &&
+			existingAgent == run.AgentName &&
+			existingTitle == run.Title &&
+			existingIssueStatus == run.IssueStatus &&
+			existingRunStatus == run.RunStatus &&
+			existingStarted == run.StartedAt &&
+			existingCompleted == run.CompletedAt &&
+			existingDuration == run.DurationSec &&
+			existingSummary == run.ResultSummary &&
+			existingErrMsg == run.ErrorMessage &&
+			existingWebURL == run.WebURL &&
+			existingTaskID == run.TaskID &&
+			existingLinkSource == run.LinkSource {
+			run.SyncedAt = parseTime(existingSynced)
+			return run, false, nil
+		}
 
 		_, uerr := s.db.ExecContext(ctx, `
 			UPDATE external_runs
@@ -76,7 +116,7 @@ func (s *Store) UpsertExternalRun(ctx context.Context, run domain.ExternalRun) (
 		if uerr != nil {
 			return domain.ExternalRun{}, false, uerr
 		}
-		return run, false, nil
+		return run, true, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return domain.ExternalRun{}, false, err

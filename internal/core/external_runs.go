@@ -185,9 +185,10 @@ func (s *Service) SyncExternalRuns(ctx context.Context, connectionID string) (do
 		_, _ = store.UpdateConnection(ctx, conn)
 
 		res.Fetched += len(records)
+		dirtyTaskIDs := map[string]bool{}
 		for _, rec := range records {
 			taskID, linkSource := resolveAutoLinkedTask(ctx, store, activeTasks, rec)
-			saved, _, uerr := store.UpsertExternalRun(ctx, domain.ExternalRun{
+			saved, changed, uerr := store.UpsertExternalRun(ctx, domain.ExternalRun{
 				ConnectionID:    conn.ID,
 				Provider:        rec.Provider,
 				WorkspaceName:   rec.WorkspaceName,
@@ -214,20 +215,25 @@ func (s *Service) SyncExternalRuns(ctx context.Context, connectionID string) (do
 				res.Errors = append(res.Errors, fmt.Sprintf("upsert %s: %v", rec.ExternalRunID, uerr))
 				continue
 			}
-			res.Upserted++
-			if saved.TaskID != "" {
-				if saved.LinkSource == "auto" {
-					res.AutoLinked++
+			if changed {
+				res.Upserted++
+				if saved.TaskID != "" {
+					if saved.LinkSource == "auto" {
+						res.AutoLinked++
+					}
+					dirtyTaskIDs[saved.TaskID] = true
 				}
-				_, _ = s.SyncTaskDeterministicSubtasks(ctx, saved.TaskID)
 			}
+		}
+		for tid := range dirtyTaskIDs {
+			_, _ = s.SyncTaskDeterministicSubtasks(ctx, tid)
 		}
 	}
 
 	reconciled := s.reconcileCrossScopeExternalRuns(ctx, store, activeTasks)
-	if res.Fetched > 0 || len(res.Errors) > 0 || reconciled > 0 {
-		log.Printf("[external_runs] conns=%d fetched=%d upserted=%d auto_linked=%d reconciled=%d errors=%d",
-			res.Connections, res.Fetched, res.Upserted, res.AutoLinked, reconciled, len(res.Errors))
+	if res.Upserted > 0 || len(res.Errors) > 0 || reconciled > 0 {
+		log.Printf("[external_runs] conns=%d fetched=%d changed=%d unchanged=%d auto_linked=%d reconciled=%d errors=%d",
+			res.Connections, res.Fetched, res.Upserted, res.Fetched-res.Upserted, res.AutoLinked, reconciled, len(res.Errors))
 	}
 	return res, nil
 }

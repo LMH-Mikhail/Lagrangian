@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -1092,6 +1093,23 @@ func isGenericBaseBranch(branch, repoDefault string) bool {
 // MRs linked to a task, and optionally discovers and links MRs/PRs matching
 // the task's bound repository branches.
 func (s *Service) SyncTaskRemoteLinks(ctx context.Context, taskID string, discoverMRs bool) (TaskRemoteSyncResult, error) {
+	return s.syncTaskRemoteLinks(ctx, taskID, discoverMRs, false)
+}
+
+func isTerminalRemoteLink(rl domain.RemoteLink) bool {
+	cat := strings.ToLower(strings.TrimSpace(rl.StateCategory))
+	st := strings.ToLower(strings.TrimSpace(rl.RemoteState))
+	switch rl.RemoteKind {
+	case "issue":
+		return cat == "done"
+	case "merge_request":
+		return cat == "done" || st == "merged" || st == "closed"
+	default:
+		return false
+	}
+}
+
+func (s *Service) syncTaskRemoteLinks(ctx context.Context, taskID string, discoverMRs bool, periodic bool) (TaskRemoteSyncResult, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
 		return TaskRemoteSyncResult{}, err
@@ -1118,131 +1136,169 @@ func (s *Service) SyncTaskRemoteLinks(ctx context.Context, taskID string, discov
 	existingMRKeys := map[string]bool{}
 	now := time.Now().UTC()
 
-	// 1. Refresh existing linked issues & MRs
+	// 1. Refresh existing linked issues & MRs (bounded concurrency; periodic cycles apply TTL to settled terminal items)
+	var (
+		resMu sync.Mutex
+		wg    sync.WaitGroup
+		sem   = make(chan struct{}, 4)
+	)
 	for _, rl := range links {
 		if rl.RemoteKind == "merge_request" {
 			existingMRKeys[strings.ToUpper(rl.ConnectionID+"|"+rl.RemoteKey)] = true
 		}
-		itemCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		switch rl.RemoteKind {
-		case "issue":
-			det, derr := s.GetIssueDetail(itemCtx, rl.ConnectionID, rl.RemoteKey)
-			if derr != nil {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("刷新工单 %s 失败: %v", rl.RemoteKey, derr))
-			} else {
-				newTitle := strings.TrimSpace(det.Title)
-				if newTitle == "" {
-					newTitle = rl.Title
-				}
-				newState := strings.TrimSpace(det.Status)
-				if newState == "" {
-					newState = rl.RemoteState
-				}
-				newURL := strings.TrimSpace(det.WebURL)
-				if newURL == "" {
-					newURL = rl.WebURL
-				}
-				newCat := strings.TrimSpace(det.StatusCategory)
-				if newCat == "" {
-					newCat = rl.StateCategory
-				}
-				if _, uerr := store.UpsertRemoteLink(ctx, domain.RemoteLink{
-					ID:            rl.ID,
-					TaskID:        taskID,
-					ConnectionID:  rl.ConnectionID,
-					RemoteKind:    "issue",
-					RemoteKey:     rl.RemoteKey,
-					Title:         newTitle,
-					RemoteState:   newState,
-					StateCategory: newCat,
-					WebURL:        newURL,
-					SyncedAt:      now,
-					CreatedAt:     rl.CreatedAt,
-				}); uerr == nil {
-					if newState != rl.RemoteState || newTitle != rl.Title {
-						res.IssuesUpdated++
-					}
-				}
-			}
-		case "merge_request":
-			conn, ok := connByID[rl.ConnectionID]
-			if !ok || !conn.Enabled {
-				cancel()
+		if periodic && !rl.SyncedAt.IsZero() {
+			if isTerminalRemoteLink(rl) && time.Since(rl.SyncedAt) < terminalLinkRefreshTTL {
 				continue
 			}
-			mr, merr := s.fetchSingleCodeHostMR(itemCtx, conn, rl.RemoteKey, rl.WebURL)
-			if merr != nil {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("刷新 MR %s 失败: %v", rl.RemoteKey, merr))
-			} else if mr != nil {
-				newTitle := strings.TrimSpace(mr.Title)
-				if newTitle == "" {
-					newTitle = rl.Title
-				}
-				newState := strings.TrimSpace(mr.State)
-				if newState == "" {
-					newState = rl.RemoteState
-				}
-				newURL := strings.TrimSpace(mr.WebURL)
-				if newURL == "" {
-					newURL = rl.WebURL
-				}
-				if _, uerr := store.UpsertRemoteLink(ctx, domain.RemoteLink{
-					ID:            rl.ID,
-					TaskID:        taskID,
-					ConnectionID:  rl.ConnectionID,
-					RemoteKind:    "merge_request",
-					RemoteKey:     rl.RemoteKey,
-					Title:         newTitle,
-					RemoteState:   newState,
-					StateCategory: normalizeMRStateCategory(newState),
-					WebURL:        newURL,
-					SyncedAt:      now,
-					CreatedAt:     rl.CreatedAt,
-				}); uerr == nil {
-					if newState != rl.RemoteState || newTitle != rl.Title {
-						res.MRsUpdated++
-					}
-				}
-			}
-		case "wiki_page":
-			pageRef := extractWikiPageRef(rl.RemoteKey, rl.WebURL)
-			page, perr := s.GetWikiPage(itemCtx, rl.ConnectionID, pageRef)
-			if perr != nil {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("刷新 Wiki 文档 %s 失败: %v", rl.RemoteKey, perr))
-			} else {
-				newTitle := strings.TrimSpace(page.Title)
-				if newTitle == "" {
-					newTitle = rl.Title
-				}
-				newState := rl.RemoteState
-				if page.Version > 0 {
-					newState = fmt.Sprintf("v%d", page.Version)
-				}
-				newURL := strings.TrimSpace(page.WebURL)
-				if newURL == "" {
-					newURL = rl.WebURL
-				}
-				if _, uerr := store.UpsertRemoteLink(ctx, domain.RemoteLink{
-					ID:            rl.ID,
-					TaskID:        taskID,
-					ConnectionID:  rl.ConnectionID,
-					RemoteKind:    "wiki_page",
-					RemoteKey:     rl.RemoteKey,
-					Title:         newTitle,
-					RemoteState:   newState,
-					StateCategory: "doc",
-					WebURL:        newURL,
-					SyncedAt:      now,
-					CreatedAt:     rl.CreatedAt,
-				}); uerr == nil {
-					if newState != rl.RemoteState || newTitle != rl.Title {
-						res.WikisUpdated++
-					}
-				}
+			if rl.RemoteKind == "wiki_page" && time.Since(rl.SyncedAt) < wikiLinkRefreshTTL {
+				continue
 			}
 		}
-		cancel()
+		if ctx.Err() != nil {
+			break
+		}
+		rlCopy := rl
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if ctx.Err() != nil {
+				return
+			}
+			itemCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			switch rlCopy.RemoteKind {
+			case "issue":
+				det, derr := s.GetIssueDetail(itemCtx, rlCopy.ConnectionID, rlCopy.RemoteKey)
+				if derr != nil {
+					resMu.Lock()
+					res.Warnings = append(res.Warnings, fmt.Sprintf("刷新工单 %s 失败: %v", rlCopy.RemoteKey, derr))
+					resMu.Unlock()
+				} else {
+					newTitle := strings.TrimSpace(det.Title)
+					if newTitle == "" {
+						newTitle = rlCopy.Title
+					}
+					newState := strings.TrimSpace(det.Status)
+					if newState == "" {
+						newState = rlCopy.RemoteState
+					}
+					newURL := strings.TrimSpace(det.WebURL)
+					if newURL == "" {
+						newURL = rlCopy.WebURL
+					}
+					newCat := strings.TrimSpace(det.StatusCategory)
+					if newCat == "" {
+						newCat = rlCopy.StateCategory
+					}
+					if _, uerr := store.UpsertRemoteLink(ctx, domain.RemoteLink{
+						ID:            rlCopy.ID,
+						TaskID:        taskID,
+						ConnectionID:  rlCopy.ConnectionID,
+						RemoteKind:    "issue",
+						RemoteKey:     rlCopy.RemoteKey,
+						Title:         newTitle,
+						RemoteState:   newState,
+						StateCategory: newCat,
+						WebURL:        newURL,
+						SyncedAt:      now,
+						CreatedAt:     rlCopy.CreatedAt,
+					}); uerr == nil {
+						if newState != rlCopy.RemoteState || newTitle != rlCopy.Title {
+							resMu.Lock()
+							res.IssuesUpdated++
+							resMu.Unlock()
+						}
+					}
+				}
+			case "merge_request":
+				conn, ok := connByID[rlCopy.ConnectionID]
+				if !ok || !conn.Enabled {
+					return
+				}
+				mr, merr := s.fetchSingleCodeHostMR(itemCtx, conn, rlCopy.RemoteKey, rlCopy.WebURL)
+				if merr != nil {
+					resMu.Lock()
+					res.Warnings = append(res.Warnings, fmt.Sprintf("刷新 MR %s 失败: %v", rlCopy.RemoteKey, merr))
+					resMu.Unlock()
+				} else if mr != nil {
+					newTitle := strings.TrimSpace(mr.Title)
+					if newTitle == "" {
+						newTitle = rlCopy.Title
+					}
+					newState := strings.TrimSpace(mr.State)
+					if newState == "" {
+						newState = rlCopy.RemoteState
+					}
+					newURL := strings.TrimSpace(mr.WebURL)
+					if newURL == "" {
+						newURL = rlCopy.WebURL
+					}
+					if _, uerr := store.UpsertRemoteLink(ctx, domain.RemoteLink{
+						ID:            rlCopy.ID,
+						TaskID:        taskID,
+						ConnectionID:  rlCopy.ConnectionID,
+						RemoteKind:    "merge_request",
+						RemoteKey:     rlCopy.RemoteKey,
+						Title:         newTitle,
+						RemoteState:   newState,
+						StateCategory: normalizeMRStateCategory(newState),
+						WebURL:        newURL,
+						SyncedAt:      now,
+						CreatedAt:     rlCopy.CreatedAt,
+					}); uerr == nil {
+						if newState != rlCopy.RemoteState || newTitle != rlCopy.Title {
+							resMu.Lock()
+							res.MRsUpdated++
+							resMu.Unlock()
+						}
+					}
+				}
+			case "wiki_page":
+				pageRef := extractWikiPageRef(rlCopy.RemoteKey, rlCopy.WebURL)
+				page, perr := s.GetWikiPage(itemCtx, rlCopy.ConnectionID, pageRef)
+				if perr != nil {
+					resMu.Lock()
+					res.Warnings = append(res.Warnings, fmt.Sprintf("刷新 Wiki 文档 %s 失败: %v", rlCopy.RemoteKey, perr))
+					resMu.Unlock()
+				} else {
+					newTitle := strings.TrimSpace(page.Title)
+					if newTitle == "" {
+						newTitle = rlCopy.Title
+					}
+					newState := rlCopy.RemoteState
+					if page.Version > 0 {
+						newState = fmt.Sprintf("v%d", page.Version)
+					}
+					newURL := strings.TrimSpace(page.WebURL)
+					if newURL == "" {
+						newURL = rlCopy.WebURL
+					}
+					if _, uerr := store.UpsertRemoteLink(ctx, domain.RemoteLink{
+						ID:            rlCopy.ID,
+						TaskID:        taskID,
+						ConnectionID:  rlCopy.ConnectionID,
+						RemoteKind:    "wiki_page",
+						RemoteKey:     rlCopy.RemoteKey,
+						Title:         newTitle,
+						RemoteState:   newState,
+						StateCategory: "doc",
+						WebURL:        newURL,
+						SyncedAt:      now,
+						CreatedAt:     rlCopy.CreatedAt,
+					}); uerr == nil {
+						if newState != rlCopy.RemoteState || newTitle != rlCopy.Title {
+							resMu.Lock()
+							res.WikisUpdated++
+							resMu.Unlock()
+						}
+					}
+				}
+			}
+		}()
 	}
+	wg.Wait()
 
 	// 2. Discover MRs/PRs from bound repo branches
 	if discoverMRs && len(repos) > 0 && len(codeHostConns) > 0 {
@@ -1322,6 +1378,11 @@ func (s *Service) SyncTaskRemoteLinks(ctx context.Context, taskID string, discov
 				}
 				seenBranchQuery[qKey] = true
 
+				mrDiscKey := "mr_disc|" + taskID + "|" + qKey
+				if periodic && s.isAutoLinkSettled(mrDiscKey, terminalBranchCommitCooldownTTL) {
+					continue
+				}
+
 				itemCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 				mrs, merr := s.listCodeHostMRsByBranch(itemCtx, conn, projectHint, br)
 				cancel()
@@ -1329,6 +1390,8 @@ func (s *Service) SyncTaskRemoteLinks(ctx context.Context, taskID string, discov
 					continue
 				}
 				curUser, hasCurUser := s.resolveCodeHostCurrentUser(ctx, conn)
+				selfMRTotal := 0
+				selfMRTerminal := 0
 				for _, mr := range mrs {
 					// Strict self-only guard: when MR author metadata is present,
 					// only auto-discover MRs authored by the authenticated token user.
@@ -1336,6 +1399,11 @@ func (s *Service) SyncTaskRemoteLinks(ctx context.Context, taskID string, discov
 						if !hasCurUser || !matchesCodeHostIdentity(curUser, conn.Username, cfg.Git.AuthorAliases, mr.AuthorUsername, mr.AuthorName) {
 							continue
 						}
+					}
+					selfMRTotal++
+					stLow := strings.ToLower(strings.TrimSpace(mr.State))
+					if stLow == "merged" || stLow == "closed" {
+						selfMRTerminal++
 					}
 					rk := strings.TrimSpace(mr.ID)
 					if rk == "" {
@@ -1366,6 +1434,9 @@ func (s *Service) SyncTaskRemoteLinks(ctx context.Context, taskID string, discov
 							res.MRsUpdated++
 						}
 					}
+				}
+				if selfMRTotal > 0 && selfMRTerminal == selfMRTotal {
+					s.markAutoLinkSettled(mrDiscKey)
 				}
 				if len(mrs) > 0 {
 					break

@@ -71,6 +71,8 @@ type Service struct {
 	envLockCoord      *envLockCoordinator
 	autoLinkMu        sync.Mutex
 	autoLinkRunning   bool
+	autoLinkCacheMu   sync.RWMutex
+	autoLinkSettledAt map[string]time.Time
 	autoTriageMu      sync.Mutex
 	autoTriageRunning bool
 	codeHostUserCache map[string]cachedCodeHostUser

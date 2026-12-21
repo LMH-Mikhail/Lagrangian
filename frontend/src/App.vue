@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref } from 'vue'
 import {
   PhCheck,
   PhGearSix,
@@ -14,15 +14,16 @@ import FloatingToast from './components/FloatingToast.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
 import { useTheme, type ThemePreference } from './utils/theme'
 import type { AppConfig, OrbitSnapshot, RunIssueRef } from './types/models'
-import OrbitView from './views/OrbitView.vue'
-import AgentsView from './views/AgentsView.vue'
-import IntegrationsView from './views/IntegrationsView.vue'
-import KnowledgeView from './views/KnowledgeView.vue'
-import ReposView from './views/ReposView.vue'
-import ReportsView from './views/ReportsView.vue'
-import RunnerView from './views/RunnerView.vue'
-import SettingsView from './views/SettingsView.vue'
-import TasksView from './views/TasksView.vue'
+
+const OrbitView = defineAsyncComponent(() => import('./views/OrbitView.vue'))
+const AgentsView = defineAsyncComponent(() => import('./views/AgentsView.vue'))
+const IntegrationsView = defineAsyncComponent(() => import('./views/IntegrationsView.vue'))
+const KnowledgeView = defineAsyncComponent(() => import('./views/KnowledgeView.vue'))
+const ReposView = defineAsyncComponent(() => import('./views/ReposView.vue'))
+const ReportsView = defineAsyncComponent(() => import('./views/ReportsView.vue'))
+const RunnerView = defineAsyncComponent(() => import('./views/RunnerView.vue'))
+const SettingsView = defineAsyncComponent(() => import('./views/SettingsView.vue'))
+const TasksView = defineAsyncComponent(() => import('./views/TasksView.vue'))
 
 type Tab =
   | 'orbit'

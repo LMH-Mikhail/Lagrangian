@@ -21,10 +21,30 @@ import (
 )
 
 const (
-	proactiveBotSenderKey = "*"
-	codeHostUserCacheTTL  = 10 * time.Minute
-	proactiveActionTTL    = 24 * time.Hour
+	proactiveBotSenderKey           = "*"
+	codeHostUserCacheTTL            = 10 * time.Minute
+	proactiveActionTTL              = 24 * time.Hour
+	terminalLinkRefreshTTL          = 6 * time.Hour
+	wikiLinkRefreshTTL              = 30 * time.Minute
+	branchMissCooldownTTL           = 30 * time.Minute
+	terminalBranchCommitCooldownTTL = 6 * time.Hour
 )
+
+func (s *Service) isAutoLinkSettled(key string, ttl time.Duration) bool {
+	s.autoLinkCacheMu.RLock()
+	t, ok := s.autoLinkSettledAt[key]
+	s.autoLinkCacheMu.RUnlock()
+	return ok && time.Since(t) < ttl
+}
+
+func (s *Service) markAutoLinkSettled(key string) {
+	s.autoLinkCacheMu.Lock()
+	if s.autoLinkSettledAt == nil {
+		s.autoLinkSettledAt = map[string]time.Time{}
+	}
+	s.autoLinkSettledAt[key] = time.Now()
+	s.autoLinkCacheMu.Unlock()
+}
 
 var placeholderIssueKeyRe = regexp.MustCompile(`^[A-Z][A-Z0-9]+-0+$`)
 
@@ -561,6 +581,10 @@ func remoteRepoProjectSlug(w domain.WorkspaceRepo) string {
 }
 
 func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTaskResult, error) {
+	return s.autoLinkTask(ctx, taskID, false)
+}
+
+func (s *Service) autoLinkTask(ctx context.Context, taskID string, periodic bool) (AutoLinkTaskResult, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
 		return AutoLinkTaskResult{}, err
@@ -690,6 +714,10 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 				if boundSet[strings.ToLower(strings.TrimSpace(w.Name))+"|"+br] {
 					continue
 				}
+				missKey := "loop2|" + strings.ToLower(w.ConnectionID+"|"+remoteRepoProjectSlug(w)+"|"+br)
+				if periodic && s.isAutoLinkSettled(missKey, branchMissCooldownTTL) {
+					continue
+				}
 				conn := connByID[w.ConnectionID]
 				if conn.Kind != "code_host" || !conn.Enabled {
 					continue
@@ -698,7 +726,7 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 				if !ok {
 					continue
 				}
-				brCopy, wCopy, connCopy, userCopy := br, w, conn, curUser
+				brCopy, wCopy, connCopy, userCopy, missKeyCopy := br, w, conn, curUser, missKey
 				wg.Add(1)
 				sem <- struct{}{}
 				go func() {
@@ -721,6 +749,7 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 					if berr != nil {
 						return
 					}
+					matchedAny := false
 					for _, b := range branches {
 						if b.Name != brCopy || isPublicOrBaseBranch(b.Name, wCopy.Branch, cfg.Git.BaseBranchPatterns...) {
 							continue
@@ -728,9 +757,13 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 						if !matchesCodeHostIdentity(userCopy, connCopy.Username, authorAliases, b.AuthorEmail, b.AuthorName, b.CommitterEmail, b.CommitterName) {
 							continue
 						}
+						matchedAny = true
 						hitsMu.Lock()
 						hits = append(hits, crossHit{repo: wCopy, branch: b.Name})
 						hitsMu.Unlock()
+					}
+					if !matchedAny {
+						s.markAutoLinkSettled(missKeyCopy)
 					}
 				}()
 			}
@@ -748,6 +781,9 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 	seenIssue := map[string]bool{}
 	for _, l := range links {
 		if l.RemoteKind != "issue" {
+			continue
+		}
+		if periodic && strings.EqualFold(strings.TrimSpace(l.StateCategory), "done") && !l.SyncedAt.IsZero() && time.Since(l.SyncedAt) < terminalLinkRefreshTTL {
 			continue
 		}
 		k := strings.ToUpper(strings.TrimSpace(l.RemoteKey))
@@ -794,8 +830,28 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 			candidateRepos = remoteRepos
 		}
 
+		type issueBranchHit struct {
+			repo   domain.WorkspaceRepo
+			branch string
+		}
+		var (
+			ihMu  sync.Mutex
+			ihits []issueBranchHit
+			ihWG  sync.WaitGroup
+			ihSem = make(chan struct{}, 6)
+		)
 		for _, issueKey := range realIssues {
+			if ctx.Err() != nil {
+				break
+			}
 			for _, w := range candidateRepos {
+				if ctx.Err() != nil {
+					break
+				}
+				missKey := "loop4|" + strings.ToLower(w.ConnectionID+"|"+remoteRepoProjectSlug(w)+"|"+issueKey)
+				if periodic && s.isAutoLinkSettled(missKey, branchMissCooldownTTL) {
+					continue
+				}
 				conn := connByID[w.ConnectionID]
 				if conn.Kind != "code_host" || !conn.Enabled {
 					continue
@@ -804,41 +860,61 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 				if !ok {
 					continue
 				}
-				qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-				client, cerr := getCodeHostClient(qCtx, conn)
-				if cerr != nil {
-					cancel()
-					continue
-				}
-				branches, berr := client.QueryBranches(qCtx, remoteRepoProjectSlug(w), components.BranchQueryOptions{
-					Limit:  30,
-					Sort:   "updated_desc",
-					Search: issueKey,
-				})
-				cancel()
-				if berr != nil {
-					continue
-				}
-				for _, b := range branches {
-					if isPublicOrBaseBranch(b.Name, w.Branch, cfg.Git.BaseBranchPatterns...) {
-						continue
+				ikCopy, wCopy, connCopy, userCopy, missKeyCopy := issueKey, w, conn, curUser, missKey
+				ihWG.Add(1)
+				ihSem <- struct{}{}
+				go func() {
+					defer ihWG.Done()
+					defer func() { <-ihSem }()
+					if ctx.Err() != nil {
+						return
 					}
-					if !branchContainsIssueKey(b.Name, issueKey) {
-						continue
+					qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+					defer cancel()
+					client, cerr := getCodeHostClient(qCtx, connCopy)
+					if cerr != nil {
+						return
 					}
-					if !matchesCodeHostIdentity(curUser, conn.Username, authorAliases, b.AuthorEmail, b.AuthorName, b.CommitterEmail, b.CommitterName) {
-						continue
+					branches, berr := client.QueryBranches(qCtx, remoteRepoProjectSlug(wCopy), components.BranchQueryOptions{
+						Limit:  30,
+						Sort:   "updated_desc",
+						Search: ikCopy,
+					})
+					if berr != nil {
+						return
 					}
-					if bindRemoteBranch(w, b.Name) {
-						res.IssueBranchesBound++
+					matchedAny := false
+					for _, b := range branches {
+						if isPublicOrBaseBranch(b.Name, wCopy.Branch, cfg.Git.BaseBranchPatterns...) {
+							continue
+						}
+						if !branchContainsIssueKey(b.Name, ikCopy) {
+							continue
+						}
+						if !matchesCodeHostIdentity(userCopy, connCopy.Username, authorAliases, b.AuthorEmail, b.AuthorName, b.CommitterEmail, b.CommitterName) {
+							continue
+						}
+						matchedAny = true
+						ihMu.Lock()
+						ihits = append(ihits, issueBranchHit{repo: wCopy, branch: b.Name})
+						ihMu.Unlock()
 					}
-				}
+					if !matchedAny {
+						s.markAutoLinkSettled(missKeyCopy)
+					}
+				}()
+			}
+		}
+		ihWG.Wait()
+		for _, h := range ihits {
+			if bindRemoteBranch(h.repo, h.branch) {
+				res.IssueBranchesBound++
 			}
 		}
 	}
 
 	// Sync remote issue statuses & discover self-authored MRs for all bound feature branches
-	syncRes, serr := s.SyncTaskRemoteLinks(ctx, task.ID, true)
+	syncRes, serr := s.syncTaskRemoteLinks(ctx, task.ID, true, periodic)
 	if serr == nil {
 		res.MRsDiscovered = syncRes.MRsDiscovered
 		res.MRsUpdated = syncRes.MRsUpdated
@@ -849,7 +925,7 @@ func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTask
 	// Loop 5: Auto-bind exclusive self-authored commits from bound remote feature branches
 	// (using MR commits first, falling back to three-dot Compare API against closest base branch)
 	refreshedBindings, _ := store.ListRepoBindings(ctx, task.ID)
-	boundCommits, upgradedCommits := s.syncTaskRemoteCommits(ctx, store, task, refreshedBindings, runs, connByID, remoteRepos, authorAliases, getCodeHostClient)
+	boundCommits, upgradedCommits := s.syncTaskRemoteCommits(ctx, store, task, refreshedBindings, runs, connByID, remoteRepos, authorAliases, getCodeHostClient, periodic)
 	res.RemoteCommitsBound = boundCommits
 	res.RemoteCommitsUpgraded = upgradedCommits
 
@@ -888,6 +964,7 @@ func (s *Service) syncTaskRemoteCommits(
 	remoteRepos []domain.WorkspaceRepo,
 	authorAliases []string,
 	getCodeHostClient func(context.Context, domain.IntegrationConnection) (components.CodeHost, error),
+	periodic bool,
 ) (boundCount, upgradedCount int) {
 	if len(bindings) == 0 || len(remoteRepos) == 0 {
 		return 0, 0
@@ -993,6 +1070,11 @@ func (s *Service) syncTaskRemoteCommits(
 		}
 		seenBranch[branchKey] = true
 
+		commitSettledKey := "loop5|" + task.ID + "|" + branchKey
+		if periodic && s.isAutoLinkSettled(commitSettledKey, terminalBranchCommitCooldownTTL) {
+			continue
+		}
+
 		curUser, hasUser := s.resolveCodeHostCurrentUser(ctx, conn)
 		if !hasUser {
 			continue
@@ -1013,6 +1095,7 @@ func (s *Service) syncTaskRemoteCommits(
 		}
 
 		// Priority A: Exact commits from self-authored MRs for this source branch (when supported by driver)
+		allMRsTerminal := false
 		{
 			gCtx, gCancel := context.WithTimeout(ctx, 12*time.Second)
 			client, cerr := getCodeHostClient(gCtx, conn)
@@ -1020,6 +1103,8 @@ func (s *Service) syncTaskRemoteCommits(
 				if mrCommitLister, ok := client.(components.MergeRequestCommitLister); ok {
 					mrs, merr := client.ListMergeRequestsByBranch(gCtx, projSlug, br)
 					if merr == nil && len(mrs) > 0 {
+						terminalCount := 0
+						selfMRCount := 0
 						for _, mr := range mrs {
 							if tb := strings.TrimSpace(mr.TargetBranch); tb != "" {
 								addBaseHint(matchedRepo.Name, tb)
@@ -1030,16 +1115,27 @@ func (s *Service) syncTaskRemoteCommits(
 									continue
 								}
 							}
+							selfMRCount++
+							stLow := strings.ToLower(strings.TrimSpace(mr.State))
+							if stLow == "merged" || stLow == "closed" {
+								terminalCount++
+							}
 							if iid := extractMRIID(mr.ID); iid > 0 {
 								if mrCommits, cmErr := mrCommitLister.ListMergeRequestCommits(gCtx, projSlug, iid); cmErr == nil {
 									appendCommits(mrCommits)
 								}
 							}
 						}
+						if selfMRCount > 0 && terminalCount == selfMRCount {
+							allMRsTerminal = true
+						}
 					}
 				}
 			}
 			gCancel()
+		}
+		if allMRsTerminal {
+			s.markAutoLinkSettled(commitSettledKey)
 		}
 
 		// Priority B: Three-dot compare against closest base branch (handles unmerged / no-MR branches)
@@ -1498,25 +1594,43 @@ func (s *Service) RunAutoLinkCycle(ctx context.Context) (AutoLinkCycleResult, er
 	out.AutoRunsEnqueued = enqueued
 	out.Warnings = append(out.Warnings, twarns...)
 
-	// Loops 1, 2, 4, 5 per active task
+	// Loops 1, 2, 4, 5 per active task with bounded concurrency (4 tasks in parallel)
+	var (
+		outMu  sync.Mutex
+		taskWG sync.WaitGroup
+		tSem   = make(chan struct{}, 4)
+	)
 	for _, t := range activeTasks {
 		if ctx.Err() != nil {
 			break
 		}
-		tr, terr := s.AutoLinkTask(ctx, t.ID)
-		if terr != nil {
-			out.Warnings = append(out.Warnings, fmt.Sprintf("任务 %s 自动关联失败: %v", t.Title, terr))
-			continue
-		}
-		out.AutoRunIssuesLinked += tr.AutoRunIssuesLinked
-		out.AutoRunBranchesBound += tr.AutoRunBranchesBound
-		out.CrossRepoBranches += tr.CrossRepoBranches
-		out.IssueBranchesBound += tr.IssueBranchesBound
-		out.RemoteCommitsBound += tr.RemoteCommitsBound
-		out.RemoteCommitsUpgraded += tr.RemoteCommitsUpgraded
-		out.MRsDiscovered += tr.MRsDiscovered
-		out.Warnings = append(out.Warnings, tr.Warnings...)
+		tCopy := t
+		taskWG.Add(1)
+		tSem <- struct{}{}
+		go func() {
+			defer taskWG.Done()
+			defer func() { <-tSem }()
+			if ctx.Err() != nil {
+				return
+			}
+			tr, terr := s.autoLinkTask(ctx, tCopy.ID, true)
+			outMu.Lock()
+			defer outMu.Unlock()
+			if terr != nil {
+				out.Warnings = append(out.Warnings, fmt.Sprintf("任务 %s 自动关联失败: %v", tCopy.Title, terr))
+				return
+			}
+			out.AutoRunIssuesLinked += tr.AutoRunIssuesLinked
+			out.AutoRunBranchesBound += tr.AutoRunBranchesBound
+			out.CrossRepoBranches += tr.CrossRepoBranches
+			out.IssueBranchesBound += tr.IssueBranchesBound
+			out.RemoteCommitsBound += tr.RemoteCommitsBound
+			out.RemoteCommitsUpgraded += tr.RemoteCommitsUpgraded
+			out.MRsDiscovered += tr.MRsDiscovered
+			out.Warnings = append(out.Warnings, tr.Warnings...)
+		}()
 	}
+	taskWG.Wait()
 
 	// Loop 6: Sync external agent orchestrator runs (e.g. Multica) if any connections are enabled.
 	if ctx.Err() == nil {

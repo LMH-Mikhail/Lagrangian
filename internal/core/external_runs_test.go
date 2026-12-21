@@ -164,8 +164,12 @@ func TestExternalRunsSyncLinkDigestAndReport(t *testing.T) {
 	if _, err := svc.LinkExternalRunTask(ctx, run1, taskB.ID); err != nil {
 		t.Fatalf("LinkExternalRunTask: %v", err)
 	}
-	if _, err := svc.SyncExternalRuns(ctx, conn.ID); err != nil {
+	secondRes, err := svc.SyncExternalRuns(ctx, conn.ID)
+	if err != nil {
 		t.Fatalf("second SyncExternalRuns: %v", err)
+	}
+	if secondRes.Fetched != 2 || secondRes.Upserted != 0 {
+		t.Fatalf("expected unchanged second sync to skip DB writes (fetched=2, upserted=0), got %+v", secondRes)
 	}
 	runsAfter, _ := svc.ListExternalRuns(ctx, storage.ExternalRunFilter{Limit: 20})
 	for _, r := range runsAfter {
