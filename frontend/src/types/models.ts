@@ -795,6 +795,10 @@ export interface FactCheckResult {
   passed: boolean
   verified_items: number
   warnings?: string[]
+  manually_approved?: boolean
+  approved_at?: string
+  dispatch_blocked?: boolean
+  blocked_reason?: string
 }
 
 export interface ReportSnapshot {

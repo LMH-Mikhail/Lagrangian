@@ -31,6 +31,7 @@ func (s *Server) registerPhase4Routes() {
 	s.mux.HandleFunc("POST /api/v1/reports/jobs/{id}/cancel", s.auth(s.handleCancelReportJob))
 	s.mux.HandleFunc("GET /api/v1/reports/snapshots", s.auth(s.handleListReportSnapshots))
 	s.mux.HandleFunc("GET /api/v1/reports/snapshots/{id}", s.auth(s.handleGetReportSnapshot))
+	s.mux.HandleFunc("PATCH /api/v1/reports/snapshots/{id}", s.auth(s.handleUpdateReportSnapshot))
 	s.mux.HandleFunc("DELETE /api/v1/reports/snapshots/{id}", s.auth(s.handleDeleteReportSnapshot))
 	s.mux.HandleFunc("POST /api/v1/reports/snapshots/{id}/dispatch", s.auth(s.handleDispatchReportSnapshot))
 
@@ -268,6 +269,24 @@ func (s *Server) handleGetReportSnapshot(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleUpdateReportSnapshot(w http.ResponseWriter, r *http.Request) {
+	var in core.UpdateReportSnapshotInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	snap, msgs, err := s.svc.UpdateReportSnapshot(r.Context(), r.PathValue("id"), in)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"snapshot":   snap,
+		"dispatched": len(msgs),
+		"messages":   msgs,
+	})
 }
 
 func (s *Server) handleDeleteReportSnapshot(w http.ResponseWriter, r *http.Request) {

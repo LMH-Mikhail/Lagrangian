@@ -83,10 +83,14 @@ type ReportEvidenceSummary struct {
 }
 
 type FactCheckResult struct {
-	Enabled       bool     `json:"enabled"`
-	Passed        bool     `json:"passed"`
-	VerifiedItems int      `json:"verified_items"`
-	Warnings      []string `json:"warnings,omitempty"`
+	Enabled          bool     `json:"enabled"`
+	Passed           bool     `json:"passed"`
+	VerifiedItems    int      `json:"verified_items"`
+	Warnings         []string `json:"warnings,omitempty"`
+	ManuallyApproved bool     `json:"manually_approved,omitempty"`
+	ApprovedAt       string   `json:"approved_at,omitempty"`
+	DispatchBlocked  bool     `json:"dispatch_blocked,omitempty"`
+	BlockedReason    string   `json:"blocked_reason,omitempty"`
 }
 
 type ReportSnapshot struct {

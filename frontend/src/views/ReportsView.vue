@@ -547,6 +547,107 @@ async function removeSnapshot(id: string) {
   }
 }
 
+const editingSnapshot = ref(false)
+const snapshotEditTitle = ref('')
+const snapshotEditMD = ref('')
+const savingSnapshot = ref(false)
+
+watch(selectedSnapshot, () => {
+  editingSnapshot.value = false
+})
+
+function startEditSnapshot() {
+  if (!selectedSnapshot.value) return
+  snapshotEditTitle.value = selectedSnapshot.value.title
+  snapshotEditMD.value = selectedSnapshot.value.rendered_md || ''
+  editingSnapshot.value = true
+}
+
+function cancelEditSnapshot() {
+  editingSnapshot.value = false
+}
+
+function applyUpdatedSnapshot(updated: ReportSnapshot) {
+  snapshots.value = snapshots.value.map((s) => (s.id === updated.id ? updated : s))
+  if (selectedSnapshot.value?.id === updated.id) {
+    selectedSnapshot.value = updated
+  }
+}
+
+async function saveEditedSnapshot(approveAndDispatch = false) {
+  if (!selectedSnapshot.value) return
+  savingSnapshot.value = true
+  msg.value = ''
+  errMsg.value = ''
+  try {
+    const res = await api.updateReportSnapshot(selectedSnapshot.value.id, {
+      title: snapshotEditTitle.value.trim() || selectedSnapshot.value.title,
+      rendered_md: snapshotEditMD.value,
+      approve_fact_check: approveAndDispatch ? true : undefined,
+      dispatch_after_approve: approveAndDispatch,
+      bot_id: approveAndDispatch ? dispatchTarget.bot_id || undefined : undefined,
+      role: approveAndDispatch && !dispatchTarget.bot_id ? dispatchTarget.role || 'report' : undefined,
+    })
+    applyUpdatedSnapshot(res.snapshot)
+    editingSnapshot.value = false
+    emit('changed')
+    if (approveAndDispatch) {
+      msg.value =
+        res.dispatched > 0
+          ? `已保存正文、确认放行并推送至 ${res.dispatched} 个机器人。`
+          : '已保存正文并确认放行（未匹配到启用中的推送机器人）。'
+    } else if (res.snapshot.fact_check?.enabled) {
+      msg.value = res.snapshot.fact_check.passed
+        ? '已保存正文，重新核验通过。'
+        : `已保存正文，仍有 ${res.snapshot.fact_check.warnings?.length || 0} 条待核实引用。`
+    } else {
+      msg.value = '已保存报告正文。'
+    }
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : '保存报告失败'
+  } finally {
+    savingSnapshot.value = false
+  }
+}
+
+async function approveSnapshot(dispatchNow: boolean) {
+  if (!selectedSnapshot.value) return
+  savingSnapshot.value = true
+  msg.value = ''
+  errMsg.value = ''
+  try {
+    const res = await api.updateReportSnapshot(selectedSnapshot.value.id, {
+      approve_fact_check: true,
+      dispatch_after_approve: dispatchNow,
+      bot_id: dispatchNow ? dispatchTarget.bot_id || undefined : undefined,
+      role: dispatchNow && !dispatchTarget.bot_id ? dispatchTarget.role || 'report' : undefined,
+    })
+    applyUpdatedSnapshot(res.snapshot)
+    emit('changed')
+    if (dispatchNow) {
+      msg.value =
+        res.dispatched > 0
+          ? `已人工确认放行，并将报告推送至 ${res.dispatched} 个机器人。`
+          : '已人工确认放行（未匹配到启用中的目标机器人）。'
+    } else {
+      msg.value = '已人工确认无误并放行该报告快照。'
+    }
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : '人工放行失败'
+  } finally {
+    savingSnapshot.value = false
+  }
+}
+
+function snapshotFactBadge(sn: ReportSnapshot): { text: string; color: string } {
+  const fc = sn.fact_check
+  if (!fc?.enabled) return { text: '未核验', color: 'var(--text-muted)' }
+  if (fc.manually_approved) return { text: '已人工放行', color: 'var(--accent-emerald)' }
+  if (fc.passed) return { text: '核验通过', color: 'var(--accent-emerald)' }
+  if (fc.dispatch_blocked) return { text: '已阻断推送', color: 'var(--accent-rose)' }
+  return { text: '需核查', color: 'var(--accent-amber)' }
+}
+
 async function dispatchSelected() {
   if (!selectedSnapshot.value) return
   dispatching.value = true
@@ -877,9 +978,9 @@ async function copyMarkdown() {
               <strong style="font-size: 13px">{{ sn.title }}</strong>
               <span
                 class="badge"
-                :style="{ color: sn.fact_check?.passed ? 'var(--accent-emerald)' : 'var(--accent-amber)' }"
+                :style="{ color: snapshotFactBadge(sn).color }"
               >
-                {{ sn.fact_check?.enabled ? (sn.fact_check.passed ? '核验通过' : '需核查') : '未核验' }}
+                {{ snapshotFactBadge(sn).text }}
               </span>
             </div>
             <span class="muted" style="font-size: 11px">
@@ -982,6 +1083,7 @@ async function copyMarkdown() {
               </span>
             </div>
             <div class="row" style="gap: 6px; flex-wrap: wrap">
+              <button v-if="!editingSnapshot" @click="startEditSnapshot">编辑正文</button>
               <button @click="copyMarkdown">复制 Markdown</button>
               <select v-model="dispatchTarget.bot_id" style="width: auto">
                 <option value="">按职责 role=report 群发</option>
@@ -998,19 +1100,93 @@ async function copyMarkdown() {
 
           <div
             v-if="selectedSnapshot.fact_check?.enabled"
-            class="fact-box"
+            class="fact-box stack"
             :class="{ warn: !selectedSnapshot.fact_check.passed }"
+            style="gap: 8px"
           >
-            <strong>
-              事实核验：{{ selectedSnapshot.fact_check.passed ? '通过' : '发现待核实引用' }}
-              （已核对 {{ selectedSnapshot.fact_check.verified_items }} 项实体引用）
-            </strong>
-            <ul v-if="selectedSnapshot.fact_check.warnings?.length" style="margin: 6px 0 0 18px; padding: 0">
+            <div class="row" style="justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px">
+              <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+                <strong>
+                  事实核验：{{
+                    selectedSnapshot.fact_check.manually_approved
+                      ? '已人工确认放行'
+                      : selectedSnapshot.fact_check.passed
+                        ? '通过'
+                        : '发现待核实引用'
+                  }}
+                  （已核对 {{ selectedSnapshot.fact_check.verified_items }} 项实体引用）
+                </strong>
+                <span
+                  v-if="selectedSnapshot.fact_check.dispatch_blocked"
+                  class="badge"
+                  style="color: var(--accent-rose); border-color: rgba(248,81,73,0.45)"
+                >
+                  已阻断自动推送
+                </span>
+              </div>
+              <div v-if="!selectedSnapshot.fact_check.passed" class="row" style="gap: 6px; flex-wrap: wrap">
+                <button
+                  type="button"
+                  style="padding: 4px 10px; font-size: 12px"
+                  :disabled="savingSnapshot"
+                  @click="startEditSnapshot"
+                >
+                  编辑正文修正
+                </button>
+                <button
+                  type="button"
+                  style="padding: 4px 10px; font-size: 12px"
+                  :disabled="savingSnapshot"
+                  @click="approveSnapshot(false)"
+                >
+                  人工确认放行
+                </button>
+                <button
+                  type="button"
+                  class="primary"
+                  style="padding: 4px 10px; font-size: 12px"
+                  :disabled="savingSnapshot"
+                  @click="approveSnapshot(true)"
+                >
+                  确认放行并推送
+                </button>
+              </div>
+            </div>
+            <div v-if="selectedSnapshot.fact_check.blocked_reason" style="font-size: 12px">
+              {{ selectedSnapshot.fact_check.blocked_reason }}
+            </div>
+            <ul v-if="selectedSnapshot.fact_check.warnings?.length" style="margin: 0 0 0 18px; padding: 0">
               <li v-for="(w, idx) in selectedSnapshot.fact_check.warnings" :key="idx">{{ w }}</li>
             </ul>
           </div>
 
-          <div class="markdown-body" v-html="renderedHTML"></div>
+          <div v-if="editingSnapshot" class="stack" style="gap: 10px">
+            <label class="field">
+              <span>报告标题</span>
+              <input v-model="snapshotEditTitle" type="text" />
+            </label>
+            <label class="field">
+              <span>Markdown 正文（保存后自动重新执行事实核验）</span>
+              <textarea
+                v-model="snapshotEditMD"
+                rows="18"
+                style="font-family: var(--font-mono); font-size: 12.5px; line-height: 1.55"
+              />
+            </label>
+            <div class="row" style="justify-content: flex-end; gap: 8px; flex-wrap: wrap">
+              <button type="button" class="ghost" :disabled="savingSnapshot" @click="cancelEditSnapshot">
+                取消
+              </button>
+              <button type="button" :disabled="savingSnapshot" @click="saveEditedSnapshot(false)">
+                {{ savingSnapshot ? '保存中…' : '保存并重新核验' }}
+              </button>
+              <button type="button" class="primary" :disabled="savingSnapshot" @click="saveEditedSnapshot(true)">
+                {{ savingSnapshot ? '处理中…' : '保存、放行并推送' }}
+              </button>
+            </div>
+          </div>
+
+          <div v-else class="markdown-body" v-html="renderedHTML"></div>
         </template>
         <div v-else class="muted" style="padding: 40px; text-align: center">
           请从左侧选择历史报告快照，或点击「生成报告快照」。

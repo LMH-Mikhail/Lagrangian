@@ -886,6 +886,22 @@ export const api = {
     request<{ deleted: boolean }>(`/api/v1/reports/snapshots/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+  updateReportSnapshot: (
+    id: string,
+    body: {
+      title?: string
+      rendered_md?: string
+      approve_fact_check?: boolean
+      dispatch_after_approve?: boolean
+      bot_id?: string
+      role?: string
+      target?: string
+    },
+  ) =>
+    request<{ snapshot: ReportSnapshot; dispatched: number; messages: OutboxMessage[] }>(
+      `/api/v1/reports/snapshots/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify(body) },
+    ),
   dispatchReportSnapshot: (id: string, body: { bot_id?: string; role?: string; target?: string }) =>
     request<{ queued: number; messages: OutboxMessage[] }>(
       `/api/v1/reports/snapshots/${encodeURIComponent(id)}/dispatch`,

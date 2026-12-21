@@ -603,3 +603,107 @@ func TestReportExcludeFilterLiveSnapshotAndFactCheckCorpus(t *testing.T) {
 		t.Fatalf("expected 2 warnings for hallucinated IDs, got %+v", badCheck)
 	}
 }
+
+func TestReportFactCheckBlocksAutoDispatchAndManualApproveLoop(t *testing.T) {
+	ctx := context.Background()
+	svc := setupAutoLinkTestService(t)
+	store, _, err := svc.requireStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Register a mock report bot so outbox enqueueing is observable
+	bot, err := store.CreateBotInstance(ctx, domain.BotInstance{
+		Name:    "MockReportBot",
+		Driver:  "wecom_webhook",
+		Roles:   []string{"report"},
+		Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = bot
+
+	// Seed a real task and a custom template that introduces a fabricated issue ID
+	task, err := svc.CreateTask(ctx, CreateTaskInput{Title: "核心功能交付", Status: "in_progress"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddProgress(ctx, task.ID, AddProgressInput{
+		OccurredOn: "2026-12-18",
+		Title:      "完成研发",
+		Body:       "完成 REAL-101 修复并通过验证。",
+		Source:     "manual",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	verifyOn := true
+	cfg, err := svc.CreateReportConfig(ctx, ReportConfigInput{
+		Name:        "自动推送周报",
+		PeriodType:  "weekly",
+		Sources:     []string{"tasks"},
+		Template:    "周报正文：完成了 REAL-101 与编造工单 HALLUC-999。\n{{tasks}}",
+		VerifyFacts: &verifyOn,
+		BotRole:     "report",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Auto-dispatch must be BLOCKED when fact-check fails; only a block-alert goes to outbox
+	snap, err := svc.GenerateReport(ctx, GenerateReportInput{
+		ConfigID:    cfg.ID,
+		PeriodStart: "2026-12-14",
+		PeriodEnd:   "2026-12-19",
+	})
+	if err != nil {
+		t.Fatalf("GenerateReport: %v", err)
+	}
+	if snap.FactCheck.Passed || !snap.FactCheck.DispatchBlocked || len(snap.FactCheck.Warnings) == 0 {
+		t.Fatalf("expected failed fact check with dispatch_blocked=true, got %+v", snap.FactCheck)
+	}
+	outbox, err := store.ListOutboxMessages(ctx, "", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(outbox) != 1 || !strings.HasPrefix(outbox[0].DedupeKey, "report_blocked:") || strings.Contains(outbox[0].ContentMD, "周报正文：") {
+		t.Fatalf("expected only blocked alert (not unverified report body) in outbox, got %+v", outbox)
+	}
+
+	// 2. Human edits the markdown to fix HALLUC-999 -> auto re-verification passes and clears block
+	fixedMD := "周报正文：完成了 REAL-101 研发与验证。"
+	editedSnap, _, err := svc.UpdateReportSnapshot(ctx, snap.ID, UpdateReportSnapshotInput{
+		RenderedMD: &fixedMD,
+	})
+	if err != nil {
+		t.Fatalf("UpdateReportSnapshot edit: %v", err)
+	}
+	if !editedSnap.FactCheck.Passed || editedSnap.FactCheck.DispatchBlocked || len(editedSnap.FactCheck.Warnings) != 0 {
+		t.Fatalf("expected re-verification to pass after removing hallucinated ID, got %+v", editedSnap.FactCheck)
+	}
+
+	// 3. Generate a second blocked snapshot and test manual approve + immediate dispatch
+	snap2, err := svc.GenerateReport(ctx, GenerateReportInput{
+		ConfigID:    cfg.ID,
+		PeriodStart: "2026-12-14",
+		PeriodEnd:   "2026-12-19",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	approve := true
+	approvedSnap, msgs, err := svc.UpdateReportSnapshot(ctx, snap2.ID, UpdateReportSnapshotInput{
+		ApproveFactCheck:     &approve,
+		DispatchAfterApprove: true,
+	})
+	if err != nil {
+		t.Fatalf("UpdateReportSnapshot manual approve: %v", err)
+	}
+	if !approvedSnap.FactCheck.Passed || !approvedSnap.FactCheck.ManuallyApproved || approvedSnap.FactCheck.DispatchBlocked {
+		t.Fatalf("expected manually_approved=true and dispatch_blocked=false, got %+v", approvedSnap.FactCheck)
+	}
+	if len(msgs) != 1 || !strings.Contains(msgs[0].ContentMD, "周报正文：") {
+		t.Fatalf("expected approved report body dispatched to bot, got %+v", msgs)
+	}
+}

@@ -377,6 +377,27 @@ func (s *Store) GetReportSnapshot(ctx context.Context, id string) (domain.Report
 	return sn, err
 }
 
+func (s *Store) UpdateReportSnapshot(ctx context.Context, id string, fn func(*domain.ReportSnapshot) error) (domain.ReportSnapshot, error) {
+	sn, err := s.GetReportSnapshot(ctx, id)
+	if err != nil {
+		return domain.ReportSnapshot{}, err
+	}
+	if err := fn(&sn); err != nil {
+		return domain.ReportSnapshot{}, err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE report_snapshots
+		SET title = ?, rendered_md = ?, fact_check_json = ?, status = ?
+		WHERE id = ?
+	`,
+		sn.Title, sn.RenderedMD, marshalJSON(sn.FactCheck, "{}"), sn.Status, sn.ID,
+	)
+	if err != nil {
+		return domain.ReportSnapshot{}, err
+	}
+	return sn, nil
+}
+
 func (s *Store) DeleteReportSnapshot(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM report_snapshots WHERE id = ?`, id)
 	if err != nil {

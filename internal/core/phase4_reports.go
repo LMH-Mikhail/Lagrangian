@@ -206,6 +206,115 @@ func (s *Service) DeleteReportSnapshot(ctx context.Context, id string) error {
 	return store.DeleteReportSnapshot(ctx, strings.TrimSpace(id))
 }
 
+type UpdateReportSnapshotInput struct {
+	Title                *string `json:"title,omitempty"`
+	RenderedMD           *string `json:"rendered_md,omitempty"`
+	ApproveFactCheck     *bool   `json:"approve_fact_check,omitempty"`
+	DispatchAfterApprove bool    `json:"dispatch_after_approve,omitempty"`
+	BotID                string  `json:"bot_id,omitempty"`
+	Role                 string  `json:"role,omitempty"`
+	Target               string  `json:"target,omitempty"`
+}
+
+// UpdateReportSnapshot allows human editing of a generated report snapshot
+// (with automatic fact re-verification), manual fact-check approval, and
+// optional immediate bot dispatch after approval.
+func (s *Service) UpdateReportSnapshot(
+	ctx context.Context,
+	id string,
+	in UpdateReportSnapshotInput,
+) (domain.ReportSnapshot, []domain.OutboxMessage, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return domain.ReportSnapshot{}, nil, err
+	}
+	updated, err := store.UpdateReportSnapshot(ctx, strings.TrimSpace(id), func(sn *domain.ReportSnapshot) error {
+		prevMD := sn.RenderedMD
+		prevWarnings := append([]string(nil), sn.FactCheck.Warnings...)
+		wasBlocked := sn.FactCheck.DispatchBlocked
+
+		if in.Title != nil {
+			if t := strings.TrimSpace(*in.Title); t != "" {
+				sn.Title = t
+			}
+		}
+		mdEdited := false
+		if in.RenderedMD != nil {
+			sn.RenderedMD = *in.RenderedMD
+			mdEdited = true
+		}
+
+		if mdEdited && sn.FactCheck.Enabled && (in.ApproveFactCheck == nil || !*in.ApproveFactCheck) {
+			// Carry forward previously verified tokens from prevMD (excluding tokens
+			// that appeared in prior warnings) so fixing a flagged hallucination
+			// passes re-verification cleanly without re-flagging corpus-backed IDs.
+			verifiedPrevCorpus := stripWarnedTokensFromCorpus(prevMD, prevWarnings)
+			recheck := verifyReportFacts(sn.RenderedMD, sn.Evidence, verifiedPrevCorpus)
+			if recheck.Passed {
+				recheck.DispatchBlocked = false
+				recheck.BlockedReason = ""
+			} else if wasBlocked {
+				recheck.DispatchBlocked = true
+				recheck.BlockedReason = fmt.Sprintf("发现 %d 条待核实引用，已阻断自动推送；请审阅微调或人工确认后放行", len(recheck.Warnings))
+			}
+			sn.FactCheck = recheck
+		}
+
+		if in.ApproveFactCheck != nil && *in.ApproveFactCheck {
+			sn.FactCheck.Enabled = true
+			sn.FactCheck.Passed = true
+			sn.FactCheck.ManuallyApproved = true
+			sn.FactCheck.ApprovedAt = time.Now().UTC().Format(time.RFC3339)
+			sn.FactCheck.DispatchBlocked = false
+			sn.FactCheck.BlockedReason = ""
+		}
+		return nil
+	})
+	if err != nil {
+		return domain.ReportSnapshot{}, nil, err
+	}
+
+	var dispatched []domain.OutboxMessage
+	if in.DispatchAfterApprove {
+		if updated.FactCheck.Enabled && !updated.FactCheck.Passed {
+			return updated, nil, fmt.Errorf("%w: 当前报告仍有未核实引用，请先修正正文或确认放行后再推送", ErrValidation)
+		}
+		role := strings.TrimSpace(in.Role)
+		if role == "" && strings.TrimSpace(updated.ConfigID) != "" {
+			if cfg, cerr := store.GetReportConfig(ctx, updated.ConfigID); cerr == nil {
+				role = strings.TrimSpace(cfg.BotRole)
+			}
+		}
+		if role == "" {
+			role = "report"
+		}
+		dispatched, err = s.DispatchReportSnapshot(ctx, updated.ID, in.BotID, role, in.Target)
+		if err != nil {
+			return updated, nil, err
+		}
+	}
+	return updated, dispatched, nil
+}
+
+func stripWarnedTokensFromCorpus(corpus string, warnings []string) string {
+	if corpus == "" || len(warnings) == 0 {
+		return corpus
+	}
+	out := corpus
+	for _, w := range warnings {
+		for _, k := range reIssueKey.FindAllString(w, -1) {
+			out = strings.ReplaceAll(out, k, " ")
+		}
+		for _, m := range reEvidenceHex.FindAllStringSubmatch(strings.ToLower(w), -1) {
+			if len(m) >= 2 {
+				tok := m[1]
+				out = regexp.MustCompile(`(?i)\b`+regexp.QuoteMeta(tok)+`[0-9a-f]*\b`).ReplaceAllString(out, " ")
+			}
+		}
+	}
+	return out
+}
+
 // GenerateReport collects evidence across configured data sources for the period,
 // renders via custom template + optional LLM Router synthesis, runs fact-checking
 // when enabled, persists a snapshot, and optionally dispatches to matching bots.
@@ -801,6 +910,15 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 		s.finishReportJobStep(jobID, "verify", "skipped", 94, "未开启事实核验")
 	}
 
+	dispatchRole := strings.TrimSpace(in.DispatchBotRole)
+	if dispatchRole == "" {
+		dispatchRole = strings.TrimSpace(cfg.BotRole)
+	}
+	if dispatchRole != "" && verifyFacts && !factCheck.Passed {
+		factCheck.DispatchBlocked = true
+		factCheck.BlockedReason = fmt.Sprintf("发现 %d 条待核实引用，已阻断自动推送；请审阅微调或人工确认后放行", len(factCheck.Warnings))
+	}
+
 	s.startReportJobStep(jobID, "save", 96, "写入历史快照…")
 	snap, err := store.CreateReportSnapshot(ctx, domain.ReportSnapshot{
 		ID:           "snap-" + uuid.NewString()[:8],
@@ -822,14 +940,21 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 		return domain.ReportSnapshot{}, err
 	}
 
-	dispatchRole := strings.TrimSpace(in.DispatchBotRole)
-	if dispatchRole == "" {
-		dispatchRole = strings.TrimSpace(cfg.BotRole)
-	}
 	saveDetail := "已保存快照 " + snap.ID
 	if dispatchRole != "" {
-		_, _ = s.EnqueueOutboxByRole(ctx, dispatchRole, "", snap.Title, snap.RenderedMD, "report:"+snap.ID)
-		saveDetail += "（已入队推送机器人：" + dispatchRole + "）"
+		if factCheck.DispatchBlocked {
+			var alertBody strings.Builder
+			alertBody.WriteString(fmt.Sprintf("⚠️ 定时/自动报告「%s」因事实核验未通过（%d 条待核实引用），**已自动阻断正式推送**，请前往工作报告页微调正文或人工确认放行：\n\n", snap.Title, len(factCheck.Warnings)))
+			for _, w := range factCheck.Warnings {
+				alertBody.WriteString("- " + w + "\n")
+			}
+			alertBody.WriteString(fmt.Sprintf("\n快照 ID：`%s`", snap.ID))
+			_, _ = s.EnqueueOutboxByRole(ctx, dispatchRole, "", "⚠️ [推送已阻断] "+snap.Title, alertBody.String(), "report_blocked:"+snap.ID)
+			saveDetail += "（核验未通过，已阻断自动推送并发送核查提醒）"
+		} else {
+			_, _ = s.EnqueueOutboxByRole(ctx, dispatchRole, "", snap.Title, snap.RenderedMD, "report:"+snap.ID)
+			saveDetail += "（已入队推送机器人：" + dispatchRole + "）"
+		}
 	}
 	s.finishReportJobStep(jobID, "save", "done", 100, saveDetail)
 	s.appendReportJobLog(jobID, saveDetail)
