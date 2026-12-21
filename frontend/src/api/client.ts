@@ -1171,6 +1171,11 @@ export const api = {
       `/api/v1/runner/batches/${encodeURIComponent(batchId)}/cancel`,
       { method: 'POST' },
     ),
+  deleteAutoRunBatch: (batchId: string) =>
+    request<{ batch_id: string; deleted: number }>(
+      `/api/v1/runner/batches/${encodeURIComponent(batchId)}`,
+      { method: 'DELETE' },
+    ),
   updateAutoRun: (id: string, body: Record<string, unknown>) =>
     request<AutoRunDetail>(`/api/v1/runner/runs/${encodeURIComponent(id)}`, {
       method: 'PATCH',
@@ -1178,6 +1183,11 @@ export const api = {
     }),
   getAutoRun: (id: string) =>
     request<AutoRunDetail>(`/api/v1/runner/runs/${encodeURIComponent(id)}`),
+  deleteAutoRun: (id: string) =>
+    request<{ id: string; deleted: boolean }>(
+      `/api/v1/runner/runs/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
   startAutoRun: (id: string, sync = false) =>
     request<AutoRunDetail | { started: boolean; run_id: string }>(
       `/api/v1/runner/runs/${encodeURIComponent(id)}/start${sync ? '?sync=1' : ''}`,

@@ -110,3 +110,98 @@ func TestGetRunnerMetricsAggregatesTemplatesFallbackCategoriesAndStages(t *testi
 		t.Fatalf("unexpected hotspot stages: %+v", m.HotspotStages)
 	}
 }
+
+func TestDeleteAutoRunAndBatch(t *testing.T) {
+	svc := setupAutoLinkTestService(t)
+	store, _, err := svc.requireStore()
+	if err != nil {
+		t.Fatalf("requireStore: %v", err)
+	}
+	ctx := context.Background()
+
+	task, err := svc.CreateTask(ctx, CreateTaskInput{Title: "Delete AutoRun Test Task"})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	// 1. Running AutoRun cannot be deleted
+	running, err := store.CreateAutoRun(ctx, domain.AutoRun{
+		TaskID:     task.ID,
+		TemplateID: "bugfix",
+		Status:     "running",
+	}, []string{"execute"})
+	if err != nil {
+		t.Fatalf("CreateAutoRun running: %v", err)
+	}
+	_, _ = store.UpdateAutoRun(ctx, running.Run.ID, func(r *domain.AutoRun) error {
+		r.Status = "running"
+		return nil
+	})
+	if err := svc.DeleteAutoRun(ctx, running.Run.ID); err == nil {
+		t.Fatalf("expected error deleting running auto_run")
+	}
+
+	// 2. Non-running AutoRun deletes cleanly along with events/steers & clears depends_on_run_id
+	r1, err := store.CreateAutoRun(ctx, domain.AutoRun{
+		TaskID:     task.ID,
+		TemplateID: "bugfix",
+		Status:     "canceled",
+	}, []string{"execute"})
+	if err != nil {
+		t.Fatalf("CreateAutoRun r1: %v", err)
+	}
+	_, _ = store.UpdateAutoRun(ctx, r1.Run.ID, func(r *domain.AutoRun) error {
+		r.Status = "canceled"
+		return nil
+	})
+	_, _ = store.AppendAutoRunEvent(ctx, domain.AutoRunEvent{RunID: r1.Run.ID, Kind: "system", Title: "evt"})
+	_, _ = store.CreateAutoRunSteer(ctx, r1.Run.ID, "steer msg")
+
+	depRun, err := store.CreateAutoRun(ctx, domain.AutoRun{
+		TaskID:         task.ID,
+		TemplateID:     "bugfix",
+		Status:         "queued",
+		DependsOnRunID: r1.Run.ID,
+	}, []string{"execute"})
+	if err != nil {
+		t.Fatalf("CreateAutoRun depRun: %v", err)
+	}
+
+	if err := svc.DeleteAutoRun(ctx, r1.Run.ID); err != nil {
+		t.Fatalf("DeleteAutoRun r1 failed: %v", err)
+	}
+	if _, err := store.GetAutoRunDetail(ctx, r1.Run.ID); err == nil {
+		t.Fatalf("expected r1 to be deleted")
+	}
+	depAfter, err := store.GetAutoRunDetail(ctx, depRun.Run.ID)
+	if err != nil {
+		t.Fatalf("GetAutoRunDetail depRun: %v", err)
+	}
+	if depAfter.Run.DependsOnRunID != "" {
+		t.Fatalf("expected depends_on_run_id cleared, got %q", depAfter.Run.DependsOnRunID)
+	}
+
+	// 3. Batch delete removes all non-running runs in batch
+	for i := 0; i < 2; i++ {
+		br, err := store.CreateAutoRun(ctx, domain.AutoRun{
+			TaskID:     task.ID,
+			TemplateID: "bugfix",
+			Status:     "canceled",
+			Contract:   domain.RunContract{BatchID: "batch-del-1"},
+		}, []string{"execute"})
+		if err != nil {
+			t.Fatalf("CreateAutoRun batch item: %v", err)
+		}
+		_, _ = store.UpdateAutoRun(ctx, br.Run.ID, func(r *domain.AutoRun) error {
+			r.Status = "canceled"
+			return nil
+		})
+	}
+	n, err := svc.DeleteAutoRunBatch(ctx, "batch-del-1")
+	if err != nil {
+		t.Fatalf("DeleteAutoRunBatch: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("expected 2 deleted in batch, got %d", n)
+	}
+}

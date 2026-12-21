@@ -42,7 +42,9 @@ func (s *Server) registerPhase45Routes() {
 	s.mux.HandleFunc("POST /api/v1/runner/runs", s.auth(s.handleEnqueueAutoRun))
 	s.mux.HandleFunc("POST /api/v1/runner/runs/batch", s.auth(s.handleEnqueueAutoRunBatch))
 	s.mux.HandleFunc("POST /api/v1/runner/batches/{id}/cancel", s.auth(s.handleCancelAutoRunBatch))
+	s.mux.HandleFunc("DELETE /api/v1/runner/batches/{id}", s.auth(s.handleDeleteAutoRunBatch))
 	s.mux.HandleFunc("GET /api/v1/runner/runs/{id}", s.auth(s.handleGetAutoRun))
+	s.mux.HandleFunc("DELETE /api/v1/runner/runs/{id}", s.auth(s.handleDeleteAutoRun))
 	s.mux.HandleFunc("GET /api/v1/runner/runs/{id}/file", s.auth(s.handleGetAutoRunFile))
 	s.mux.HandleFunc("PATCH /api/v1/runner/runs/{id}", s.auth(s.handleUpdateAutoRun))
 	s.mux.HandleFunc("POST /api/v1/runner/runs/{id}/start", s.auth(s.handleStartAutoRun))
@@ -317,6 +319,31 @@ func (s *Server) handleCancelAutoRunBatch(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{
 		"batch_id": batchID,
 		"canceled": canceled,
+	})
+}
+
+func (s *Server) handleDeleteAutoRunBatch(w http.ResponseWriter, r *http.Request) {
+	batchID := r.PathValue("id")
+	deleted, err := s.svc.DeleteAutoRunBatch(r.Context(), batchID)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"batch_id": batchID,
+		"deleted":  deleted,
+	})
+}
+
+func (s *Server) handleDeleteAutoRun(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("id")
+	if err := s.svc.DeleteAutoRun(r.Context(), runID); err != nil {
+		handleServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":      runID,
+		"deleted": true,
 	})
 }
 

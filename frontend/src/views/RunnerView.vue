@@ -1529,6 +1529,65 @@ async function startRunNow(id: string) {
   }
 }
 
+const deletingRunId = ref('')
+const batchDeleteBusy = ref(false)
+
+async function deleteRun(run: AutoRun) {
+  const ok = await askConfirm({
+    title: '删除自动化任务记录',
+    message: `确认永久删除任务记录「${runDisplayTitle(run)}」（${run.id}）？\n若存在未清理的临时 Worktree 目录将自动清理；本地 Git 分支、已有提交与任务台账历史进展均会保留。`,
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
+  deletingRunId.value = run.id
+  error.value = ''
+  notice.value = ''
+  try {
+    await api.deleteAutoRun(run.id)
+    if (selectedRunId.value === run.id) {
+      selectedRunId.value = ''
+      selectedDetail.value = null
+    }
+    notice.value = `已删除自动化任务记录 ${run.id}`
+    await loadRuns(false)
+    api.getRunnerMetrics(metricsWindowDays.value).then((m) => (runnerMetrics.value = m)).catch(() => {})
+    emit('changed')
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '删除失败'
+  } finally {
+    deletingRunId.value = ''
+  }
+}
+
+async function deleteBatchRuns(batchId: string, totalCount: number) {
+  const ok = await askConfirm({
+    title: '整批删除自动化任务记录',
+    message: `确认永久删除批次 ${batchId} 下的全部 ${totalCount} 条任务记录？\n未清理的临时 Worktree 目录将自动清理；本地 Git 分支、已有提交与任务台账历史进展均会保留。`,
+    confirmText: `确认删除整批 (${totalCount})`,
+    danger: true,
+  })
+  if (!ok) return
+  batchDeleteBusy.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const res = await api.deleteAutoRunBatch(batchId)
+    if (selectedDetail.value?.run.contract?.batch_id === batchId) {
+      selectedRunId.value = ''
+      selectedDetail.value = null
+    }
+    notice.value = `已整批删除 ${res.deleted} 条自动化任务记录`
+    await loadRuns(false)
+    api.getRunnerMetrics(metricsWindowDays.value).then((m) => (runnerMetrics.value = m)).catch(() => {})
+    emit('changed')
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '整批删除失败'
+  } finally {
+    batchDeleteBusy.value = false
+  }
+}
+
 async function cancelRun(id: string) {
   error.value = ''
   try {
@@ -4255,16 +4314,30 @@ async function jumpToRunById(runId: string) {
 
                   <div class="batch-group-sub muted">
                     <span class="run-meta-trunc">{{ entry.summaryText }}</span>
-                    <button
-                      v-if="entry.queuedCount > 0"
-                      type="button"
-                      class="batch-cancel-link"
-                      :disabled="batchCancelBusy"
-                      @click.stop="cancelBatchQueued(entry.batchId, entry.queuedCount)"
-                    >
-                      取消排队({{ entry.queuedCount }})
-                    </button>
-                    <span v-else class="run-meta-time">{{ fmtTime(entry.createdAt) }}</span>
+                    <div class="row" style="gap: 6px; flex-shrink: 0">
+                      <button
+                        v-if="entry.queuedCount > 0"
+                        type="button"
+                        class="batch-cancel-link"
+                        :disabled="batchCancelBusy"
+                        @click.stop="cancelBatchQueued(entry.batchId, entry.queuedCount)"
+                      >
+                        取消排队({{ entry.queuedCount }})
+                      </button>
+                      <button
+                        v-if="entry.counts.running === 0"
+                        type="button"
+                        class="batch-cancel-link"
+                        :disabled="batchDeleteBusy"
+                        title="永久删除该批次全部记录（保留 Git 分支与任务进展）"
+                        @click.stop="deleteBatchRuns(entry.batchId, entry.counts.total)"
+                      >
+                        删除整批
+                      </button>
+                      <span v-if="entry.queuedCount === 0 && entry.counts.running > 0" class="run-meta-time">
+                        {{ fmtTime(entry.createdAt) }}
+                      </span>
+                    </div>
                   </div>
 
                   <div
@@ -4574,6 +4647,15 @@ async function jumpToRunById(runId: string) {
                     @click="cleanupWorktree(selectedDetail.run.id)"
                   >
                     清理 Worktree
+                  </button>
+                  <button
+                    v-if="!['running', 'claimed'].includes(selectedDetail.run.status)"
+                    class="ghost danger"
+                    :disabled="deletingRunId === selectedDetail.run.id"
+                    title="永久删除该执行记录并自动清理临时 Worktree（保留 Git 分支与任务进展）"
+                    @click="deleteRun(selectedDetail.run)"
+                  >
+                    {{ deletingRunId === selectedDetail.run.id ? '删除中…' : '删除' }}
                   </button>
                   <button class="ghost" @click="emit('open-task', selectedDetail.run.task_id)">
                     查看任务

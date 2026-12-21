@@ -552,6 +552,68 @@ func (s *Service) CancelAutoRunBatch(ctx context.Context, batchID string) (int, 
 	return canceled, nil
 }
 
+// DeleteAutoRun deletes a non-running AutoRun record, releasing any residual
+// env locks and cleaning up its temporary local git worktree directory while
+// preserving git branches, commits, and historical task progress entries.
+func (s *Service) DeleteAutoRun(ctx context.Context, runID string) error {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return err
+	}
+	id := strings.TrimSpace(runID)
+	detail, err := store.GetAutoRunDetail(ctx, id)
+	if err != nil {
+		return err
+	}
+	if detail.Run.Status == "running" || detail.Run.Status == "claimed" {
+		return fmt.Errorf("%w: 运行中的自动化任务不可直接删除，请先取消执行", ErrValidation)
+	}
+	_ = s.ReleaseEnvLocksByRun(ctx, detail.Run.ID)
+	if detail.Run.ExecutionMode == "local_runner" && detail.Run.WorktreePath != "" && !detail.Run.WorktreeCleaned {
+		if _, cerr := s.CleanupRunWorktree(ctx, detail.Run.ID); cerr != nil {
+			log.Printf("[runner] delete %s: best-effort worktree cleanup failed (%v), continuing DB delete", detail.Run.ID, cerr)
+		}
+	}
+	return store.DeleteAutoRun(ctx, detail.Run.ID)
+}
+
+// DeleteAutoRunBatch deletes all AutoRuns belonging to batchID when none of
+// them are currently claimed or running.
+func (s *Service) DeleteAutoRunBatch(ctx context.Context, batchID string) (int, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return 0, err
+	}
+	bid := strings.TrimSpace(batchID)
+	if bid == "" {
+		return 0, fmt.Errorf("%w: batch_id 不能为空", ErrValidation)
+	}
+	runs, err := store.ListAutoRuns(ctx, "", "", 500)
+	if err != nil {
+		return 0, err
+	}
+	var targets []domain.AutoRun
+	for _, r := range runs {
+		if strings.TrimSpace(r.Contract.BatchID) == bid {
+			if r.Status == "running" || r.Status == "claimed" {
+				return 0, fmt.Errorf("%w: 该批次仍有运行中的子任务（%s），请先取消后再整批删除", ErrValidation, r.ID)
+			}
+			targets = append(targets, r)
+		}
+	}
+	if len(targets) == 0 {
+		return 0, storage.ErrNotFound
+	}
+	deleted := 0
+	for _, r := range targets {
+		if err := s.DeleteAutoRun(ctx, r.ID); err != nil {
+			return deleted, err
+		}
+		deleted++
+	}
+	return deleted, nil
+}
+
 // UpdateAutoRun edits an existing AutoRun in place (disallowed while claimed/running),
 // clears prior logs/errors, rebuilds its stages, and resets status back to queued.
 func (s *Service) UpdateAutoRun(ctx context.Context, runID string, in EnqueueAutoRunInput) (domain.AutoRunDetail, error) {

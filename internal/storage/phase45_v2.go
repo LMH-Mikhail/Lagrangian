@@ -265,6 +265,42 @@ func (s *Store) DeleteAutoRunSchedule(ctx context.Context, id string) error {
 	return nil
 }
 
+// DeleteAutoRun permanently deletes an AutoRun record and all dependent child
+// records (events, steers, decisions, stages) while clearing dangling references
+// from other runs or schedules. It never modifies task progress entries.
+func (s *Store) DeleteAutoRun(ctx context.Context, runID string) error {
+	id := strings.TrimSpace(runID)
+	if id == "" {
+		return ErrNotFound
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	for _, q := range []string{
+		`DELETE FROM auto_run_events WHERE run_id = ?`,
+		`DELETE FROM auto_run_steers WHERE run_id = ?`,
+		`DELETE FROM auto_run_decisions WHERE run_id = ?`,
+		`DELETE FROM auto_run_stages WHERE run_id = ?`,
+		`UPDATE auto_runs SET depends_on_run_id = '' WHERE depends_on_run_id = ?`,
+		`UPDATE auto_run_schedules SET last_run_id = '', last_run_status = '' WHERE last_run_id = ?`,
+	} {
+		if _, err := tx.ExecContext(ctx, q, id); err != nil {
+			return err
+		}
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM auto_runs WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return tx.Commit()
+}
+
 func (s *Store) HasActiveRunForSchedule(ctx context.Context, scheduleID string) (bool, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx, `
