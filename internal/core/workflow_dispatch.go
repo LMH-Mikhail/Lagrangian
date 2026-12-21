@@ -53,10 +53,14 @@ type CreateAutoRunFromTemplateRequest struct {
 	TaskID        string           `json:"task_id,omitempty"`
 	RunnerID      string           `json:"runner_id,omitempty"`
 	WorkstationID string           `json:"workstation_id,omitempty"`
-	RepoPath      string           `json:"repo_path,omitempty"`
-	BaseBranch    string           `json:"base_branch,omitempty"`
-	ScheduleMode  string           `json:"schedule_mode,omitempty"`
-	ScheduledAt   string           `json:"scheduled_at,omitempty"`
+	RepoPath       string           `json:"repo_path,omitempty"`
+	BaseBranch     string           `json:"base_branch,omitempty"`
+	ScheduleMode   string           `json:"schedule_mode,omitempty"`   // "immediate" | "window" | "scheduled" | "cron"
+	ScheduleWindow string           `json:"schedule_window,omitempty"` // e.g. "23:00-07:00"
+	ScheduledAt    string           `json:"scheduled_at,omitempty"`    // RFC3339
+	CronExpr       string           `json:"cron_expr,omitempty"`       // 5-field Cron when schedule_mode == "cron"
+	ScheduleName   string           `json:"schedule_name,omitempty"`   // optional override for recurring schedule name
+	OverlapPolicy  string           `json:"overlap_policy,omitempty"`  // "skip_if_running" | "allow"
 }
 
 type CreateAutoRunFromTemplateItem struct {
@@ -68,6 +72,8 @@ type CreateAutoRunFromTemplateItem struct {
 type CreateAutoRunFromTemplateResult struct {
 	Rendered   domain.RenderedWorkflowSpec     `json:"rendered"`
 	Run        domain.AutoRunDetail            `json:"run"`
+	Schedule   *domain.AutoRunSchedule         `json:"schedule,omitempty"`
+	Schedules  []domain.AutoRunSchedule        `json:"schedules,omitempty"`
 	BatchID    string                          `json:"batch_id,omitempty"`
 	BatchMode  string                          `json:"batch_mode,omitempty"`
 	BatchCount int                             `json:"batch_count,omitempty"`
@@ -359,6 +365,96 @@ func (s *Service) CreateAutoRunFromTemplate(
 		return CreateAutoRunFromTemplateResult{}, allIssues, fmt.Errorf("%w: %s", ErrValidation, allIssues[0].Message)
 	}
 
+	schedMode := strings.ToLower(strings.TrimSpace(req.ScheduleMode))
+	if schedMode == "" && strings.TrimSpace(req.CronExpr) != "" {
+		schedMode = "cron"
+	}
+	if schedMode == "scheduled" && strings.TrimSpace(req.ScheduledAt) == "" {
+		issue := WorkflowValidationIssue{
+			Field:   "scheduled_at",
+			Code:    "required",
+			Message: "指定时间执行时必须填写计划执行时间 (scheduled_at)",
+		}
+		return CreateAutoRunFromTemplateResult{}, []WorkflowValidationIssue{issue}, fmt.Errorf("%w: %s", ErrValidation, issue.Message)
+	}
+	if schedMode == "cron" {
+		cronExpr := strings.TrimSpace(req.CronExpr)
+		if cronExpr == "" || len(strings.Fields(cronExpr)) != 5 {
+			issue := WorkflowValidationIssue{
+				Field:   "cron_expr",
+				Code:    "invalid",
+				Message: "周期定时编排需填写标准 5 位 Cron 表达式（分 时 日 月 周），例如 0 2 * * *",
+			}
+			return CreateAutoRunFromTemplateResult{}, []WorkflowValidationIssue{issue}, fmt.Errorf("%w: %s", ErrValidation, issue.Message)
+		}
+		store, _, err := s.requireStore()
+		if err != nil {
+			return CreateAutoRunFromTemplateResult{}, nil, err
+		}
+		execMode := "local_runner"
+		wsID := strings.TrimSpace(req.WorkstationID)
+		if rid := strings.TrimSpace(req.RunnerID); rid != "" {
+			if ag, aerr := store.GetAgentRunner(ctx, rid); aerr == nil {
+				execMode = ag.ExecutionMode
+				if wsID == "" {
+					wsID = ag.WorkstationID
+				}
+			}
+		}
+		createdSchedules := make([]domain.AutoRunSchedule, 0, len(renderedList))
+		for idx, rendered := range renderedList {
+			contract := domain.RunContract{
+				Goal:           rendered.Title,
+				Description:    rendered.RenderedBody,
+				PromptTemplate: rendered.RenderedBody,
+				TargetEnv:      rendered.ConcurrencyLock,
+			}
+			if rp := strings.TrimSpace(req.RepoPath); rp != "" {
+				contract.Repos = []domain.RunRepoTarget{{
+					RepoPath:   rp,
+					BaseBranch: strings.TrimSpace(req.BaseBranch),
+				}}
+			}
+			if len(rendered.RenderedSteps) > 0 {
+				contract.Steps = append([]domain.WorkflowStep(nil), rendered.RenderedSteps...)
+				if len(rendered.RenderedEdges) > 0 {
+					contract.Edges = append([]domain.WorkflowEdge(nil), rendered.RenderedEdges...)
+				}
+			}
+			scName := strings.TrimSpace(req.ScheduleName)
+			if scName == "" {
+				scName = rendered.Title
+			} else if isBatch && len(renderedList) > 1 {
+				scName = fmt.Sprintf("%s #%d", scName, idx+1)
+			}
+			sc, serr := s.CreateAutoRunSchedule(ctx, AutoRunScheduleInput{
+				Name:          scName,
+				CronExpr:      cronExpr,
+				TaskID:        strings.TrimSpace(req.TaskID),
+				TemplateID:    rendered.TemplateID,
+				RunnerID:      strings.TrimSpace(req.RunnerID),
+				ExecutionMode: execMode,
+				WorkstationID: wsID,
+				Contract:      contract,
+				OverlapPolicy: strings.TrimSpace(req.OverlapPolicy),
+			})
+			if serr != nil {
+				return CreateAutoRunFromTemplateResult{}, nil, serr
+			}
+			createdSchedules = append(createdSchedules, sc)
+		}
+		first := createdSchedules[0]
+		out := CreateAutoRunFromTemplateResult{
+			Rendered:  renderedList[0],
+			Schedule:  &first,
+			Schedules: createdSchedules,
+		}
+		if isBatch {
+			out.BatchCount = len(createdSchedules)
+		}
+		return out, nil, nil
+	}
+
 	batchID := ""
 	batchMode := ""
 	if isBatch {
@@ -384,16 +480,17 @@ func (s *Service) CreateAutoRunFromTemplate(
 		}
 
 		runIn := EnqueueAutoRunInput{
-			TaskID:        strings.TrimSpace(req.TaskID),
-			TemplateID:    rendered.TemplateID,
-			RunnerID:      strings.TrimSpace(req.RunnerID),
-			WorkstationID: strings.TrimSpace(req.WorkstationID),
-			RepoPath:      strings.TrimSpace(req.RepoPath),
-			BaseBranch:    strings.TrimSpace(req.BaseBranch),
-			ScheduleMode:  strings.TrimSpace(req.ScheduleMode),
-			ScheduledAt:   strings.TrimSpace(req.ScheduledAt),
-			Goal:          rendered.Title,
-			Contract:      contract,
+			TaskID:         strings.TrimSpace(req.TaskID),
+			TemplateID:     rendered.TemplateID,
+			RunnerID:       strings.TrimSpace(req.RunnerID),
+			WorkstationID:  strings.TrimSpace(req.WorkstationID),
+			RepoPath:       strings.TrimSpace(req.RepoPath),
+			BaseBranch:     strings.TrimSpace(req.BaseBranch),
+			ScheduleMode:   schedMode,
+			ScheduleWindow: strings.TrimSpace(req.ScheduleWindow),
+			ScheduledAt:    strings.TrimSpace(req.ScheduledAt),
+			Goal:           rendered.Title,
+			Contract:       contract,
 		}
 		created, err := s.EnqueueAutoRun(ctx, runIn)
 		if err != nil {

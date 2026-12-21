@@ -1084,7 +1084,11 @@ export const api = {
       repo_path?: string
       base_branch?: string
       schedule_mode?: string
+      schedule_window?: string
       scheduled_at?: string
+      cron_expr?: string
+      schedule_name?: string
+      overlap_policy?: string
     },
   ) =>
     request<CreateAutoRunFromTemplateResult>(

@@ -6,6 +6,7 @@ import { api, runFileAccessURL } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
 import RunnerMetricsStrip from '../components/RunnerMetricsStrip.vue'
 import RunnerResumeModal from '../components/RunnerResumeModal.vue'
+import SchedulePicker from '../components/SchedulePicker.vue'
 import WorkflowFlowEditor, {
   PRESET_STAGES,
   type WorkflowFlowDraft,
@@ -2753,7 +2754,19 @@ const contractTaskId = ref('')
 const contractRunnerId = ref('')
 const contractRepoPath = ref('')
 const contractBaseBranch = ref('')
+const contractScheduleMode = ref<'immediate' | 'scheduled' | 'window' | 'cron'>('immediate')
+const contractScheduledAt = ref('')
+const contractScheduleWindow = ref('23:00-07:00')
+const contractCronExpr = ref('0 2 * * *')
+const contractScheduleName = ref('')
+const contractOverlapPolicy = ref<'skip_if_running' | 'allow'>('skip_if_running')
 const contractOrchTargets = ref<OrchestratorConnectionTargets[]>([])
+
+watch(contractScheduleMode, (mode) => {
+  if (mode === 'scheduled' && !contractScheduledAt.value.trim()) {
+    contractScheduledAt.value = defaultScheduledAtLocal()
+  }
+})
 const contractOrchLoading = ref(false)
 const contractOrchConnId = ref('')
 const contractOrchWorkspace = ref('')
@@ -2872,6 +2885,12 @@ async function openContractDispatch(tpl: WorkflowTemplate) {
   contractTaskId.value = ''
   contractRepoPath.value = ''
   contractBaseBranch.value = ''
+  contractScheduleMode.value = 'immediate'
+  contractScheduledAt.value = ''
+  contractScheduleWindow.value = '23:00-07:00'
+  contractCronExpr.value = '0 2 * * *'
+  contractScheduleName.value = ''
+  contractOverlapPolicy.value = 'skip_if_running'
   contractOrchParent.value = ''
 
   const supported = tpl.contract_spec?.targets || []
@@ -3051,25 +3070,53 @@ async function submitContractDispatch() {
       notice.value = contractResult.value.msg
       await loadAll()
     } else if (contractDispatchTarget.value === 'lagrangian_runner') {
+      const mode = contractScheduleMode.value
       const res = await api.createAutoRunFromTemplate(tpl.id, {
         inputs,
         batch_items: batchItems,
-        batch_mode: batchItems ? contractBatchMode.value : undefined,
+        batch_mode: batchItems && mode !== 'cron' ? contractBatchMode.value : undefined,
         title_override: contractTitleOverride.value.trim() || undefined,
         task_id: contractTaskId.value || undefined,
         runner_id: contractRunnerId.value || undefined,
         repo_path: contractRepoPath.value.trim() || undefined,
         base_branch: contractBaseBranch.value.trim() || undefined,
+        schedule_mode: mode,
+        schedule_window: mode === 'window' ? contractScheduleWindow.value.trim() || '23:00-07:00' : undefined,
+        scheduled_at: mode === 'scheduled' ? toRFC3339Local(contractScheduledAt.value) : undefined,
+        cron_expr: mode === 'cron' ? contractCronExpr.value.trim() : undefined,
+        schedule_name: mode === 'cron' ? contractScheduleName.value.trim() || undefined : undefined,
+        overlap_policy: mode === 'cron' ? contractOverlapPolicy.value : undefined,
       })
       contractRendered.value = res.rendered
-      if (res.batch_count && res.batch_count > 0) {
-        const modeLabel = res.batch_mode === 'serial' ? '整批串行' : '改码并行 + 环境锁串行'
+      if (mode === 'cron' && (res.schedule || res.schedules?.length)) {
+        const count = res.schedules?.length || 1
+        const expr = res.schedule?.cron_expr || contractCronExpr.value.trim()
         contractResult.value = {
-          msg: `已批量拆单入队 ${res.batch_count} 条独立任务（批次 ${res.batch_id} · ${modeLabel}）`,
+          msg:
+            count > 1
+              ? `已保存 ${count} 条周期定时编排（Cron: ${expr}），可在「定时编排」页签查看与管理`
+              : `已保存周期定时编排：${res.schedule?.name || res.rendered.title}（Cron: ${expr}），可在「定时编排」页签查看与管理`,
+        }
+      } else if (res.batch_count && res.batch_count > 0) {
+        const modeLabel = res.batch_mode === 'serial' ? '整批串行' : '改码并行 + 环境锁串行'
+        const schedSuffix =
+          mode === 'scheduled'
+            ? ` · 定时 ${contractScheduledAt.value.replace('T', ' ')}`
+            : mode === 'window'
+              ? ` · 窗口 ${contractScheduleWindow.value.trim() || '23:00-07:00'}`
+              : ''
+        contractResult.value = {
+          msg: `已批量拆单入队 ${res.batch_count} 条独立任务（批次 ${res.batch_id} · ${modeLabel}${schedSuffix}）`,
         }
       } else {
+        const schedSuffix =
+          mode === 'scheduled'
+            ? `（计划执行时间：${contractScheduledAt.value.replace('T', ' ')}）`
+            : mode === 'window'
+              ? `（执行窗口：${contractScheduleWindow.value.trim() || '23:00-07:00'}）`
+              : ''
         contractResult.value = {
-          msg: `已入队 Lagrangian 自动执行：${res.rendered.title || res.run.run.id}`,
+          msg: `已入队 Lagrangian 自动执行：${res.rendered.title || res.run.run.id}${schedSuffix}`,
         }
       }
       notice.value = contractResult.value.msg
@@ -5701,6 +5748,44 @@ async function jumpToRunById(runId: string) {
                   <input v-model="contractBaseBranch" type="text" placeholder="main" />
                 </label>
               </div>
+              <div class="row" style="gap: 10px; flex-wrap: wrap; align-items: flex-end">
+                <label class="field" style="width: 210px">
+                  <span>触发与定时方式</span>
+                  <select v-model="contractScheduleMode">
+                    <option value="immediate">立即执行</option>
+                    <option value="scheduled">指定时间单次执行</option>
+                    <option value="window">夜间 / 时间窗口执行</option>
+                    <option value="cron">周期定时编排（Cron）</option>
+                  </select>
+                </label>
+                <label v-if="contractScheduleMode === 'scheduled'" class="field" style="flex: 1; min-width: 220px">
+                  <span>计划执行时间</span>
+                  <input v-model="contractScheduledAt" type="datetime-local" />
+                </label>
+                <label v-else-if="contractScheduleMode === 'window'" class="field" style="flex: 1; min-width: 200px">
+                  <span>允许执行时间窗口</span>
+                  <input v-model="contractScheduleWindow" type="text" placeholder="23:00-07:00" />
+                </label>
+                <template v-else-if="contractScheduleMode === 'cron'">
+                  <label class="field" style="flex: 1; min-width: 200px">
+                    <span>定时编排名称（可选）</span>
+                    <input v-model="contractScheduleName" type="text" placeholder="留空则使用模板渲染标题" />
+                  </label>
+                  <label class="field" style="width: 190px">
+                    <span>上次未完时策略</span>
+                    <select v-model="contractOverlapPolicy">
+                      <option value="skip_if_running">跳过本次（推荐）</option>
+                      <option value="allow">允许并发触发</option>
+                    </select>
+                  </label>
+                </template>
+              </div>
+              <div v-if="contractScheduleMode === 'cron'" class="stack" style="gap: 6px">
+                <SchedulePicker v-model="contractCronExpr" :allow-manual="false" />
+                <div class="muted" style="font-size: 11.5px">
+                  保存后将写入「自动执行 → 定时编排」，不会立即入队执行；到达 Cron 时间点自动按当前契约与步骤创建执行记录。
+                </div>
+              </div>
             </div>
 
             <!-- Preflight & Guardrails summary -->
@@ -5780,9 +5865,21 @@ async function jumpToRunById(runId: string) {
                       ? contractBatchEnabled
                         ? `校验并批量下发 ${contractBatchRows.length} 条至 Multica`
                         : '校验并直接下发到 Multica'
-                      : contractBatchEnabled
-                        ? `校验并批量拆单入队 ${contractBatchRows.length} 条`
-                        : '校验并启动 Lagrangian 执行'
+                      : contractScheduleMode === 'cron'
+                        ? contractBatchEnabled
+                          ? `校验并保存 ${contractBatchRows.length} 条定时编排`
+                          : '校验并保存为周期定时编排'
+                        : contractScheduleMode === 'scheduled'
+                          ? contractBatchEnabled
+                            ? `校验并定时拆单入队 ${contractBatchRows.length} 条`
+                            : '校验并按指定时间入队'
+                          : contractScheduleMode === 'window'
+                            ? contractBatchEnabled
+                              ? `校验并按窗口拆单入队 ${contractBatchRows.length} 条`
+                              : '校验并按时间窗口入队'
+                            : contractBatchEnabled
+                              ? `校验并批量拆单入队 ${contractBatchRows.length} 条`
+                              : '校验并启动 Lagrangian 执行'
                 }}
               </button>
             </div>

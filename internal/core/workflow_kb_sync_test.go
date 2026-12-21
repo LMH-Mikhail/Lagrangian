@@ -513,3 +513,162 @@ runner_defaults:
 		}
 	}
 }
+
+
+func TestCreateAutoRunFromTemplateScheduling(t *testing.T) {
+	ctx := context.Background()
+	svc := setupAutoLinkTestService(t)
+
+	kbDir := t.TempDir()
+	wfDir := filepath.Join(kbDir, "Workflows")
+	if err := os.MkdirAll(wfDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tplDoc := `---
+id: sched-contract-test
+name: 定时契约测试模板
+status: current
+verification_status: verified
+targets:
+  - lagrangian_runner
+title_template: "定时巡检｜{{scope}}"
+inputs:
+  - name: scope
+    label: 检查范围
+    type: string
+    required: true
+guardrails:
+  concurrency_lock: "env:{{scope}}"
+runner_defaults:
+  workspace_mode: readonly
+  steps:
+    - id: s1
+      name: 执行巡检
+      kind: agent_prompt
+      prompt: "检查 {{scope}}"
+      on_failure: abort
+      enabled: true
+---
+巡检范围：{{scope}}
+`
+	if err := os.WriteFile(filepath.Join(wfDir, "sched-contract-test.md"), []byte(tplDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	kb, err := svc.CreateKnowledgeBase(ctx, CreateKnowledgeBaseInput{
+		Name:       "SchedKB",
+		SourceType: "local_dir",
+		Location:   kbDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wcfg := config.WorkflowTemplateSyncConfig{
+		Enabled:               true,
+		KnowledgeBaseID:       kb.ID,
+		PathPrefix:            "Workflows/",
+		RequireVerifiedStatus: true,
+	}
+	if _, err := svc.UpdateSystemConfig(SystemConfigPatch{WorkflowTemplateSync: &wcfg}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SyncWorkflowTemplatesFromKB(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+
+	task, err := svc.CreateTask(ctx, CreateTaskInput{Title: "定时任务容器", Status: "in_progress"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) schedule_mode = window preserves schedule_window
+	winRes, issues, err := svc.CreateAutoRunFromTemplate(ctx, CreateAutoRunFromTemplateRequest{
+		TemplateID:     "sched-contract-test",
+		TaskID:         task.ID,
+		Inputs:         map[string]any{"scope": "staging"},
+		ScheduleMode:   "window",
+		ScheduleWindow: "23:30-06:30",
+	})
+	if err != nil || len(issues) != 0 {
+		t.Fatalf("window dispatch failed: err=%v issues=%+v", err, issues)
+	}
+	if winRes.Run.Run.ScheduleMode != "window" || winRes.Run.Run.ScheduleWindow != "23:30-06:30" {
+		t.Fatalf("expected window schedule persisted, got mode=%q window=%q", winRes.Run.Run.ScheduleMode, winRes.Run.Run.ScheduleWindow)
+	}
+
+	// 2) schedule_mode = scheduled rejects missing scheduled_at, accepts RFC3339
+	_, missIssues, err := svc.CreateAutoRunFromTemplate(ctx, CreateAutoRunFromTemplateRequest{
+		TemplateID:   "sched-contract-test",
+		TaskID:       task.ID,
+		Inputs:       map[string]any{"scope": "staging"},
+		ScheduleMode: "scheduled",
+	})
+	if err == nil || len(missIssues) == 0 || missIssues[0].Field != "scheduled_at" {
+		t.Fatalf("expected scheduled_at validation issue, got err=%v issues=%+v", err, missIssues)
+	}
+
+	schedRes, issues, err := svc.CreateAutoRunFromTemplate(ctx, CreateAutoRunFromTemplateRequest{
+		TemplateID:   "sched-contract-test",
+		TaskID:       task.ID,
+		Inputs:       map[string]any{"scope": "staging"},
+		ScheduleMode: "scheduled",
+		ScheduledAt:  "2026-12-31T23:00:00+08:00",
+	})
+	if err != nil || len(issues) != 0 {
+		t.Fatalf("scheduled dispatch failed: err=%v issues=%+v", err, issues)
+	}
+	if schedRes.Run.Run.ScheduleMode != "scheduled" || schedRes.Run.Run.ScheduledAt == nil {
+		t.Fatalf("expected scheduled run persisted, got mode=%q scheduled_at=%v", schedRes.Run.Run.ScheduleMode, schedRes.Run.Run.ScheduledAt)
+	}
+
+	// 3) schedule_mode = cron creates AutoRunSchedule with rendered contract and does NOT immediately enqueue a run
+	store, _, _ := svc.requireStore()
+	beforeRuns, err := store.ListAutoRuns(ctx, "", "", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cronRes, issues, err := svc.CreateAutoRunFromTemplate(ctx, CreateAutoRunFromTemplateRequest{
+		TemplateID:    "sched-contract-test",
+		TaskID:        task.ID,
+		Inputs:        map[string]any{"scope": "prod-check"},
+		RepoPath:      "/tmp/demo-repo",
+		BaseBranch:    "main",
+		ScheduleMode:  "cron",
+		CronExpr:      "0 2 * * *",
+		ScheduleName:  "每日凌晨契约巡检",
+		OverlapPolicy: "skip_if_running",
+	})
+	if err != nil || len(issues) != 0 {
+		t.Fatalf("cron dispatch failed: err=%v issues=%+v", err, issues)
+	}
+	if cronRes.Schedule == nil || len(cronRes.Schedules) != 1 {
+		t.Fatalf("expected 1 created schedule, got %+v", cronRes)
+	}
+	sc := cronRes.Schedule
+	if sc.Name != "每日凌晨契约巡检" || sc.CronExpr != "0 2 * * *" || sc.TemplateID != "sched-contract-test" {
+		t.Fatalf("unexpected schedule metadata: %+v", sc)
+	}
+	if sc.Contract.TargetEnv != "env:prod-check" || len(sc.Contract.Steps) != 1 || sc.Contract.Steps[0].Prompt != "检查 prod-check" {
+		t.Fatalf("expected rendered steps and target_env on schedule contract, got %+v", sc.Contract)
+	}
+	if len(sc.Contract.Repos) != 1 || sc.Contract.Repos[0].RepoPath != "/tmp/demo-repo" || sc.Contract.Repos[0].BaseBranch != "main" {
+		t.Fatalf("expected repo target on schedule contract, got %+v", sc.Contract.Repos)
+	}
+
+	afterRuns, err := store.ListAutoRuns(ctx, "", "", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterRuns) != len(beforeRuns) {
+		t.Fatalf("cron creation should not enqueue immediate run: before=%d after=%d", len(beforeRuns), len(afterRuns))
+	}
+
+	// Triggering the created schedule enqueues a real AutoRun carrying the rendered contract
+	triggered, err := svc.TriggerAutoRunSchedule(ctx, sc.ID, "manual")
+	if err != nil {
+		t.Fatalf("TriggerAutoRunSchedule failed: %v", err)
+	}
+	if triggered.Run.Contract.TargetEnv != "env:prod-check" || len(triggered.Run.Contract.Steps) != 1 {
+		t.Fatalf("triggered run missing contract steps/env: %+v", triggered.Run.Contract)
+	}
+}

@@ -1088,6 +1088,8 @@ export interface DispatchOrchestratorTaskResult {
 export interface CreateAutoRunFromTemplateResult {
   rendered: RenderedWorkflowSpec
   run: AutoRunDetail
+  schedule?: AutoRunSchedule
+  schedules?: AutoRunSchedule[]
   batch_id?: string
   batch_mode?: 'parallel' | 'serial' | string
   batch_count?: number
