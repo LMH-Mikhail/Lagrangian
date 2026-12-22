@@ -75,6 +75,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/components", s.auth(s.handleListComponents))
 	s.mux.HandleFunc("GET /api/v1/workstations", s.auth(s.handleListWorkstations))
 	s.mux.HandleFunc("GET /api/v1/system/orbit", s.auth(s.handleOrbitSnapshot))
+	s.registerRetentionRoutes()
 	s.mux.HandleFunc("GET /api/v1/search", s.auth(s.handleGlobalSearch))
 
 	s.mux.HandleFunc("GET /api/v1/tasks", s.auth(s.handleListTasks))

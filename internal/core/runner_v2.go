@@ -613,14 +613,7 @@ func (s *Service) EvaluateAutoRunSchedules(ctx context.Context, now time.Time, s
 			continue
 		}
 		dedupeKey := "cron-autorun:" + sc.ID + ":" + slotKey
-		s.mu.Lock()
-		if s.cronExecuted == nil {
-			s.cronExecuted = map[string]bool{}
-		}
-		already := s.cronExecuted[dedupeKey]
-		s.cronExecuted[dedupeKey] = true
-		s.mu.Unlock()
-		if already {
+		if !s.claimCronSlot(dedupeKey, now) {
 			continue
 		}
 		if _, err := s.TriggerAutoRunSchedule(ctx, sc.ID, "cron"); err != nil {

@@ -1140,10 +1140,12 @@ func (s *Service) StartBackgroundWorkers(ctx context.Context) {
 		cronTicker := time.NewTicker(30 * time.Second)
 		runnerTicker := time.NewTicker(5 * time.Second)
 		autoLinkTicker := time.NewTicker(5 * time.Minute)
+		memEvictTicker := time.NewTicker(1 * time.Hour)
 		defer outboxTicker.Stop()
 		defer cronTicker.Stop()
 		defer runnerTicker.Stop()
 		defer autoLinkTicker.Stop()
+		defer memEvictTicker.Stop()
 
 		for {
 			select {
@@ -1163,6 +1165,11 @@ func (s *Service) StartBackgroundWorkers(ctx context.Context) {
 				s.runCronTick(ctx, now)
 			case now := <-runnerTicker.C:
 				s.runAutoRunnerTick(ctx, now)
+			case now := <-memEvictTicker.C:
+				if evicted := s.EvictExpiredMemoryCaches(now); evicted.Total() > 0 {
+					log.Printf("[memory/evict] settled=%d cron=%d llm_cooldown=%d codehost_user=%d",
+						evicted.AutoLinkSettledRemoved, evicted.CronExecutedRemoved, evicted.LLMCooldownRemoved, evicted.CodeHostUserRemoved)
+				}
 			case <-autoLinkTicker.C:
 				go func() {
 					cycleCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
@@ -1230,14 +1237,7 @@ func (s *Service) runCronTick(ctx context.Context, now time.Time) {
 			}
 			if MatchCronExpr(rc.CronExpr, now) {
 				dedupeKey := "cron-report:" + rc.ID + ":" + slotKey
-				s.mu.Lock()
-				if s.cronExecuted == nil {
-					s.cronExecuted = map[string]bool{}
-				}
-				already := s.cronExecuted[dedupeKey]
-				s.cronExecuted[dedupeKey] = true
-				s.mu.Unlock()
-				if already {
+				if !s.claimCronSlot(dedupeKey, now) {
 					continue
 				}
 				if _, err := s.StartReportGenerationJob(ctx, GenerateReportInput{ConfigID: rc.ID, Trigger: "cron"}); err != nil {
@@ -1252,19 +1252,26 @@ func (s *Service) runCronTick(ctx context.Context, now time.Time) {
 	pdCfg := s.Config().ProgressDigest
 	if pdCfg.Enabled && pdCfg.MatchesTime(now.Format("15:04")) {
 		dedupeKey := "cron-progress-digest:" + slotKey
-		s.mu.Lock()
-		if s.cronExecuted == nil {
-			s.cronExecuted = map[string]bool{}
-		}
-		already := s.cronExecuted[dedupeKey]
-		s.cronExecuted[dedupeKey] = true
-		s.mu.Unlock()
-		if !already {
+		if s.claimCronSlot(dedupeKey, now) {
 			today := now.Format("2006-01-02")
 			go func() {
 				dctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 				defer cancel()
 				s.RunDailyProgressDigest(dctx, today)
+			}()
+		}
+	}
+	// Scheduled retention cleanup (default 03:30 daily; skips if disabled or invalid cron)
+	retCfg := s.Config().Retention
+	if retCfg.Enabled && strings.TrimSpace(retCfg.CronExpr) != "" && MatchCronExpr(retCfg.CronExpr, now) {
+		dedupeKey := "cron-retention-cleanup:" + slotKey
+		if s.claimCronSlot(dedupeKey, now) {
+			go func() {
+				rctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+				defer cancel()
+				if _, err := s.RunRetentionCleanup(rctx, "cron"); err != nil && !errors.Is(err, ErrNotSetup) {
+					log.Printf("[cron/retention] cleanup error: %v", err)
+				}
 			}()
 		}
 	}

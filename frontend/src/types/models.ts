@@ -92,6 +92,75 @@ export interface AppConfig {
   progress_digest?: ProgressDigestConfig
   auto_triage?: AutoTriageConfig
   workflow_template_sync?: WorkflowTemplateSyncConfig
+  retention?: RetentionConfig
+}
+
+/** L3 数据保留周期与自动清理策略配置（0 表示永不自动删除）。 */
+export interface RetentionConfig {
+  enabled: boolean
+  cron_expr: string
+  outbox_messages_days: number
+  bot_pending_actions_days: number
+  branch_action_jobs_days: number
+  auto_run_events_days: number
+  succeeded_worktree_days: number
+  run_artifacts_days: number
+  failed_worktree_days: number
+  auto_runs_days: number
+  external_runs_days: number
+  report_snapshots_days: number
+  unlinked_agent_threads_days: number
+}
+
+export interface StorageDirectoryStat {
+  key: string
+  label: string
+  path: string
+  bytes: number
+  file_count: number
+  entry_count: number
+  exists: boolean
+}
+
+export interface StorageTableStat {
+  table: string
+  label: string
+  group: 'process' | 'history' | 'core' | string
+  rows: number
+}
+
+export interface RetentionCleanupItem {
+  key: string
+  label: string
+  category: 'memory' | 'database' | 'disk' | string
+  retention_days: number
+  enabled: boolean
+  count: number
+  freed_bytes?: number
+  note?: string
+}
+
+export interface RetentionCleanupReport {
+  trigger: 'preview' | 'manual' | 'cron' | string
+  dry_run: boolean
+  started_at: string
+  finished_at: string
+  duration_ms: number
+  total_removed: number
+  total_freed_bytes: number
+  items: RetentionCleanupItem[]
+  warnings?: string[]
+}
+
+export interface StorageStats {
+  db_path: string
+  db_bytes: number
+  wal_bytes: number
+  total_disk_bytes: number
+  tables: StorageTableStat[]
+  directories: StorageDirectoryStat[]
+  last_cleanup?: RetentionCleanupReport
+  measured_at: string
 }
 
 export interface WorkflowTemplateSyncConfig {

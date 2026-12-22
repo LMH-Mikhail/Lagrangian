@@ -47,11 +47,19 @@ const (
 // 运行取消句柄、实时引导通道与环境互斥锁协调器。
 type runnerRuntimeState struct {
 	schedulerCtx     context.Context
-	cronExecuted     map[string]bool
+	cronExecuted     map[string]time.Time
 	runCancels       map[string]context.CancelFunc
 	runSteerChans    map[string]chan domain.AutoRunSteer
 	runnerDispatchMu sync.Mutex
 	envLockCoord     *envLockCoordinator
+}
+
+// retentionRuntimeState 维护后台数据清理防重入锁与最近一次清理报告快照。
+type retentionRuntimeState struct {
+	retentionMu      sync.Mutex
+	retentionRunning bool
+	lastRetentionMu  sync.RWMutex
+	lastRetention    *domain.RetentionCleanupReport
 }
 
 // syncRuntimeState 聚合后台自动关联、自动归类、CodeHost 身份缓存与星轨工单缓存状态。
@@ -98,6 +106,7 @@ type Service struct {
 	tokenLoadedAt time.Time
 
 	runnerRuntimeState
+	retentionRuntimeState
 	syncRuntimeState
 	reportJobState
 	botRuntimeState
@@ -313,6 +322,7 @@ type SystemConfigPatch struct {
 	ProgressDigest       *config.ProgressDigestConfig       `json:"progress_digest,omitempty"`
 	AutoTriage           *config.AutoTriageConfig           `json:"auto_triage,omitempty"`
 	WorkflowTemplateSync *config.WorkflowTemplateSyncConfig `json:"workflow_template_sync,omitempty"`
+	Retention            *config.RetentionConfig            `json:"retention,omitempty"`
 }
 
 // UpdateSystemConfig 仅局部更新系统级配置（Server/Storage/Workflow/Orbit 等），
@@ -354,6 +364,9 @@ func (s *Service) UpdateSystemConfig(patch SystemConfigPatch) (config.Config, er
 	}
 	if patch.WorkflowTemplateSync != nil {
 		next.WorkflowTemplateSync = *patch.WorkflowTemplateSync
+	}
+	if patch.Retention != nil {
+		next.Retention = *patch.Retention
 	}
 	return s.saveConfigLocked(next)
 }

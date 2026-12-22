@@ -68,6 +68,8 @@ import type {
   RemoteLink,
   RenderedWorkflowSpec,
   RepoBinding,
+  RetentionCleanupReport,
+  StorageStats,
   RepoSource,
   RepoSourceMode,
   ReportConfig,
@@ -212,6 +214,7 @@ export const api = {
     progress_digest?: AppConfig['progress_digest']
     auto_triage?: AppConfig['auto_triage']
     workflow_template_sync?: AppConfig['workflow_template_sync']
+    retention?: AppConfig['retention']
   }) =>
     request<AppConfig>('/api/v1/config/system', {
       method: 'PATCH',
@@ -232,6 +235,11 @@ export const api = {
     }),
   listComponents: () => request<{ components: ComponentStatus[] }>('/api/v1/components'),
   orbitSnapshot: () => request<OrbitSnapshot>('/api/v1/system/orbit'),
+  getStorageStats: () => request<StorageStats>('/api/v1/system/storage-stats'),
+  previewRetentionCleanup: () =>
+    request<RetentionCleanupReport>('/api/v1/system/cleanup/preview', { method: 'POST' }),
+  runRetentionCleanup: () =>
+    request<RetentionCleanupReport>('/api/v1/system/cleanup/run', { method: 'POST' }),
   globalSearch: (q: string, limit = 6) => {
     const qs = new URLSearchParams()
     qs.set('q', q)

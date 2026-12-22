@@ -33,6 +33,9 @@ const (
 	wikiLinkRefreshTTL              = 30 * time.Minute
 	branchMissCooldownTTL           = 30 * time.Minute
 	terminalBranchCommitCooldownTTL = 6 * time.Hour
+	autoLinkSettledMaxEntries       = 5000
+	autoLinkSettledMaxTTL           = terminalBranchCommitCooldownTTL
+	cronExecutedRetentionTTL        = 2 * time.Hour
 )
 
 // isAutoLinkSettled 判断指定查询键是否处于冷却期（负缓存或终态静默窗口）内，
@@ -44,13 +47,52 @@ func (s *Service) isAutoLinkSettled(key string, ttl time.Duration) bool {
 	return ok && time.Since(t) < ttl
 }
 
+// markAutoLinkSettled 记录查询键的冷却时间戳，并在达到容量硬上限时自动清理过期项或驱逐最旧项，
+// 保证常驻服务下内存占用有界。
 func (s *Service) markAutoLinkSettled(key string) {
+	s.markAutoLinkSettledAt(key, time.Now())
+}
+
+func (s *Service) markAutoLinkSettledAt(key string, now time.Time) {
 	s.autoLinkCacheMu.Lock()
+	defer s.autoLinkCacheMu.Unlock()
 	if s.autoLinkSettledAt == nil {
 		s.autoLinkSettledAt = map[string]time.Time{}
 	}
-	s.autoLinkSettledAt[key] = time.Now()
-	s.autoLinkCacheMu.Unlock()
+	s.autoLinkSettledAt[key] = now
+	if len(s.autoLinkSettledAt) > autoLinkSettledMaxEntries {
+		s.evictAutoLinkSettledLocked(now)
+	}
+}
+
+// evictAutoLinkSettledLocked 先淘汰超过最大 TTL（6h）的过期键；若仍超过硬上限（5000 条），
+// 按时间戳由旧到新驱逐多余条目直至回落到上限以内。
+func (s *Service) evictAutoLinkSettledLocked(now time.Time) int {
+	removed := 0
+	for k, t := range s.autoLinkSettledAt {
+		if now.Sub(t) >= autoLinkSettledMaxTTL {
+			delete(s.autoLinkSettledAt, k)
+			removed++
+		}
+	}
+	overflow := len(s.autoLinkSettledAt) - autoLinkSettledMaxEntries
+	if overflow <= 0 {
+		return removed
+	}
+	type kv struct {
+		key string
+		ts  time.Time
+	}
+	items := make([]kv, 0, len(s.autoLinkSettledAt))
+	for k, t := range s.autoLinkSettledAt {
+		items = append(items, kv{key: k, ts: t})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].ts.Before(items[j].ts) })
+	for i := 0; i < overflow && i < len(items); i++ {
+		delete(s.autoLinkSettledAt, items[i].key)
+		removed++
+	}
+	return removed
 }
 
 var placeholderIssueKeyRe = regexp.MustCompile(`^[A-Z][A-Z0-9]+-0+$`)

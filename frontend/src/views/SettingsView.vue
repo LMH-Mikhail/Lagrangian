@@ -17,6 +17,7 @@ import CliReferencePanel from '../components/CliReferencePanel.vue'
 import OrbitSettingsPanel from '../components/OrbitSettingsPanel.vue'
 import LLMReportBotSettingsPanel from '../components/LLMReportBotSettingsPanel.vue'
 import RunnerSettingsPanel from '../components/RunnerSettingsPanel.vue'
+import StorageRetentionPanel from '../components/StorageRetentionPanel.vue'
 import WorkspaceRepoSettingsPanel from '../components/WorkspaceRepoSettingsPanel.vue'
 import type {
   AppConfig,
@@ -55,6 +56,7 @@ type SectionKey =
   | 'auto_runner'
   | 'orbit_layout'
   | 'system'
+  | 'storage_retention'
   | 'cli_reference'
 
 interface SectionMeta {
@@ -157,6 +159,13 @@ const sections: SectionMeta[] = [
     description: '调整部署方式、端口、数据目录与自定义任务状态流（默认开箱即用，无需改动）。',
   },
   {
+    key: 'storage_retention',
+    group: 'stage3',
+    title: '存储与数据清理',
+    tag: '已开启',
+    description: '查看 SQLite 与磁盘占用，配置过程数据、隔离 Worktree 与历史记录保留周期，支持 Dry-Run 预览与手动清理。',
+  },
+  {
     key: 'cli_reference',
     group: 'stage3',
     title: '命令行手册',
@@ -177,14 +186,19 @@ function sectionsInGroup(group: SectionMeta['group']): SectionMeta[] {
 }
 
 function isSectionReady(key: SectionKey): boolean {
-  if (key === 'system' || key === 'cli_reference' || key === 'orbit_layout') return true
+  if (key === 'system' || key === 'storage_retention' || key === 'cli_reference' || key === 'orbit_layout') return true
   if (key === 'guide') return false
   return statusByKind.value.get(key)?.state === 'ready'
 }
 
 const setupProgress = computed(() => {
   const trackable = sections.filter(
-    (s) => s.key !== 'guide' && s.key !== 'system' && s.key !== 'cli_reference' && s.key !== 'orbit_layout',
+    (s) =>
+      s.key !== 'guide' &&
+      s.key !== 'system' &&
+      s.key !== 'storage_retention' &&
+      s.key !== 'cli_reference' &&
+      s.key !== 'orbit_layout',
   )
   const ready = trackable.filter((s) => isSectionReady(s.key)).length
   return { ready, total: trackable.length }
@@ -3374,6 +3388,19 @@ async function copySnippet(text: string, label: string) {
         <OrbitSettingsPanel
           :config="props.config"
           :snapshot="props.orbitSnapshot || null"
+          @updated="(cfg) => { draft = cloneConfig(cfg); emit('updated', cfg) }"
+        />
+      </div>
+
+      <!-- Storage & Retention Cleanup Panel -->
+      <div v-else-if="activeSection === 'storage_retention'" class="card stack">
+        <div>
+          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+          <span class="muted">{{ currentMeta.description }}</span>
+        </div>
+
+        <StorageRetentionPanel
+          :config="props.config"
           @updated="(cfg) => { draft = cloneConfig(cfg); emit('updated', cfg) }"
         />
       </div>

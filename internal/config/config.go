@@ -30,6 +30,72 @@ type Config struct {
 	ProgressDigest       ProgressDigestConfig       `yaml:"progress_digest,omitempty" json:"progress_digest"`
 	AutoTriage           AutoTriageConfig           `yaml:"auto_triage,omitempty" json:"auto_triage"`
 	WorkflowTemplateSync WorkflowTemplateSyncConfig `yaml:"workflow_template_sync,omitempty" json:"workflow_template_sync"`
+	Retention            RetentionConfig            `yaml:"retention,omitempty" json:"retention"`
+}
+
+// RetentionConfig 定义平台数据保留周期与自动清理策略（L3 配置层）。
+// 安全约定：所有天数字段值为 0 表示永不自动删除；默认仅开启低价值过程数据与已通过/已取消 Worktree 的回收，
+// 失败现场、报告快照、执行主记录与未关联对话默认 0（永久保留），任务台账与知识库等核心资产硬编码排除永不自动删除。
+type RetentionConfig struct {
+	Enabled                  bool   `yaml:"enabled" json:"enabled"`
+	CronExpr                 string `yaml:"cron_expr" json:"cron_expr"`
+	OutboxMessagesDays       int    `yaml:"outbox_messages_days" json:"outbox_messages_days"`
+	BotPendingActionsDays    int    `yaml:"bot_pending_actions_days" json:"bot_pending_actions_days"`
+	BranchActionJobsDays     int    `yaml:"branch_action_jobs_days" json:"branch_action_jobs_days"`
+	AutoRunEventsDays        int    `yaml:"auto_run_events_days" json:"auto_run_events_days"`
+	SucceededWorktreeDays    int    `yaml:"succeeded_worktree_days" json:"succeeded_worktree_days"`
+	RunArtifactsDays         int    `yaml:"run_artifacts_days" json:"run_artifacts_days"`
+	FailedWorktreeDays       int    `yaml:"failed_worktree_days" json:"failed_worktree_days"`
+	AutoRunsDays             int    `yaml:"auto_runs_days" json:"auto_runs_days"`
+	ExternalRunsDays         int    `yaml:"external_runs_days" json:"external_runs_days"`
+	ReportSnapshotsDays      int    `yaml:"report_snapshots_days" json:"report_snapshots_days"`
+	UnlinkedAgentThreadsDays int    `yaml:"unlinked_agent_threads_days" json:"unlinked_agent_threads_days"`
+}
+
+// DefaultRetentionConfig 返回安全优先的默认保留配置：默认清理过程数据与终态临时现场，历史资产全部永久保留（0）。
+func DefaultRetentionConfig() RetentionConfig {
+	return RetentionConfig{
+		Enabled:                  true,
+		CronExpr:                 "30 3 * * *",
+		OutboxMessagesDays:       30,
+		BotPendingActionsDays:    7,
+		BranchActionJobsDays:     14,
+		AutoRunEventsDays:        30,
+		SucceededWorktreeDays:    7,
+		RunArtifactsDays:         30,
+		FailedWorktreeDays:       0,
+		AutoRunsDays:             0,
+		ExternalRunsDays:         0,
+		ReportSnapshotsDays:      0,
+		UnlinkedAgentThreadsDays: 0,
+	}
+}
+
+func clampNonNegativeDays(v *int) {
+	if *v < 0 {
+		*v = 0
+	}
+	if *v > 3650 {
+		*v = 3650
+	}
+}
+
+func (r *RetentionConfig) normalize() {
+	r.CronExpr = strings.TrimSpace(r.CronExpr)
+	if r.CronExpr == "" {
+		r.CronExpr = "30 3 * * *"
+	}
+	clampNonNegativeDays(&r.OutboxMessagesDays)
+	clampNonNegativeDays(&r.BotPendingActionsDays)
+	clampNonNegativeDays(&r.BranchActionJobsDays)
+	clampNonNegativeDays(&r.AutoRunEventsDays)
+	clampNonNegativeDays(&r.SucceededWorktreeDays)
+	clampNonNegativeDays(&r.RunArtifactsDays)
+	clampNonNegativeDays(&r.FailedWorktreeDays)
+	clampNonNegativeDays(&r.AutoRunsDays)
+	clampNonNegativeDays(&r.ExternalRunsDays)
+	clampNonNegativeDays(&r.ReportSnapshotsDays)
+	clampNonNegativeDays(&r.UnlinkedAgentThreadsDays)
 }
 
 // WorkflowTemplateSyncConfig 控制从指定知识库目录单向同步已核验工作流模板的 L3 策略。
@@ -361,6 +427,7 @@ func Default(layout paths.Layout) Config {
 		ProgressDigest:       DefaultProgressDigestConfig(),
 		AutoTriage:           DefaultAutoTriageConfig(),
 		WorkflowTemplateSync: DefaultWorkflowTemplateSyncConfig(),
+		Retention:            DefaultRetentionConfig(),
 	}
 }
 
@@ -473,6 +540,7 @@ func (c *Config) Normalize(layout paths.Layout) {
 	c.ProgressDigest.normalize()
 	c.AutoTriage.normalize()
 	c.WorkflowTemplateSync.normalize()
+	c.Retention.normalize()
 }
 
 func (c *Config) normalizeOrbit() {
