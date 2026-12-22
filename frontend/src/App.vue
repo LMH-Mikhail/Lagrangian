@@ -289,6 +289,11 @@ onMounted(() => {
     window.addEventListener('popstate', syncFromLocation)
     window.addEventListener('click', handleDocClick)
     window.addEventListener('keydown', handleGlobalKeydown)
+    document.addEventListener('mouseover', handleHelpTipEnter, true)
+    document.addEventListener('mouseout', handleHelpTipLeave, true)
+    document.addEventListener('focusin', handleHelpTipEnter, true)
+    document.addEventListener('focusout', handleHelpTipLeave, true)
+    window.addEventListener('scroll', hideHelpTip, true)
   }
   bootstrap()
 })
@@ -298,8 +303,69 @@ onUnmounted(() => {
     window.removeEventListener('popstate', syncFromLocation)
     window.removeEventListener('click', handleDocClick)
     window.removeEventListener('keydown', handleGlobalKeydown)
+    document.removeEventListener('mouseover', handleHelpTipEnter, true)
+    document.removeEventListener('mouseout', handleHelpTipLeave, true)
+    document.removeEventListener('focusin', handleHelpTipEnter, true)
+    document.removeEventListener('focusout', handleHelpTipLeave, true)
+    window.removeEventListener('scroll', hideHelpTip, true)
   }
 })
+
+const helpTooltip = ref<{
+  visible: boolean
+  text: string
+  left: number
+  top: number
+  placement: 'top' | 'bottom'
+}>({
+  visible: false,
+  text: '',
+  left: 0,
+  top: 0,
+  placement: 'top',
+})
+
+function findHelpTipEl(target: EventTarget | null): HTMLElement | null {
+  if (!(target instanceof Element)) return null
+  return target.closest('.help-tip') as HTMLElement | null
+}
+
+function handleHelpTipEnter(ev: Event) {
+  const el = findHelpTipEl(ev.target)
+  if (!el) return
+  const rawTitle = el.getAttribute('title')
+  if (rawTitle) {
+    el.setAttribute('data-tip', rawTitle)
+    el.removeAttribute('title')
+  }
+  const text = (el.getAttribute('data-tip') || '').trim()
+  if (!text) return
+  const rect = el.getBoundingClientRect()
+  const vw = window.innerWidth || 1280
+  const halfMax = 168
+  const centerX = rect.left + rect.width / 2
+  const left = Math.min(Math.max(centerX, halfMax + 12), Math.max(halfMax + 12, vw - halfMax - 12))
+  const showBelow = rect.top < 110
+  helpTooltip.value = {
+    visible: true,
+    text,
+    left,
+    top: showBelow ? rect.bottom + 8 : rect.top - 8,
+    placement: showBelow ? 'bottom' : 'top',
+  }
+}
+
+function handleHelpTipLeave(ev: Event) {
+  const el = findHelpTipEl(ev.target)
+  if (!el) return
+  helpTooltip.value.visible = false
+}
+
+function hideHelpTip() {
+  if (helpTooltip.value.visible) {
+    helpTooltip.value.visible = false
+  }
+}
 
 const { preference: themePref, resolvedTheme, setPreference: setThemePref } = useTheme()
 const showThemeMenu = ref(false)
@@ -657,6 +723,15 @@ function handleOrbitNavigate(
   </div>
 
   <ConfirmDialog />
+  <div
+    v-if="helpTooltip.visible"
+    class="help-tip-popover"
+    :class="`is-${helpTooltip.placement}`"
+    :style="{ left: `${helpTooltip.left}px`, top: `${helpTooltip.top}px` }"
+    role="tooltip"
+  >
+    {{ helpTooltip.text }}
+  </div>
   <CommandPalette
     :open="showCommandPalette"
     @close="showCommandPalette = false"
@@ -671,6 +746,32 @@ function handleOrbitNavigate(
   align-items: center;
   justify-content: center;
   padding: 24px;
+}
+
+.help-tip-popover {
+  position: fixed;
+  z-index: 10050;
+  width: max-content;
+  max-width: 320px;
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: var(--bg-elevated, var(--bg-panel));
+  border: 1px solid var(--hairline-strong, var(--hairline));
+  box-shadow: var(--overlay-shadow, 0 10px 28px rgba(0, 0, 0, 0.35));
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: normal;
+  word-break: break-word;
+  pointer-events: none;
+}
+
+.help-tip-popover.is-top {
+  transform: translate(-50%, -100%);
+}
+
+.help-tip-popover.is-bottom {
+  transform: translate(-50%, 0);
 }
 
 .auth-panel {
