@@ -459,16 +459,22 @@ func (s *Server) handleGetAutoRunFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	forceDownload := r.URL.Query().Get("download") == "1" || r.URL.Query().Get("download") == "true"
+	lowerMime := strings.ToLower(resolved.MimeType)
+	isHTML := strings.HasPrefix(lowerMime, "text/html")
+	isSVG := strings.Contains(lowerMime, "svg")
 	disposition := "attachment"
 	if !forceDownload && (resolved.IsImage ||
-		strings.HasPrefix(resolved.MimeType, "text/plain") ||
-		resolved.MimeType == "application/pdf") {
+		isHTML ||
+		strings.HasPrefix(lowerMime, "text/plain") ||
+		lowerMime == "application/pdf") {
 		disposition = "inline"
 	}
 	if resolved.MimeType != "" {
 		w.Header().Set("Content-Type", resolved.MimeType)
 	}
-	if strings.Contains(strings.ToLower(resolved.MimeType), "svg") || strings.Contains(strings.ToLower(resolved.MimeType), "html") {
+	if isHTML {
+		w.Header().Set("Content-Security-Policy", "sandbox allow-scripts allow-popups")
+	} else if isSVG {
 		w.Header().Set("Content-Security-Policy", "sandbox")
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")

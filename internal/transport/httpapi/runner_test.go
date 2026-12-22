@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2553,5 +2554,74 @@ func TestPhase45BatchSerialIsolationAndRunnerMaxConcurrent(t *testing.T) {
 	_ = json.Unmarshal(claimParAllowedRR.Body.Bytes(), &claimParAllowed)
 	if claimParAllowed.Claimed == nil || claimParAllowed.Claimed.Run.ID != parRes.Runs[0].Run.ID {
 		t.Fatalf("expected runner max_concurrent=0 (inherit global 3) to allow parallel batch claim, got %+v", claimParAllowed.Claimed)
+	}
+}
+
+func TestAutoRunFileHTMLInlineSandboxHeaders(t *testing.T) {
+	srv, svc, token := setupAuthedPhase3Server(t)
+	taskRR := doAuthedJSON(t, srv, token, http.MethodPost, "/api/v1/tasks", map[string]any{
+		"title": "运行产物 HTML 预览校验", "status": "in_progress",
+	})
+	var task domain.Task
+	_ = json.Unmarshal(taskRR.Body.Bytes(), &task)
+
+	rRR := doAuthedJSON(t, srv, token, http.MethodPost, "/api/v1/runner/agents", map[string]any{
+		"name":             "HTML-Artifact-Runner",
+		"driver":           "generic_cli",
+		"execution_mode":   "local_runner",
+		"command_template": "echo ok",
+	})
+	var ag domain.AgentRunner
+	_ = json.Unmarshal(rRR.Body.Bytes(), &ag)
+
+	repoDir := initTestGoGitRepo(t)
+	runRR := doAuthedJSON(t, srv, token, http.MethodPost, "/api/v1/runner/runs", map[string]any{
+		"task_id":       task.ID,
+		"template_id":   "bugfix",
+		"runner_id":     ag.ID,
+		"repo_path":     repoDir,
+		"base_branch":   "main",
+		"schedule_mode": "window",
+	})
+	if runRR.Code != http.StatusCreated {
+		t.Fatalf("enqueue run failed: %d %s", runRR.Code, runRR.Body.String())
+	}
+	var detail domain.AutoRunDetail
+	_ = json.Unmarshal(runRR.Body.Bytes(), &detail)
+
+	archiveDir := filepath.Join(svc.Config().Storage.DataDir, "run-artifacts", detail.Run.ID)
+	if err := os.MkdirAll(archiveDir, 0o755); err != nil {
+		t.Fatalf("mkdir archiveDir: %v", err)
+	}
+	htmlPath := filepath.Join(archiveDir, "manual.html")
+	if err := os.WriteFile(htmlPath, []byte("<!doctype html><html><body><h1>Handbook</h1></body></html>"), 0o644); err != nil {
+		t.Fatalf("write html: %v", err)
+	}
+
+	// 1. Default inline view with file:// path -> inline + sandboxed CSP allowing scripts/popups
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/runner/runs/"+detail.Run.ID+"/file?path="+url.QueryEscape("file://"+htmlPath), nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 for file:// html artifact, got %d %s", rr.Code, rr.Body.String())
+	}
+	if !strings.HasPrefix(rr.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("expected text/html content-type, got %q", rr.Header().Get("Content-Type"))
+	}
+	if !strings.HasPrefix(rr.Header().Get("Content-Disposition"), "inline;") {
+		t.Fatalf("expected inline disposition for html preview, got %q", rr.Header().Get("Content-Disposition"))
+	}
+	if got := rr.Header().Get("Content-Security-Policy"); got != "sandbox allow-scripts allow-popups" {
+		t.Fatalf("expected sandbox allow-scripts allow-popups CSP, got %q", got)
+	}
+
+	// 2. Explicit download=1 -> attachment
+	reqDL := httptest.NewRequest(http.MethodGet, "/api/v1/runner/runs/"+detail.Run.ID+"/file?download=1&path="+url.QueryEscape(htmlPath), nil)
+	reqDL.Header.Set("Authorization", "Bearer "+token)
+	rrDL := httptest.NewRecorder()
+	srv.ServeHTTP(rrDL, reqDL)
+	if rrDL.Code != http.StatusOK || !strings.HasPrefix(rrDL.Header().Get("Content-Disposition"), "attachment;") {
+		t.Fatalf("expected attachment disposition for download=1, got code=%d disp=%q", rrDL.Code, rrDL.Header().Get("Content-Disposition"))
 	}
 }

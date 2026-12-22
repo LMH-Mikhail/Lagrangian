@@ -1622,7 +1622,8 @@ interface RunFileDirEntry {
 
 interface RunFilePreviewState {
   open: boolean
-  kind: 'image' | 'text' | 'dir'
+  kind: 'image' | 'text' | 'dir' | 'html' | 'markdown'
+  viewMode: 'rendered' | 'source'
   title: string
   rawPath: string
   relPath: string
@@ -1630,6 +1631,7 @@ interface RunFilePreviewState {
   downloadURL: string
   loading: boolean
   error: string
+  rawContent: string
   lines: string[]
   entries: RunFileDirEntry[]
   history: Array<{ rawPath: string; title: string }>
@@ -1641,6 +1643,7 @@ interface RunFilePreviewState {
 const filePreview = ref<RunFilePreviewState>({
   open: false,
   kind: 'image',
+  viewMode: 'source',
   title: '',
   rawPath: '',
   relPath: '',
@@ -1648,6 +1651,7 @@ const filePreview = ref<RunFilePreviewState>({
   downloadURL: '',
   loading: false,
   error: '',
+  rawContent: '',
   lines: [],
   entries: [],
   history: [],
@@ -1655,6 +1659,9 @@ const filePreview = ref<RunFilePreviewState>({
   truncated: false,
   galleryIndex: -1,
 })
+
+const RUN_MD_ALLOWED_URI_REGEXP =
+  /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|file):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i
 
 function isExternalHref(href: string): boolean {
   return /^(https?:\/\/|mailto:|tel:|data:|blob:|#)/i.test(href.trim())
@@ -1675,18 +1682,33 @@ function isImagePath(rawPath: string): boolean {
   return /\.(png|jpe?g|webp|gif|svg|bmp|ico)$/i.test(cleanPath)
 }
 
+function isHtmlPath(rawPath: string): boolean {
+  const { cleanPath } = stripLineAnchor(rawPath)
+  return /\.html?$/i.test(cleanPath)
+}
+
+function isMarkdownPath(rawPath: string): boolean {
+  const { cleanPath } = stripLineAnchor(rawPath)
+  return /\.(md|markdown)$/i.test(cleanPath)
+}
+
 /**
- * 安全渲染执行结果/审校 Markdown，并改写指向工作区产物的相对路径：
- * - 经 `DOMPurify.sanitize` 净化后，将非外链 `<a>` 与 `<img>` 标记 `data-run-file-path` 并重写为带鉴权参数的产物直链；
- * - 点击时由 `onRunMarkdownClick` 拦截并优先在站内模态预览器中展示（支持代码行号定位、图片画廊与目录浏览）。
+ * 安全渲染执行结果/审校 Markdown，并改写指向工作区或归档目录产物的相对/绝对/file:// 路径：
+ * - 仅在存在 `runId` 时允许 `DOMPurify` 暂留 `file:` URI，随后立即将所有非外链 `<a>`/`<img>` 改写为带鉴权参数的站内产物接口链接（绝不向页面暴露原始 `file://`）；
+ * - 点击时由 `onRunMarkdownClick` 拦截并优先在站内模态预览器中展示（支持 HTML 沙箱渲染、Markdown 渲染/源码切换、代码行号定位、图片画廊与目录浏览）。
  */
 function renderMarkdown(raw?: string): string {
   const txt = (raw || '').trim()
   if (!txt) return ''
   const parsed = marked.parse(txt, { gfm: true, breaks: true, async: false }) as string
-  const safe = DOMPurify.sanitize(parsed, { ADD_ATTR: ['target', 'rel'] })
   const runId = selectedDetail.value?.run.id || ''
-  if (!runId || typeof DOMParser === 'undefined') return safe
+  if (!runId || typeof DOMParser === 'undefined') {
+    return DOMPurify.sanitize(parsed, { ADD_ATTR: ['target', 'rel'] })
+  }
+  const safe = DOMPurify.sanitize(parsed, {
+    ADD_ATTR: ['target', 'rel'],
+    ALLOWED_URI_REGEXP: RUN_MD_ALLOWED_URI_REGEXP,
+  })
 
   const dom = new DOMParser().parseFromString(`<div>${safe}</div>`, 'text/html')
   const root = dom.body.firstElementChild as HTMLElement | null
@@ -1702,12 +1724,13 @@ function renderMarkdown(raw?: string): string {
       }
       return
     }
-    a.setAttribute('data-run-file-path', href)
-    a.setAttribute('href', runFileAccessURL(runId, href))
+    const filePath = href.replace(/^file:\/\//i, '')
+    a.setAttribute('data-run-file-path', filePath)
+    a.setAttribute('href', runFileAccessURL(runId, filePath))
     a.setAttribute('target', '_blank')
     a.setAttribute('rel', 'noopener noreferrer')
     a.classList.add('run-file-link')
-    if (isImagePath(href)) {
+    if (isImagePath(filePath)) {
       a.classList.add('run-file-image')
     }
   })
@@ -1715,8 +1738,9 @@ function renderMarkdown(raw?: string): string {
   root.querySelectorAll('img').forEach((img) => {
     const src = (img.getAttribute('src') || '').trim()
     if (!src || isExternalHref(src)) return
-    img.setAttribute('data-run-file-path', src)
-    img.setAttribute('src', runFileAccessURL(runId, src))
+    const filePath = src.replace(/^file:\/\//i, '')
+    img.setAttribute('data-run-file-path', filePath)
+    img.setAttribute('src', runFileAccessURL(runId, filePath))
     img.classList.add('run-inline-img')
   })
 
@@ -1776,6 +1800,9 @@ async function openRunFilePreview(
   const runId = selectedDetail.value?.run.id
   if (!runId || !rawPath) return
   const img = isImagePath(rawPath)
+  const html = !img && isHtmlPath(rawPath)
+  const md = !img && !html && isMarkdownPath(rawPath)
+  const targetLine = stripLineAnchor(rawPath).line
   const galleryIdx = img ? resultImageGallery.value.findIndex((item) => item.rawPath === rawPath) : -1
   const fallbackName = stripLineAnchor(rawPath).cleanPath.replace(/\/+$/, '').split('/').pop() || rawPath
   const openURL = runFileAccessURL(runId, rawPath, false)
@@ -1791,25 +1818,31 @@ async function openRunFilePreview(
     nextHistory = [...filePreview.value.history]
   }
 
+  const initialKind: RunFilePreviewState['kind'] = img ? 'image' : html ? 'html' : md ? 'markdown' : 'text'
+  const initialViewMode: RunFilePreviewState['viewMode'] =
+    (html || md) && targetLine <= 0 ? 'rendered' : 'source'
+
   filePreview.value = {
     open: true,
-    kind: img ? 'image' : 'text',
+    kind: initialKind,
+    viewMode: initialViewMode,
     title: titleHint || fallbackName,
     rawPath,
     relPath: fallbackName,
     openURL,
     downloadURL,
-    loading: !img,
+    loading: !img && !(html && initialViewMode === 'rendered'),
     error: '',
+    rawContent: '',
     lines: [],
     entries: [],
     history: nextHistory,
-    targetLine: stripLineAnchor(rawPath).line,
+    targetLine,
     truncated: false,
     galleryIndex: galleryIdx,
   }
 
-  if (img) return
+  if (img || (html && initialViewMode === 'rendered')) return
 
   try {
     const data = await api.getAutoRunFileText(runId, rawPath)
@@ -1823,16 +1856,18 @@ async function openRunFilePreview(
         return a.name.localeCompare(b.name)
       })
       filePreview.value.entries = rawEntries
+      filePreview.value.rawContent = ''
       filePreview.value.lines = []
       filePreview.value.truncated = false
       filePreview.value.loading = false
       return
     }
+    filePreview.value.rawContent = data.content || ''
     filePreview.value.lines = data.content ? data.content.split('\n') : []
     filePreview.value.targetLine = data.line || filePreview.value.targetLine
     filePreview.value.truncated = !!data.truncated
     filePreview.value.loading = false
-    if (filePreview.value.targetLine > 0) {
+    if (filePreview.value.viewMode === 'source' && filePreview.value.targetLine > 0) {
       await nextTick()
       const lineEl = document.getElementById(`run-code-line-${filePreview.value.targetLine}`)
       lineEl?.scrollIntoView({ behavior: 'smooth', block: 'center' })
@@ -1840,6 +1875,30 @@ async function openRunFilePreview(
   } catch (err) {
     filePreview.value.loading = false
     filePreview.value.error = err instanceof Error ? err.message : '读取文件失败'
+  }
+}
+
+async function toggleRunFilePreviewMode() {
+  if (filePreview.value.kind !== 'html' && filePreview.value.kind !== 'markdown') return
+  const nextMode: RunFilePreviewState['viewMode'] =
+    filePreview.value.viewMode === 'rendered' ? 'source' : 'rendered'
+  filePreview.value.viewMode = nextMode
+  if (nextMode === 'source' && filePreview.value.lines.length === 0 && !filePreview.value.loading) {
+    const runId = selectedDetail.value?.run.id
+    if (!runId || !filePreview.value.rawPath) return
+    filePreview.value.loading = true
+    filePreview.value.error = ''
+    try {
+      const data = await api.getAutoRunFileText(runId, filePreview.value.rawPath)
+      filePreview.value.relPath = data.rel_path || filePreview.value.relPath
+      filePreview.value.rawContent = data.content || ''
+      filePreview.value.lines = data.content ? data.content.split('\n') : []
+      filePreview.value.truncated = !!data.truncated
+      filePreview.value.loading = false
+    } catch (err) {
+      filePreview.value.loading = false
+      filePreview.value.error = err instanceof Error ? err.message : '读取文件失败'
+    }
   }
 }
 
@@ -4925,7 +4984,13 @@ async function jumpToRunById(runId: string) {
       class="run-preview-backdrop"
       @click.self="closeRunFilePreview"
     >
-      <div class="run-preview-dialog" :class="{ 'is-image': filePreview.kind === 'image' }">
+      <div
+        class="run-preview-dialog"
+        :class="{
+          'is-image': filePreview.kind === 'image',
+          'is-rich': filePreview.kind === 'html' || filePreview.kind === 'markdown',
+        }"
+      >
         <div class="run-preview-header">
           <div class="run-preview-title-wrap">
             <strong class="run-preview-title">{{ filePreview.title }}</strong>
@@ -4935,6 +5000,14 @@ async function jumpToRunById(runId: string) {
             </span>
           </div>
           <div class="row" style="gap: 6px; flex-shrink: 0">
+            <button
+              v-if="filePreview.kind === 'html' || filePreview.kind === 'markdown'"
+              type="button"
+              class="ghost meta-copy-btn"
+              @click="toggleRunFilePreviewMode"
+            >
+              {{ filePreview.viewMode === 'rendered' ? '查看源码' : '渲染预览' }}
+            </button>
             <button
               v-if="filePreview.history.length > 0"
               type="button"
@@ -5019,6 +5092,24 @@ async function jumpToRunById(runId: string) {
               :alt="filePreview.title"
               @error="filePreview.error = '截图加载失败（文件可能不存在或 Worktree 已被清理）'"
             />
+          </div>
+          <div v-else-if="filePreview.kind === 'html' && filePreview.viewMode === 'rendered'" class="run-preview-html-wrap">
+            <iframe
+              class="run-preview-iframe"
+              :src="filePreview.openURL"
+              :title="filePreview.title"
+              sandbox="allow-scripts allow-popups"
+            />
+          </div>
+          <div v-else-if="filePreview.kind === 'markdown' && filePreview.viewMode === 'rendered'" class="run-preview-md-wrap">
+            <div v-if="filePreview.truncated" class="muted" style="padding: 6px 12px; font-size: 11.5px; border-bottom: 1px solid var(--hairline)">
+              文件超过 256KB，仅渲染前段内容，完整内容请点击右上角「新标签打开」或「下载」。
+            </div>
+            <div
+              class="md-rendered run-preview-md"
+              @click="onRunMarkdownClick"
+              v-html="renderMarkdown(filePreview.rawContent)"
+            ></div>
           </div>
           <div v-else class="run-code-viewer">
             <div v-if="filePreview.truncated" class="muted" style="padding: 6px 12px; font-size: 11.5px; border-bottom: 1px solid var(--hairline)">
@@ -6587,6 +6678,31 @@ async function jumpToRunById(runId: string) {
 }
 .run-preview-dialog.is-image {
   width: min(1120px, 95vw);
+}
+.run-preview-dialog.is-rich {
+  width: min(1240px, 95vw);
+  height: 88vh;
+}
+.run-preview-html-wrap {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.run-preview-iframe {
+  width: 100%;
+  height: 100%;
+  min-height: 70vh;
+  border: 0;
+  background: #ffffff;
+}
+.run-preview-md-wrap {
+  min-height: 100%;
+}
+.run-preview-md {
+  padding: 20px 26px;
+  max-width: 960px;
+  margin: 0 auto;
 }
 .run-preview-header {
   display: flex;

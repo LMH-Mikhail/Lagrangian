@@ -110,4 +110,21 @@ func TestResolveAutoRunFileAndArchiveOnCleanup(t *testing.T) {
 	if err != nil || string(gotBytes) != string(pngBytes) {
 		t.Fatalf("archived PNG content mismatch: err=%v got=%q", err, string(gotBytes))
 	}
+
+	// 5. file:// URLs pointing directly into run-artifacts/<run_id>/ (including nested subdirs) must resolve cleanly
+	nestedDir := filepath.Join(cfg.Storage.DataDir, "run-artifacts", detail.Run.ID, "reports")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatalf("mkdir nestedDir: %v", err)
+	}
+	htmlPath := filepath.Join(nestedDir, "handbook.html")
+	if err := os.WriteFile(htmlPath, []byte("<!doctype html><h1>Handbook</h1>"), 0o644); err != nil {
+		t.Fatalf("write html: %v", err)
+	}
+	resHTML, err := svc.ResolveAutoRunFile(ctx, detail.Run.ID, "file://"+htmlPath)
+	if err != nil {
+		t.Fatalf("ResolveAutoRunFile file:// nested html failed: %v", err)
+	}
+	if resHTML.MimeType != "text/html; charset=utf-8" || resHTML.RelPath != "reports/handbook.html" {
+		t.Fatalf("unexpected html resolution: %+v", resHTML)
+	}
 }

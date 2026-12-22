@@ -64,6 +64,8 @@ func detectRunFileMime(filename string) (string, bool) {
 		return "image/x-icon", true
 	case ".pdf":
 		return "application/pdf", false
+	case ".html", ".htm":
+		return "text/html; charset=utf-8", false
 	case ".md", ".markdown", ".go", ".ts", ".tsx", ".js", ".jsx", ".vue", ".py", ".sh", ".bash", ".zsh",
 		".json", ".yaml", ".yml", ".toml", ".sql", ".css", ".scss", ".less", ".xml", ".txt", ".log", ".diff", ".patch", ".env":
 		return "text/plain; charset=utf-8", false
@@ -211,6 +213,8 @@ func (s *Service) ResolveAutoRunFile(ctx context.Context, runID, rawPath string)
 	// 2. Archive fallback (works even after CleanupRunWorktree removed the worktree)
 	var archiveCandidates []string
 	if filepath.IsAbs(cleanReq) {
+		// 支持直接指向 data/run-artifacts/<run_id>/...（含嵌套子目录）的绝对路径或 file:// 链接
+		archiveCandidates = append(archiveCandidates, cleanReq)
 		for _, root := range roots {
 			if rootAbs, rerr := filepath.Abs(root); rerr == nil {
 				if rel, rerr := filepath.Rel(rootAbs, filepath.Clean(cleanReq)); rerr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
