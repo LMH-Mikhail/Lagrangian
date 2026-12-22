@@ -836,6 +836,7 @@ function resetDefaultStatuses() {
     { key: 'ready', label: '就绪', category: 'todo', color: '#58a6ff' },
     { key: 'in_progress', label: '进行中', category: 'active', color: '#3fb950' },
     { key: 'blocked', label: '阻塞中', category: 'blocked', color: '#f85149' },
+    { key: 'paused', label: '已搁置', category: 'paused', color: '#94a3b8' },
     { key: 'in_review', label: '待验收', category: 'active', color: '#d29922' },
     { key: 'done', label: '已完成', category: 'done', color: '#a371f7' },
     { key: 'canceled', label: '已取消', category: 'done', color: '#6e7681' },
@@ -1972,6 +1973,7 @@ async function copySnippet(text: string, label: string) {
               <option value="todo">待办</option>
               <option value="active">进行中</option>
               <option value="blocked">阻塞</option>
+              <option value="paused">已搁置（静默巡检与报告）</option>
               <option value="done">已结束</option>
             </select>
             <input v-model="st.color" type="color" class="color-input" title="状态颜色" />

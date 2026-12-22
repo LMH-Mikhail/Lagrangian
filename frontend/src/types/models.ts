@@ -20,7 +20,7 @@
 export interface StatusSpec {
   key: string
   label: string
-  category: 'todo' | 'active' | 'blocked' | 'done' | string
+  category: 'todo' | 'active' | 'blocked' | 'paused' | 'done' | string
   color: string
 }
 

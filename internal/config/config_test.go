@@ -68,3 +68,88 @@ func TestProgressDigestDailyTimesNormalizationAndValidation(t *testing.T) {
 		t.Fatalf("expected Validate error for invalid time 25:99")
 	}
 }
+
+func TestPausedStatusNormalization(t *testing.T) {
+	home := t.TempDir()
+	layout, err := paths.Resolve(home)
+	if err != nil {
+		t.Fatalf("paths.Resolve: %v", err)
+	}
+
+	// 1. Default config includes paused category right after blocked
+	def := Default(layout)
+	if !def.IsPausedStatus("paused") {
+		t.Fatalf("expected default config IsPausedStatus(paused)=true")
+	}
+	if def.IsPausedStatus("in_progress") {
+		t.Fatalf("expected IsPausedStatus(in_progress)=false")
+	}
+
+	// 2. Legacy 7-status YAML without paused auto-inserts paused right after blocked
+	legacyYAML := []byte(`version: 1
+workflow:
+  task_statuses:
+    - key: backlog
+      label: 待规划
+      category: todo
+      color: "#8b949e"
+    - key: in_progress
+      label: 进行中
+      category: active
+      color: "#3fb950"
+    - key: blocked
+      label: 阻塞中
+      category: blocked
+      color: "#f85149"
+    - key: done
+      label: 已完成
+      category: done
+      color: "#a371f7"
+`)
+	cfgPath := filepath.Join(home, "legacy.yaml")
+	if err := os.WriteFile(cfgPath, legacyYAML, 0o600); err != nil {
+		t.Fatalf("write legacy yaml: %v", err)
+	}
+	loaded, exists, err := Load(cfgPath, layout)
+	if err != nil || !exists {
+		t.Fatalf("Load legacy: exists=%v err=%v", exists, err)
+	}
+	if !loaded.IsPausedStatus("paused") {
+		t.Fatalf("expected legacy config to receive paused status automatically, got %+v", loaded.Workflow.TaskStatuses)
+	}
+	if len(loaded.Workflow.TaskStatuses) != 5 || loaded.Workflow.TaskStatuses[3].Key != "paused" {
+		t.Fatalf("expected paused inserted right after blocked (idx 3), got %+v", loaded.Workflow.TaskStatuses)
+	}
+
+	// 3. User-defined custom paused status is preserved without duplicating default paused
+	customYAML := []byte(`version: 1
+workflow:
+  task_statuses:
+    - key: doing
+      label: Doing
+      category: active
+      color: "#3fb950"
+    - key: on_hold
+      label: On Hold
+      category: paused
+      color: "#94a3b8"
+    - key: done
+      label: Done
+      category: done
+      color: "#a371f7"
+`)
+	customPath := filepath.Join(home, "custom.yaml")
+	if err := os.WriteFile(customPath, customYAML, 0o600); err != nil {
+		t.Fatalf("write custom yaml: %v", err)
+	}
+	customLoaded, _, err := Load(customPath, layout)
+	if err != nil {
+		t.Fatalf("Load custom: %v", err)
+	}
+	if len(customLoaded.Workflow.TaskStatuses) != 3 {
+		t.Fatalf("expected custom paused status preserved without adding duplicate, got %+v", customLoaded.Workflow.TaskStatuses)
+	}
+	if !customLoaded.IsPausedStatus("on_hold") || customLoaded.HasStatus("paused") {
+		t.Fatalf("unexpected custom paused statuses: %+v", customLoaded.Workflow.TaskStatuses)
+	}
+}

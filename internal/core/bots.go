@@ -1336,7 +1336,7 @@ func (s *Service) buildInspectionMarkdown(ctx context.Context, filter map[string
 }
 
 func (s *Service) buildInspectionMarkdownDetailed(ctx context.Context, filter map[string]string) (string, string, bool) {
-	store, _, err := s.requireStore()
+	store, appCfg, err := s.requireStore()
 	if err != nil {
 		return "巡检失败", "系统未初始化", false
 	}
@@ -1374,16 +1374,51 @@ func (s *Service) buildInspectionMarkdownDetailed(ctx context.Context, filter ma
 		queryAssignee = ""
 	}
 
+	allOpenTasks, _ := store.ListTasks(ctx, storage.TaskFilter{IncludeArchived: false})
+	pausedTaskIDs := map[string]bool{}
 	var tasks []domain.Task
 	var blocked []string
 	var activeCount int
-	if includeTasks {
-		tasks, _ = store.ListTasks(ctx, storage.TaskFilter{IncludeArchived: false})
-		for _, t := range tasks {
+	pausedTasksCount := 0
+	for _, t := range allOpenTasks {
+		if appCfg.IsPausedStatus(t.Status) {
+			pausedTaskIDs[t.ID] = true
+			pausedTasksCount++
+			continue
+		}
+		if includeTasks {
+			tasks = append(tasks, t)
 			if t.Status == "blocked" || t.Blocker != "" {
 				blocked = append(blocked, fmt.Sprintf("- **%s**：%s", t.Title, t.Blocker))
 			} else {
 				activeCount++
+			}
+		}
+	}
+
+	// 收集搁置任务已绑定的远端工单与 MR/PR，在巡检拉取远端状态时同步静默。
+	pausedRemoteIssueKeys := map[string]bool{}
+	pausedRemoteMRKeys := map[string]bool{}
+	pausedRemoteMRURLs := map[string]bool{}
+	if len(pausedTaskIDs) > 0 && (includeIssues || includeMRs) {
+		if allLinks, lerr := store.ListAllRemoteLinks(ctx); lerr == nil {
+			for _, l := range allLinks {
+				if !pausedTaskIDs[l.TaskID] {
+					continue
+				}
+				switch l.RemoteKind {
+				case "issue":
+					if k := strings.ToUpper(strings.TrimSpace(l.RemoteKey)); k != "" {
+						pausedRemoteIssueKeys[k] = true
+					}
+				case "merge_request", "mr", "pr":
+					if k := strings.ToLower(strings.TrimSpace(l.RemoteKey)); k != "" {
+						pausedRemoteMRKeys[k] = true
+					}
+					if u := strings.TrimRight(strings.ToLower(strings.TrimSpace(l.WebURL)), "/"); u != "" {
+						pausedRemoteMRURLs[u] = true
+					}
+				}
 			}
 		}
 	}
@@ -1404,6 +1439,7 @@ func (s *Service) buildInspectionMarkdownDetailed(ctx context.Context, filter ma
 	activeRemoteIssues := 0
 	pausedRemoteIssues := 0
 	openRemoteMRs := 0
+	pausedRemoteMRs := 0
 
 	for _, conn := range conns {
 		if !conn.Enabled {
@@ -1423,7 +1459,8 @@ func (s *Service) buildInspectionMarkdownDetailed(ctx context.Context, filter ma
 					remoteErrLines = append(remoteErrLines, fmt.Sprintf("- **%s**：拉取失败（%s）", conn.Name, truncateRunes(qErr.Error(), 120)))
 				} else {
 					for _, iss := range issues {
-						if iss.LocalState == "paused" || iss.LocalState == "ignored" {
+						if iss.LocalState == "paused" || iss.LocalState == "ignored" ||
+							pausedRemoteIssueKeys[strings.ToUpper(strings.TrimSpace(iss.Key))] {
 							pausedRemoteIssues++
 							continue
 						}
@@ -1464,6 +1501,12 @@ func (s *Service) buildInspectionMarkdownDetailed(ctx context.Context, filter ma
 					remoteErrLines = append(remoteErrLines, fmt.Sprintf("- **%s**：拉取 MR/PR 失败（%s）", conn.Name, truncateRunes(firstErr.Error(), 120)))
 				} else {
 					for _, mr := range connMRs {
+						mrKeyNorm := strings.ToLower(strings.TrimSpace(mr.ID))
+						mrURLNorm := strings.TrimRight(strings.ToLower(strings.TrimSpace(mr.WebURL)), "/")
+						if (mrKeyNorm != "" && pausedRemoteMRKeys[mrKeyNorm]) || (mrURLNorm != "" && pausedRemoteMRURLs[mrURLNorm]) {
+							pausedRemoteMRs++
+							continue
+						}
 						openRemoteMRs++
 						idPart := fmt.Sprintf("`%s`", mr.ID)
 						if u := strings.TrimSpace(mr.WebURL); u != "" {
@@ -1515,8 +1558,18 @@ func (s *Service) buildInspectionMarkdownDetailed(ctx context.Context, filter ma
 		kpiParts = append(kpiParts, fmt.Sprintf("**MR/PR**：%d 项待合并", openRemoteMRs))
 	}
 	filterHint := strings.Join(scopeTags, " · ")
-	if pausedRemoteIssues > 0 || paused > 0 {
-		filterHint += fmt.Sprintf("（已忽略搁置 %d 项）", max(pausedRemoteIssues, paused))
+	var pausedHints []string
+	if pausedTasksCount > 0 {
+		pausedHints = append(pausedHints, fmt.Sprintf("任务 %d", pausedTasksCount))
+	}
+	if n := max(pausedRemoteIssues, paused); n > 0 {
+		pausedHints = append(pausedHints, fmt.Sprintf("工单 %d", n))
+	}
+	if pausedRemoteMRs > 0 {
+		pausedHints = append(pausedHints, fmt.Sprintf("MR/PR %d", pausedRemoteMRs))
+	}
+	if len(pausedHints) > 0 {
+		filterHint += fmt.Sprintf("（已静默搁置：%s）", strings.Join(pausedHints, " / "))
 	}
 
 	if customTpl := strings.TrimSpace(filter["template"]); customTpl != "" {
@@ -1547,7 +1600,7 @@ func (s *Service) buildInspectionMarkdownDetailed(ctx context.Context, filter ma
 	if len(kpiParts) > 0 {
 		b.WriteString("> " + strings.Join(kpiParts, "　｜　") + "\n")
 	}
-	if includeIssues {
+	if includeIssues || len(pausedHints) > 0 {
 		b.WriteString("> **筛选**：" + filterHint + "\n")
 	}
 

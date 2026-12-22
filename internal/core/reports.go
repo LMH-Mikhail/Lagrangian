@@ -467,7 +467,11 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 			excludedTagSet[norm] = true
 		}
 	}
+	appCfg := s.Config()
 	isTaskExcluded := func(t domain.Task) bool {
+		if appCfg.IsPausedStatus(t.Status) {
+			return true
+		}
 		if excludedTaskIDSet[t.ID] {
 			return true
 		}

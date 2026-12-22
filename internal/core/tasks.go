@@ -170,6 +170,7 @@ func (s *Service) UpdateTask(ctx context.Context, id string, in UpdateTaskInput)
 		return domain.Task{}, err
 	}
 	if in.Status != nil && updated.Status != prevStatus && !updated.Archived &&
+		!cfg.IsPausedStatus(updated.Status) &&
 		cfg.ProgressDigest.Enabled && cfg.ProgressDigest.OnStatusChange {
 		s.triggerProgressDigestAsync(updated.ID, "status_change")
 	}

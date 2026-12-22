@@ -378,7 +378,17 @@ func (s *Service) SyncExternalRuns(ctx context.Context, connectionID string) (do
 		return res, nil
 	}
 
-	activeTasks, _ := store.ListTasks(ctx, storage.TaskFilter{IncludeArchived: false})
+	cfg := s.Config()
+	openTasks, _ := store.ListTasks(ctx, storage.TaskFilter{IncludeArchived: false})
+	activeTasks := make([]domain.Task, 0, len(openTasks))
+	pausedTaskIDs := map[string]bool{}
+	for _, t := range openTasks {
+		if cfg.IsPausedStatus(t.Status) {
+			pausedTaskIDs[t.ID] = true
+			continue
+		}
+		activeTasks = append(activeTasks, t)
+	}
 	now := time.Now().UTC()
 
 	for _, conn := range conns {
@@ -410,7 +420,6 @@ func (s *Service) SyncExternalRuns(ctx context.Context, connectionID string) (do
 		}
 
 		dirtyTaskIDs := map[string]bool{}
-		cfg := s.Config()
 		for _, rec := range records {
 			prevRun, hadPrev := prevByRunID[rec.ExternalRunID]
 			taskID, linkSource := resolveAutoLinkedTask(ctx, store, activeTasks, rec)
@@ -447,8 +456,11 @@ func (s *Service) SyncExternalRuns(ctx context.Context, connectionID string) (do
 					if saved.LinkSource == "auto" {
 						res.AutoLinked++
 					}
-					dirtyTaskIDs[saved.TaskID] = true
+					if !pausedTaskIDs[saved.TaskID] {
+						dirtyTaskIDs[saved.TaskID] = true
+					}
 				}
+				if (saved.TaskID == "" || !pausedTaskIDs[saved.TaskID]) {
 				if needsFeedback, reason := externalRunFeedbackReason(saved); needsFeedback {
 					shouldNotify := false
 					if hadPrev {
@@ -484,6 +496,7 @@ func (s *Service) SyncExternalRuns(ctx context.Context, connectionID string) (do
 						)
 						s.enqueueRunnerBotMessage(ctx, cfg, notifyTitle, notifyMD, dedupeKey)
 					}
+				}
 				}
 			}
 		}

@@ -100,7 +100,7 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		if cat == "blocked" {
 			stats.BlockedTasks++
 		}
-		if cat == "done" {
+		if cat == "done" || cat == "paused" {
 			continue
 		}
 		activeTaskIDs[t.ID] = true

@@ -714,9 +714,9 @@ const remoteBranchFuzzyChips = computed(() => {
 })
 
 const statusMap = computed(() => {
-  const m = new Map<string, { label: string; color: string }>()
+  const m = new Map<string, { label: string; color: string; category: string }>()
   for (const s of props.config.workflow.task_statuses) {
-    m.set(s.key, { label: s.label, color: s.color })
+    m.set(s.key, { label: s.label, color: s.color, category: s.category })
   }
   return m
 })
@@ -1788,13 +1788,20 @@ async function unlinkAgentThread(threadId: string) {
               · 待合 MR {{ t.open_mr_count }}
             </span>
             <span
-              v-if="(t.blocker && t.blocker.trim()) || (t.live_snapshot?.blockers?.length || 0) > 0"
+              v-if="statusMap.get(t.status)?.category === 'paused'"
+              style="color: var(--text-muted)"
+              title="已搁置：不计入巡检、报告与后台自动同步"
+            >
+              · 已静默
+            </span>
+            <span
+              v-if="statusMap.get(t.status)?.category !== 'paused' && ((t.blocker && t.blocker.trim()) || (t.live_snapshot?.blockers?.length || 0) > 0)"
               style="color: var(--accent-rose)"
             >
               · 有阻塞
             </span>
             <span
-              v-else-if="t.subtask_blocked && t.subtask_blocked > 0"
+              v-else-if="statusMap.get(t.status)?.category !== 'paused' && t.subtask_blocked && t.subtask_blocked > 0"
               style="color: var(--accent-amber, #d29922)"
               title="任务主态势无阻塞，但子任务清单中仍有阻塞状态子项"
             >
@@ -1944,6 +1951,14 @@ async function unlinkAgentThread(threadId: string) {
               </div>
             </div>
             <div class="row task-meta-summary" style="flex-wrap: wrap; gap: 6px">
+              <span
+                v-if="statusMap.get(detail.task.status)?.category === 'paused'"
+                class="badge"
+                style="color: var(--text-muted); border-color: rgba(148, 163, 184, 0.45); background: rgba(148, 163, 184, 0.12)"
+                title="该任务处于搁置态：已自动从例行巡检、工作报告、星轨总览与后台自动同步中静默；切换回其他状态后立即恢复"
+              >
+                已从巡检、报告与自动同步中静默
+              </span>
               <span class="badge">{{ priorityLabel(detail.task.priority) }}</span>
               <span v-if="detail.task.due_date" class="badge">截止 {{ detail.task.due_date }}</span>
               <span

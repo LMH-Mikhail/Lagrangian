@@ -736,6 +736,10 @@ func (s *Service) RunDailyProgressDigest(ctx context.Context, date string) (proc
 		if ctx.Err() != nil {
 			break
 		}
+		if cfg.IsPausedStatus(t.Status) {
+			skipped++
+			continue
+		}
 		processed++
 		res, derr := s.DigestTaskProgress(ctx, t.ID, DigestTaskProgressInput{
 			Date:   date,

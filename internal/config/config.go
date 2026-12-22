@@ -317,11 +317,11 @@ type StorageConfig struct {
 	AttachmentsDir string `yaml:"attachments_dir" json:"attachments_dir"`
 }
 
-// StatusSpec 描述单个自定义任务状态及其归属的通用分类（todo/active/blocked/done）。
+// StatusSpec 描述单个自定义任务状态及其归属的通用分类（todo/active/blocked/paused/done）。
 type StatusSpec struct {
 	Key      string `yaml:"key" json:"key"`
 	Label    string `yaml:"label" json:"label"`
-	Category string `yaml:"category" json:"category"` // "todo" | "active" | "blocked" | "done"
+	Category string `yaml:"category" json:"category"` // "todo" | "active" | "blocked" | "paused" | "done"
 	Color    string `yaml:"color" json:"color"`
 }
 
@@ -431,13 +431,14 @@ func Default(layout paths.Layout) Config {
 	}
 }
 
-// DefaultStatuses 返回平台内置的 7 态中性任务状态流。
+// DefaultStatuses 返回平台内置的 8 态中性任务状态流（含静默搁置态 paused）。
 func DefaultStatuses() []StatusSpec {
 	return []StatusSpec{
 		{Key: "backlog", Label: "待规划", Category: "todo", Color: "#8b949e"},
 		{Key: "ready", Label: "就绪", Category: "todo", Color: "#58a6ff"},
 		{Key: "in_progress", Label: "进行中", Category: "active", Color: "#3fb950"},
 		{Key: "blocked", Label: "阻塞中", Category: "blocked", Color: "#f85149"},
+		{Key: "paused", Label: "已搁置", Category: "paused", Color: "#94a3b8"},
 		{Key: "in_review", Label: "待验收", Category: "active", Color: "#d29922"},
 		{Key: "done", Label: "已完成", Category: "done", Color: "#a371f7"},
 		{Key: "canceled", Label: "已取消", Category: "done", Color: "#6e7681"},
@@ -508,6 +509,8 @@ func (c *Config) Normalize(layout paths.Layout) {
 	}
 	if len(c.Workflow.TaskStatuses) == 0 {
 		c.Workflow.TaskStatuses = DefaultStatuses()
+	} else {
+		c.ensurePausedStatus()
 	}
 	if c.Git.AuthorAliases == nil {
 		c.Git.AuthorAliases = []string{}
@@ -653,7 +656,37 @@ func (c Config) HasStatus(key string) bool {
 	return false
 }
 
-// StatusCategory 返回状态键对应的通用状态分类（"todo"|"active"|"blocked"|"done"），未找到返回空串。
+// ensurePausedStatus 为存量配置文件平滑补齐默认搁置状态（category="paused"），
+// 若用户已配置任意 paused 类别状态或已存在 key="paused" 则保持原样不覆盖。
+func (c *Config) ensurePausedStatus() {
+	for _, st := range c.Workflow.TaskStatuses {
+		if strings.TrimSpace(st.Category) == "paused" || strings.TrimSpace(st.Key) == "paused" {
+			return
+		}
+	}
+	pausedSpec := StatusSpec{Key: "paused", Label: "已搁置", Category: "paused", Color: "#94a3b8"}
+	insertAt := len(c.Workflow.TaskStatuses)
+	for i, st := range c.Workflow.TaskStatuses {
+		if strings.TrimSpace(st.Category) == "blocked" {
+			insertAt = i + 1
+		}
+	}
+	if insertAt == len(c.Workflow.TaskStatuses) {
+		for i, st := range c.Workflow.TaskStatuses {
+			if strings.TrimSpace(st.Category) == "done" {
+				insertAt = i
+				break
+			}
+		}
+	}
+	updated := make([]StatusSpec, 0, len(c.Workflow.TaskStatuses)+1)
+	updated = append(updated, c.Workflow.TaskStatuses[:insertAt]...)
+	updated = append(updated, pausedSpec)
+	updated = append(updated, c.Workflow.TaskStatuses[insertAt:]...)
+	c.Workflow.TaskStatuses = updated
+}
+
+// StatusCategory 返回状态键对应的通用状态分类（"todo"|"active"|"blocked"|"paused"|"done"），未找到返回空串。
 func (c Config) StatusCategory(key string) string {
 	for _, st := range c.Workflow.TaskStatuses {
 		if st.Key == key {
@@ -661,4 +694,9 @@ func (c Config) StatusCategory(key string) string {
 		}
 	}
 	return ""
+}
+
+// IsPausedStatus 判断指定状态键是否归属于静默搁置分类（category == "paused"）。
+func (c Config) IsPausedStatus(key string) bool {
+	return c.StatusCategory(key) == "paused"
 }

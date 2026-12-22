@@ -1023,7 +1023,9 @@ func (s *Service) RefreshTaskLiveState(ctx context.Context, taskID string, opts 
 
 	updateStatus := false
 	newStatus := ""
-	if cfg.AutoTriage.AutoUpdateTaskStatus && !detail.Task.Archived && suggestedStatus != "" &&
+	if cfg.AutoTriage.AutoUpdateTaskStatus && !detail.Task.Archived &&
+		!cfg.IsPausedStatus(detail.Task.Status) &&
+		suggestedStatus != "" && !cfg.IsPausedStatus(suggestedStatus) &&
 		suggestedStatus != detail.Task.Status && cfg.HasStatus(suggestedStatus) {
 		// 若用户近期手工改过状态且此后没有新的工程活动产生，保持人工状态锁定不被 AI 覆写。
 		lockedAt := parseRFC3339Any(statusLockedRaw)

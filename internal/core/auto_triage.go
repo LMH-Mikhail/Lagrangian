@@ -145,12 +145,19 @@ func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriag
 	}()
 
 	res := AutoTriageCycleResult{}
-	activeTasks, err := store.ListTasks(ctx, storage.TaskFilter{IncludeArchived: false})
+	openTasks, err := store.ListTasks(ctx, storage.TaskFilter{IncludeArchived: false})
 	if err != nil {
 		return res, err
 	}
+	// 搁置（paused）任务退出自动归类与 AI 态势刷新目标集，但保留在下方 allTasksForDedup 去重基线中，
+	// 防止其已绑定的分支/MR 被误判为无归属活动。
+	activeTasks := make([]domain.Task, 0, len(openTasks))
 	taskByID := map[string]domain.Task{}
-	for _, t := range activeTasks {
+	for _, t := range openTasks {
+		if cfg.IsPausedStatus(t.Status) {
+			continue
+		}
+		activeTasks = append(activeTasks, t)
 		taskByID[t.ID] = t
 	}
 

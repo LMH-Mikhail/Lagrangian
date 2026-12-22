@@ -1384,7 +1384,7 @@ func (s *Service) syncTaskRemoteCommits(
 
 // --- Loop 3: Jira Auto-Triage by Per-Task AutoScope ---
 
-func (s *Service) runJiraAutoTriage(ctx context.Context, activeTasks []domain.Task) (triaged, confirmStaged, autoEnqueued int, warnings []string) {
+func (s *Service) runJiraAutoTriage(ctx context.Context, activeTasks []domain.Task, pausedTaskIDs map[string]bool) (triaged, confirmStaged, autoEnqueued int, warnings []string) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
 		return 0, 0, 0, nil
@@ -1425,7 +1425,7 @@ func (s *Service) runJiraAutoTriage(ctx context.Context, activeTasks []domain.Ta
 			linkedIssuesByTask[l.TaskID] = map[string]bool{}
 		}
 		linkedIssuesByTask[l.TaskID][k] = true
-		if activeTaskIDSet[l.TaskID] {
+		if activeTaskIDSet[l.TaskID] || pausedTaskIDs[l.TaskID] {
 			anyActiveIssueLinked[k] = true
 		}
 	}
@@ -1730,8 +1730,14 @@ func (s *Service) RunAutoLinkCycle(ctx context.Context) (AutoLinkCycleResult, er
 		return AutoLinkCycleResult{}, err
 	}
 	activeTasks := make([]domain.Task, 0, len(allTasks))
+	pausedTaskIDs := map[string]bool{}
 	for _, t := range allTasks {
-		if cfg.StatusCategory(t.Status) == "done" {
+		cat := cfg.StatusCategory(t.Status)
+		if cat == "done" {
+			continue
+		}
+		if cat == "paused" {
+			pausedTaskIDs[t.ID] = true
 			continue
 		}
 		activeTasks = append(activeTasks, t)
@@ -1741,7 +1747,8 @@ func (s *Service) RunAutoLinkCycle(ctx context.Context) (AutoLinkCycleResult, er
 	out := AutoLinkCycleResult{TasksScanned: len(activeTasks)}
 
 	// 先执行 Loop 3 工单分流，使新归组的外部工单能在本轮立即被后续 Loop 4 用于远端分支发现。
-	triaged, staged, enqueued, twarns := s.runJiraAutoTriage(ctx, activeTasks)
+	// 已绑定到搁置（paused）任务的工单保留在去重集合中，避免被误分流到其他活跃任务。
+	triaged, staged, enqueued, twarns := s.runJiraAutoTriage(ctx, activeTasks, pausedTaskIDs)
 	out.JiraIssuesTriaged = triaged
 	out.BotConfirmStaged = staged
 	out.AutoRunsEnqueued = enqueued
