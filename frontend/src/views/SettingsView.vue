@@ -2080,15 +2080,15 @@ async function copySnippet(text: string, label: string) {
 
         <div v-if="draft.auto_triage" class="sub-card stack">
           <div>
-            <strong>全自动台账维护与实时全景态</strong>
+            <strong>后台自动整理与任务状态更新</strong>
             <div class="muted" style="font-size: 12px">
-              事实层（MR/工单/分支/外部执行子项）随同步实时更新；语义层（对话归类、A/B/C 分流、顶部实时全景态）按活动指纹变化与防抖间隔增量调用大模型，人工修改自动锁定不被覆写。
+              后台会自动把未归属的 AI 对话、MR、代码分支和执行记录归类到对应任务，并按冷却间隔用 AI 刷新任务顶部的「实时全景态」；人工修改的状态与内容会自动锁定，不会被 AI 覆盖。
             </div>
           </div>
           <div class="row" style="gap: 20px; flex-wrap: wrap">
             <label class="row" style="gap: 8px; cursor: pointer">
               <input v-model="draft.auto_triage.enabled" type="checkbox" style="width: auto" />
-              <span>启用全自动归类与实时态势维护</span>
+              <span>开启后台 AI 自动归类与全景态刷新</span>
             </label>
             <label class="row" style="gap: 8px; cursor: pointer">
               <input
@@ -2097,7 +2097,7 @@ async function copySnippet(text: string, label: string) {
                 style="width: auto"
                 :disabled="!draft.auto_triage.enabled"
               />
-              <span>自动忽略日常工具/闲聊杂项</span>
+              <span>自动忽略无关闲聊与杂项记录</span>
             </label>
             <label class="row" style="gap: 8px; cursor: pointer">
               <input
@@ -2106,24 +2106,28 @@ async function copySnippet(text: string, label: string) {
                 style="width: auto"
                 :disabled="!draft.auto_triage.enabled"
               />
-              <span>按子项与全景态自动推进主任务状态</span>
+              <span>允许 AI 自动更新任务状态（不覆盖人工修改与已搁置任务）</span>
             </label>
           </div>
           <div class="row" style="gap: 16px; flex-wrap: wrap; align-items: flex-end">
             <label class="field" style="min-width: 240px">
-              <span>发现疑似新事项时</span>
+              <span>发现未归属的新工作时</span>
               <select
                 v-model="draft.auto_triage.new_task_policy"
                 :disabled="!draft.auto_triage.enabled"
                 @change="draft.auto_triage.auto_create_deliverable_task = draft.auto_triage.new_task_policy === 'auto'"
               >
-                <option value="notify_confirm">先通过机器人通知确认后再建任务（推荐）</option>
-                <option value="auto">直接自动新建主任务</option>
-                <option value="off">仅自动关联已有任务（不新建也不通知）</option>
+                <option value="notify_confirm">通过机器人通知确认后再建任务（推荐）</option>
+                <option value="auto">直接自动新建任务</option>
+                <option value="off">仅关联已有任务（不新建也不通知）</option>
               </select>
             </label>
-            <label class="field" style="width: 170px">
-              <span>语义层防抖间隔（分钟）</span>
+            <label
+              class="field"
+              style="width: 180px"
+              title="同一任务在此时间间隔内最多调用 1 次 AI 刷新实时全景态，避免频繁消耗 Token"
+            >
+              <span>AI 刷新冷却间隔（分钟）</span>
               <input
                 v-model.number="draft.auto_triage.debounce_minutes"
                 type="number"
@@ -2139,10 +2143,10 @@ async function copySnippet(text: string, label: string) {
                 style="width: auto"
                 :disabled="!draft.auto_triage.enabled"
               />
-              <span>纯排查/临时协助归入收口任务</span>
+              <span>临时排查与零碎协助归入固定汇总任务</span>
             </label>
             <label class="field" style="flex: 1; min-width: 200px">
-              <span>收口任务名称（首次命中自动创建或复用同名任务）</span>
+              <span>临时排查汇总任务名称</span>
               <input
                 v-model="draft.auto_triage.support_bucket_title"
                 type="text"
