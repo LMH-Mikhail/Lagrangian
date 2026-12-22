@@ -672,67 +672,88 @@ async function deleteRunner(r: AgentRunner) {
     />
 
     <!-- 1. Global Runner Engine Settings -->
-    <div class="sub-card stack" style="gap: 10px">
-      <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+    <div class="sys-group">
+      <div class="sys-group-head">
         <strong>自动执行总开关与运行参数</strong>
-        <label class="row" style="gap: 6px; font-size: 13px; cursor: pointer">
-          <input v-model="runnerCfg.enabled" type="checkbox" style="width: auto" />
-          <span>启用后台自动调度</span>
-        </label>
+        <div class="row" style="gap: 10px">
+          <button class="primary" :disabled="savingConfig" @click="saveRunnerConfig">
+            {{ savingConfig ? '保存中…' : '保存设置' }}
+          </button>
+          <label class="sys-toggle" aria-label="启用后台自动调度">
+            <input v-model="runnerCfg.enabled" type="checkbox" />
+            <span class="sys-toggle-track"></span>
+          </label>
+        </div>
       </div>
 
-      <div class="form-grid">
-        <label class="field">
-          <span>同时执行的任务上限</span>
-          <input v-model.number="runnerCfg.max_concurrent" type="number" min="1" max="8" />
-        </label>
-        <label class="field">
-          <span>默认定时窗口（例如夜间 23:00-07:00）</span>
-          <input v-model="runnerCfg.default_window" placeholder="23:00-07:00" />
-        </label>
-        <label class="field">
-          <span>隔离分支工作目录（留空使用系统默认）</span>
-          <input v-model="runnerCfg.worktree_base_dir" placeholder="留空使用默认隔离目录" />
-        </label>
-        <label class="field">
-          <span>完成后通知哪类机器人</span>
-          <input v-model="runnerCfg.notify_bot_role" placeholder="report" />
-        </label>
-        <label class="field">
-          <span>允许机器人主动提问时段（留空全天允许）</span>
-          <input v-model="runnerCfg.ask_window" placeholder="例如 09:30-00:30（支持跨午夜）" />
-          <span class="muted" style="font-size: 11px">
-            超出该时段遇到需人工决策的问题时，任务将挂起留存并释放队列继续跑后续计划。
-          </span>
-        </label>
-        <label class="field">
-          <span>静默期留存问题次日汇总时间</span>
-          <input v-model="runnerCfg.ask_digest_time" placeholder="09:30" />
-          <span class="muted" style="font-size: 11px">
-            到达该时间且进入允许提问时段后，通过机器人一次性汇总推送所有留存问题。
-          </span>
-        </label>
-      </div>
-
-      <div class="row" style="justify-content: flex-end">
-        <button class="primary" :disabled="savingConfig" @click="saveRunnerConfig">
-          {{ savingConfig ? '保存中…' : '保存设置' }}
-        </button>
+      <div class="sys-group-rows" :class="{ 'is-disabled': !runnerCfg.enabled }">
+        <div class="sys-row">
+          <div class="sys-row-label">
+            <span>同时执行的任务上限</span>
+          </div>
+          <div class="sys-row-control">
+            <input v-model.number="runnerCfg.max_concurrent" type="number" min="1" max="8" class="sys-ctrl-xs tabular" />
+          </div>
+        </div>
+        <div class="sys-row">
+          <div class="sys-row-label">
+            <span>默认定时窗口</span>
+            <span class="help-tip" title="空闲时段窗口，例如夜间 23:00-07:00，留空表示不限制。">?</span>
+          </div>
+          <div class="sys-row-control">
+            <input v-model="runnerCfg.default_window" class="sys-ctrl-md sys-mono" placeholder="23:00-07:00" />
+          </div>
+        </div>
+        <div class="sys-row">
+          <div class="sys-row-label">
+            <span>隔离分支工作目录</span>
+            <span class="help-tip" title="Git Worktree 隔离目录根路径，留空使用系统默认目录。">?</span>
+          </div>
+          <div class="sys-row-control">
+            <input v-model="runnerCfg.worktree_base_dir" class="sys-ctrl-lg sys-mono" placeholder="留空使用默认隔离目录" />
+          </div>
+        </div>
+        <div class="sys-row">
+          <div class="sys-row-label">
+            <span>完成后通知机器人角色</span>
+          </div>
+          <div class="sys-row-control">
+            <input v-model="runnerCfg.notify_bot_role" class="sys-ctrl-sm sys-mono" placeholder="report" />
+          </div>
+        </div>
+        <div class="sys-row">
+          <div class="sys-row-label">
+            <span>允许机器人主动提问时段</span>
+            <span class="help-tip" title="支持跨午夜如 09:30-00:30，留空全天允许；超出该时段遇到人工决策将挂起留存并释放队列。">?</span>
+          </div>
+          <div class="sys-row-control">
+            <input v-model="runnerCfg.ask_window" class="sys-ctrl-md sys-mono" placeholder="例如 09:30-00:30" />
+          </div>
+        </div>
+        <div class="sys-row">
+          <div class="sys-row-label">
+            <span>静默期留存问题汇总时间</span>
+            <span class="help-tip" title="到达该时间且进入允许提问时段后，通过机器人一次性汇总推送所有留存问题。">?</span>
+          </div>
+          <div class="sys-row-control">
+            <input v-model="runnerCfg.ask_digest_time" class="sys-ctrl-xs sys-mono tabular" placeholder="09:30" />
+          </div>
+        </div>
       </div>
     </div>
 
     <!-- 2. Registered Runners List -->
-    <div class="sub-card stack" style="gap: 12px">
-      <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+    <div class="sys-group">
+      <div class="sys-group-head">
         <strong>已注册 AI 执行器 ({{ runners.length }})</strong>
         <button class="primary" @click="openCreateRunner">+ 添加执行器</button>
       </div>
 
-      <div v-if="runners.length === 0" class="muted" style="font-size: 13px; padding: 10px 0">
-        尚未添加执行器。添加后即可在顶部「自动执行」页面提交任务，或在机器人配置中转交外部 AI 处理。
+      <div v-if="runners.length === 0" class="sys-empty">
+        尚未添加执行器，点击右上角「+ 添加执行器」接入 Codex / Claude Code 等工具。
       </div>
 
-      <div v-for="r in runners" :key="r.id" class="conn-item">
+      <div v-for="r in runners" :key="r.id" class="sys-item">
         <div class="row" style="justify-content: space-between; gap: 8px; flex-wrap: wrap">
           <div class="row" style="gap: 6px; flex-wrap: wrap">
             <strong>{{ r.name }}</strong>
@@ -829,10 +850,10 @@ async function deleteRunner(r: AgentRunner) {
     </div>
 
     <!-- 3. External Agent Orchestrator Connections -->
-    <div class="sub-card stack" style="gap: 12px">
-      <div class="row" style="justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
+    <div class="sys-group">
+      <div class="sys-group-head">
         <div class="row" style="gap: 4px">
-          <strong style="font-size: 14px">外部编排平台回流（{{ orchConns.length }}）</strong>
+          <strong>外部编排平台回流（{{ orchConns.length }}）</strong>
           <span
             class="help-tip"
             title="定时拉取外部 Agent 编排平台的执行记录与结论，统一呈现于「自动执行 → 执行记录」并纳入日报/周报。"
@@ -841,11 +862,11 @@ async function deleteRunner(r: AgentRunner) {
         <button class="primary" @click="openCreateOrch">+ 接入外部编排平台</button>
       </div>
 
-      <div v-if="orchConns.length === 0" class="muted" style="font-size: 13px; padding: 6px 0">
-        尚未接入外部编排平台。若自动化任务运行在外部平台，可在此接入以补齐执行与工作报告记录。
+      <div v-if="orchConns.length === 0" class="sys-empty">
+        尚未接入外部编排平台。
       </div>
 
-      <div v-for="c in orchConns" :key="c.id" class="conn-item stack" style="gap: 6px">
+      <div v-for="c in orchConns" :key="c.id" class="sys-item">
         <div class="row" style="justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap">
           <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
             <strong>{{ c.name }}</strong>

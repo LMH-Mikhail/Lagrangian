@@ -165,11 +165,11 @@ onMounted(() => {
     <div v-if="error" class="banner banner-err">{{ error }}</div>
 
     <!-- 1. Storage Usage Overview -->
-    <div class="sub-card stack" style="gap: 12px">
-      <div class="row" style="justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px">
-        <div>
+    <div class="sys-group">
+      <div class="sys-group-head">
+        <div class="row" style="gap: 8px; flex-wrap: wrap">
           <strong>存储占用概览</strong>
-          <span v-if="stats" class="muted" style="font-size: 12px; margin-left: 8px">
+          <span v-if="stats" class="muted" style="font-size: 12px">
             受管总占用 {{ formatBytes(stats.total_disk_bytes) }} · SQLite {{ formatBytes(stats.db_bytes) }} + WAL {{ formatBytes(stats.wal_bytes) }}
           </span>
         </div>
@@ -177,6 +177,7 @@ onMounted(() => {
           {{ loadingStats ? '刷新中…' : '刷新统计' }}
         </button>
       </div>
+      <div class="stack" style="padding: 14px 16px; gap: 12px">
 
       <div v-if="stats" class="storage-grid">
         <div v-for="d in stats.directories" :key="d.key" class="stat-tile">
@@ -202,11 +203,12 @@ onMounted(() => {
         最近一次自动/手动清理：{{ formatTime(stats.last_cleanup.finished_at) }}
         （触发方式：{{ stats.last_cleanup.trigger }} · 清理 {{ stats.last_cleanup.total_removed }} 项 · 释放 {{ formatBytes(stats.last_cleanup.total_freed_bytes) }}）
       </div>
+      </div>
     </div>
 
     <!-- 2. Retention Policy Form -->
-    <div class="sub-card stack" style="gap: 14px">
-      <div class="row" style="justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px">
+    <div class="sys-group">
+      <div class="sys-group-head">
         <div class="row" style="gap: 4px">
           <strong>定时清理计划与保留策略（0 = 永久保留）</strong>
           <span
@@ -214,11 +216,12 @@ onMounted(() => {
             title="进程内缓存每小时自动淘汰；红线资产（任务台账、进展、已关联证据与知识库）永不自动删除。"
           >?</span>
         </div>
-        <label class="row" style="gap: 6px; font-size: 13px; cursor: pointer">
-          <input v-model="draft.enabled" type="checkbox" style="width: auto" />
-          <span>启用定时自动清理</span>
+        <label class="sys-toggle" aria-label="启用定时自动清理">
+          <input v-model="draft.enabled" type="checkbox" />
+          <span class="sys-toggle-track"></span>
         </label>
       </div>
+      <div class="stack" style="padding: 14px 16px; gap: 14px">
 
       <div v-if="draft.enabled" class="stack" style="gap: 6px">
         <span style="font-size: 12.5px; font-weight: 500">自动清理执行计划（默认每日凌晨 03:30）</span>
@@ -292,20 +295,21 @@ onMounted(() => {
           {{ saving ? '保存中…' : '保存保留策略' }}
         </button>
       </div>
+      </div>
     </div>
 
     <!-- 3. Dry-Run Preview / Last Execution Result -->
-    <div v-if="previewReport" class="sub-card stack" style="gap: 10px">
-      <div class="row" style="justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px">
+    <div v-if="previewReport" class="sys-group">
+      <div class="sys-group-head">
         <strong>
           {{ previewReport.dry_run ? '清理预览结果（未修改任何数据）' : '本次清理执行报告' }}
         </strong>
         <span class="muted" style="font-size: 12px">
-          合计 {{ previewReport.total_removed }} 项 · 预计/实际释放 {{ formatBytes(previewReport.total_freed_bytes) }} · 耗时 {{ previewReport.duration_ms }}ms
+          合计 {{ previewReport.total_removed }} 项 · 释放 {{ formatBytes(previewReport.total_freed_bytes) }} · {{ previewReport.duration_ms }}ms
         </span>
       </div>
 
-      <div class="report-list">
+      <div class="report-list" style="padding: 12px 16px">
         <div v-for="it in previewReport.items" :key="it.key" class="report-row">
           <div class="row" style="gap: 8px; align-items: center">
             <span class="badge">{{ categoryLabel(it.category) }}</span>

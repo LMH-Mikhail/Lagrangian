@@ -465,8 +465,8 @@ onMounted(loadAll)
     />
 
     <!-- Existing Repo Sources -->
-    <div class="sub-card stack" style="gap: 12px">
-      <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+    <div class="sys-group">
+      <div class="sys-group-head">
         <strong>已配置的仓库来源 ({{ sources.length }})</strong>
         <div class="row" style="gap: 8px">
           <button class="ghost" :disabled="loading" @click="loadAll">
@@ -476,11 +476,11 @@ onMounted(loadAll)
         </div>
       </div>
 
-      <div v-if="sources.length === 0" class="muted" style="font-size: 13px; padding: 8px 0">
-        尚未添加仓库来源。点击右上角「+ 添加仓库来源」，选择个人电脑、服务端目录或远端代码托管即可同步。
+      <div v-if="sources.length === 0" class="sys-empty">
+        尚未添加仓库来源，点击右上角「+ 添加仓库来源」同步本地或远端项目。
       </div>
 
-      <div v-for="src in sources" :key="src.id" class="source-item stack">
+      <div v-for="src in sources" :key="src.id" class="sys-item">
         <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
           <div class="row" style="gap: 8px; flex-wrap: wrap">
             <strong>{{ src.name }}</strong>

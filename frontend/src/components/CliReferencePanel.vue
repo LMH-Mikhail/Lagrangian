@@ -362,42 +362,42 @@ async function copyCommand(id: string, text: string) {
     />
 
     <!-- Search & Category Filter -->
-    <div class="sub-card stack" style="gap: 10px">
-      <div class="row" style="gap: 10px; flex-wrap: wrap; align-items: center">
-        <input
-          v-model="query"
-          placeholder="搜索命令、参数或场景（如 token / worker / 备份 / launchctl / --once）…"
-          style="flex: 1; min-width: 220px"
-        />
-        <span class="muted" style="font-size: 12px">
-          当前示例已自动代入地址 <code>{{ origin }}</code>
-        </span>
-      </div>
-      <div class="cat-bar">
-        <button
-          v-for="cat in CATEGORIES"
-          :key="cat.key"
-          type="button"
-          class="cat-pill"
-          :class="{ active: activeCategory === cat.key }"
-          @click="activeCategory = cat.key"
-        >
-          {{ cat.label }}
-        </button>
+    <div class="sys-group">
+      <div class="stack" style="padding: 12px 16px; gap: 10px">
+        <div class="row" style="gap: 10px; flex-wrap: wrap; align-items: center">
+          <input
+            v-model="query"
+            placeholder="搜索命令、参数或场景（如 token / worker / 备份 / launchctl / --once）…"
+            style="flex: 1; min-width: 220px"
+          />
+          <span class="muted" style="font-size: 12px">
+            示例地址：<code>{{ origin }}</code>
+          </span>
+        </div>
+        <div class="sys-seg-tabs" role="tablist">
+          <button
+            v-for="cat in CATEGORIES"
+            :key="cat.key"
+            type="button"
+            role="tab"
+            class="sys-seg-btn"
+            :class="{ active: activeCategory === cat.key }"
+            @click="activeCategory = cat.key"
+          >
+            {{ cat.label }}
+          </button>
+        </div>
       </div>
     </div>
 
     <!-- Command Cards -->
     <div v-if="filteredCommands.length > 0" class="stack" style="gap: 12px">
-      <div v-for="item in filteredCommands" :key="item.id" class="sub-card stack cmd-card" style="gap: 10px">
-        <div class="row" style="justify-content: space-between; align-items: flex-start; gap: 10px; flex-wrap: wrap">
-          <div class="stack" style="gap: 3px; flex: 1; min-width: 220px">
-            <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
-              <span class="badge bin-badge" :class="`bin-${item.category}`">{{ item.binary }}</span>
-              <strong style="font-size: 14px">{{ item.title }}</strong>
-            </div>
-            <span style="font-size: 13px; color: var(--text-primary)">{{ item.summary }}</span>
-            <span class="muted" style="font-size: 12px">适用场景：{{ item.when }}</span>
+      <div v-for="item in filteredCommands" :key="item.id" class="sys-group cmd-card">
+        <div class="sys-group-head">
+          <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+            <span class="badge bin-badge" :class="`bin-${item.category}`">{{ item.binary }}</span>
+            <strong>{{ item.title }}</strong>
+            <span class="help-tip" :title="`适用场景：${item.when}`">?</span>
           </div>
           <button
             type="button"
@@ -408,16 +408,19 @@ async function copyCommand(id: string, text: string) {
           </button>
         </div>
 
-        <pre class="code-box cmd-code">{{ item.command }}</pre>
+        <div class="stack" style="padding: 12px 16px; gap: 10px">
+          <span style="font-size: 13px; color: var(--text-secondary)">{{ item.summary }}</span>
 
-        <div v-if="item.note" class="cmd-note">
-          提示：{{ item.note }}
-        </div>
+          <pre class="code-box cmd-code">{{ item.command }}</pre>
 
-        <details v-if="item.flags.length > 0" class="lg-disclosure">
-          <summary>查看参数明细（{{ item.flags.length }} 项）</summary>
-          <div class="lg-disclosure-body" style="padding: 8px 10px">
-            <table class="flag-table">
+          <div v-if="item.note" class="cmd-note">
+            提示：{{ item.note }}
+          </div>
+
+          <details v-if="item.flags.length > 0" class="lg-disclosure">
+            <summary>查看参数明细（{{ item.flags.length }} 项）</summary>
+            <div class="lg-disclosure-body" style="padding: 8px 10px">
+              <table class="flag-table">
               <thead>
                 <tr>
                   <th>参数</th>
@@ -435,15 +438,17 @@ async function copyCommand(id: string, text: string) {
             </table>
           </div>
         </details>
+        </div>
       </div>
     </div>
 
     <!-- Environment Variables -->
-    <div v-if="filteredEnvVars.length > 0" class="sub-card stack" style="gap: 10px">
-      <div class="row" style="justify-content: space-between; align-items: center">
+    <div v-if="filteredEnvVars.length > 0" class="sys-group">
+      <div class="sys-group-head">
         <strong>全局环境变量（{{ filteredEnvVars.length }}）</strong>
         <span class="muted" style="font-size: 12px">命令行参数优先级高于环境变量</span>
       </div>
+      <div style="padding: 10px 16px">
       <table class="flag-table">
         <thead>
           <tr>
@@ -460,6 +465,7 @@ async function copyCommand(id: string, text: string) {
           </tr>
         </tbody>
       </table>
+      </div>
     </div>
 
     <!-- Empty State -->

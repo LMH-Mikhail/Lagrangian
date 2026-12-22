@@ -262,27 +262,28 @@ async function saveOrbitSettings() {
 <template>
   <div class="stack orbit-settings-root">
     <!-- Sector Switcher Tabs -->
-    <div class="sector-tabs">
+    <div class="sys-seg-tabs" role="tablist">
       <button
         v-for="sec in ORBIT_SECTORS"
         :key="sec.key"
         type="button"
-        class="sector-tab"
+        role="tab"
+        class="sys-seg-btn"
         :class="{ active: activeSector === sec.key }"
         @click="activeSector = sec.key; nodeSearch = ''"
       >
         <span>{{ sec.title }}</span>
-        <span class="sector-tab-meta">
+        <span class="sys-seg-count">
           {{ orbitDraft.sectors[sec.key]?.ring_count || 2 }} 层
         </span>
       </button>
     </div>
 
     <!-- Active Sector Rule Config -->
-    <div class="sector-config-card stack">
-      <div class="row" style="justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
+    <div class="sys-group">
+      <div class="sys-group-head">
         <div class="row" style="gap: 4px">
-          <div class="cfg-heading">{{ currentSectorMeta.title }} · 层级排布规则</div>
+          <strong>{{ currentSectorMeta.title }} · 层级排布规则</strong>
           <span v-if="currentSectorMeta.subtitle" class="help-tip" :title="currentSectorMeta.subtitle">?</span>
         </div>
         <div class="row" style="gap: 8px">
@@ -295,6 +296,7 @@ async function saveOrbitSettings() {
         </div>
       </div>
 
+      <div class="stack" style="padding: 14px 16px; gap: 14px">
       <div v-if="toastMsg" class="notice-ok">{{ toastMsg }}</div>
       <div v-if="errMsg" class="notice-err">{{ errMsg }}</div>
 
@@ -374,17 +376,18 @@ async function saveOrbitSettings() {
           </div>
         </div>
       </div>
+      </div>
     </div>
 
     <!-- Per-Node Manual Assignment Table -->
-    <div class="sector-config-card stack">
-      <div class="row" style="justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap">
+    <div class="sys-group">
+      <div class="sys-group-head">
         <div class="row" style="gap: 4px">
-          <div class="cfg-heading">
-            节点层级归属（共 {{ sectorNodes.length }} 项 · 上轨 {{ onOrbitCount }} / {{ totalCapacity }}
-            <span v-if="overflowCount > 0" class="muted">· 未上轨 {{ overflowCount }} 项</span>
-            <span v-if="manualPinCount > 0" class="muted">· 已手动固定 {{ manualPinCount }} 项</span>）
-          </div>
+          <strong>
+            节点层级归属（{{ sectorNodes.length }} 项 · 上轨 {{ onOrbitCount }}/{{ totalCapacity }}
+            <span v-if="overflowCount > 0" class="muted">· 未上轨 {{ overflowCount }}</span>
+            <span v-if="manualPinCount > 0" class="muted">· 固定 {{ manualPinCount }}</span>）
+          </strong>
           <span
             class="help-tip"
             title="每层严格按设定上限控制数量；某层手动固定满额后需先调大上限或释放其他节点，超出总容量的节点可在星轨左下角检索。"

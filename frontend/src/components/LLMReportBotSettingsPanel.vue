@@ -728,57 +728,63 @@ async function runInboundTest() {
 
     <!-- LLM Router Panel -->
     <template v-if="props.section === 'llm_provider'">
-      <div class="sub-card stack" style="gap: 12px">
-        <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+      <div class="sys-group">
+        <div class="sys-group-head">
           <strong>已接入 AI 模型 ({{ llmProfiles.length }})</strong>
           <button class="primary" @click="openCreateLLM">+ 添加 AI 模型</button>
         </div>
-        <div v-if="llmProfiles.length === 0" class="muted" style="font-size: 13px; padding: 12px 0">
-          尚未接入任何 AI 模型，点击右上角「+ 添加 AI 模型」即可配置 OpenAI 兼容接口、本地 Ollama 或命令行工具。
+        <div v-if="llmProfiles.length === 0" class="sys-empty">
+          尚未接入 AI 模型，点击右上角「+ 添加 AI 模型」配置 OpenAI 兼容接口、Ollama 或命令行工具。
         </div>
-        <div v-for="p in llmProfiles" :key="p.id" class="item-row row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-          <div class="stack" style="gap: 3px">
-            <div class="row" style="gap: 6px; flex-wrap: wrap">
-              <strong>{{ p.name }}</strong>
-              <span class="badge">{{ llmDriverLabel(p.driver) }}</span>
-              <span v-if="p.model" class="badge"><code>{{ p.model }}</code></span>
-              <span v-if="p.max_tokens" class="badge tabular">上限 {{ p.max_tokens }}</span>
-              <span class="badge" :style="{ color: p.enabled ? 'var(--accent-emerald)' : 'var(--accent-rose)' }">
-                {{ p.enabled ? '已启用' : '已停用' }}
+        <div v-for="p in llmProfiles" :key="p.id" class="sys-item">
+          <div class="sys-item-bar">
+            <div class="stack" style="gap: 3px">
+              <div class="row" style="gap: 6px; flex-wrap: wrap">
+                <strong>{{ p.name }}</strong>
+                <span class="badge">{{ llmDriverLabel(p.driver) }}</span>
+                <span v-if="p.model" class="badge"><code>{{ p.model }}</code></span>
+                <span v-if="p.max_tokens" class="badge tabular">上限 {{ p.max_tokens }}</span>
+                <span class="badge" :style="{ color: p.enabled ? 'var(--accent-emerald)' : 'var(--accent-rose)' }">
+                  {{ p.enabled ? '已启用' : '已停用' }}
+                </span>
+              </div>
+              <span class="muted" style="font-size: 12px">
+                {{ p.driver === 'cli_command' ? p.command_template : p.base_url }}
+                <span v-if="p.last_error" style="color: var(--accent-rose)"> · {{ p.last_error }}</span>
               </span>
             </div>
-            <span class="muted" style="font-size: 12px">
-              {{ p.driver === 'cli_command' ? p.command_template : p.base_url }}
-              <span v-if="p.last_error" style="color: var(--accent-rose)"> · {{ p.last_error }}</span>
-            </span>
-          </div>
-          <div class="row" style="gap: 6px">
-            <button :disabled="busy" @click="testLLM(p)">测试连通</button>
-            <button @click="startEditLLM(p)">编辑</button>
-            <button @click="toggleLLM(p)">{{ p.enabled ? '停用' : '启用' }}</button>
-            <button class="danger" @click="deleteLLM(p)">删除</button>
+            <div class="row" style="gap: 6px">
+              <button class="ghost" :disabled="busy" @click="testLLM(p)">测试连通</button>
+              <button class="ghost" @click="startEditLLM(p)">编辑</button>
+              <button class="ghost" @click="toggleLLM(p)">{{ p.enabled ? '停用' : '启用' }}</button>
+              <button class="ghost danger" @click="deleteLLM(p)">删除</button>
+            </div>
           </div>
         </div>
       </div>
 
-      <div class="sub-card stack" style="gap: 10px">
-        <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+      <div class="sys-group">
+        <div class="sys-group-head">
           <div class="row" style="gap: 4px">
             <strong>各场景默认模型</strong>
             <span class="help-tip" title="为不同功能指定主用模型，可选配备用模型用于异常自动切换。">?</span>
           </div>
           <button class="primary" :disabled="busy" @click="saveLLMRoutes">保存分配</button>
         </div>
-        <div v-for="r in llmRoutes" :key="r.scenario" class="grid-3" style="align-items: center">
-          <strong style="font-size: 13px">{{ SCENARIO_LABELS[r.scenario] || r.scenario }}</strong>
-          <select v-model="r.profile_id">
-            <option value="">主模型：未指定</option>
-            <option v-for="p in llmProfiles" :key="p.id" :value="p.id">主：{{ p.name }} ({{ p.model }})</option>
-          </select>
-          <select v-model="r.fallback_profile_id">
-            <option value="">备用模型：无</option>
-            <option v-for="p in llmProfiles" :key="p.id" :value="p.id">备：{{ p.name }} ({{ p.model }})</option>
-          </select>
+        <div v-for="r in llmRoutes" :key="r.scenario" class="sys-row sys-row-wrap">
+          <div class="sys-row-label">
+            <span>{{ SCENARIO_LABELS[r.scenario] || r.scenario }}</span>
+          </div>
+          <div class="sys-row-control row" style="gap: 8px; flex-wrap: wrap">
+            <select v-model="r.profile_id" style="width: 220px">
+              <option value="">主模型：未指定</option>
+              <option v-for="p in llmProfiles" :key="p.id" :value="p.id">主：{{ p.name }} ({{ p.model }})</option>
+            </select>
+            <select v-model="r.fallback_profile_id" style="width: 220px">
+              <option value="">备用模型：无</option>
+              <option v-for="p in llmProfiles" :key="p.id" :value="p.id">备：{{ p.name }} ({{ p.model }})</option>
+            </select>
+          </div>
         </div>
       </div>
 
@@ -862,41 +868,43 @@ async function runInboundTest() {
 
     <!-- Multi-Bot Channel Panel -->
     <template v-else>
-      <div class="sub-card stack" style="gap: 12px">
-        <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+      <div class="sys-group">
+        <div class="sys-group-head">
           <strong>已接入机器人 ({{ bots.length }})</strong>
           <button class="primary" @click="openCreateBot">+ 添加机器人</button>
         </div>
-        <div v-if="bots.length === 0" class="muted" style="font-size: 13px; padding: 12px 0">
-          尚未接入聊天机器人。点击右上角「+ 添加机器人」即可开启企微实时问答与定时推送。
+        <div v-if="bots.length === 0" class="sys-empty">
+          尚未接入聊天机器人，点击右上角「+ 添加机器人」配置企微或 Webhook。
         </div>
-        <div v-for="b in bots" :key="b.id" class="item-row row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-          <div class="stack" style="gap: 3px">
-            <div class="row" style="gap: 6px; flex-wrap: wrap">
-              <strong>{{ b.name }}</strong>
-              <span class="badge">{{ botDriverLabel(b.driver) }}</span>
-              <span v-for="role in b.roles" :key="role" class="badge">{{ roleLabel(role) }}</span>
-              <span
-                class="badge"
-                :style="{ color: b.status === 'online' ? 'var(--accent-emerald)' : b.status === 'degraded' ? 'var(--accent-rose)' : undefined }"
-              >
-                {{ botStatusLabel(b.status) }}
-              </span>
+        <div v-for="b in bots" :key="b.id" class="sys-item">
+          <div class="sys-item-bar">
+            <div class="stack" style="gap: 3px">
+              <div class="row" style="gap: 6px; flex-wrap: wrap">
+                <strong>{{ b.name }}</strong>
+                <span class="badge">{{ botDriverLabel(b.driver) }}</span>
+                <span v-for="role in b.roles" :key="role" class="badge">{{ roleLabel(role) }}</span>
+                <span
+                  class="badge"
+                  :style="{ color: b.status === 'online' ? 'var(--accent-emerald)' : b.status === 'degraded' ? 'var(--accent-rose)' : undefined }"
+                >
+                  {{ botStatusLabel(b.status) }}
+                </span>
+              </div>
+              <span v-if="b.last_error" class="muted" style="font-size: 12px; color: var(--accent-rose)">{{ b.last_error }}</span>
             </div>
-            <span v-if="b.last_error" class="muted" style="font-size: 12px; color: var(--accent-rose)">{{ b.last_error }}</span>
-          </div>
-          <div class="row" style="gap: 6px">
-            <button :disabled="busy" @click="testBot(b)">发送测试</button>
-            <button @click="startEditBot(b)">编辑</button>
-            <button @click="toggleBot(b)">{{ b.enabled ? '停用' : '启用' }}</button>
-            <button class="danger" @click="removeBot(b)">删除</button>
+            <div class="row" style="gap: 6px">
+              <button class="ghost" :disabled="busy" @click="testBot(b)">发送测试</button>
+              <button class="ghost" @click="startEditBot(b)">编辑</button>
+              <button class="ghost" @click="toggleBot(b)">{{ b.enabled ? '停用' : '启用' }}</button>
+              <button class="ghost danger" @click="removeBot(b)">删除</button>
+            </div>
           </div>
         </div>
       </div>
 
       <!-- Bot Proactive Push Routes -->
-      <div class="sub-card stack" style="gap: 12px">
-        <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+      <div class="sys-group">
+        <div class="sys-group-head">
           <div class="row" style="gap: 4px">
             <strong>主动推送规则 ({{ botRoutes.length }})</strong>
             <span
@@ -906,21 +914,23 @@ async function runInboundTest() {
           </div>
           <button class="primary" @click="openCreateRoute">+ 添加推送规则</button>
         </div>
-        <div v-if="botRoutes.length === 0" class="muted" style="font-size: 13px; padding: 8px 0">
-          暂无主动推送规则。不添加时机器人仍支持随时在聊天中手动触发对话与巡检，工作报告定时生成后仅存档不推送。
+        <div v-if="botRoutes.length === 0" class="sys-empty">
+          暂无主动推送规则。不添加时仍可在聊天中手动对话与巡检，工作报告定时生成后仅存档不推送。
         </div>
-        <div v-for="r in botRoutes" :key="r.id" class="item-row row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-          <div class="stack" style="gap: 2px">
-            <strong>{{ r.name }}</strong>
-            <span class="muted" style="font-size: 12px" :title="r.cron_expr ? `Cron: ${r.cron_expr}` : '事件订阅 / 手动触发'">
-              类型：{{ eventKindLabel(r.event_kind) }} · 触发：<strong>{{ routeScheduleLabel(r) }}</strong>
-              <template v-if="formatRouteFilter(r)"> · {{ formatRouteFilter(r) }}</template>
-            </span>
-          </div>
-          <div class="row" style="gap: 6px">
-            <button :disabled="busy" @click="startEditRoute(r)">编辑</button>
-            <button :disabled="busy" @click="triggerRoute(r)">{{ r.event_kind === 'report' ? '推送最新快照' : '立即执行' }}</button>
-            <button class="danger" @click="removeRoute(r)">删除</button>
+        <div v-for="r in botRoutes" :key="r.id" class="sys-item">
+          <div class="sys-item-bar">
+            <div class="stack" style="gap: 2px">
+              <strong>{{ r.name }}</strong>
+              <span class="muted" style="font-size: 12px" :title="r.cron_expr ? `Cron: ${r.cron_expr}` : '事件订阅 / 手动触发'">
+                类型：{{ eventKindLabel(r.event_kind) }} · 触发：<strong>{{ routeScheduleLabel(r) }}</strong>
+                <template v-if="formatRouteFilter(r)"> · {{ formatRouteFilter(r) }}</template>
+              </span>
+            </div>
+            <div class="row" style="gap: 6px">
+              <button class="ghost" :disabled="busy" @click="startEditRoute(r)">编辑</button>
+              <button class="ghost" :disabled="busy" @click="triggerRoute(r)">{{ r.event_kind === 'report' ? '推送最新快照' : '立即执行' }}</button>
+              <button class="ghost danger" @click="removeRoute(r)">删除</button>
+            </div>
           </div>
         </div>
       </div>

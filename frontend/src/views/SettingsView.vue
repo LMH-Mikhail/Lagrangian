@@ -175,10 +175,10 @@ const sections: SectionMeta[] = [
 ]
 
 const navGroups: { key: SectionMeta['group']; label: string }[] = [
-  { key: 'start', label: '上手引导' },
-  { key: 'stage1', label: '第 1 步 · 连接数据' },
-  { key: 'stage2', label: '第 2 步 · AI 与消息' },
-  { key: 'stage3', label: '第 3 步 · 进阶与系统' },
+  { key: 'start', label: '概览' },
+  { key: 'stage1', label: '外部接入' },
+  { key: 'stage2', label: 'AI 与消息' },
+  { key: 'stage3', label: '系统与维护' },
 ]
 
 type SystemSubTab = 'runtime' | 'workflow' | 'automation' | 'templates'
@@ -1808,11 +1808,11 @@ async function copySnippet(text: string, label: string) {
   <div class="settings-layout">
     <!-- Left Ordered Navigation -->
     <aside class="card stack nav-col">
-      <div class="row" style="justify-content: space-between; padding: 0 4px 4px">
-        <span style="font-size: 13px; font-weight: 600">接入与设置</span>
+      <div class="row" style="justify-content: space-between; padding: 2px 8px 6px">
+        <span style="font-size: 13px; font-weight: 600">设置</span>
         <span class="badge tabular">{{ setupProgress.ready }}/{{ setupProgress.total }}</span>
       </div>
-      <div v-for="grp in navGroups" :key="grp.key" class="nav-stage stack" style="gap: 3px">
+      <div v-for="grp in navGroups" :key="grp.key" class="nav-stage stack" style="gap: 2px">
         <div class="nav-group-label">{{ grp.label }}</div>
         <button
           v-for="sec in sectionsInGroup(grp.key)"
@@ -1822,10 +1822,7 @@ async function copySnippet(text: string, label: string) {
           @click="selectSection(sec.key)"
         >
           <div class="row" style="justify-content: space-between; width: 100%; gap: 8px">
-            <span class="row" style="gap: 7px">
-              <span v-if="sec.step" class="step-num">{{ sec.step }}</span>
-              <span>{{ sec.title }}</span>
-            </span>
+            <span class="nav-item-title">{{ sec.title }}</span>
             <span
               v-if="sec.key !== 'guide' && sec.key !== 'cli_reference'"
               class="dot"
@@ -1844,7 +1841,7 @@ async function copySnippet(text: string, label: string) {
     </aside>
 
     <!-- Right Independent Config Panel -->
-    <section class="stack panel-col">
+    <section class="panel-col">
       <FloatingToast
         :error="errMsg"
         :notice="msg"
@@ -1853,68 +1850,76 @@ async function copySnippet(text: string, label: string) {
       />
 
       <!-- 0. Guided Quick-Start Checklist -->
-      <div v-if="activeSection === 'guide'" class="card stack" style="gap: 18px">
-        <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 10px">
-          <div class="row" style="gap: 4px; align-items: center">
-            <h2 style="margin: 0; font-size: 17px">按步骤接入你的工作台</h2>
-            <span class="help-tip" title="不需要一次配完，按 3 个阶段按需接入，用不到的模块随时跳过。">?</span>
+      <div v-if="activeSection === 'guide'" class="card sys-shell">
+        <div class="sys-sticky-head">
+          <div class="row" style="justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap">
+            <div class="row" style="gap: 4px; align-items: center">
+              <h2 style="margin: 0; font-size: 16px">接入概览</h2>
+              <span class="help-tip" title="按需启用各模块，未使用的外部集成可直接跳过。">?</span>
+            </div>
+            <span class="badge tabular" style="font-size: 12px">
+              已就绪 {{ setupProgress.ready }} / {{ setupProgress.total }}
+            </span>
           </div>
-          <span class="badge tabular" style="font-size: 12px">
-            已完成 {{ setupProgress.ready }} / {{ setupProgress.total }} 项外部接入
-          </span>
         </div>
 
-        <div
-          v-for="grp in navGroups.filter((g) => g.key !== 'start')"
-          :key="grp.key"
-          class="sub-card stack"
-          style="gap: 10px"
-        >
-          <strong style="font-size: 14px">{{ grp.label }}</strong>
-          <div class="guide-list stack" style="gap: 8px">
+        <div class="sys-tab-body">
+          <div
+            v-for="grp in navGroups.filter((g) => g.key !== 'start')"
+            :key="grp.key"
+            class="sys-group"
+          >
+            <div class="sys-group-head">
+              <strong>{{ grp.label }}</strong>
+            </div>
             <div
               v-for="sec in sectionsInGroup(grp.key).filter((s) => s.key !== 'cli_reference')"
               :key="sec.key"
-              class="guide-item row"
-              style="justify-content: space-between; gap: 12px; flex-wrap: wrap"
+              class="sys-row"
             >
-              <div class="stack" style="gap: 3px; flex: 1; min-width: 240px">
-                <div class="row" style="gap: 8px; flex-wrap: wrap">
-                  <span class="step-pill">{{ sec.step }}</span>
-                  <strong>{{ sec.title }}</strong>
-                  <span class="badge">{{ sec.tag }}</span>
-                  <span
-                    class="badge"
-                    :style="{
-                      color: isSectionReady(sec.key)
-                        ? 'var(--accent-emerald)'
-                        : statusByKind.get(sec.key)?.state === 'degraded'
-                          ? 'var(--accent-rose)'
-                          : undefined,
-                    }"
-                  >
-                    {{
-                      isSectionReady(sec.key)
-                        ? '已就绪'
-                        : statusByKind.get(sec.key)?.state === 'degraded'
-                          ? '存在异常'
-                          : '未配置'
-                    }}
-                  </span>
-                </div>
-                <span class="muted" style="font-size: 12.5px">{{ sec.description }}</span>
+              <div class="row" style="gap: 8px; flex-wrap: wrap; min-width: 0; flex: 1">
+                <span
+                  class="dot"
+                  :style="{
+                    background: isSectionReady(sec.key)
+                      ? 'var(--accent-emerald)'
+                      : statusByKind.get(sec.key)?.state === 'degraded'
+                        ? 'var(--accent-rose)'
+                        : 'var(--text-muted)',
+                  }"
+                ></span>
+                <strong style="font-size: 13.5px">{{ sec.title }}</strong>
+                <span class="help-tip" :title="sec.description">?</span>
+                <span
+                  class="badge"
+                  :style="{
+                    color: isSectionReady(sec.key)
+                      ? 'var(--accent-emerald)'
+                      : statusByKind.get(sec.key)?.state === 'degraded'
+                        ? 'var(--accent-rose)'
+                        : undefined,
+                  }"
+                >
+                  {{
+                    isSectionReady(sec.key)
+                      ? '已就绪'
+                      : statusByKind.get(sec.key)?.state === 'degraded'
+                        ? '异常'
+                        : '未配置'
+                  }}
+                </span>
                 <span
                   v-if="sec.prerequisite && !isSectionReady('llm_provider')"
                   style="font-size: 12px; color: var(--accent-amber)"
                 >
-                  前置建议：{{ sec.prerequisite }}
+                  前置：{{ sec.prerequisite }}
                 </span>
               </div>
               <button
-                :class="{ primary: !isSectionReady(sec.key) && sec.key !== 'system' }"
+                :class="{ primary: !isSectionReady(sec.key) && sec.key !== 'system', ghost: isSectionReady(sec.key) || sec.key === 'system' }"
                 @click="selectSection(sec.key)"
               >
-                {{ isSectionReady(sec.key) ? '管理配置 →' : '前往配置 →' }}
+                {{ isSectionReady(sec.key) ? '管理' : '配置' }}
               </button>
             </div>
           </div>
@@ -2370,63 +2375,66 @@ async function copySnippet(text: string, label: string) {
       </div>
 
       <!-- 2. Git & CodeHost Component Panel -->
-      <div v-else-if="activeSection === 'code_host'" class="card stack">
-        <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-        </div>
-
-        <div class="sub-card stack">
+      <div v-else-if="activeSection === 'code_host'" class="card sys-shell">
+        <div class="sys-sticky-head">
           <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-            <strong>代码托管平台连接 ({{ gitlabConnections.length }})</strong>
+            <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
             <button class="primary" @click="showAddCodeHostModal = true">+ 添加平台连接</button>
           </div>
+        </div>
 
-          <div v-if="gitlabConnections.length === 0" class="muted" style="font-size: 13px; padding: 6px 0">
-            尚未连接 GitLab 或 GitHub。点击右上角「+ 添加平台连接」即可接入。
-          </div>
+        <div class="sys-tab-body">
+          <div class="sys-group">
+            <div class="sys-group-head">
+              <strong>代码托管平台连接 ({{ gitlabConnections.length }})</strong>
+            </div>
 
-          <div v-for="c in gitlabConnections" :key="c.id" class="conn-item stack">
-            <div class="row" style="justify-content: space-between; flex-wrap: wrap">
-              <div class="row">
-                <strong>{{ c.name }}</strong>
-                <span class="badge">{{ c.driver }}</span>
-                <span class="badge">{{ c.auth_type }}</span>
-                <span v-if="c.has_secret" class="badge" style="color: var(--accent-emerald)">已存凭据</span>
-                <span
-                  class="badge"
-                  :style="{
-                    color: !c.enabled
-                      ? 'var(--text-secondary)'
-                      : c.last_error
-                        ? 'var(--accent-rose)'
-                        : 'var(--accent-emerald)',
-                  }"
-                >
-                  {{ !c.enabled ? '已停用' : c.last_error ? '异常' : '就绪' }}
+            <div v-if="gitlabConnections.length === 0" class="sys-empty">
+              尚未连接 GitLab 或 GitHub，点击右上角「+ 添加平台连接」接入。
+            </div>
+
+            <div v-for="c in gitlabConnections" :key="c.id" class="sys-item">
+              <div class="sys-item-bar">
+                <div class="row" style="flex-wrap: wrap; gap: 6px">
+                  <strong>{{ c.name }}</strong>
+                  <span class="badge">{{ c.driver }}</span>
+                  <span class="badge">{{ c.auth_type }}</span>
+                  <span v-if="c.has_secret" class="badge" style="color: var(--accent-emerald)">已存凭据</span>
+                  <span
+                    class="badge"
+                    :style="{
+                      color: !c.enabled
+                        ? 'var(--text-secondary)'
+                        : c.last_error
+                          ? 'var(--accent-rose)'
+                          : 'var(--accent-emerald)',
+                    }"
+                  >
+                    {{ !c.enabled ? '已停用' : c.last_error ? '异常' : '就绪' }}
+                  </span>
+                </div>
+                <div class="row" style="gap: 6px">
+                  <button class="ghost" :disabled="busyId === c.id" @click="startEditConn(c)">
+                    {{ editingConnId === c.id ? '收起' : '编辑' }}
+                  </button>
+                  <button class="ghost" :disabled="busyId === c.id" @click="testConn(c)">测试连通</button>
+                  <button class="ghost" :disabled="busyId === c.id" @click="toggleConn(c)">
+                    {{ c.enabled ? '停用' : '启用' }}
+                  </button>
+                  <button class="ghost danger" :disabled="busyId === c.id" @click="removeConn(c)">删除</button>
+                </div>
+              </div>
+              <div class="muted" style="font-size: 12px">
+                <code>{{ c.base_url }}</code>
+                <span>
+                  · 远端分支：{{ c.options?.branch_sort === 'name_asc' ? '字母升序' : '更新时间倒序' }}（上限
+                  {{ Number(c.options?.branch_limit) || 100 }}）
                 </span>
+                <span v-if="c.last_checked_at"> · 最近检测：{{ c.last_checked_at }}</span>
               </div>
-              <div class="row">
-                <button class="ghost" :disabled="busyId === c.id" @click="startEditConn(c)">
-                  {{ editingConnId === c.id ? '收起编辑' : '编辑' }}
-                </button>
-                <button :disabled="busyId === c.id" @click="testConn(c)">测试连通性</button>
-                <button class="ghost" :disabled="busyId === c.id" @click="toggleConn(c)">
-                  {{ c.enabled ? '停用' : '启用' }}
-                </button>
-                <button class="ghost danger" :disabled="busyId === c.id" @click="removeConn(c)">删除</button>
+              <div v-if="c.last_error" style="font-size: 12px; color: var(--accent-rose)">
+                错误：{{ c.last_error }}
               </div>
-            </div>
-            <div class="muted" style="font-size: 12px">
-              地址：<code>{{ c.base_url }}</code>
-              <span>
-                · 远端分支：{{ c.options?.branch_sort === 'name_asc' ? '按字母升序' : '按更新时间倒序' }}（上限
-                {{ Number(c.options?.branch_limit) || 100 }}）
-              </span>
-              <span v-if="c.last_checked_at"> · 最近检测：{{ c.last_checked_at }}</span>
-            </div>
-            <div v-if="c.last_error" style="font-size: 12px; color: var(--accent-rose)">
-              错误：{{ c.last_error }}
-            </div>
 
             <!-- Inline CodeHost Edit Form -->
             <div v-if="editingConnId === c.id" class="form-box stack">
@@ -2618,47 +2626,69 @@ async function copySnippet(text: string, label: string) {
           @changed="() => { loadComponentStatuses(); emit('changed') }"
         />
 
-        <details class="lg-disclosure">
-          <summary>本地 Git 提交识别规则（作者别名与变基归并，可选）</summary>
-          <div class="lg-disclosure-body">
-            <label class="field">
-              <span>你的 Git 提交作者别名（逗号分隔，用于自动筛选你的提交记录）</span>
-              <input v-model="aliasesText" placeholder="例如：alice, alice@example.com" />
-            </label>
-            <label class="field">
-              <span>额外基线 / 公共分支排除规则（可选，逗号分隔，支持 * 通配；用于跳过非个人特性分支自动关联）</span>
-              <input v-model="baseBranchPatternsText" placeholder="默认已排除 main / master / develop / release-*，可按需补充如 r-*, *-master" />
-            </label>
-            <label class="row" style="cursor: pointer">
-              <input v-model="draft.git.auto_reconcile_rebase" type="checkbox" style="width: auto" />
-              <span>自动识别 Rebase 变基后的同名提交，避免重复记录</span>
-            </label>
-            <div class="row" style="justify-content: flex-end">
-              <button class="primary" :disabled="saving" @click="saveCodeHostComponent">
-                {{ saving ? '保存中…' : '保存 Git 规则' }}
-              </button>
+        <div class="sys-group">
+          <div class="sys-group-head">
+            <div class="row" style="gap: 4px">
+              <strong>本地 Git 提交识别规则</strong>
+              <span class="help-tip" title="用于筛选本人提交、排除公共基线分支并自动归并 Rebase 变基提交。">?</span>
+            </div>
+            <button class="primary" :disabled="saving" @click="saveCodeHostComponent">
+              {{ saving ? '保存中…' : '保存 Git 规则' }}
+            </button>
+          </div>
+          <div class="sys-row">
+            <div class="sys-row-label">
+              <span>提交作者别名</span>
+              <span class="help-tip" title="逗号分隔，用于自动筛选你的 Git 提交记录。">?</span>
+            </div>
+            <div class="sys-row-control">
+              <input v-model="aliasesText" class="sys-ctrl-lg" placeholder="例如：alice, alice@example.com" />
             </div>
           </div>
-        </details>
+          <div class="sys-row">
+            <div class="sys-row-label">
+              <span>额外公共分支排除规则</span>
+              <span class="help-tip" title="默认已排除 main / master / develop / release-*，支持 * 通配符，逗号分隔。">?</span>
+            </div>
+            <div class="sys-row-control">
+              <input v-model="baseBranchPatternsText" class="sys-ctrl-lg sys-mono" placeholder="如 r-*, *-master" />
+            </div>
+          </div>
+          <div class="sys-row">
+            <div class="sys-row-label">
+              <span>自动识别 Rebase 变基同名提交</span>
+            </div>
+            <div class="sys-row-control">
+              <label class="sys-toggle">
+                <input v-model="draft.git.auto_reconcile_rebase" type="checkbox" />
+                <span class="sys-toggle-track"></span>
+              </label>
+            </div>
+          </div>
+        </div>
+        </div>
       </div>
 
       <!-- 3. IssueTracker (Jira) Component Panel -->
-      <div v-else-if="activeSection === 'issue_tracker'" class="card stack">
-        <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-          <button class="primary" @click="showAddJiraModal = true">+ 添加 Jira 连接</button>
+      <div v-else-if="activeSection === 'issue_tracker'" class="card sys-shell">
+        <div class="sys-sticky-head">
+          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+            <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+            <button class="primary" @click="showAddJiraModal = true">+ 添加 Jira 连接</button>
+          </div>
         </div>
 
-        <div class="sub-card stack">
-          <div class="row" style="justify-content: space-between">
+        <div class="sys-tab-body">
+        <div class="sys-group">
+          <div class="sys-group-head">
             <strong>已连接工单系统 ({{ jiraConnections.length }})</strong>
           </div>
 
-          <div v-if="jiraConnections.length === 0" class="muted" style="font-size: 13px; padding: 6px 0">
-            尚未连接工单系统。点击右上角「+ 添加 Jira 连接」，即可在「工单跟踪」和机器人巡检中自动查看指派给你的工单。
+          <div v-if="jiraConnections.length === 0" class="sys-empty">
+            尚未连接工单系统，点击右上角「+ 添加 Jira 连接」接入。
           </div>
 
-          <div v-for="c in jiraConnections" :key="c.id" class="conn-item stack">
+          <div v-for="c in jiraConnections" :key="c.id" class="sys-item">
             <div class="row" style="justify-content: space-between; flex-wrap: wrap">
               <div class="row">
                 <strong>{{ c.name }}</strong>
@@ -2888,26 +2918,30 @@ async function copySnippet(text: string, label: string) {
             </div>
           </div>
         </div>
+        </div>
       </div>
 
       <!-- 4. KnowledgeBase Component Panel -->
-      <div v-else-if="activeSection === 'knowledge_base'" class="card stack">
-        <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-          <div class="row" style="gap: 8px">
-            <button @click="showAddWikiModal = true">+ 连接外部 Wiki</button>
-            <button class="primary" @click="openAddKBModal">+ 添加知识库</button>
+      <div v-else-if="activeSection === 'knowledge_base'" class="card sys-shell">
+        <div class="sys-sticky-head">
+          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+            <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+            <div class="row" style="gap: 8px">
+              <button class="ghost" @click="showAddWikiModal = true">+ 连接外部 Wiki</button>
+              <button class="primary" @click="openAddKBModal">+ 添加知识库</button>
+            </div>
           </div>
         </div>
 
-        <div class="sub-card stack">
-          <div class="row" style="justify-content: space-between">
+        <div class="sys-tab-body">
+        <div class="sys-group">
+          <div class="sys-group-head">
             <strong>外部 Wiki 平台连接 ({{ wikiConnections.length }})</strong>
           </div>
-          <div v-if="wikiConnections.length === 0" class="muted" style="font-size: 13px; padding: 4px 0">
-            尚未连接外部 Wiki。点击右上角「+ 连接外部 Wiki」接入 Confluence 实例。
+          <div v-if="wikiConnections.length === 0" class="sys-empty">
+            尚未连接外部 Wiki，点击右上角「+ 连接外部 Wiki」接入 Confluence。
           </div>
-          <div v-for="c in wikiConnections" :key="c.id" class="conn-item stack">
+          <div v-for="c in wikiConnections" :key="c.id" class="sys-item">
             <div class="row" style="justify-content: space-between; flex-wrap: wrap">
               <div class="row">
                 <strong>{{ c.name }}</strong>
@@ -2996,16 +3030,16 @@ async function copySnippet(text: string, label: string) {
           </div>
         </div>
 
-        <div class="sub-card stack">
-          <div class="row" style="justify-content: space-between">
+        <div class="sys-group">
+          <div class="sys-group-head">
             <strong>已挂载知识库 ({{ knowledgeBases.length }})</strong>
           </div>
 
-          <div v-if="knowledgeBases.length === 0" class="muted" style="font-size: 13px; padding: 6px 0">
-            尚未挂载知识库。点击右上角「+ 添加知识库」，接入本地文档目录、远端 Git 文档仓库或外部 Wiki 空间。
+          <div v-if="knowledgeBases.length === 0" class="sys-empty">
+            尚未挂载知识库，点击右上角「+ 添加知识库」接入本地目录、远端 Git 或 Wiki 空间。
           </div>
 
-          <div v-for="kb in knowledgeBases" :key="kb.id" class="conn-item stack">
+          <div v-for="kb in knowledgeBases" :key="kb.id" class="sys-item">
             <div class="row" style="justify-content: space-between; flex-wrap: wrap">
               <div class="row">
                 <strong>{{ kb.name }}</strong>
@@ -3124,25 +3158,30 @@ async function copySnippet(text: string, label: string) {
             </div>
           </div>
         </div>
+        </div>
       </div>
 
       <!-- 5. Agent Source & Workstation Sync Panel -->
-      <div v-else-if="activeSection === 'agent_source'" class="card stack">
-        <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-          <div class="row" style="gap: 4px">
-            <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-            <span class="help-tip" title="先选择或添加电脑节点，再配置该节点上 Codex / Antigravity 对话目录的同步规则。">?</span>
+      <div v-else-if="activeSection === 'agent_source'" class="card sys-shell">
+        <div class="sys-sticky-head">
+          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+            <div class="row" style="gap: 4px">
+              <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+              <span class="help-tip" title="先选择或添加电脑节点，再配置该节点上 Codex / Antigravity 对话目录的同步规则。">?</span>
+            </div>
+            <button class="primary" @click="showAddWorkstation = !showAddWorkstation">
+              {{ showAddWorkstation ? '收起表单' : '+ 添加电脑节点' }}
+            </button>
           </div>
-          <button class="primary" @click="showAddWorkstation = !showAddWorkstation">
-            {{ showAddWorkstation ? '收起表单' : '+ 添加电脑节点' }}
-          </button>
         </div>
 
+        <div class="sys-tab-body">
         <!-- Section 1: Workstation Nodes (Always Visible) -->
-        <div class="sub-card stack">
-          <div class="row" style="justify-content: space-between; flex-wrap: wrap">
+        <div class="sys-group">
+          <div class="sys-group-head">
             <strong>工作节点 ({{ workstations.length }})</strong>
           </div>
+          <div class="stack" style="padding: 14px 16px">
 
           <!-- Add Workstation Form -->
           <div v-if="showAddWorkstation || workstations.length === 0" class="form-box stack">
@@ -3231,17 +3270,18 @@ async function copySnippet(text: string, label: string) {
               </button>
             </div>
           </div>
+          </div>
         </div>
 
         <!-- Section 2: Selected Workstation's Dedicated Agent Sources (Hidden when no workstations) -->
-        <div v-if="selectedWorkstation" class="sub-card stack">
-          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-            <div class="row" style="flex-wrap: wrap">
+        <div v-if="selectedWorkstation" class="sys-group">
+          <div class="sys-group-head">
+            <div class="row" style="flex-wrap: wrap; gap: 6px">
               <strong>「{{ selectedWorkstation.name }}」的对话源 ({{ selectedWorkstation.sources?.length || 0 }})</strong>
               <span class="badge">
                 {{ selectedWorkstation.mode === 'local_direct' ? '本机直连扫描' : '服务端配置下发优先' }}
               </span>
-              <span class="badge">仅同步脱敏索引与证据，原始对话留存工作机</span>
+              <span class="help-tip" title="仅同步脱敏索引与证据，原始对话留存工作机。">?</span>
             </div>
             <button
               v-if="selectedWorkstation.mode === 'local_direct'"
@@ -3252,6 +3292,7 @@ async function copySnippet(text: string, label: string) {
               {{ syncingLocalAgents ? '本机扫描中…' : '立即扫描该节点对话' }}
             </button>
           </div>
+          <div class="stack" style="padding: 14px 16px">
 
           <!-- Per-Node Sources List -->
           <div v-if="selectedWorkstation.sources.length === 0" class="muted" style="font-size: 12px">
@@ -3371,82 +3412,106 @@ async function copySnippet(text: string, label: string) {
               </button>
             </div>
           </div>
+          </div>
+        </div>
         </div>
       </div>
 
       <!-- 6. Universal MCP Gateway Panel (Phase 3) -->
-      <div v-else-if="activeSection === 'mcp_gateway'" class="card stack">
-        <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-          <button class="primary" :disabled="saving" @click="saveMCPConfig">保存设置</button>
+      <div v-else-if="activeSection === 'mcp_gateway'" class="card sys-shell">
+        <div class="sys-sticky-head">
+          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+            <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+            <button class="primary" :disabled="saving" @click="saveMCPConfig">保存设置</button>
+          </div>
         </div>
 
-        <div class="sub-card stack">
-          <strong>网关开关与默认权限</strong>
-          <label class="row" style="cursor: pointer">
-            <input v-model="draft.components.mcp.enabled" type="checkbox" style="width: auto" />
-            <span>启用 MCP 服务（对外开放 <code>/mcp</code> 接入地址）</span>
-          </label>
-
-          <div class="grid-even">
-            <label class="field">
-              <span>连接方式</span>
-              <select v-model="draft.components.mcp.transport">
-                <option value="http_sse">HTTP 远程接入（推荐跨设备使用）</option>
-                <option value="stdio">本机命令桥接（stdio）</option>
-              </select>
+        <div class="sys-tab-body">
+        <div class="sys-group">
+          <div class="sys-group-head">
+            <strong>网关开关与默认权限</strong>
+            <label class="sys-toggle" aria-label="启用 MCP 服务">
+              <input v-model="draft.components.mcp.enabled" type="checkbox" />
+              <span class="sys-toggle-track"></span>
             </label>
-            <div class="field">
-              <span>当前接入地址</span>
-              <input :value="`${currentOrigin}/mcp`" readonly />
+          </div>
+          <div class="sys-group-rows" :class="{ 'is-disabled': !draft.components.mcp.enabled }">
+            <div class="sys-row">
+              <div class="sys-row-label">
+                <span>连接方式</span>
+              </div>
+              <div class="sys-row-control">
+                <select v-model="draft.components.mcp.transport" class="sys-ctrl-md">
+                  <option value="http_sse">HTTP 远程接入（推荐）</option>
+                  <option value="stdio">本机命令桥接（stdio）</option>
+                </select>
+              </div>
+            </div>
+            <div class="sys-row">
+              <div class="sys-row-label">
+                <span>当前接入地址</span>
+              </div>
+              <div class="sys-row-control">
+                <input :value="`${currentOrigin}/mcp`" readonly class="sys-ctrl-lg sys-mono" />
+              </div>
+            </div>
+            <div class="sys-row">
+              <div class="sys-row-label">
+                <span>允许外部 AI 工具写入数据</span>
+                <span class="help-tip" title="开启后允许创建/更新任务、记录进展与写入知识库；关闭时仅允许只读查询。">?</span>
+              </div>
+              <div class="sys-row-control">
+                <label class="sys-toggle">
+                  <input v-model="draft.components.mcp.allow_write" type="checkbox" />
+                  <span class="sys-toggle-track"></span>
+                </label>
+              </div>
             </div>
           </div>
-
-          <label class="row" style="cursor: pointer">
-            <input v-model="draft.components.mcp.allow_write" type="checkbox" style="width: auto" />
-            <span>
-              允许外部 AI 工具写入数据（开启后可创建/更新任务、记录进展与写入知识库；关闭时仅允许查询）
-            </span>
-          </label>
         </div>
 
-        <div class="sub-card stack">
-          <div class="row" style="justify-content: space-between; flex-wrap: wrap">
+        <div class="sys-group">
+          <div class="sys-group-head">
             <div class="row" style="gap: 4px">
               <strong>外部客户端访问令牌 ({{ mcpClients.length }})</strong>
               <span class="help-tip" title="为每个 IDE / AI 客户端生成独立令牌，支持单独开关读写权限或随时吊销。">?</span>
             </div>
           </div>
 
-          <div class="row" style="flex-wrap: wrap; gap: 8px; align-items: center">
-            <input
-              v-model="newMCPClientForm.name"
-              placeholder="客户端名称，例如 Codex-MacBook / Antigravity / Claude"
-              style="flex: 1; min-width: 220px"
-            />
-            <label class="row" style="cursor: pointer; font-size: 12px">
-              <input v-model="newMCPClientForm.allow_write" type="checkbox" style="width: auto" />
-              <span>允许写入</span>
-            </label>
-            <button class="primary" :disabled="saving" @click="createMCPClientToken">生成访问令牌</button>
+          <div class="sys-item">
+            <div class="row" style="flex-wrap: wrap; gap: 10px; align-items: center">
+              <input
+                v-model="newMCPClientForm.name"
+                placeholder="客户端名称，例如 Codex-MacBook / Antigravity / Claude"
+                style="flex: 1; min-width: 220px"
+              />
+              <label class="row" style="cursor: pointer; font-size: 12.5px; gap: 6px">
+                <span class="sys-toggle">
+                  <input v-model="newMCPClientForm.allow_write" type="checkbox" />
+                  <span class="sys-toggle-track"></span>
+                </span>
+                <span>允许写入</span>
+              </label>
+              <button class="primary" :disabled="saving" @click="createMCPClientToken">生成访问令牌</button>
+            </div>
           </div>
 
-          <div v-if="issuedMCPToken" class="conn-item stack" style="border-color: var(--accent-emerald)">
-            <div class="row" style="justify-content: space-between; flex-wrap: wrap">
-              <strong style="color: var(--accent-emerald)">
+          <div v-if="issuedMCPToken" class="sys-item" style="background: rgba(63, 185, 80, 0.08)">
+            <div class="sys-item-bar">
+              <strong style="color: var(--accent-emerald); font-size: 13px">
                 新令牌已生成（{{ issuedMCPToken.name }} · 仅显示一次，下方配置示例已自动填入）
               </strong>
-              <div class="row">
+              <div class="row" style="gap: 6px">
                 <button @click="copySnippet(issuedMCPToken.token, `${issuedMCPToken.name} Token`)">复制令牌</button>
-                <button @click="issuedMCPToken = null">收起</button>
+                <button class="ghost" @click="issuedMCPToken = null">收起</button>
               </div>
             </div>
             <code style="word-break: break-all; font-size: 12px">{{ issuedMCPToken.token }}</code>
           </div>
 
-          <div v-if="mcpClients.length > 0" class="stack" style="gap: 8px">
-            <div v-for="client in mcpClients" :key="client.id" class="conn-item row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-              <div class="stack" style="gap: 2px">
+          <div v-for="client in mcpClients" :key="client.id" class="sys-item">
+            <div class="sys-item-bar">
+              <div class="stack" style="gap: 3px">
                 <div class="row" style="gap: 6px; flex-wrap: wrap">
                   <strong>{{ client.name }}</strong>
                   <span class="badge"><code>{{ client.token_prefix }}</code></span>
@@ -3457,29 +3522,29 @@ async function copySnippet(text: string, label: string) {
                     {{ client.allow_write ? '可读写' : '仅只读' }}
                   </span>
                 </div>
-                <span class="muted" style="font-size: 11px">
+                <span class="muted" style="font-size: 11.5px">
                   最近使用：{{ client.last_used_at ? new Date(client.last_used_at).toLocaleString() : '尚未使用' }}
                 </span>
               </div>
               <div class="row" style="gap: 6px">
-                <button :disabled="busyId === client.id" @click="toggleMCPClientWrite(client)">
+                <button class="ghost" :disabled="busyId === client.id" @click="toggleMCPClientWrite(client)">
                   {{ client.allow_write ? '改为只读' : '开放写入' }}
                 </button>
-                <button :disabled="busyId === client.id" @click="toggleMCPClientEnabled(client)">
+                <button class="ghost" :disabled="busyId === client.id" @click="toggleMCPClientEnabled(client)">
                   {{ client.enabled ? '停用' : '启用' }}
                 </button>
-                <button :disabled="busyId === client.id" @click="rotateMCPClient(client)">重置令牌</button>
-                <button class="danger" :disabled="busyId === client.id" @click="removeMCPClient(client)">删除</button>
+                <button class="ghost" :disabled="busyId === client.id" @click="rotateMCPClient(client)">重置</button>
+                <button class="ghost danger" :disabled="busyId === client.id" @click="removeMCPClient(client)">删除</button>
               </div>
             </div>
           </div>
-          <span v-else class="muted" style="font-size: 12px">
+          <div v-if="mcpClients.length === 0" class="sys-empty">
             尚未生成独立客户端令牌。
-          </span>
+          </div>
         </div>
 
         <details class="lg-disclosure" :open="Boolean(issuedMCPToken)">
-          <summary>复制客户端接入配置 JSON（支持 Codex / Antigravity / Cursor / Claude）</summary>
+          <summary>复制客户端接入配置 JSON（Codex / Antigravity / Cursor / Claude）</summary>
           <div class="lg-disclosure-body">
             <div class="row" style="justify-content: space-between">
               <strong style="font-size: 13px">方式 A：HTTP 远程接入（推荐）</strong>
@@ -3507,61 +3572,77 @@ async function copySnippet(text: string, label: string) {
             </div>
           </div>
         </details>
+        </div>
       </div>
 
       <!-- 7. AI Model & Bot Panels -->
-      <div v-else-if="activeSection === 'llm_provider' || activeSection === 'bot_channel'" class="card stack">
-        <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-
-        <LLMReportBotSettingsPanel
-          :section="activeSection === 'llm_provider' ? 'llm_provider' : 'bot_channel'"
-          @changed="() => { loadComponentStatuses(); emit('changed') }"
-        />
+      <div v-else-if="activeSection === 'llm_provider' || activeSection === 'bot_channel'" class="card sys-shell">
+        <div class="sys-sticky-head">
+          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+        </div>
+        <div class="sys-tab-body">
+          <LLMReportBotSettingsPanel
+            :section="activeSection === 'llm_provider' ? 'llm_provider' : 'bot_channel'"
+            @changed="() => { loadComponentStatuses(); emit('changed') }"
+          />
+        </div>
       </div>
 
       <!-- Orbit Star Map Layering Settings -->
-      <div v-else-if="activeSection === 'orbit_layout'" class="card stack">
-        <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-
-        <OrbitSettingsPanel
-          :config="props.config"
-          :snapshot="props.orbitSnapshot || null"
-          @updated="(cfg) => { draft = cloneConfig(cfg); emit('updated', cfg) }"
-        />
+      <div v-else-if="activeSection === 'orbit_layout'" class="card sys-shell">
+        <div class="sys-sticky-head">
+          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+        </div>
+        <div class="sys-tab-body">
+          <OrbitSettingsPanel
+            :config="props.config"
+            :snapshot="props.orbitSnapshot || null"
+            @updated="(cfg) => { draft = cloneConfig(cfg); emit('updated', cfg) }"
+          />
+        </div>
       </div>
 
       <!-- Storage & Retention Cleanup Panel -->
-      <div v-else-if="activeSection === 'storage_retention'" class="card stack">
-        <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-
-        <StorageRetentionPanel
-          :config="props.config"
-          @updated="(cfg) => { draft = cloneConfig(cfg); emit('updated', cfg) }"
-        />
+      <div v-else-if="activeSection === 'storage_retention'" class="card sys-shell">
+        <div class="sys-sticky-head">
+          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+        </div>
+        <div class="sys-tab-body">
+          <StorageRetentionPanel
+            :config="props.config"
+            @updated="(cfg) => { draft = cloneConfig(cfg); emit('updated', cfg) }"
+          />
+        </div>
       </div>
 
       <!-- 9. CLI Command Reference -->
-      <div v-else-if="activeSection === 'cli_reference'" class="card stack">
-        <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-
-        <CliReferencePanel
-          :server-origin="currentOrigin"
-          :db-path="draft.storage.db_path"
-          :data-dir="draft.storage.data_dir"
-          :port="draft.server.port"
-          :auth-enabled="draft.server.auth_enabled"
-        />
+      <div v-else-if="activeSection === 'cli_reference'" class="card sys-shell">
+        <div class="sys-sticky-head">
+          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+        </div>
+        <div class="sys-tab-body">
+          <CliReferencePanel
+            :server-origin="currentOrigin"
+            :db-path="draft.storage.db_path"
+            :data-dir="draft.storage.data_dir"
+            :port="draft.server.port"
+            :auth-enabled="draft.server.auth_enabled"
+          />
+        </div>
       </div>
 
       <!-- 8. Autonomous Runner Panel -->
-      <div v-else class="card stack">
-        <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-
-        <RunnerSettingsPanel
-          :config="draft"
-          @updated="(cfg) => { draft = cloneConfig(cfg); emit('updated', cfg); loadComponentStatuses() }"
-          @changed="() => { loadComponentStatuses(); emit('changed') }"
-        />
+      <div v-else class="card sys-shell">
+        <div class="sys-sticky-head">
+          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+        </div>
+        <div class="sys-tab-body">
+          <RunnerSettingsPanel
+            :config="draft"
+            @updated="(cfg) => { draft = cloneConfig(cfg); emit('updated', cfg); loadComponentStatuses() }"
+            @changed="() => { loadComponentStatuses(); emit('changed') }"
+          />
+        </div>
       </div>
     </section>
   </div>
@@ -3570,70 +3651,45 @@ async function copySnippet(text: string, label: string) {
 <style scoped>
 .settings-layout {
   display: grid;
-  grid-template-columns: 248px minmax(0, 1fr);
-  gap: 24px;
-  align-items: start;
+  grid-template-columns: 224px minmax(0, 1fr);
+  gap: 16px;
+  height: calc(100vh - 98px);
+  min-height: 0;
+  align-items: stretch;
 }
 .nav-col {
-  position: sticky;
-  top: 82px;
-  max-height: calc(100vh - 106px);
+  height: 100%;
   overflow-y: auto;
-  gap: 12px;
+  gap: 10px;
+  padding: 14px 10px;
+  border: 1px solid var(--hairline);
+}
+.panel-col {
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
 }
 .nav-group-label {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--text-muted);
-  padding: 4px 8px 2px;
-  letter-spacing: 0.02em;
-}
-.step-num {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 999px;
-  background: var(--bg-subtle);
-  color: var(--text-secondary);
   font-size: 11px;
   font-weight: 600;
-  flex-shrink: 0;
-}
-.nav-item.active .step-num {
-  background: var(--accent-primary);
-  color: var(--accent-primary-ink);
-}
-.step-pill {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 999px;
-  background: var(--bg-active);
-  color: var(--accent-primary);
-  font-size: 12px;
-  font-weight: 600;
-}
-.guide-item {
-  border-radius: 8px;
-  padding: 12px 14px;
-  background: var(--bg-elevated);
+  color: var(--text-muted);
+  padding: 6px 10px 2px;
+  letter-spacing: 0.03em;
 }
 .nav-item {
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
+  align-items: center;
   width: 100%;
   text-align: left;
   background: transparent;
   border: none;
-  border-radius: 8px;
-  padding: 10px 12px;
+  border-radius: 7px;
+  padding: 8px 10px;
   color: var(--text-secondary);
+  font-size: 13px;
+  transition: background 0.14s ease, color 0.14s ease;
 }
 .nav-item:hover {
   background: var(--bg-subtle);
@@ -3642,6 +3698,12 @@ async function copySnippet(text: string, label: string) {
 .nav-item.active {
   background: var(--bg-active);
   color: var(--text-primary);
+  font-weight: 500;
+}
+.nav-item-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .sub-card {
   background: var(--bg-surface);
@@ -3741,187 +3803,7 @@ async function copySnippet(text: string, label: string) {
   font-size: 12px;
 }
 
-/* ==================== Redesigned System Settings ==================== */
-.sys-shell {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  padding: 0;
-  overflow: visible;
-}
-.sys-sticky-head {
-  position: sticky;
-  top: 0;
-  z-index: 12;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding: 18px 20px 14px;
-  background: var(--bg-panel);
-  border-bottom: 1px solid var(--hairline);
-  border-top-left-radius: var(--radius-lg, 12px);
-  border-top-right-radius: var(--radius-lg, 12px);
-}
-.sys-seg-tabs {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 3px;
-  border-radius: 9px;
-  background: var(--bg-surface);
-  border: 1px solid var(--hairline);
-  width: fit-content;
-  flex-wrap: wrap;
-}
-.sys-seg-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 13px;
-  border-radius: 6px;
-  border: none;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease;
-}
-.sys-seg-btn:hover {
-  color: var(--text-primary);
-  background: var(--bg-hover);
-}
-.sys-seg-btn.active {
-  background: var(--bg-panel);
-  color: var(--text-primary);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
-}
-.sys-seg-count {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 999px;
-  font-size: 11px;
-  background: var(--bg-elevated);
-  color: var(--text-secondary);
-}
-.sys-tab-body {
-  padding: 0 20px 20px;
-  gap: 16px;
-}
-.sys-group {
-  background: var(--bg-surface);
-  border: 1px solid var(--hairline);
-  border-radius: 10px;
-  overflow: hidden;
-}
-.sys-group-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 12px 16px;
-  background: var(--bg-elevated);
-  border-bottom: 1px solid var(--hairline);
-  font-size: 13.5px;
-}
-.sys-group-rows {
-  transition: opacity 0.15s ease;
-}
-.sys-group-rows.is-disabled {
-  opacity: 0.45;
-  pointer-events: none;
-}
-.sys-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 12px 16px;
-  min-height: 48px;
-  border-bottom: 1px solid var(--hairline);
-}
-.sys-row:last-child {
-  border-bottom: none;
-}
-.sys-row-wrap {
-  flex-wrap: wrap;
-}
-.sys-row-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 13.5px;
-  color: var(--text-primary);
-  min-width: 160px;
-}
-.sys-row-control {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  flex-shrink: 0;
-  max-width: 100%;
-}
-.sys-ctrl-xs {
-  width: 108px;
-}
-.sys-ctrl-md {
-  width: 280px;
-  max-width: 100%;
-}
-.sys-ctrl-lg {
-  width: 400px;
-  max-width: 100%;
-}
-.sys-mono {
-  font-family: var(--font-mono);
-  font-size: 12.5px;
-}
-/* Modern Toggle Switch */
-.sys-toggle {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  cursor: pointer;
-  flex-shrink: 0;
-}
-.sys-toggle input {
-  position: absolute;
-  opacity: 0;
-  width: 0;
-  height: 0;
-  pointer-events: none;
-}
-.sys-toggle-track {
-  position: relative;
-  width: 36px;
-  height: 20px;
-  border-radius: 999px;
-  background: var(--hairline-strong, rgba(148, 163, 184, 0.35));
-  transition: background 0.18s ease;
-}
-.sys-toggle-track::after {
-  content: '';
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: #ffffff;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
-  transition: transform 0.18s ease;
-}
-.sys-toggle input:checked + .sys-toggle-track {
-  background: var(--accent-primary);
-}
-.sys-toggle input:checked + .sys-toggle-track::after {
-  transform: translateX(16px);
-}
+/* ==================== System Settings Specific Styles ==================== */
 /* Status Flow Preview & Table */
 .sys-status-preview {
   display: flex;
