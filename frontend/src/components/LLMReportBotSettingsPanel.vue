@@ -730,10 +730,7 @@ async function runInboundTest() {
     <template v-if="props.section === 'llm_provider'">
       <div class="sub-card stack" style="gap: 12px">
         <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-          <div class="stack" style="gap: 2px">
-            <strong>已接入 AI 模型 ({{ llmProfiles.length }})</strong>
-            <span class="muted" style="font-size: 12px">接入一个可用模型后，机器人智能问答、知识库检索与报告整理会自动生效。</span>
-          </div>
+          <strong>已接入 AI 模型 ({{ llmProfiles.length }})</strong>
           <button class="primary" @click="openCreateLLM">+ 添加 AI 模型</button>
         </div>
         <div v-if="llmProfiles.length === 0" class="muted" style="font-size: 13px; padding: 12px 0">
@@ -766,9 +763,9 @@ async function runInboundTest() {
 
       <div class="sub-card stack" style="gap: 10px">
         <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-          <div class="stack" style="gap: 2px">
+          <div class="row" style="gap: 4px">
             <strong>各场景默认模型</strong>
-            <span class="muted" style="font-size: 12px">为不同功能指定主用模型，可选配备用模型用于异常自动切换。</span>
+            <span class="help-tip" title="为不同功能指定主用模型，可选配备用模型用于异常自动切换。">?</span>
           </div>
           <button class="primary" :disabled="busy" @click="saveLLMRoutes">保存分配</button>
         </div>
@@ -867,10 +864,7 @@ async function runInboundTest() {
     <template v-else>
       <div class="sub-card stack" style="gap: 12px">
         <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-          <div class="stack" style="gap: 2px">
-            <strong>已接入机器人 ({{ bots.length }})</strong>
-            <span class="muted" style="font-size: 12px">支持企业微信智能机器人（长连接，无需公网）、群机器人及通用 Webhook。</span>
-          </div>
+          <strong>已接入机器人 ({{ bots.length }})</strong>
           <button class="primary" @click="openCreateBot">+ 添加机器人</button>
         </div>
         <div v-if="bots.length === 0" class="muted" style="font-size: 13px; padding: 12px 0">
@@ -903,11 +897,12 @@ async function runInboundTest() {
       <!-- Bot Proactive Push Routes -->
       <div class="sub-card stack" style="gap: 12px">
         <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-          <div class="stack" style="gap: 2px">
+          <div class="row" style="gap: 4px">
             <strong>主动推送规则 ({{ botRoutes.length }})</strong>
-            <span class="muted" style="font-size: 12px">
-              结构化实时态/高频触发（例行巡检、阻塞告警）在此独立定时并可自定义模板；需总结与存档的报告在「工作报告」中定时，并在此添加「订阅工作报告」。
-            </span>
+            <span
+              class="help-tip"
+              title="例行巡检、阻塞告警在此独立定时；需总结与存档的报告在「工作报告」中定时，并在此添加「订阅工作报告」。"
+            >?</span>
           </div>
           <button class="primary" @click="openCreateRoute">+ 添加推送规则</button>
         </div>

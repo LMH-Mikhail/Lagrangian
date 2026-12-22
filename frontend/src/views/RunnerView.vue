@@ -3695,11 +3695,9 @@ async function jumpToRunById(runId: string) {
       <!-- Active Step-Level Environment Locks Bar -->
       <div v-if="envLocks.length > 0" class="card env-lock-bar stack" style="gap: 8px">
         <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-          <div class="row" style="gap: 8px; align-items: center">
+          <div class="row" style="gap: 4px; align-items: center">
             <strong style="font-size: 13.5px">活跃环境锁（{{ envLocks.length }}）</strong>
-            <span class="muted" style="font-size: 12px">
-              同一目标环境的带锁步骤按 FIFO 顺序互斥执行；前置无锁步骤可并发。
-            </span>
+            <span class="help-tip" title="同一目标环境的带锁步骤按先后顺序互斥执行；前置无锁步骤可并发。">?</span>
           </div>
         </div>
         <div v-for="lk in envLocks" :key="lk.env_key" class="env-lock-row">
@@ -3742,11 +3740,9 @@ async function jumpToRunById(runId: string) {
       <!-- Pending Human-in-the-Loop Decisions Inbox -->
       <div v-if="openDecisions.length > 0" class="card decision-inbox stack" style="gap: 12px">
         <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 10px">
-          <div class="row" style="gap: 8px; align-items: center">
+          <div class="row" style="gap: 4px; align-items: center">
             <strong>待人工决策（{{ openDecisions.length }}）</strong>
-            <span class="muted" style="font-size: 12px">
-              挂起任务已释放并发槽位；也可直接通过机器人回复 <code>/decide 编号 你的决定</code> 或自然语言答复自动续跑。
-            </span>
+            <span class="help-tip" title="挂起任务已释放并发槽位；也可直接通过机器人回复 /decide 编号 你的决定 或自然语言答复自动续跑。">?</span>
           </div>
           <button
             v-if="deferredDecisionCount > 0"
@@ -4808,9 +4804,9 @@ async function jumpToRunById(runId: string) {
     <template v-else-if="subTab === 'templates'">
       <div class="runner-tab-scroll stack" style="gap: 14px">
       <div class="card row runner-subhead-card" style="justify-content: space-between; gap: 12px; flex-wrap: wrap">
-        <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+        <div class="row" style="gap: 4px; flex-wrap: wrap; align-items: center">
           <strong>工作流执行模板（{{ templates.length }}）</strong>
-          <span class="muted" style="font-size: 12px">知识库只读真源 · 仅 verified 允许下发</span>
+          <span class="help-tip" title="知识库只读真源 · 仅已核验（verified）模板允许下发。">?</span>
         </div>
         <div class="row" style="gap: 8px">
           <button class="ghost" :disabled="syncingKBTemplates" @click="syncKBTemplatesNow">

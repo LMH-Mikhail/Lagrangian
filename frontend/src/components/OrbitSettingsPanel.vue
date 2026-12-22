@@ -280,10 +280,10 @@ async function saveOrbitSettings() {
 
     <!-- Active Sector Rule Config -->
     <div class="sector-config-card stack">
-      <div class="row" style="justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap">
-        <div>
+      <div class="row" style="justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
+        <div class="row" style="gap: 4px">
           <div class="cfg-heading">{{ currentSectorMeta.title }} · 层级排布规则</div>
-          <div class="muted" style="font-size: 12.5px">{{ currentSectorMeta.subtitle }}</div>
+          <span v-if="currentSectorMeta.subtitle" class="help-tip" :title="currentSectorMeta.subtitle">?</span>
         </div>
         <div class="row" style="gap: 8px">
           <button type="button" class="ghost" style="font-size: 12px" @click="resetCurrentSectorDefaults">
@@ -300,7 +300,13 @@ async function saveOrbitSettings() {
 
       <div class="rules-grid">
         <div class="rule-block">
-          <label class="rule-label">轨道总层数</label>
+          <label class="rule-label">
+            轨道总层数
+            <span
+              class="help-tip"
+              :title="`第 1 层为最内环，第 ${currentCfg.ring_count} 层为最外环；超出总容量（${totalCapacity} 个）的节点收纳至星轨左下角检索。`"
+            >?</span>
+          </label>
           <div class="count-pills">
             <button
               v-for="n in [1, 2, 3, 4, 5]"
@@ -313,13 +319,13 @@ async function saveOrbitSettings() {
               {{ n }} 层
             </button>
           </div>
-          <span class="muted" style="font-size: 12px">
-            第 1 层为最内环，第 {{ currentCfg.ring_count }} 层为最外环；各层均受数量硬上限约束，超出总容量（{{ totalCapacity }} 个）的节点收纳至星轨左下角检索。
-          </span>
         </div>
 
         <div class="rule-block">
-          <label class="rule-label">默认排布顺序（按加入工作台时间）</label>
+          <label class="rule-label">
+            默认排布顺序（按加入工作台时间）
+            <span class="help-tip" title="未手动指定的节点按此时间顺序依次填满各层剩余空位。">?</span>
+          </label>
           <div class="count-pills">
             <button
               type="button"
@@ -338,9 +344,6 @@ async function saveOrbitSettings() {
               最早加入在内环
             </button>
           </div>
-          <span class="muted" style="font-size: 12px">
-            未手动指定的节点按此时间顺序依次填满各层剩余空位。
-          </span>
         </div>
       </div>
 
@@ -376,15 +379,16 @@ async function saveOrbitSettings() {
     <!-- Per-Node Manual Assignment Table -->
     <div class="sector-config-card stack">
       <div class="row" style="justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap">
-        <div>
+        <div class="row" style="gap: 4px">
           <div class="cfg-heading">
             节点层级归属（共 {{ sectorNodes.length }} 项 · 上轨 {{ onOrbitCount }} / {{ totalCapacity }}
             <span v-if="overflowCount > 0" class="muted">· 未上轨 {{ overflowCount }} 项</span>
             <span v-if="manualPinCount > 0" class="muted">· 已手动固定 {{ manualPinCount }} 项</span>）
           </div>
-          <div class="muted" style="font-size: 12px">
-            每层严格按设定上限控制数量；某层手动固定满额后需先调大上限或释放其他节点，超出总容量的节点不绘制在轨道上，可在星轨左下角检索。
-          </div>
+          <span
+            class="help-tip"
+            title="每层严格按设定上限控制数量；某层手动固定满额后需先调大上限或释放其他节点，超出总容量的节点可在星轨左下角检索。"
+          >?</span>
         </div>
         <div class="row" style="gap: 8px; flex-wrap: wrap">
           <input

@@ -888,11 +888,9 @@ function formatTime(ts?: string): string {
     <div v-if="showScanModal" class="lg-modal-backdrop" @click.self="showScanModal = false">
       <div class="lg-modal-card scan-modal">
         <div class="lg-modal-head">
-          <div class="stack" style="gap: 2px">
+          <div class="row" style="gap: 4px">
             <h3>扫描节点对话</h3>
-            <span class="muted" style="font-size: 12px">
-              选择要同步的对话来源；本机直连节点可直接扫描，远端节点提供对应终端命令一键复制。
-            </span>
+            <span class="help-tip" title="选择要同步的对话来源；本机直连节点可直接扫描，远端节点提供对应终端命令一键复制。">?</span>
           </div>
           <button class="ghost" @click="showScanModal = false">关闭</button>
         </div>

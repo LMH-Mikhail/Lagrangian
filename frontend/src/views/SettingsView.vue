@@ -1852,11 +1852,9 @@ async function copySnippet(text: string, label: string) {
       <!-- 0. Guided Quick-Start Checklist -->
       <div v-if="activeSection === 'guide'" class="card stack" style="gap: 18px">
         <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 10px">
-          <div class="stack" style="gap: 4px">
+          <div class="row" style="gap: 4px; align-items: center">
             <h2 style="margin: 0; font-size: 17px">按步骤接入你的工作台</h2>
-            <span class="muted">
-              不需要一次配完。按下面 3 个阶段从上到下接入即可，用不到的模块随时跳过。
-            </span>
+            <span class="help-tip" title="不需要一次配完，按 3 个阶段按需接入，用不到的模块随时跳过。">?</span>
           </div>
           <span class="badge tabular" style="font-size: 12px">
             已完成 {{ setupProgress.ready }} / {{ setupProgress.total }} 项外部接入
@@ -1923,10 +1921,7 @@ async function copySnippet(text: string, label: string) {
       <!-- 1. Base System Panel -->
       <div v-else-if="activeSection === 'system'" class="card stack">
         <div class="row" style="justify-content: space-between">
-          <div>
-            <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-            <span class="muted">{{ currentMeta.description }}</span>
-          </div>
+          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
           <button class="primary" :disabled="saving" @click="saveSystem">
             {{ saving ? '保存中…' : '保存基础设置' }}
           </button>
@@ -1953,12 +1948,7 @@ async function copySnippet(text: string, label: string) {
 
         <div class="sub-card stack">
           <div class="row" style="justify-content: space-between; flex-wrap: wrap">
-            <div>
-              <strong>任务状态流设置</strong>
-              <div class="muted" style="font-size: 12px">
-                可按习惯增删或调整任务状态名称、阶段归类与颜色，保存后同步生效。
-              </div>
-            </div>
+            <strong>任务状态流设置</strong>
             <div class="row">
               <button type="button" @click="addStatusRow">+ 新增状态</button>
               <button type="button" class="ghost" @click="resetDefaultStatuses">恢复默认</button>
@@ -1999,11 +1989,12 @@ async function copySnippet(text: string, label: string) {
         </div>
 
         <div v-if="draft.progress_digest" class="sub-card stack">
-          <div>
+          <div class="row" style="gap: 4px">
             <strong>自动任务进展提炼</strong>
-            <div class="muted" style="font-size: 12px">
-              每日定点及切换任务状态时由「摘要（digest）」大模型提炼为可读阶段进展（同任务同日仅维护 1 条，不刷屏）；白天同步时的规则草稿可按需独立开关。
-            </div>
+            <span
+              class="help-tip"
+              title="每日定点及切换任务状态时由「摘要（digest）」大模型提炼为可读阶段进展（同任务同日仅维护 1 条）；白天同步时的规则草稿可独立开关。"
+            >?</span>
           </div>
           <div class="row" style="gap: 20px; flex-wrap: wrap">
             <label class="row" style="gap: 8px; cursor: pointer">
@@ -2079,11 +2070,12 @@ async function copySnippet(text: string, label: string) {
         </div>
 
         <div v-if="draft.auto_triage" class="sub-card stack">
-          <div>
+          <div class="row" style="gap: 4px">
             <strong>后台自动整理与任务状态更新</strong>
-            <div class="muted" style="font-size: 12px">
-              后台会自动把未归属的 AI 对话、MR、代码分支和执行记录归类到对应任务，并按冷却间隔用 AI 刷新任务顶部的「实时全景态」；人工修改的状态与内容会自动锁定，不会被 AI 覆盖。
-            </div>
+            <span
+              class="help-tip"
+              title="后台自动把未归属的 AI 对话、MR、分支和执行记录归类到对应任务，并按冷却间隔用 AI 刷新任务顶部的「实时全景态」；人工修改的状态与内容会自动锁定不被覆盖。"
+            >?</span>
           </div>
           <div class="row" style="gap: 20px; flex-wrap: wrap">
             <label class="row" style="gap: 8px; cursor: pointer">
@@ -2158,12 +2150,13 @@ async function copySnippet(text: string, label: string) {
         </div>
 
         <div v-if="draft.workflow_template_sync" class="sub-card stack">
-          <div class="row" style="justify-content: space-between; align-items: flex-start; gap: 12px">
-            <div>
-              <strong>知识库自动执行模板真源（单向同步 + 核验门禁）</strong>
-              <div class="muted" style="font-size: 12px">
-                从指定知识库目录单向同步 YAML Frontmatter + Markdown 执行模板，供 Agent 直跑、Multica 建单与 Lagrangian 自动执行四端统一校验与复用。
-              </div>
+          <div class="row" style="justify-content: space-between; align-items: center; gap: 12px">
+            <div class="row" style="gap: 4px">
+              <strong>知识库自动执行模板真源</strong>
+              <span
+                class="help-tip"
+                title="从指定知识库目录单向同步 YAML Frontmatter + Markdown 执行模板，供 Agent 直跑、外部编排与自动执行统一校验复用。"
+              >?</span>
             </div>
             <button
               class="ghost"
@@ -2217,18 +2210,12 @@ async function copySnippet(text: string, label: string) {
       <!-- 2. Git & CodeHost Component Panel -->
       <div v-else-if="activeSection === 'code_host'" class="card stack">
         <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-          <div>
-            <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-            <span class="muted">{{ currentMeta.description }}</span>
-          </div>
+          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
         </div>
 
         <div class="sub-card stack">
           <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-            <div class="stack" style="gap: 2px">
-              <strong>代码托管平台连接 ({{ gitlabConnections.length }})</strong>
-              <span class="muted" style="font-size: 12px">连接 GitLab 或 GitHub，用于浏览合并请求、同步远端仓库与拉取提交。</span>
-            </div>
+            <strong>代码托管平台连接 ({{ gitlabConnections.length }})</strong>
             <button class="primary" @click="showAddCodeHostModal = true">+ 添加平台连接</button>
           </div>
 
@@ -2496,10 +2483,7 @@ async function copySnippet(text: string, label: string) {
       <!-- 3. IssueTracker (Jira) Component Panel -->
       <div v-else-if="activeSection === 'issue_tracker'" class="card stack">
         <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-          <div>
-            <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-            <span class="muted">{{ currentMeta.description }}</span>
-          </div>
+          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
           <button class="primary" @click="showAddJiraModal = true">+ 添加 Jira 连接</button>
         </div>
 
@@ -2747,10 +2731,7 @@ async function copySnippet(text: string, label: string) {
       <!-- 4. KnowledgeBase Component Panel -->
       <div v-else-if="activeSection === 'knowledge_base'" class="card stack">
         <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-          <div>
-            <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-            <span class="muted">{{ currentMeta.description }}</span>
-          </div>
+          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
           <div class="row" style="gap: 8px">
             <button @click="showAddWikiModal = true">+ 连接外部 Wiki</button>
             <button class="primary" @click="openAddKBModal">+ 添加知识库</button>
@@ -2760,7 +2741,6 @@ async function copySnippet(text: string, label: string) {
         <div class="sub-card stack">
           <div class="row" style="justify-content: space-between">
             <strong>外部 Wiki 平台连接 ({{ wikiConnections.length }})</strong>
-            <span class="muted" style="font-size: 12px">支持 Confluence（Basic 账号密码 / PAT），连接后可在线检索读写及同步空间到本地知识库</span>
           </div>
           <div v-if="wikiConnections.length === 0" class="muted" style="font-size: 13px; padding: 4px 0">
             尚未连接外部 Wiki。点击右上角「+ 连接外部 Wiki」接入 Confluence 实例。
@@ -2987,11 +2967,9 @@ async function copySnippet(text: string, label: string) {
       <!-- 5. Agent Source & Workstation Sync Panel -->
       <div v-else-if="activeSection === 'agent_source'" class="card stack">
         <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-          <div>
+          <div class="row" style="gap: 4px">
             <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-            <span class="muted">
-              先选择或添加电脑节点，再配置该电脑上 Codex / Antigravity 对话目录的同步规则。
-            </span>
+            <span class="help-tip" title="先选择或添加电脑节点，再配置该节点上 Codex / Antigravity 对话目录的同步规则。">?</span>
           </div>
           <button class="primary" @click="showAddWorkstation = !showAddWorkstation">
             {{ showAddWorkstation ? '收起表单' : '+ 添加电脑节点' }}
@@ -3002,9 +2980,6 @@ async function copySnippet(text: string, label: string) {
         <div class="sub-card stack">
           <div class="row" style="justify-content: space-between; flex-wrap: wrap">
             <strong>工作节点 ({{ workstations.length }})</strong>
-            <span class="muted" style="font-size: 12px">
-              点击工作节点切换查看和编辑其专属对话源
-            </span>
           </div>
 
           <!-- Add Workstation Form -->
@@ -3240,10 +3215,7 @@ async function copySnippet(text: string, label: string) {
       <!-- 6. Universal MCP Gateway Panel (Phase 3) -->
       <div v-else-if="activeSection === 'mcp_gateway'" class="card stack">
         <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-          <div>
-            <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-            <span class="muted">{{ currentMeta.description }}</span>
-          </div>
+          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
           <button class="primary" :disabled="saving" @click="saveMCPConfig">保存设置</button>
         </div>
 
@@ -3278,11 +3250,9 @@ async function copySnippet(text: string, label: string) {
 
         <div class="sub-card stack">
           <div class="row" style="justify-content: space-between; flex-wrap: wrap">
-            <div>
+            <div class="row" style="gap: 4px">
               <strong>外部客户端访问令牌 ({{ mcpClients.length }})</strong>
-              <div class="muted" style="font-size: 12px">
-                为每个 IDE / AI 客户端生成独立令牌，支持单独开关读写权限或随时吊销。
-              </div>
+              <span class="help-tip" title="为每个 IDE / AI 客户端生成独立令牌，支持单独开关读写权限或随时吊销。">?</span>
             </div>
           </div>
 
@@ -3379,10 +3349,7 @@ async function copySnippet(text: string, label: string) {
 
       <!-- 7. AI Model & Bot Panels -->
       <div v-else-if="activeSection === 'llm_provider' || activeSection === 'bot_channel'" class="card stack">
-        <div>
-          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-          <span class="muted">{{ currentMeta.description }}</span>
-        </div>
+        <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
 
         <LLMReportBotSettingsPanel
           :section="activeSection === 'llm_provider' ? 'llm_provider' : 'bot_channel'"
@@ -3392,10 +3359,7 @@ async function copySnippet(text: string, label: string) {
 
       <!-- Orbit Star Map Layering Settings -->
       <div v-else-if="activeSection === 'orbit_layout'" class="card stack">
-        <div>
-          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-          <span class="muted">{{ currentMeta.description }}</span>
-        </div>
+        <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
 
         <OrbitSettingsPanel
           :config="props.config"
@@ -3406,10 +3370,7 @@ async function copySnippet(text: string, label: string) {
 
       <!-- Storage & Retention Cleanup Panel -->
       <div v-else-if="activeSection === 'storage_retention'" class="card stack">
-        <div>
-          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-          <span class="muted">{{ currentMeta.description }}</span>
-        </div>
+        <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
 
         <StorageRetentionPanel
           :config="props.config"
@@ -3419,10 +3380,7 @@ async function copySnippet(text: string, label: string) {
 
       <!-- 9. CLI Command Reference -->
       <div v-else-if="activeSection === 'cli_reference'" class="card stack">
-        <div>
-          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-          <span class="muted">{{ currentMeta.description }}</span>
-        </div>
+        <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
 
         <CliReferencePanel
           :server-origin="currentOrigin"
@@ -3435,10 +3393,7 @@ async function copySnippet(text: string, label: string) {
 
       <!-- 8. Autonomous Runner Panel -->
       <div v-else class="card stack">
-        <div>
-          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-          <span class="muted">{{ currentMeta.description }}</span>
-        </div>
+        <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
 
         <RunnerSettingsPanel
           :config="draft"

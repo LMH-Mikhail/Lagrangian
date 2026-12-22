@@ -207,11 +207,12 @@ onMounted(() => {
     <!-- 2. Retention Policy Form -->
     <div class="sub-card stack" style="gap: 14px">
       <div class="row" style="justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px">
-        <div>
+        <div class="row" style="gap: 4px">
           <strong>定时清理计划与保留策略（0 = 永久保留）</strong>
-          <div class="muted" style="font-size: 12px">
-            进程内缓存（自动关联冷却、Cron 去重、模型冷却）始终每小时自动淘汰；红线资产（任务台账、进展、已关联证据与知识库）永不自动删除。
-          </div>
+          <span
+            class="help-tip"
+            title="进程内缓存每小时自动淘汰；红线资产（任务台账、进展、已关联证据与知识库）永不自动删除。"
+          >?</span>
         </div>
         <label class="row" style="gap: 6px; font-size: 13px; cursor: pointer">
           <input v-model="draft.enabled" type="checkbox" style="width: auto" />

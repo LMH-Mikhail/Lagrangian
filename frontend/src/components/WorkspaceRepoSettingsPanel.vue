@@ -467,10 +467,7 @@ onMounted(loadAll)
     <!-- Existing Repo Sources -->
     <div class="sub-card stack" style="gap: 12px">
       <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-        <div class="stack" style="gap: 2px">
-          <strong>已配置的仓库来源 ({{ sources.length }})</strong>
-          <span class="muted" style="font-size: 12px">支持从个人电脑工作区、服务端本地目录或 GitLab / GitHub 远端直接同步项目。</span>
-        </div>
+        <strong>已配置的仓库来源 ({{ sources.length }})</strong>
         <div class="row" style="gap: 8px">
           <button class="ghost" :disabled="loading" @click="loadAll">
             {{ loading ? '刷新中…' : '刷新列表' }}

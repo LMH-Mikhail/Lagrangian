@@ -199,9 +199,9 @@ defineExpose({ openCreateSchedule })
 <template>
   <div class="runner-tab-scroll stack" style="gap: 14px">
     <div class="card row runner-subhead-card" style="justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px">
-      <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+      <div class="row" style="gap: 4px; flex-wrap: wrap; align-items: center">
         <strong>周期定时编排（Autopilot · {{ schedules.length }}）</strong>
-        <span class="muted" style="font-size: 12px">按 Cron 周期自动调度，默认防重叠跳过</span>
+        <span class="help-tip" title="按 Cron 周期自动调度，默认防重叠跳过。">?</span>
       </div>
       <button class="primary" @click="openCreateSchedule">+ 新建定时编排</button>
     </div>

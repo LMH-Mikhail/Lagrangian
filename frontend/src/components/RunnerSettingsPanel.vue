@@ -674,10 +674,7 @@ async function deleteRunner(r: AgentRunner) {
     <!-- 1. Global Runner Engine Settings -->
     <div class="sub-card stack" style="gap: 10px">
       <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-        <div class="stack" style="gap: 2px">
-          <strong>自动执行总开关与运行参数</strong>
-          <span class="muted" style="font-size: 12px">控制并发数量、空闲时段窗口与执行完成后的机器人通知。</span>
-        </div>
+        <strong>自动执行总开关与运行参数</strong>
         <label class="row" style="gap: 6px; font-size: 13px; cursor: pointer">
           <input v-model="runnerCfg.enabled" type="checkbox" style="width: auto" />
           <span>启用后台自动调度</span>
@@ -727,10 +724,7 @@ async function deleteRunner(r: AgentRunner) {
     <!-- 2. Registered Runners List -->
     <div class="sub-card stack" style="gap: 12px">
       <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-        <div class="stack" style="gap: 2px">
-          <strong>已注册 AI 执行器 ({{ runners.length }})</strong>
-          <span class="muted" style="font-size: 12px">支持 Codex、Claude Code 或任意命令行 AI 编程工具。</span>
-        </div>
+        <strong>已注册 AI 执行器 ({{ runners.length }})</strong>
         <button class="primary" @click="openCreateRunner">+ 添加执行器</button>
       </div>
 
@@ -836,12 +830,13 @@ async function deleteRunner(r: AgentRunner) {
 
     <!-- 3. External Agent Orchestrator Connections -->
     <div class="sub-card stack" style="gap: 12px">
-      <div class="row" style="justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap">
-        <div>
+      <div class="row" style="justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
+        <div class="row" style="gap: 4px">
           <strong style="font-size: 14px">外部编排平台回流（{{ orchConns.length }}）</strong>
-          <div class="muted" style="font-size: 12px; margin-top: 2px">
-            定时拉取外部 Agent 编排平台（如 Multica）上与个人相关的执行记录与结论，统一呈现在「自动执行 → 执行记录」并自动进入每日进展提炼与周报。
-          </div>
+          <span
+            class="help-tip"
+            title="定时拉取外部 Agent 编排平台的执行记录与结论，统一呈现于「自动执行 → 执行记录」并纳入日报/周报。"
+          >?</span>
         </div>
         <button class="primary" @click="openCreateOrch">+ 接入外部编排平台</button>
       </div>

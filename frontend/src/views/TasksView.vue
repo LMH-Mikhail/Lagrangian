@@ -2832,7 +2832,6 @@ async function unlinkAgentThread(threadId: string) {
         <div class="card stack overview-pane-card">
           <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px; flex-shrink: 0">
             <strong>关联 Agent 对话索引 ({{ detail.agent_threads?.length || 0 }})</strong>
-            <span class="muted" style="font-size: 12px">在「Agent 对话」视图可绑定更多 Codex / Antigravity 会话</span>
           </div>
           <div class="overview-pane-scroll stack" style="gap: 8px">
           <div v-if="!detail.agent_threads || detail.agent_threads.length === 0" class="muted" style="font-size: 12px">
