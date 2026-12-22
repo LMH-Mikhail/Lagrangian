@@ -43,7 +43,7 @@ flowchart TB
     end
 
     subgraph Transport["传输与鉴权层 (internal/transport)"]
-        HTTPAPI["HTTP REST API (206 路由 + Bearer Token 鉴权)"]
+        HTTPAPI["HTTP REST API (202 路由 + Bearer Token 鉴权)"]
         MCPGW["MCP 协议网关 (30 工具 + 读写门控)"]
     end
 
@@ -54,7 +54,7 @@ flowchart TB
         GitOps["Safe Git 操作封装 (internal/gitops)"]
     end
 
-    subgraph L2["L2 可插拔组件适配层 (internal/components)"]
+    subgraph L2["L2 可插拔组件适配层 (internal/components · 由 internal/app 注册装配)"]
         C_Code["CodeHost (GitLab / GitHub)"]
         C_Issue["IssueTracker (Jira)"]
         C_KB["KnowledgeSource (Local / Remote Git)"]
@@ -187,7 +187,7 @@ flowchart TD
 
 ```mermaid
 sequenceDiagram
-    participant Sched as 后台定时循环 (phase4_bots.go)
+    participant Sched as 后台定时循环 (bots.go)
     participant Link as AutoLink (auto_link.go)
     participant Triage as AutoTriage (auto_triage.go)
     participant Host as CodeHost / IssueTracker / Orchestrator
@@ -219,9 +219,9 @@ sequenceDiagram
 sequenceDiagram
     participant Orch as 外部编排平台 (如 Multica)
     participant Sync as SyncExternalRuns (external_runs.go)
-    participant Outbox as Bot Outbox (phase4_bots.go)
+    participant Outbox as Bot Outbox (bots.go)
     participant User as 用户 (IM 聊天窗口)
-    participant Bot as HandleBotInbound & BotAgent (phase4_bot_agent.go)
+    participant Bot as HandleBotInbound & BotAgent (bot_agent.go)
 
     Orch-->>Sync: 同步任务进入 blocked / failed / in_review
     Sync->>Outbox: 比对状态迁移 + 2h 新鲜度过滤 + dedupeKey 去重入队

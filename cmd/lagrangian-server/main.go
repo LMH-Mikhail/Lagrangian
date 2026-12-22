@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	_ "github.com/lagrangian-dev/lagrangian/internal/app"
 	"github.com/lagrangian-dev/lagrangian/internal/cli"
 	"github.com/lagrangian-dev/lagrangian/internal/core"
 	"github.com/lagrangian-dev/lagrangian/internal/platform/paths"

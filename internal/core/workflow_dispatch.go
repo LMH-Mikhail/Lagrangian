@@ -161,7 +161,7 @@ func (s *Service) DispatchWorkflowToOrchestrator(
 		}
 		rendered, issues, rerr := s.ValidateAndRenderWorkflowTemplate(ctx, RenderWorkflowTemplateRequest{
 			TemplateID:    req.TemplateID,
-			Target:        "multica",
+			Target:        "orchestrator",
 			Inputs:        itemInputs,
 			TitleOverride: titleOv,
 		})
@@ -218,21 +218,25 @@ func (s *Service) DispatchWorkflowToOrchestrator(
 		project := strings.TrimSpace(req.Project)
 		priority := strings.TrimSpace(req.Priority)
 		status := strings.TrimSpace(req.Status)
-		if rendered.MulticaHints != nil {
+		hints := rendered.OrchestratorHints
+		if hints == nil {
+			hints = rendered.MulticaHints
+		}
+		if hints != nil {
 			if ws == "" {
-				ws = rendered.MulticaHints.Workspace
+				ws = hints.Workspace
 			}
 			if agent == "" {
-				agent = rendered.MulticaHints.Agent
+				agent = hints.Agent
 			}
 			if project == "" {
-				project = rendered.MulticaHints.Project
+				project = hints.Project
 			}
 			if priority == "" {
-				priority = rendered.MulticaHints.Priority
+				priority = hints.Priority
 			}
 			if status == "" {
-				status = rendered.MulticaHints.Status
+				status = hints.Status
 			}
 		}
 		if ws == "" {

@@ -19,7 +19,7 @@ type WorkflowValidationIssue struct {
 
 type RenderWorkflowTemplateRequest struct {
 	TemplateID      string         `json:"template_id"`
-	Target          string         `json:"target"` // "agent_direct" | "multica" | "lagrangian_runner"
+	Target          string         `json:"target"` // "agent_direct" | "orchestrator" | "lagrangian_runner" (legacy alias: "multica")
 	Inputs          map[string]any `json:"inputs"`
 	TitleOverride   string         `json:"title_override,omitempty"`
 	AllowUnverified bool           `json:"allow_unverified,omitempty"` // preview-only override in UI
@@ -30,7 +30,7 @@ var templatePlaceholderRe = regexp.MustCompile(`\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}`
 // ValidateAndRenderWorkflowTemplate enforces verification status, target
 // compatibility, typed input validation, and placeholder completeness, then
 // returns a deterministic standardized execution specification shared by all
-// four execution entries (Agent direct, Multica CLI/API, Lagrangian MCP, UI).
+// execution entries (Agent direct, external orchestrator, Lagrangian MCP, UI).
 func (s *Service) ValidateAndRenderWorkflowTemplate(
 	ctx context.Context,
 	req RenderWorkflowTemplateRequest,
@@ -71,17 +71,16 @@ func (s *Service) ValidateAndRenderWorkflowTemplate(
 		})
 	}
 
-	target := strings.ToLower(strings.TrimSpace(req.Target))
-	if target == "" {
-		target = "agent_direct"
+	rawTarget := strings.ToLower(strings.TrimSpace(req.Target))
+	if rawTarget == "" {
+		rawTarget = "agent_direct"
 	}
-	switch target {
-	case "agent_direct", "multica", "lagrangian_runner":
-	default:
+	target := normalizeWorkflowTarget(rawTarget)
+	if target == "" {
 		issues = append(issues, WorkflowValidationIssue{
 			Field:   "target",
 			Code:    "invalid_target",
-			Message: fmt.Sprintf("不支持的目标入口 %q（可选: agent_direct / multica / lagrangian_runner）", target),
+			Message: fmt.Sprintf("不支持的目标入口 %q（可选: agent_direct / orchestrator / lagrangian_runner）", rawTarget),
 		})
 	}
 	if len(issues) == 0 && !templateSupportsTarget(tpl, target) {
@@ -192,8 +191,10 @@ func (s *Service) ValidateAndRenderWorkflowTemplate(
 	title := strings.TrimSpace(req.TitleOverride)
 	if title == "" {
 		tplTitle := strings.TrimSpace(spec.TitleTemplate)
-		if tplTitle == "" && spec.MulticaDefaults != nil {
-			tplTitle = strings.TrimSpace(spec.MulticaDefaults.TitleTemplate)
+		if tplTitle == "" {
+			if od := spec.EffectiveOrchestratorDefaults(); od != nil {
+				tplTitle = strings.TrimSpace(od.TitleTemplate)
+			}
 		}
 		if tplTitle != "" {
 			title = cleanRenderedTitle(interpolateWithOptional(tplTitle, ""))
@@ -241,11 +242,11 @@ func (s *Service) ValidateAndRenderWorkflowTemplate(
 		return domain.RenderedWorkflowSpec{}, issues, fmt.Errorf("%w: 模板存在未替换占位符: %s", ErrValidation, strings.Join(unresolved, ", "))
 	}
 
-	var multicaHints *domain.WorkflowOrchestratorDefaults
-	if spec.MulticaDefaults != nil {
-		mh := *spec.MulticaDefaults
-		mh.TitleTemplate = title
-		multicaHints = &mh
+	var orchHints *domain.WorkflowOrchestratorDefaults
+	if od := spec.EffectiveOrchestratorDefaults(); od != nil {
+		oh := *od
+		oh.TitleTemplate = title
+		orchHints = &oh
 	}
 
 	// Build deterministic 5-section standardized execution specification
@@ -341,7 +342,8 @@ func (s *Service) ValidateAndRenderWorkflowTemplate(
 		RenderedSteps:      renderedSteps,
 		RenderedEdges:      renderedEdges,
 		ConcurrencyLock:    lockStr,
-		MulticaHints:       multicaHints,
+		OrchestratorHints:  orchHints,
+		MulticaHints:       orchHints,
 	}
 	return out, nil, nil
 }

@@ -868,7 +868,7 @@ export interface BotRoute {
   bot_id: string
   name: string
   role: string
-  event_kind: 'inspection' | 'nightly_digest' | 'report' | 'task_alert' | 'inbound_command' | string
+  event_kind: 'inspection' | 'report' | 'task_alert' | 'inbound_command' | string
   cron_expr: string
   filter?: Record<string, string>
   enabled: boolean
@@ -1003,6 +1003,7 @@ export interface WorkflowTemplateContractSpec {
   preflight_checks?: WorkflowPreflightCheck[]
   guardrails?: WorkflowGuardrails
   output_contract?: WorkflowOutputContract
+  orchestrator_defaults?: WorkflowOrchestratorDefaults
   multica_defaults?: WorkflowOrchestratorDefaults
 }
 
@@ -1026,6 +1027,7 @@ export interface RenderedWorkflowSpec {
   resolved_inputs: Record<string, unknown>
   rendered_body: string
   concurrency_lock?: string
+  orchestrator_hints?: WorkflowOrchestratorDefaults
   multica_hints?: WorkflowOrchestratorDefaults
 }
 

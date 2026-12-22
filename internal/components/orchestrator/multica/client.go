@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/lagrangian-dev/lagrangian/internal/components"
+	"github.com/lagrangian-dev/lagrangian/internal/platform/textutil"
 )
 
 type Config struct {
@@ -368,7 +369,7 @@ func (c *Client) syncWorkspace(
 			if run.ID == "" {
 				continue
 			}
-			runTime := firstValidTime(run.CompletedAt, run.StartedAt, run.CreatedAt)
+			runTime := textutil.FirstValidTime(run.CompletedAt, run.StartedAt, run.CreatedAt)
 			if !runTime.IsZero() && runTime.Before(cutoff) && !isActiveRunStatus(normalizeRunStatus(run.Status)) {
 				continue
 			}
@@ -389,7 +390,7 @@ func (c *Client) syncWorkspace(
 				}
 				summary = cachedAgentComment
 			}
-			summary = truncateRunes(strings.TrimSpace(summary), 2000)
+			summary = textutil.TruncateRunes(strings.TrimSpace(summary), 2000)
 
 			startedAt := strings.TrimSpace(run.StartedAt)
 			if startedAt == "" {
@@ -424,12 +425,52 @@ func (c *Client) syncWorkspace(
 				CompletedAt:     completedAt,
 				DurationSec:     durationSec,
 				ResultSummary:   summary,
-				ErrorMessage:    truncateRunes(strings.TrimSpace(run.Error), 1000),
+				ErrorMessage:    textutil.TruncateRunes(strings.TrimSpace(run.Error), 1000),
 				WebURL:          webURL,
 			})
 		}
 	}
 	return out, nil
+}
+
+// unmarshalListOrWrapped decodes a JSON payload that is either a top-level array
+// or an object wrapping the array under one of the provided keys.
+func unmarshalListOrWrapped[T any](raw []byte, keys ...string) ([]T, error) {
+	var list []T
+	if err := json.Unmarshal(raw, &list); err == nil {
+		return list, nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, err
+	}
+	for _, k := range keys {
+		if part, ok := obj[k]; ok && len(bytes.TrimSpace(part)) > 0 {
+			var sub []T
+			if err := json.Unmarshal(part, &sub); err == nil {
+				return sub, nil
+			}
+		}
+	}
+	return nil, nil
+}
+
+// unmarshalObjectOrWrapped decodes a JSON object either directly or nested under key.
+func unmarshalObjectOrWrapped[T any](raw []byte, key string, isEmpty func(T) bool) T {
+	var direct T
+	if err := json.Unmarshal(raw, &direct); err == nil && !isEmpty(direct) {
+		return direct
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) == nil {
+		if part, ok := obj[key]; ok {
+			var nested T
+			if json.Unmarshal(part, &nested) == nil && !isEmpty(nested) {
+				return nested
+			}
+		}
+	}
+	return direct
 }
 
 func (c *Client) fetchAgentMap(ctx context.Context, workspaceID string) map[string]string {
@@ -438,15 +479,7 @@ func (c *Client) fetchAgentMap(ctx context.Context, workspaceID string) map[stri
 	if err != nil {
 		return out
 	}
-	var list []apiAgent
-	if err := json.Unmarshal(raw, &list); err != nil {
-		var wrapped struct {
-			Agents []apiAgent `json:"agents"`
-		}
-		if json.Unmarshal(raw, &wrapped) == nil {
-			list = wrapped.Agents
-		}
-	}
+	list, _ := unmarshalListOrWrapped[apiAgent](raw, "agents")
 	for _, a := range list {
 		if a.ID != "" && a.Name != "" {
 			out[a.ID] = a.Name
@@ -461,23 +494,10 @@ func (c *Client) fetchProjectMap(ctx context.Context, workspaceID string) map[st
 	if err != nil {
 		return out
 	}
-	var wrapped struct {
-		Projects []apiProject `json:"projects"`
-	}
-	if err := json.Unmarshal(raw, &wrapped); err == nil && len(wrapped.Projects) > 0 {
-		for _, p := range wrapped.Projects {
-			if p.ID != "" && p.Name != "" {
-				out[p.ID] = p.Name
-			}
-		}
-		return out
-	}
-	var list []apiProject
-	if json.Unmarshal(raw, &list) == nil {
-		for _, p := range list {
-			if p.ID != "" && p.Name != "" {
-				out[p.ID] = p.Name
-			}
+	list, _ := unmarshalListOrWrapped[apiProject](raw, "projects")
+	for _, p := range list {
+		if p.ID != "" && p.Name != "" {
+			out[p.ID] = p.Name
 		}
 	}
 	return out
@@ -488,17 +508,7 @@ func (c *Client) listIssues(ctx context.Context, workspaceID string, query url.V
 	if err != nil {
 		return nil, err
 	}
-	var wrapped struct {
-		Issues []apiIssue `json:"issues"`
-	}
-	if err := json.Unmarshal(raw, &wrapped); err == nil && wrapped.Issues != nil {
-		return wrapped.Issues, nil
-	}
-	var list []apiIssue
-	if err := json.Unmarshal(raw, &list); err != nil {
-		return nil, err
-	}
-	return list, nil
+	return unmarshalListOrWrapped[apiIssue](raw, "issues")
 }
 
 func (c *Client) getIssue(ctx context.Context, workspaceID, issueID string) (apiIssue, error) {
@@ -512,21 +522,7 @@ func (c *Client) listIssueTaskRuns(ctx context.Context, workspaceID, issueID str
 	if err != nil {
 		return nil, err
 	}
-	var list []apiTaskRun
-	if err := json.Unmarshal(raw, &list); err == nil {
-		return list, nil
-	}
-	var wrapped struct {
-		Runs  []apiTaskRun `json:"runs"`
-		Tasks []apiTaskRun `json:"tasks"`
-	}
-	if err := json.Unmarshal(raw, &wrapped); err != nil {
-		return nil, err
-	}
-	if len(wrapped.Runs) > 0 {
-		return wrapped.Runs, nil
-	}
-	return wrapped.Tasks, nil
+	return unmarshalListOrWrapped[apiTaskRun](raw, "runs", "tasks")
 }
 
 func (c *Client) fetchLatestAgentComment(ctx context.Context, workspaceID, issueID string) string {
@@ -534,15 +530,7 @@ func (c *Client) fetchLatestAgentComment(ctx context.Context, workspaceID, issue
 	if err != nil {
 		return ""
 	}
-	var comments []apiComment
-	if err := json.Unmarshal(raw, &comments); err != nil {
-		var wrapped struct {
-			Comments []apiComment `json:"comments"`
-		}
-		if json.Unmarshal(raw, &wrapped) == nil {
-			comments = wrapped.Comments
-		}
-	}
+	comments, _ := unmarshalListOrWrapped[apiComment](raw, "comments")
 	latest := ""
 	var latestTime time.Time
 	for _, cm := range comments {
@@ -553,7 +541,7 @@ func (c *Client) fetchLatestAgentComment(ctx context.Context, workspaceID, issue
 		if content == "" {
 			continue
 		}
-		t := firstValidTime(cm.CreatedAt)
+		t := textutil.FirstValidTime(cm.CreatedAt)
 		if latest == "" || (!t.IsZero() && (latestTime.IsZero() || t.After(latestTime))) {
 			latest = content
 			latestTime = t
@@ -567,15 +555,7 @@ func (c *Client) fetchAutopilotIssues(ctx context.Context, workspaceID string, f
 	if err != nil {
 		return nil, err
 	}
-	var wrapped struct {
-		Autopilots []apiAutopilot `json:"autopilots"`
-	}
-	var list []apiAutopilot
-	if err := json.Unmarshal(raw, &wrapped); err == nil && wrapped.Autopilots != nil {
-		list = wrapped.Autopilots
-	} else {
-		_ = json.Unmarshal(raw, &list)
-	}
+	list, _ := unmarshalListOrWrapped[apiAutopilot](raw, "autopilots")
 
 	var out []apiIssue
 	seenIssue := map[string]bool{}
@@ -587,20 +567,12 @@ func (c *Client) fetchAutopilotIssues(ctx context.Context, workspaceID string, f
 		if err != nil {
 			continue
 		}
-		var rWrapped struct {
-			Runs []apiAutopilotRun `json:"runs"`
-		}
-		var runs []apiAutopilotRun
-		if err := json.Unmarshal(rRaw, &rWrapped); err == nil && rWrapped.Runs != nil {
-			runs = rWrapped.Runs
-		} else {
-			_ = json.Unmarshal(rRaw, &runs)
-		}
+		runs, _ := unmarshalListOrWrapped[apiAutopilotRun](rRaw, "runs")
 		for _, r := range runs {
 			if r.IssueID == "" || seenIssue[r.IssueID] {
 				continue
 			}
-			rt := firstValidTime(r.TriggeredAt, r.CreatedAt)
+			rt := textutil.FirstValidTime(r.TriggeredAt, r.CreatedAt)
 			if !rt.IsZero() && rt.Before(cutoff) {
 				continue
 			}
@@ -827,16 +799,7 @@ func (c *Client) CreateDispatchTask(ctx context.Context, req components.Orchestr
 	if err := c.postJSON(ctx, "/api/issues", targetWS.ID, payload, &rawResp); err != nil {
 		return components.OrchestratorDispatchResult{}, err
 	}
-	var created apiIssue
-	_ = json.Unmarshal(rawResp, &created)
-	if created.ID == "" {
-		var wrapped struct {
-			Issue apiIssue `json:"issue"`
-		}
-		if json.Unmarshal(rawResp, &wrapped) == nil && wrapped.Issue.ID != "" {
-			created = wrapped.Issue
-		}
-	}
+	created := unmarshalObjectOrWrapped(rawResp, "issue", func(v apiIssue) bool { return v.ID == "" })
 
 	appURL := strings.TrimRight(strings.TrimSpace(req.AppURL), "/")
 	if appURL == "" && c.cfg.Options != nil {
@@ -860,8 +823,8 @@ func (c *Client) CreateDispatchTask(ctx context.Context, req components.Orchestr
 		WorkspaceName:   targetWS.Name,
 		ExternalIssueID: created.ID,
 		ExternalKey:     created.Identifier,
-		Title:           nonEmptyStr(created.Title, title),
-		IssueStatus:     nonEmptyStr(created.Status, "todo"),
+		Title:           textutil.NonEmpty(created.Title, title),
+		IssueStatus:     textutil.NonEmpty(created.Status, "todo"),
 		AgentName:       agentName,
 		ProjectName:     projectName,
 		ParentKey:       parentKey,
@@ -903,15 +866,9 @@ func (c *Client) ListIssueComments(ctx context.Context, workspace, issueID strin
 	if err != nil {
 		return nil, err
 	}
-	var list []apiComment
-	if err := json.Unmarshal(raw, &list); err != nil {
-		var wrapped struct {
-			Comments []apiComment `json:"comments"`
-		}
-		if err2 := json.Unmarshal(raw, &wrapped); err2 != nil {
-			return nil, fmt.Errorf("解析 Multica 评论列表失败: %w", err)
-		}
-		list = wrapped.Comments
+	list, err := unmarshalListOrWrapped[apiComment](raw, "comments")
+	if err != nil {
+		return nil, fmt.Errorf("解析 Multica 评论列表失败: %w", err)
 	}
 	out := make([]components.OrchestratorIssueComment, 0, len(list))
 	for _, cm := range list {
@@ -977,7 +934,7 @@ func (c *Client) ReplyIssue(ctx context.Context, req components.OrchestratorRepl
 			if nm, ok := agentMap[iss.AssigneeID]; ok {
 				agentID, agentName = iss.AssigneeID, nm
 			} else if strings.EqualFold(iss.AssigneeType, "agent") {
-				agentID, agentName = iss.AssigneeID, nonEmptyStr(req.AgentName, iss.AssigneeID)
+				agentID, agentName = iss.AssigneeID, textutil.NonEmpty(req.AgentName, iss.AssigneeID)
 			}
 		}
 		if agentID == "" && strings.TrimSpace(req.AgentName) != "" {
@@ -1000,18 +957,9 @@ func (c *Client) ReplyIssue(ctx context.Context, req components.OrchestratorRepl
 	if err := c.postJSON(ctx, "/api/issues/"+url.PathEscape(iss.ID)+"/comments", ws.ID, commentPayload, &rawResp); err != nil {
 		return components.OrchestratorReplyResult{}, err
 	}
-	var created apiComment
-	_ = json.Unmarshal(rawResp, &created)
-	if created.ID == "" {
-		var wrapped struct {
-			Comment apiComment `json:"comment"`
-		}
-		if json.Unmarshal(rawResp, &wrapped) == nil && wrapped.Comment.ID != "" {
-			created = wrapped.Comment
-		}
-	}
+	created := unmarshalObjectOrWrapped(rawResp, "comment", func(v apiComment) bool { return v.ID == "" })
 
-	finalStatus := nonEmptyStr(iss.StatusName, iss.Status)
+	finalStatus := textutil.NonEmpty(iss.StatusName, iss.Status)
 	statusChanged := false
 	if req.Resume && strings.EqualFold(strings.TrimSpace(iss.Status), "blocked") {
 		if uerr := c.putJSON(ctx, "/api/issues/"+url.PathEscape(iss.ID), ws.ID, map[string]any{"status": "todo"}, nil); uerr == nil {
@@ -1028,7 +976,7 @@ func (c *Client) ReplyIssue(ctx context.Context, req components.OrchestratorRepl
 		appURL = c.cfg.BaseURL
 	}
 	webURL := ""
-	wsSlug := nonEmptyStr(ws.Slug, ws.Name)
+	wsSlug := textutil.NonEmpty(ws.Slug, ws.Name)
 	if appURL != "" && wsSlug != "" && iss.ID != "" {
 		webURL = fmt.Sprintf("%s/%s/issues/%s", appURL, url.PathEscape(wsSlug), url.PathEscape(iss.ID))
 	}
@@ -1036,9 +984,9 @@ func (c *Client) ReplyIssue(ctx context.Context, req components.OrchestratorRepl
 	return components.OrchestratorReplyResult{
 		Provider:        "multica",
 		WorkspaceID:     ws.ID,
-		WorkspaceName:   nonEmptyStr(ws.Name, ws.Slug),
+		WorkspaceName:   textutil.NonEmpty(ws.Name, ws.Slug),
 		ExternalIssueID: iss.ID,
-		ExternalKey:     nonEmptyStr(iss.Identifier, issueRef),
+		ExternalKey:     textutil.NonEmpty(iss.Identifier, issueRef),
 		CommentID:       created.ID,
 		IssueStatus:     finalStatus,
 		StatusChanged:   statusChanged,
@@ -1067,13 +1015,6 @@ func resolveOptionID(m map[string]string, query string) (string, string) {
 		}
 	}
 	return "", ""
-}
-
-func nonEmptyStr(a, b string) string {
-	if strings.TrimSpace(a) != "" {
-		return strings.TrimSpace(a)
-	}
-	return strings.TrimSpace(b)
 }
 
 func filterWorkspaces(all []apiWorkspace, allow []string) []apiWorkspace {
@@ -1150,27 +1091,12 @@ func extractRunResultSummary(raw json.RawMessage) string {
 	return ""
 }
 
-func firstValidTime(vals ...string) time.Time {
-	for _, raw := range vals {
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			continue
-		}
-		for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05"} {
-			if t, err := time.Parse(layout, raw); err == nil {
-				return t.UTC()
-			}
-		}
-	}
-	return time.Time{}
-}
-
 func issueWithinWindow(iss apiIssue, cutoff time.Time) bool {
 	st := strings.ToLower(strings.TrimSpace(iss.Status))
 	if st == "in_progress" || st == "in_review" {
 		return true
 	}
-	t := firstValidTime(iss.LastActivityAt, iss.UpdatedAt, iss.CreatedAt)
+	t := textutil.FirstValidTime(iss.LastActivityAt, iss.UpdatedAt, iss.CreatedAt)
 	if t.IsZero() {
 		return true
 	}
@@ -1178,21 +1104,10 @@ func issueWithinWindow(iss apiIssue, cutoff time.Time) bool {
 }
 
 func computeDurationSec(startedAt, completedAt string) int {
-	s := firstValidTime(startedAt)
-	e := firstValidTime(completedAt)
+	s := textutil.FirstValidTime(startedAt)
+	e := textutil.FirstValidTime(completedAt)
 	if s.IsZero() || e.IsZero() || e.Before(s) {
 		return 0
 	}
 	return int(e.Sub(s).Seconds())
-}
-
-func truncateRunes(s string, max int) string {
-	if max <= 0 {
-		return s
-	}
-	r := []rune(s)
-	if len(r) <= max {
-		return s
-	}
-	return string(r[:max]) + "…"
 }

@@ -221,7 +221,7 @@ function cloneConfig(cfg: AppConfig): AppConfig {
       debounce_minutes: 15,
       auto_create_deliverable_task: true,
       support_bucket_enabled: true,
-      support_bucket_title: '日常排查与临时支持',
+      support_bucket_title: 'Support & Triage',
       auto_ignore_noise: true,
       auto_update_task_status: true,
       llm_route: 'digest',
@@ -2099,7 +2099,7 @@ async function copySnippet(text: string, label: string) {
               <input
                 v-model="draft.auto_triage.support_bucket_title"
                 type="text"
-                placeholder="日常排查与临时支持"
+                placeholder="Support & Triage"
                 :disabled="!draft.auto_triage.enabled || !draft.auto_triage.support_bucket_enabled"
               />
             </label>

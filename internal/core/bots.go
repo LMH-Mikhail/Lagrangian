@@ -30,7 +30,7 @@ type BotRouteInput struct {
 	BotID     string            `json:"bot_id"`
 	Name      string            `json:"name"`
 	Role      string            `json:"role"`
-	EventKind string            `json:"event_kind"` // "inspection" | "nightly_digest" | "report" | "task_alert" | "inbound_command"
+	EventKind string            `json:"event_kind"` // "inspection" | "report" | "task_alert" | "inbound_command"
 	CronExpr  string            `json:"cron_expr"`
 	Filter    map[string]string `json:"filter"`
 	Enabled   *bool             `json:"enabled"`
@@ -54,7 +54,7 @@ func (s *Service) CreateBotInstance(ctx context.Context, in BotInstanceInput) (d
 	if name == "" {
 		return domain.BotInstance{}, fmt.Errorf("%w: 机器人名称不能为空", ErrValidation)
 	}
-	if driver != "wecom_aibot" && driver != "wecom_webhook" && driver != "wecom_app" && driver != "generic_webhook" {
+	if !bot.IsSupportedDriver(driver) {
 		return domain.BotInstance{}, fmt.Errorf("%w: 不支持的机器人驱动 %q", ErrValidation, in.Driver)
 	}
 	id := "bot-" + uuid.NewString()[:8]
@@ -104,7 +104,7 @@ func (s *Service) UpdateBotInstance(ctx context.Context, id string, in BotInstan
 			b.Name = n
 		}
 		if d := strings.ToLower(strings.TrimSpace(in.Driver)); d != "" {
-			if d != "wecom_aibot" && d != "wecom_webhook" && d != "wecom_app" && d != "generic_webhook" {
+			if !bot.IsSupportedDriver(d) {
 				return fmt.Errorf("%w: 不支持的机器人驱动 %q", ErrValidation, d)
 			}
 			b.Driver = d
@@ -281,7 +281,7 @@ func (s *Service) DeleteBotRoute(ctx context.Context, id string) error {
 }
 
 // TriggerBotRoute executes a single routing rule (manually or via Cron),
-// generates the appropriate payload (inspection / nightly_digest / report / task_alert),
+// generates the appropriate payload (inspection / report / task_alert),
 // enqueues into the matching bots' outboxes, and immediately flushes due items.
 func (s *Service) TriggerBotRoute(ctx context.Context, routeID string, dedupeSuffix string) ([]domain.OutboxMessage, error) {
 	store, _, err := s.requireStore()
@@ -304,8 +304,6 @@ func (s *Service) TriggerBotRoute(ctx context.Context, routeID string, dedupeSuf
 			_ = store.MarkBotRouteRan(ctx, r.ID, time.Now().UTC())
 			return nil, nil
 		}
-	case "nightly_digest":
-		title, contentMD = s.buildNightlyDigestMarkdown(ctx)
 	case "report":
 		subIDs := botRouteSubscribedReportConfigIDs(r)
 		var snap domain.ReportSnapshot
@@ -679,35 +677,11 @@ func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText s
 
 	_ = autoBoundOwner
 
-	// Only enable legacy zero-LLM Chinese phrase shortcuts when NO conversational LLM
-	// is configured, no custom system_prompt is set, and external_runner is not active.
-	// When an LLM is available, natural language flows directly into dynamic Tool Calling.
-	hasChatLLM := false
-	if routes, rerr := store.ListLLMRoutes(ctx); rerr == nil {
-		for _, r := range routes {
-			if r.Scenario != "bot" && r.Scenario != "chat" {
-				continue
-			}
-			for _, pid := range []string{r.ProfileID, r.FallbackProfileID} {
-				if strings.TrimSpace(pid) == "" {
-					continue
-				}
-				if p, perr := store.GetLLMProfile(ctx, pid); perr == nil && p.Enabled {
-					hasChatLLM = true
-					break
-				}
-			}
-			if hasChatLLM {
-				break
-			}
-		}
-	}
-	useChineseShortcuts := !hasChatLLM &&
-		strings.TrimSpace(b.Options["system_prompt"]) == "" &&
-		!strings.EqualFold(strings.TrimSpace(b.Options["conversation_mode"]), "external_runner")
+	// Deterministic slash-command fast paths; natural language flows directly into
+	// dynamic Tool Calling (runBotConversation) below.
 
 	// 1. Task list / status query
-	if text == "/tasks" || (useChineseShortcuts && (strings.HasPrefix(text, "我的任务") || strings.HasPrefix(text, "查任务") || text == "任务列表")) {
+	if text == "/tasks" {
 		res.Intent = "list_tasks"
 		tasks, _ := store.ListTasks(ctx, storage.TaskFilter{IncludeArchived: false})
 		if len(tasks) == 0 {
@@ -735,80 +709,64 @@ func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText s
 	}
 
 	// 2. Create task (requires task_entry role)
-	if useChineseShortcuts || strings.HasPrefix(text, "/new ") {
-		prefixes := []string{"/new"}
-		if useChineseShortcuts {
-			prefixes = append(prefixes, "新建任务", "创建任务", "新增任务")
+	if strings.HasPrefix(text, "/new ") || text == "/new" {
+		res.Intent = "create_task"
+		if !botHasAnyRole(b, "task_entry", "all") {
+			res.ReplyMD = fmt.Sprintf("当前机器人「%s」职责为 `%s`，未授予 `task_entry` 录入权限。", b.Name, strings.Join(b.Roles, ", "))
+			res.Handled = true
+			return res, nil
 		}
-		for _, prefix := range prefixes {
-			if strings.HasPrefix(text, prefix) {
-				res.Intent = "create_task"
-				if !botHasAnyRole(b, "task_entry", "all") {
-					res.ReplyMD = fmt.Sprintf("当前机器人「%s」职责为 `%s`，未授予 `task_entry` 录入权限。", b.Name, strings.Join(b.Roles, ", "))
-					res.Handled = true
-					return res, nil
-				}
-				title := strings.TrimSpace(strings.TrimLeft(strings.TrimPrefix(text, prefix), "：: "))
-				if title == "" {
-					res.ReplyMD = "请提供任务标题，例如：`/new 完成接口联调`"
-					res.Handled = true
-					return res, nil
-				}
-				t, err := s.CreateTask(ctx, CreateTaskInput{Title: title, Status: "in_progress", Priority: "medium"})
-				if err != nil {
-					return res, err
-				}
-				res.ReplyMD = fmt.Sprintf("已创建任务 **%s**（ID: `%s`，状态：`%s`）。", t.Title, t.ID, t.Status)
-				res.Handled = true
-				return res, nil
-			}
+		title := strings.TrimSpace(strings.TrimLeft(strings.TrimPrefix(text, "/new"), "：: "))
+		if title == "" {
+			res.ReplyMD = "请提供任务标题，例如：`/new 完成接口联调`"
+			res.Handled = true
+			return res, nil
 		}
+		t, err := s.CreateTask(ctx, CreateTaskInput{Title: title, Status: "in_progress", Priority: "medium"})
+		if err != nil {
+			return res, err
+		}
+		res.ReplyMD = fmt.Sprintf("已创建任务 **%s**（ID: `%s`，状态：`%s`）。", t.Title, t.ID, t.Status)
+		res.Handled = true
+		return res, nil
 	}
 
 	// 3. Log progress (requires task_entry role)
-	if useChineseShortcuts || strings.HasPrefix(text, "/progress ") {
-		prefixes := []string{"/progress"}
-		if useChineseShortcuts {
-			prefixes = append(prefixes, "记进展", "记录进展", "更新进展")
+	if strings.HasPrefix(text, "/progress ") || text == "/progress" {
+		res.Intent = "add_progress"
+		if !botHasAnyRole(b, "task_entry", "all") {
+			res.ReplyMD = fmt.Sprintf("当前机器人「%s」未授予 `task_entry` 权限，无法写入进展。", b.Name)
+			res.Handled = true
+			return res, nil
 		}
-		for _, prefix := range prefixes {
-			if strings.HasPrefix(text, prefix) {
-				res.Intent = "add_progress"
-				if !botHasAnyRole(b, "task_entry", "all") {
-					res.ReplyMD = fmt.Sprintf("当前机器人「%s」未授予 `task_entry` 权限，无法写入进展。", b.Name)
-					res.Handled = true
-					return res, nil
-				}
-				rest := strings.TrimSpace(strings.TrimLeft(strings.TrimPrefix(text, prefix), "：: "))
-				taskHint, body := splitFirstColon(rest)
-				if taskHint == "" || body == "" {
-					res.ReplyMD = "格式示例：`/progress 任务关键词：已完成接口联调`"
-					res.Handled = true
-					return res, nil
-				}
-				tasks, _ := store.ListTasks(ctx, storage.TaskFilter{Search: taskHint, IncludeArchived: false})
-				if len(tasks) == 0 {
-					res.ReplyMD = fmt.Sprintf("未找到匹配「%s」的未归档任务。", taskHint)
-					res.Handled = true
-					return res, nil
-				}
-				target := tasks[0]
-				if _, err := s.AddProgress(ctx, target.ID, AddProgressInput{
-					Title:  "机器人记录",
-					Body:   body,
-					Source: "bot:" + b.Name,
-				}); err != nil {
-					return res, err
-				}
-				res.ReplyMD = fmt.Sprintf("已为任务 **%s** 追加进展：%s", target.Title, body)
-				res.Handled = true
-				return res, nil
-			}
+		rest := strings.TrimSpace(strings.TrimLeft(strings.TrimPrefix(text, "/progress"), "：: "))
+		taskHint, body := splitFirstColon(rest)
+		if taskHint == "" || body == "" {
+			res.ReplyMD = "格式示例：`/progress 任务关键词：已完成接口联调`"
+			res.Handled = true
+			return res, nil
 		}
+		tasks, _ := store.ListTasks(ctx, storage.TaskFilter{Search: taskHint, IncludeArchived: false})
+		if len(tasks) == 0 {
+			res.ReplyMD = fmt.Sprintf("未找到匹配「%s」的未归档任务。", taskHint)
+			res.Handled = true
+			return res, nil
+		}
+		target := tasks[0]
+		if _, err := s.AddProgress(ctx, target.ID, AddProgressInput{
+			Title:  "机器人记录",
+			Body:   body,
+			Source: "bot:" + b.Name,
+		}); err != nil {
+			return res, err
+		}
+		res.ReplyMD = fmt.Sprintf("已为任务 **%s** 追加进展：%s", target.Title, body)
+		res.Handled = true
+		return res, nil
 	}
 
 	// 4. Inspection trigger (requires inspection role)
-	if text == "/inspect" || (useChineseShortcuts && (text == "立即巡检" || text == "工单巡检" || text == "巡检")) {
+	if text == "/inspect" {
 		res.Intent = "inspection"
 		if !botHasAnyRole(b, "inspection", "all") {
 			res.ReplyMD = fmt.Sprintf("当前机器人「%s」未授予 `inspection` 巡检职责。", b.Name)
@@ -823,7 +781,7 @@ func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText s
 	}
 
 	// 5. On-demand Report / Digest
-	if text == "/report" || text == "/weekly" || (useChineseShortcuts && (strings.Contains(text, "生成日报") || strings.Contains(text, "生成周报") || strings.Contains(text, "晚间小结"))) {
+	if text == "/report" || text == "/weekly" {
 		res.Intent = "report"
 		if !botHasAnyRole(b, "report", "digest", "all") {
 			res.ReplyMD = fmt.Sprintf("当前机器人「%s」未授予 `report` / `digest` 汇报职责。", b.Name)
@@ -831,7 +789,7 @@ func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText s
 			return res, nil
 		}
 		periodType := "daily"
-		if text == "/weekly" || strings.Contains(text, "周报") {
+		if text == "/weekly" {
 			periodType = "weekly"
 		}
 		var matchedCfgID string
@@ -869,69 +827,61 @@ func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText s
 	}
 
 	// 5.5 Enqueue autonomous task run (requires task_entry role)
-	if useChineseShortcuts || strings.HasPrefix(text, "/run") {
-		prefixes := []string{"/run"}
-		if useChineseShortcuts {
-			prefixes = append(prefixes, "自主执行", "加入执行队列", "派发任务")
+	if strings.HasPrefix(text, "/run ") || text == "/run" {
+		res.Intent = "enqueue_auto_run"
+		if !botHasAnyRole(b, "task_entry", "all") {
+			res.ReplyMD = fmt.Sprintf("当前机器人「%s」未授予 `task_entry` 权限，无法提交自主执行任务。", b.Name)
+			res.Handled = true
+			return res, nil
 		}
-		for _, prefix := range prefixes {
-			if strings.HasPrefix(text, prefix) {
-				res.Intent = "enqueue_auto_run"
-				if !botHasAnyRole(b, "task_entry", "all") {
-					res.ReplyMD = fmt.Sprintf("当前机器人「%s」未授予 `task_entry` 权限，无法提交自主执行任务。", b.Name)
-					res.Handled = true
-					return res, nil
-				}
-				rest := strings.TrimSpace(strings.TrimLeft(strings.TrimPrefix(text, prefix), "：: "))
-				parts := strings.Fields(rest)
-				if len(parts) == 0 {
-					var tplIDs []string
-					if tpls, terr := store.ListWorkflowTemplates(ctx); terr == nil {
-						for _, tpl := range tpls {
-							if tpl.Enabled {
-								tplIDs = append(tplIDs, tpl.ID)
-							}
-						}
+		rest := strings.TrimSpace(strings.TrimLeft(strings.TrimPrefix(text, "/run"), "：: "))
+		parts := strings.Fields(rest)
+		if len(parts) == 0 {
+			var tplIDs []string
+			if tpls, terr := store.ListWorkflowTemplates(ctx); terr == nil {
+				for _, tpl := range tpls {
+					if tpl.Enabled {
+						tplIDs = append(tplIDs, tpl.ID)
 					}
-					if len(tplIDs) == 0 {
-						tplIDs = []string{"feature"}
-					}
-					res.ReplyMD = fmt.Sprintf("格式示例：`/run 任务关键词 [%s]`", strings.Join(tplIDs, "|"))
-					res.Handled = true
-					return res, nil
 				}
-				taskHint := parts[0]
-				tplID := "feature"
-				if len(parts) >= 2 {
-					tplID = strings.ToLower(strings.TrimSpace(parts[1]))
-				}
-				tasks, _ := store.ListTasks(ctx, storage.TaskFilter{Search: taskHint, IncludeArchived: false})
-				if len(tasks) == 0 {
-					res.ReplyMD = fmt.Sprintf("未找到匹配「%s」的未归档任务。", taskHint)
-					res.Handled = true
-					return res, nil
-				}
-				target := tasks[0]
-				run, err := s.EnqueueAutoRun(ctx, EnqueueAutoRunInput{
-					TaskID:       target.ID,
-					TemplateID:   tplID,
-					ScheduleMode: "immediate",
-				})
-				if err != nil {
-					res.ReplyMD = fmt.Sprintf("自主执行入队失败：%v", err)
-					res.Handled = true
-					return res, nil
-				}
-				res.ReplyMD = fmt.Sprintf("已将任务 **%s** 加入自主执行队列（RunID: `%s` · 模板：`%s` · 模式：`%s` · 调度：`%s`）。",
-					target.Title, run.Run.ID, run.Run.TemplateID, run.Run.ExecutionMode, run.Run.ScheduleMode)
-				res.Handled = true
-				return res, nil
 			}
+			if len(tplIDs) == 0 {
+				tplIDs = []string{"feature"}
+			}
+			res.ReplyMD = fmt.Sprintf("格式示例：`/run 任务关键词 [%s]`", strings.Join(tplIDs, "|"))
+			res.Handled = true
+			return res, nil
 		}
+		taskHint := parts[0]
+		tplID := "feature"
+		if len(parts) >= 2 {
+			tplID = strings.ToLower(strings.TrimSpace(parts[1]))
+		}
+		tasks, _ := store.ListTasks(ctx, storage.TaskFilter{Search: taskHint, IncludeArchived: false})
+		if len(tasks) == 0 {
+			res.ReplyMD = fmt.Sprintf("未找到匹配「%s」的未归档任务。", taskHint)
+			res.Handled = true
+			return res, nil
+		}
+		target := tasks[0]
+		run, err := s.EnqueueAutoRun(ctx, EnqueueAutoRunInput{
+			TaskID:       target.ID,
+			TemplateID:   tplID,
+			ScheduleMode: "immediate",
+		})
+		if err != nil {
+			res.ReplyMD = fmt.Sprintf("自主执行入队失败：%v", err)
+			res.Handled = true
+			return res, nil
+		}
+		res.ReplyMD = fmt.Sprintf("已将任务 **%s** 加入自主执行队列（RunID: `%s` · 模板：`%s` · 模式：`%s` · 调度：`%s`）。",
+			target.Title, run.Run.ID, run.Run.TemplateID, run.Run.ExecutionMode, run.Run.ScheduleMode)
+		res.Handled = true
+		return res, nil
 	}
 
 	// 5.6 List / Answer / Cancel pending workflow decisions
-	if text == "/decisions" || (useChineseShortcuts && (text == "待决策" || text == "待确认" || text == "待决策问题")) {
+	if text == "/decisions" {
 		res.Intent = "list_decisions"
 		decs, err := s.ListAutoRunDecisions(ctx, "open", "", 30)
 		if err != nil {
@@ -1018,7 +968,7 @@ func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText s
 		return res, nil
 	}
 
-	// 5.65 Fast-path direct reply to external orchestrator issues (e.g. "回复 CLOUD-3680：..." or "/reply CLOUD-3680 ...")
+	// 5.65 Fast-path direct reply to external orchestrator issues (e.g. "回复 TASK-123：..." or "/reply TASK-123 ...")
 	if extRef, extMsg, extResume, ok := parseExternalRunQuickReply(text); ok {
 		if !canBotWriteTools(b) && strings.EqualFold(strings.TrimSpace(b.Options["tool_policy"]), "read_only") {
 			res.Intent = "reply_external_run"
@@ -1087,34 +1037,32 @@ func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText s
 		return res, nil
 	}
 
-	if useChineseShortcuts {
-		if code, matched := parseChineseConfirmAction(text); matched {
-			pending, _ := store.ListBotPendingActions(ctx, b.ID, normalizeBotSenderKey(sender), "pending", 5)
-			if len(pending) > 0 || code != "" {
-				res.Intent = "confirm_action"
-				_, replyMD, err := s.ConfirmBotPendingAction(ctx, b, sender, code)
-				if err != nil {
-					res.ReplyMD = "确认执行失败：" + err.Error()
-				} else {
-					res.ReplyMD = replyMD
-				}
-				res.Handled = true
-				return res, nil
+	if code, matched := parseChineseConfirmAction(text); matched {
+		pending, _ := store.ListBotPendingActions(ctx, b.ID, normalizeBotSenderKey(sender), "pending", 5)
+		if len(pending) > 0 || code != "" {
+			res.Intent = "confirm_action"
+			_, replyMD, err := s.ConfirmBotPendingAction(ctx, b, sender, code)
+			if err != nil {
+				res.ReplyMD = "确认执行失败：" + err.Error()
+			} else {
+				res.ReplyMD = replyMD
 			}
+			res.Handled = true
+			return res, nil
 		}
-		if code, matched := parseChineseCancelAction(text); matched {
-			pending, _ := store.ListBotPendingActions(ctx, b.ID, normalizeBotSenderKey(sender), "pending", 5)
-			if len(pending) > 0 || code != "" {
-				res.Intent = "cancel_action"
-				_, replyMD, err := s.CancelBotPendingAction(ctx, b, sender, code)
-				if err != nil {
-					res.ReplyMD = "取消操作失败：" + err.Error()
-				} else {
-					res.ReplyMD = replyMD
-				}
-				res.Handled = true
-				return res, nil
+	}
+	if code, matched := parseChineseCancelAction(text); matched {
+		pending, _ := store.ListBotPendingActions(ctx, b.ID, normalizeBotSenderKey(sender), "pending", 5)
+		if len(pending) > 0 || code != "" {
+			res.Intent = "cancel_action"
+			_, replyMD, err := s.CancelBotPendingAction(ctx, b, sender, code)
+			if err != nil {
+				res.ReplyMD = "取消操作失败：" + err.Error()
+			} else {
+				res.ReplyMD = replyMD
 			}
+			res.Handled = true
+			return res, nil
 		}
 	}
 
@@ -1196,8 +1144,12 @@ func (s *Service) StartBackgroundWorkers(ctx context.Context) {
 				go func() {
 					cycleCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 					defer cancel()
-					_, _ = s.RunAutoLinkCycle(cycleCtx)
-					_, _ = s.RunAutoTriageCycle(cycleCtx, false)
+					if _, err := s.RunAutoLinkCycle(cycleCtx); err != nil && !errors.Is(err, ErrNotSetup) {
+						log.Printf("[auto_link] periodic cycle error: %v", err)
+					}
+					if _, err := s.RunAutoTriageCycle(cycleCtx, false); err != nil && !errors.Is(err, ErrNotSetup) {
+						log.Printf("[auto_triage] periodic cycle error: %v", err)
+					}
 				}()
 			}
 		}
@@ -1212,8 +1164,12 @@ func (s *Service) StartBackgroundWorkers(ctx context.Context) {
 		case <-timer.C:
 			cycleCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 			defer cancel()
-			_, _ = s.RunAutoLinkCycle(cycleCtx)
-			_, _ = s.RunAutoTriageCycle(cycleCtx, false)
+			if _, err := s.RunAutoLinkCycle(cycleCtx); err != nil && !errors.Is(err, ErrNotSetup) {
+				log.Printf("[auto_link] warmup cycle error: %v", err)
+			}
+			if _, err := s.RunAutoTriageCycle(cycleCtx, false); err != nil && !errors.Is(err, ErrNotSetup) {
+				log.Printf("[auto_triage] warmup cycle error: %v", err)
+			}
 		}
 	}()
 }
@@ -1576,20 +1532,6 @@ func (s *Service) buildInspectionMarkdownDetailed(ctx context.Context, filter ma
 		b.WriteString("\n**⚠️ 远端巡检异常**\n" + strings.Join(remoteErrLines, "\n") + "\n")
 	}
 	return "例行巡检", strings.TrimSpace(b.String()), hasItems
-}
-
-func (s *Service) buildNightlyDigestMarkdown(ctx context.Context) (string, string) {
-	today := time.Now().Format("2006-01-02")
-	snap, err := s.GenerateReport(ctx, GenerateReportInput{
-		Title:       fmt.Sprintf("晚间工作小结（%s）", today),
-		PeriodStart: today,
-		PeriodEnd:   today,
-		Sources:     []string{"tasks", "commits", "agent_threads"},
-	})
-	if err != nil {
-		return "晚间工作小结", "生成晚间小结失败：" + err.Error()
-	}
-	return snap.Title, snap.RenderedMD
 }
 
 func (s *Service) buildBlockedTaskAlertMarkdown(ctx context.Context) (string, string) {
@@ -1961,7 +1903,7 @@ func botHasAnyRole(b domain.BotInstance, roles ...string) bool {
 
 func isValidBotEventKind(k string) bool {
 	switch k {
-	case "inspection", "nightly_digest", "report", "task_alert", "inbound_command":
+	case "inspection", "report", "task_alert", "inbound_command":
 		return true
 	default:
 		return false

@@ -708,19 +708,6 @@ func (s *Service) CodeHostBranches(ctx context.Context, connID, project, search 
 	return out, nil
 }
 
-// Backward-compatible wrappers delegating to unified CodeHost methods.
-func (s *Service) GitLabProjects(ctx context.Context, connID, search string) ([]components.CodeHostProject, error) {
-	return s.CodeHostProjects(ctx, connID, search)
-}
-
-func (s *Service) GitLabMergeRequests(ctx context.Context, connID, project, scope, state, search string) ([]components.MergeRequest, error) {
-	return s.CodeHostMergeRequests(ctx, connID, project, scope, state, search)
-}
-
-func (s *Service) GitLabRemoteCommits(ctx context.Context, connID, project, branch string) ([]components.RemoteCommit, error) {
-	return s.CodeHostRemoteCommits(ctx, connID, project, branch)
-}
-
 // --- IssueTracker Remote Queries & Local Followups ---
 
 type JiraIssueWithFollowup struct {

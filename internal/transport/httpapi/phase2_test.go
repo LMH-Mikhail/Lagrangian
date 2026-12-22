@@ -181,8 +181,8 @@ func TestPhase2GitLabJiraAndRemoteLinks(t *testing.T) {
 		t.Fatalf("gitlab test failed: %+v", testRes)
 	}
 
-	// Query GitLab remote commits for deleted branch -> verifies merged MR fallback + author filter
-	resp = doJSON(t, "GET", ts.URL+"/api/v1/integrations/connections/"+glConn.ID+"/gitlab/commits?project=team/core-api&branch=feat/deleted", "", nil)
+	// Query CodeHost remote commits for deleted branch -> verifies merged MR fallback + author filter
+	resp = doJSON(t, "GET", ts.URL+"/api/v1/integrations/connections/"+glConn.ID+"/codehost/commits?project=team/core-api&branch=feat/deleted", "", nil)
 	var cmPayload struct {
 		Commits []components.RemoteCommit `json:"commits"`
 	}

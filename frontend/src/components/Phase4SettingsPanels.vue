@@ -66,7 +66,6 @@ function roleLabel(key: string): string {
 function eventKindLabel(k: string): string {
   const m: Record<string, string> = {
     inspection: '例行巡检',
-    nightly_digest: '每日小结（旧版）',
     report: '订阅工作报告',
     task_alert: '阻塞告警',
   }
@@ -465,7 +464,6 @@ async function removeBot(b: BotInstance) {
 }
 
 function roleForEventKind(kind: string): string {
-  if (kind === 'nightly_digest') return 'digest'
   if (kind === 'report') return 'report'
   return 'inspection'
 }
@@ -1110,9 +1108,6 @@ async function runInboundTest() {
                   <option value="inspection">例行巡检（高频定时 · 任务 / 工单 / 待合并代码）</option>
                   <option value="task_alert">阻塞任务告警（高频定时 · 仅阻塞项）</option>
                   <option value="report">订阅工作报告（跟随报告模板定时 · 受核验阻断保护）</option>
-                  <option v-if="routeForm.event_kind === 'nightly_digest'" value="nightly_digest">
-                    每日工作小结（旧版，建议改用工作报告模板 + 订阅）
-                  </option>
                 </select>
               </label>
             </div>

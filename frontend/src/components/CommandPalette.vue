@@ -135,7 +135,7 @@ onUnmounted(() => {
             ref="inputEl"
             v-model="query"
             class="cp-input"
-            placeholder="输入任务标题、工单号（如 KDM-1735）、分支名、文档或对话关键词…"
+            placeholder="输入任务标题、工单号（如 PROJ-123）、分支名、文档或对话关键词…"
           />
           <span v-if="loading" class="muted" style="font-size: 12px">检索中…</span>
           <kbd class="cp-kbd">ESC</kbd>

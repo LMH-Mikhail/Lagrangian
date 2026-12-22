@@ -574,7 +574,7 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 	if len(hits) > 0 {
 		return "**知识库检索结果**\n" + kbCtx.String(), "knowledge_qa", nil
 	}
-	return "未匹配到固定指令，且当前尚未配置可用 LLM 模型路由。支持指令：`我的任务`、`新建任务 标题`、`记进展 任务：内容`、`立即巡检`、`生成日报`、`清空上下文`。", "fallback", nil
+	return "未匹配到固定指令，且当前尚未配置可用 LLM 模型路由。支持快捷指令：`/tasks`、`/new 标题`、`/progress 任务：内容`、`/inspect`、`/report`、`/clear`。", "fallback", nil
 }
 
 func (s *Service) runBotExternalRunner(ctx context.Context, b domain.BotInstance, sender string, history []domain.BotChatMessage, userText string) (string, error) {
@@ -911,7 +911,7 @@ func buildDynamicBotTools(b domain.BotInstance, hasIssueTracker, hasCodeHost, ha
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"issue_ref": map[string]any{"type": "string", "description": "可选，外部工单号（如 CLOUD-3680）或记录 ID，填写后额外返回该工单评论"},
+					"issue_ref": map[string]any{"type": "string", "description": "可选，外部工单号（如 TASK-123）或记录 ID，填写后额外返回该工单评论"},
 					"limit":     map[string]any{"type": "integer", "description": "返回条数上限，默认 10"},
 				},
 			},
@@ -923,7 +923,7 @@ func buildDynamicBotTools(b domain.BotInstance, hasIssueTracker, hasCodeHost, ha
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"issue_ref": map[string]any{"type": "string", "description": "外部工单号（如 CLOUD-3680）或外部执行记录 ID"},
+						"issue_ref": map[string]any{"type": "string", "description": "外部工单号（如 TASK-123）或外部执行记录 ID"},
 						"message":   map[string]any{"type": "string", "description": "要回传给外部编排任务的反馈正文"},
 						"resume":    map[string]any{"type": "boolean", "description": "是否唤醒负责 Agent 并解除 blocked 状态，默认 true；仅当用户明确要求「仅留言不重跑」时传 false"},
 					},

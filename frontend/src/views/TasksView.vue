@@ -3,11 +3,12 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { api, attachmentAccessURL, runFileAccessURL } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
 import MarkdownAttachmentPreview from '../components/MarkdownAttachmentPreview.vue'
+import TaskConfigModal from '../components/TaskConfigModal.vue'
+import TaskProgressModal from '../components/TaskProgressModal.vue'
 import TextAttachmentPreview from '../components/TextAttachmentPreview.vue'
 import { askConfirm } from '../utils/confirm'
 import { renderSafeMarkdown } from '../utils/markdown'
 import type {
-  AgentRunner,
   AppConfig,
   Attachment,
   BranchActionJob,
@@ -15,9 +16,7 @@ import type {
   CodeHostRemoteCommit,
   IntegrationConnection,
   ProgressEntry,
-  RunRepoTarget,
   Task,
-  TaskAutoScope,
   TaskDetail,
   TaskSubtask,
   TemplateLaunchContext,
@@ -132,7 +131,6 @@ const noticeMsg = ref('')
 
 const showNewTask = ref(false)
 const showTaskMetaModal = ref(false)
-const savingTaskMeta = ref(false)
 const autoLinkingTask = ref(false)
 const autoSyncingAll = ref(false)
 const digestingProgress = ref(false)
@@ -373,31 +371,8 @@ async function removeSubtaskItem(st: TaskSubtask) {
     errorMsg.value = err instanceof Error ? err.message : '删除子任务失败'
   }
 }
-const scopeTemplates = ref<WorkflowTemplate[]>([])
-const scopeRunners = ref<AgentRunner[]>([])
-const taskMetaDraft = reactive({
-  priority: 'medium' as Task['priority'],
-  due_date: '',
-  tagsText: '',
-  description: '',
-  next_action: '',
-  blocker: '',
-  resume_condition: '',
-  scopeEnabled: false,
-  scopePrefixesText: '',
-  scopeKeywordsText: '',
-  scopeActionMode: 'confirm_bot' as 'link_only' | 'confirm_bot' | 'auto_enqueue',
-  scopeTemplateId: 'bugfix',
-  scopeRunnerId: '',
-  scopeReposText: '',
-  scopeExtraContext: '',
-})
 const showProgressModal = ref(false)
-const savingProgress = ref(false)
-const editingProgressId = ref<string | null>(null)
-const editingProgressSource = ref<string>('')
-const existingEditAttachments = ref<Attachment[]>([])
-const removedAttachmentIds = ref<string[]>([])
+const editingProgressEntry = ref<ProgressEntry | null>(null)
 const showBindRepoModal = ref(false)
 const savingBindRepo = ref(false)
 
@@ -556,13 +531,6 @@ const newTask = reactive({
   next_action: '',
   tagsText: '',
 })
-
-const progressForm = reactive({
-  title: '',
-  body: '',
-  occurred_on: new Date().toISOString().slice(0, 10),
-})
-const pendingFiles = ref<File[]>([])
 
 const repoForm = reactive({
   workstation_id: '',
@@ -1108,133 +1076,24 @@ async function createTask() {
   }
 }
 
-function formatScopeRepos(repos?: RunRepoTarget[]): string {
-  if (!repos || repos.length === 0) return ''
-  return repos
-    .map((r) => {
-      const ref = (r.repo_path || r.repo_name || '').trim()
-      if (!ref) return ''
-      return r.base_branch?.trim() ? `${ref}@${r.base_branch.trim()}` : ref
-    })
-    .filter(Boolean)
-    .join('\n')
-}
-
-function parseScopeRepos(raw: string): RunRepoTarget[] {
-  const out: RunRepoTarget[] = []
-  for (const line of raw.split('\n')) {
-    const s = line.trim()
-    if (!s) continue
-    let repoRef = s
-    let baseBranch = ''
-    const at = s.lastIndexOf('@')
-    if (at > 0) {
-      repoRef = s.slice(0, at).trim()
-      baseBranch = s.slice(at + 1).trim()
-    }
-    if (!repoRef) continue
-    const matched = workspaceRepos.value.find(
-      (w) =>
-        w.name.toLowerCase() === repoRef.toLowerCase() ||
-        w.rel_path.toLowerCase() === repoRef.toLowerCase(),
-    )
-    out.push({
-      repo_name: matched?.name || repoRef.split('/').pop() || repoRef,
-      repo_path: matched?.rel_path || repoRef,
-      base_branch: baseBranch,
-    })
-  }
-  return out
-}
-
 function autoScopeActionLabel(mode?: string): string {
   if (mode === 'auto_enqueue') return '命中即自动入队'
   if (mode === 'link_only') return '仅自动归组'
-  return '企微确认后执行'
-}
-
-async function ensureScopeMetaOptions() {
-  try {
-    const [tplRes, runRes] = await Promise.all([
-      scopeTemplates.value.length ? Promise.resolve(null) : api.listWorkflowTemplates(),
-      scopeRunners.value.length ? Promise.resolve(null) : api.listAgentRunners(),
-    ])
-    if (tplRes) scopeTemplates.value = tplRes.templates || []
-    if (runRes) scopeRunners.value = runRes.runners || []
-  } catch {
-    // non-fatal; inputs remain editable
-  }
+  return '机器人确认后执行'
 }
 
 function openTaskMetaModal() {
   if (!detail.value) return
-  const t = detail.value.task
-  const sc = t.auto_scope
-  taskMetaDraft.priority = t.priority || 'medium'
-  taskMetaDraft.due_date = t.due_date || ''
-  taskMetaDraft.tagsText = (t.tags || []).join(', ')
-  taskMetaDraft.description = t.description || ''
-  taskMetaDraft.next_action = t.next_action || ''
-  taskMetaDraft.blocker = t.blocker || ''
-  taskMetaDraft.resume_condition = t.resume_condition || ''
-  taskMetaDraft.scopeEnabled = Boolean(sc?.enabled)
-  taskMetaDraft.scopePrefixesText = (sc?.issue_prefixes || []).join(', ')
-  taskMetaDraft.scopeKeywordsText = (sc?.title_keywords || []).join(', ')
-  taskMetaDraft.scopeActionMode =
-    sc?.action_mode === 'link_only' || sc?.action_mode === 'auto_enqueue'
-      ? sc.action_mode
-      : 'confirm_bot'
-  taskMetaDraft.scopeTemplateId = sc?.default_template_id || 'bugfix'
-  taskMetaDraft.scopeRunnerId = sc?.default_runner_id || ''
-  taskMetaDraft.scopeReposText = formatScopeRepos(sc?.default_repos)
-  taskMetaDraft.scopeExtraContext = sc?.extra_context || ''
   showTaskMetaModal.value = true
-  void ensureScopeMetaOptions()
 }
 
-async function saveTaskMetaModal() {
-  if (!detail.value) return
-  savingTaskMeta.value = true
-  errorMsg.value = ''
-  try {
-    const autoScope: TaskAutoScope = {
-      enabled: taskMetaDraft.scopeEnabled,
-      issue_prefixes: taskMetaDraft.scopePrefixesText
-        .split(/[,，\s]+/)
-        .map((s) => s.trim().toUpperCase())
-        .filter(Boolean),
-      title_keywords: taskMetaDraft.scopeKeywordsText
-        .split(/[,，]+/)
-        .map((s) => s.trim())
-        .filter(Boolean),
-      action_mode: taskMetaDraft.scopeActionMode,
-      default_template_id: taskMetaDraft.scopeTemplateId.trim(),
-      default_runner_id: taskMetaDraft.scopeRunnerId.trim(),
-      default_repos: parseScopeRepos(taskMetaDraft.scopeReposText),
-      extra_context: taskMetaDraft.scopeExtraContext.trim(),
-    }
-    await api.updateTask(detail.value.task.id, {
-      priority: taskMetaDraft.priority,
-      due_date: taskMetaDraft.due_date,
-      tags: taskMetaDraft.tagsText
-        .split(/[,，]/)
-        .map((s) => s.trim())
-        .filter(Boolean),
-      description: taskMetaDraft.description,
-      next_action: taskMetaDraft.next_action,
-      blocker: taskMetaDraft.blocker,
-      resume_condition: taskMetaDraft.resume_condition,
-      auto_scope: autoScope,
-    })
-    showTaskMetaModal.value = false
-    noticeMsg.value = '任务配置与自动归集规则已保存。'
+async function onTaskConfigSaved(msg: string) {
+  showTaskMetaModal.value = false
+  noticeMsg.value = msg
+  if (detail.value) {
     await Promise.all([loadTasks(), loadDetail(detail.value.task.id)])
-    emit('changed')
-  } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : '保存任务配置失败'
-  } finally {
-    savingTaskMeta.value = false
   }
+  emit('changed')
 }
 
 async function runAutoLinkForCurrentTask() {
@@ -1279,7 +1138,7 @@ async function runAutoSyncAllTasks() {
     emit('changed')
     const parts: string[] = []
     if (res.jira_issues_triaged > 0) parts.push(`归组 ${res.jira_issues_triaged} 条新工单`)
-    if (res.bot_confirm_staged > 0) parts.push(`推送 ${res.bot_confirm_staged} 条企微确认`)
+    if (res.bot_confirm_staged > 0) parts.push(`推送 ${res.bot_confirm_staged} 条机器人确认`)
     if (res.auto_runs_enqueued > 0) parts.push(`自动入队 ${res.auto_runs_enqueued} 条`)
     if (res.auto_run_issues_linked > 0) parts.push(`反写 ${res.auto_run_issues_linked} 条执行工单`)
     if (res.auto_run_branches_bound > 0) parts.push(`反写 ${res.auto_run_branches_bound} 条执行分支`)
@@ -1305,53 +1164,28 @@ async function runAutoSyncAllTasks() {
 }
 
 function openProgressModal() {
-  editingProgressId.value = null
-  editingProgressSource.value = ''
-  existingEditAttachments.value = []
-  removedAttachmentIds.value = []
-  pendingFiles.value = []
-  progressForm.title = ''
-  progressForm.body = ''
-  progressForm.occurred_on = new Date().toISOString().slice(0, 10)
+  editingProgressEntry.value = null
   showProgressModal.value = true
 }
 
 function openEditProgressModal(p: ProgressEntry) {
-  editingProgressId.value = p.id
-  editingProgressSource.value = p.source || ''
-  progressForm.title = p.title || ''
-  progressForm.body = p.body || ''
-  progressForm.occurred_on = p.occurred_on || new Date().toISOString().slice(0, 10)
-  existingEditAttachments.value = [...(p.attachments || [])]
-  removedAttachmentIds.value = []
-  pendingFiles.value = []
+  editingProgressEntry.value = p
   showProgressModal.value = true
 }
 
 function closeProgressModal() {
   showProgressModal.value = false
-  editingProgressId.value = null
-  editingProgressSource.value = ''
-  existingEditAttachments.value = []
-  removedAttachmentIds.value = []
-  pendingFiles.value = []
+  editingProgressEntry.value = null
 }
 
-function toggleRemoveExistingAttachment(attId: string) {
-  const idx = removedAttachmentIds.value.indexOf(attId)
-  if (idx >= 0) {
-    removedAttachmentIds.value.splice(idx, 1)
-  } else {
-    removedAttachmentIds.value.push(attId)
+async function onProgressSaved(payload: { progressId: string; msg: string }) {
+  expandedProgressIds[payload.progressId] = true
+  closeProgressModal()
+  noticeMsg.value = payload.msg
+  if (detail.value) {
+    await Promise.all([loadTasks(), loadDetail(detail.value.task.id)])
   }
-}
-
-function isAttachmentMarkedRemoved(attId: string): boolean {
-  return removedAttachmentIds.value.includes(attId)
-}
-
-function removePendingFile(idx: number) {
-  pendingFiles.value.splice(idx, 1)
+  emit('changed')
 }
 
 function openBindRepoModal() {
@@ -1386,72 +1220,6 @@ async function removeCurrentTask() {
   selectedId.value = ''
   await loadTasks()
   emit('changed')
-}
-
-function onFileSelect(ev: Event) {
-  const input = ev.target as HTMLInputElement
-  if (input.files) {
-    pendingFiles.value.push(...Array.from(input.files))
-    input.value = ''
-  }
-}
-
-function onPasteProgress(ev: ClipboardEvent) {
-  const items = ev.clipboardData?.items
-  if (!items) return
-  for (const item of Array.from(items)) {
-    if (item.kind === 'file') {
-      const f = item.getAsFile()
-      if (f) pendingFiles.value.push(f)
-    }
-  }
-}
-
-async function submitProgress() {
-  if (!detail.value) return
-  if (!progressForm.title.trim() && !progressForm.body.trim()) {
-    errorMsg.value = '请填写进展标题或进展正文。'
-    return
-  }
-  savingProgress.value = true
-  errorMsg.value = ''
-  const taskId = detail.value.task.id
-  const editId = editingProgressId.value
-  try {
-    let targetProgressId: string
-    if (editId) {
-      await api.updateProgress(taskId, editId, {
-        title: progressForm.title,
-        body: progressForm.body,
-        occurred_on: progressForm.occurred_on,
-      })
-      for (const attId of removedAttachmentIds.value) {
-        await api.deleteAttachment(taskId, attId)
-      }
-      targetProgressId = editId
-    } else {
-      const entry = await api.addProgress(taskId, {
-        title: progressForm.title,
-        body: progressForm.body,
-        occurred_on: progressForm.occurred_on,
-      })
-      targetProgressId = entry.id
-    }
-    for (const f of pendingFiles.value) {
-      await api.uploadAttachment(taskId, f, targetProgressId)
-    }
-    expandedProgressIds[targetProgressId] = true
-    progressForm.title = ''
-    progressForm.body = ''
-    closeProgressModal()
-    noticeMsg.value = editId ? '工作进展已更新。' : '工作进展已保存。'
-    await Promise.all([loadTasks(), loadDetail(taskId)])
-    emit('changed')
-  } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : '保存进展失败'
-  } finally {
-    savingProgress.value = false
-  }
 }
 
 async function deleteProgress(progressId: string) {
@@ -3075,257 +2843,25 @@ async function unlinkAgentThread(threadId: string) {
       </div>
     </section>
 
-    <!-- Modal 1: Task Configuration Dialog -->
-    <div
-      v-if="showTaskMetaModal && detail"
-      class="form-modal-backdrop"
-      @click.self="showTaskMetaModal = false"
-    >
-      <div class="form-modal task-meta-modal stack">
-        <div class="row form-modal-head">
-          <div class="modal-title-group">
-            <strong class="modal-title-main">任务配置</strong>
-            <span class="modal-title-sub" :title="detail.task.title">{{ detail.task.title }}</span>
-          </div>
-          <button class="ghost" @click="showTaskMetaModal = false">关闭</button>
-        </div>
-        <div class="form-modal-body stack task-meta-body">
-          <!-- Section 1: Basic Info -->
-          <section class="modal-section stack">
-            <div class="modal-section-title">基础信息</div>
-            <div class="grid-3 modal-grid">
-              <label class="field">
-                <span>优先级</span>
-                <select v-model="taskMetaDraft.priority">
-                  <option value="low">低优先级</option>
-                  <option value="medium">中优先级</option>
-                  <option value="high">高优先级</option>
-                  <option value="urgent">紧急</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>截止日期</span>
-                <input v-model="taskMetaDraft.due_date" type="date" />
-              </label>
-              <label class="field">
-                <span>标签</span>
-                <input v-model="taskMetaDraft.tagsText" placeholder="逗号分隔" />
-              </label>
-            </div>
+    <!-- Modal 1: Task Configuration Dialog (Extracted Component) -->
+    <TaskConfigModal
+      :open="showTaskMetaModal"
+      :task="detail?.task || null"
+      :workspace-repos="workspaceRepos"
+      @close="showTaskMetaModal = false"
+      @saved="onTaskConfigSaved"
+      @error="(m) => (errorMsg = m)"
+    />
 
-            <label class="field">
-              <span>任务描述</span>
-              <textarea
-                v-model="taskMetaDraft.description"
-                rows="3"
-                placeholder="补充任务背景、目标或验收条件"
-              ></textarea>
-            </label>
-          </section>
-
-          <!-- Section 2: Next Action & Blocker -->
-          <section class="modal-section stack">
-            <div class="modal-section-title">推进与阻塞</div>
-            <label class="field">
-              <span>下一步行动</span>
-              <input v-model="taskMetaDraft.next_action" placeholder="明确接下来的推进计划或待办动作" />
-            </label>
-            <div class="grid-2 modal-grid">
-              <label class="field">
-                <span>阻塞项</span>
-                <input v-model="taskMetaDraft.blocker" placeholder="当前阻塞原因（无则留空）" />
-              </label>
-              <label class="field">
-                <span>恢复条件</span>
-                <input v-model="taskMetaDraft.resume_condition" placeholder="解除阻塞的前置条件" />
-              </label>
-            </div>
-          </section>
-
-          <!-- Section 3: Per-Task Auto-Triage & Auto-Dispatch Scope -->
-          <section class="auto-scope-box stack">
-            <div class="auto-scope-head">
-              <div class="auto-scope-info stack">
-                <strong class="auto-scope-title">外部工单自动归集与联动规则（专项范围）</strong>
-                <span class="muted auto-scope-desc">
-                  后台每 5 分钟扫描指派给本人的未关闭工单，命中后自动归入本任务。
-                </span>
-              </div>
-              <label
-                class="scope-toggle-pill"
-                :class="{ active: taskMetaDraft.scopeEnabled }"
-              >
-                <input v-model="taskMetaDraft.scopeEnabled" type="checkbox" style="width: auto" />
-                <span>启用自动归集</span>
-              </label>
-            </div>
-
-            <div v-if="taskMetaDraft.scopeEnabled" class="auto-scope-fields stack">
-              <div class="grid-2 modal-grid">
-                <label class="field">
-                  <span>工单项目前缀（逗号分隔）</span>
-                  <input v-model="taskMetaDraft.scopePrefixesText" placeholder="例如：PROJ, APP" />
-                </label>
-                <label class="field">
-                  <span>标题关键词（逗号分隔，任一命中）</span>
-                  <input v-model="taskMetaDraft.scopeKeywordsText" placeholder="例如：硬件中心, 电源" />
-                </label>
-              </div>
-
-              <label class="field">
-                <span>命中新工单后的动作</span>
-                <select v-model="taskMetaDraft.scopeActionMode">
-                  <option value="link_only">仅自动归组到本任务</option>
-                  <option value="confirm_bot">归组并推送机器人确认启动</option>
-                  <option value="auto_enqueue">归组并直接自动入队执行</option>
-                </select>
-              </label>
-
-              <div v-if="taskMetaDraft.scopeActionMode !== 'link_only'" class="stack" style="gap: 12px">
-                <div class="grid-2 modal-grid">
-                  <label class="field">
-                    <span>默认工作流模板</span>
-                    <select v-model="taskMetaDraft.scopeTemplateId">
-                      <option v-for="tpl in scopeTemplates" :key="tpl.id" :value="tpl.id">
-                        {{ tpl.name }} ({{ tpl.id }})
-                      </option>
-                      <option v-if="scopeTemplates.length === 0" value="bugfix">bugfix</option>
-                    </select>
-                  </label>
-                  <label class="field">
-                    <span>默认 AI 执行器（留空自动选择）</span>
-                    <select v-model="taskMetaDraft.scopeRunnerId">
-                      <option value="">自动选择首个已启用本地执行器</option>
-                      <option v-for="r in scopeRunners" :key="r.id" :value="r.id">
-                        {{ r.name }}
-                      </option>
-                    </select>
-                  </label>
-                </div>
-
-                <div class="grid-2 modal-grid">
-                  <label class="field">
-                    <span>默认关联仓库与基线分支（每行：仓库名@基线分支）</span>
-                    <textarea
-                      v-model="taskMetaDraft.scopeReposText"
-                      rows="2"
-                      placeholder="例如：&#10;backend-service@main&#10;frontend-web@main"
-                    ></textarea>
-                  </label>
-                  <label class="field">
-                    <span>默认需求补充说明（自动带入自动执行）</span>
-                    <textarea
-                      v-model="taskMetaDraft.scopeExtraContext"
-                      rows="2"
-                      placeholder="例如：测试环境地址、部署与复现说明…"
-                    ></textarea>
-                  </label>
-                </div>
-              </div>
-            </div>
-          </section>
-        </div>
-        <div class="row form-modal-foot">
-          <button class="ghost" @click="showTaskMetaModal = false">取消</button>
-          <button class="primary" :disabled="savingTaskMeta" @click="saveTaskMetaModal">
-            {{ savingTaskMeta ? '保存中…' : '保存配置' }}
-          </button>
-        </div>
-      </div>
-    </div>
-
-    <!-- Modal 2: Record Progress & Attachments Dialog -->
-    <div
-      v-if="showProgressModal && detail"
-      class="form-modal-backdrop"
-      @click.self="closeProgressModal"
-    >
-      <div class="form-modal stack" @paste="onPasteProgress">
-        <div class="row form-modal-head">
-          <strong>{{ editingProgressId ? '编辑工作进展与证据附件' : '记录工作进展与证据附件' }}</strong>
-          <button class="ghost" @click="closeProgressModal">关闭</button>
-        </div>
-        <div class="form-modal-body stack" style="gap: 12px">
-          <div
-            v-if="editingProgressId && (editingProgressSource === 'auto_sync' || editingProgressSource === 'auto_digest')"
-            class="edit-auto-hint"
-          >
-            保存后该条进展将转为「手动」记录，后续自动同步或定时 AI 提炼不会覆盖你的修改。
-          </div>
-          <div class="grid-2">
-            <label class="field">
-              <span>进展标题</span>
-              <input v-model="progressForm.title" placeholder="留空默认取正文首行" />
-            </label>
-            <label class="field">
-              <span>发生日期</span>
-              <input v-model="progressForm.occurred_on" type="date" />
-            </label>
-          </div>
-          <label class="field">
-            <span>进展正文</span>
-            <textarea
-              v-model="progressForm.body"
-              rows="8"
-              placeholder="记录进展正文，支持直接 Ctrl/Cmd+V 粘贴截图作为附件…"
-            ></textarea>
-          </label>
-          <div v-if="editingProgressId && existingEditAttachments.length" class="stack" style="gap: 6px">
-            <span class="muted" style="font-size: 12.5px">
-              已有附件（{{ existingEditAttachments.length - removedAttachmentIds.length }}/{{ existingEditAttachments.length }}）
-            </span>
-            <div class="row" style="flex-wrap: wrap; gap: 6px">
-              <span
-                v-for="a in existingEditAttachments"
-                :key="a.id"
-                class="badge"
-                :class="{ 'edit-att-removed': isAttachmentMarkedRemoved(a.id) }"
-              >
-                <span>{{ a.filename }}</span>
-                <button
-                  type="button"
-                  class="ghost"
-                  style="padding: 0 4px; font-size: 12px"
-                  @click="toggleRemoveExistingAttachment(a.id)"
-                >
-                  {{ isAttachmentMarkedRemoved(a.id) ? '撤销' : '×' }}
-                </button>
-              </span>
-            </div>
-          </div>
-          <div class="stack" style="gap: 8px">
-            <div class="row" style="gap: 10px; flex-wrap: wrap">
-              <label class="file-btn">
-                {{ editingProgressId ? '追加新附件（图片/HTML/文件）' : '选择附件（图片/HTML/文件）' }}
-                <input type="file" multiple hidden @change="onFileSelect" />
-              </label>
-              <span v-if="pendingFiles.length" class="muted" style="font-size: 12.5px">
-                待上传 {{ pendingFiles.length }} 个文件
-              </span>
-            </div>
-            <div v-if="pendingFiles.length" class="row" style="flex-wrap: wrap; gap: 6px">
-              <span v-for="(f, idx) in pendingFiles" :key="`${f.name}-${idx}`" class="badge">
-                {{ f.name }}
-                <button
-                  type="button"
-                  class="ghost"
-                  style="padding: 0 4px; font-size: 12px"
-                  @click="removePendingFile(idx)"
-                >
-                  ×
-                </button>
-              </span>
-            </div>
-          </div>
-        </div>
-        <div class="row form-modal-foot">
-          <button class="ghost" @click="closeProgressModal">取消</button>
-          <button class="primary" :disabled="savingProgress" @click="submitProgress">
-            {{ savingProgress ? '保存中…' : editingProgressId ? '保存修改' : '保存进展' }}
-          </button>
-        </div>
-      </div>
-    </div>
+    <!-- Modal 2: Record Progress & Attachments Dialog (Extracted Component) -->
+    <TaskProgressModal
+      :open="showProgressModal"
+      :task-id="detail?.task.id || ''"
+      :editing-entry="editingProgressEntry"
+      @close="closeProgressModal"
+      @saved="onProgressSaved"
+      @error="(m) => (errorMsg = m)"
+    />
 
     <!-- Modal 3: Bind Repository & Branch Dialog -->
     <div

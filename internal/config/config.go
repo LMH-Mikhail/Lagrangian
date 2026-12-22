@@ -80,7 +80,7 @@ func DefaultAutoTriageConfig() AutoTriageConfig {
 		DebounceMinutes:           15,
 		AutoCreateDeliverableTask: true,
 		SupportBucketEnabled:      true,
-		SupportBucketTitle:        "日常排查与临时支持",
+		SupportBucketTitle:        "Support & Triage",
 		AutoIgnoreNoise:           true,
 		AutoUpdateTaskStatus:      true,
 		LLMRoute:                  "digest",
@@ -97,7 +97,7 @@ func (a *AutoTriageConfig) normalize() {
 	a.SupportBucketTaskID = strings.TrimSpace(a.SupportBucketTaskID)
 	a.SupportBucketTitle = strings.TrimSpace(a.SupportBucketTitle)
 	if a.SupportBucketTitle == "" {
-		a.SupportBucketTitle = "日常排查与临时支持"
+		a.SupportBucketTitle = "Support & Triage"
 	}
 	a.LLMRoute = strings.TrimSpace(a.LLMRoute)
 	if a.LLMRoute == "" {

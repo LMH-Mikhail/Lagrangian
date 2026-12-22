@@ -1,7 +1,10 @@
-package core
+// Package app wires concrete L2 component drivers into the global component
+// registries. Entrypoint binaries (lagrangian-server, lagrangian-mcp) and
+// integration tests import this package for side effects so L1 internal/core
+// remains decoupled from concrete vendor adapters.
+package app
 
 import (
-	// Register built-in L2 CodeHost, IssueTracker, and AgentSource drivers via init().
 	_ "github.com/lagrangian-dev/lagrangian/internal/components/agentsource/antigravity"
 	_ "github.com/lagrangian-dev/lagrangian/internal/components/agentsource/codex"
 	_ "github.com/lagrangian-dev/lagrangian/internal/components/codehost/github"

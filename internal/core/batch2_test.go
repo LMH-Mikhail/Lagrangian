@@ -25,8 +25,8 @@ func TestDeterministicSubtasksPruneBranchCoveredByMergeRequestAndCountOpenMR(t *
 	if _, err := store.CreateRepoBinding(ctx, domain.RepoBinding{
 		ID:         "rb-1",
 		TaskID:     task.ID,
-		RepoName:   "log-hub",
-		RepoPath:   "group/log-hub",
+		RepoName:   "demo-service",
+		RepoPath:   "group/demo-service",
 		BranchName: "feat/demo-branch",
 		CreatedAt:  now,
 	}); err != nil {
@@ -38,11 +38,11 @@ func TestDeterministicSubtasksPruneBranchCoveredByMergeRequestAndCountOpenMR(t *
 		t.Fatalf("SyncTaskDeterministicSubtasks #1: %v", err)
 	}
 	subs1, _ := store.ListTaskSubtasks(ctx, task.ID, false)
-	if len(subs1) != 1 || subs1[0].DedupKey != "branch:log-hub:feat/demo-branch" {
+	if len(subs1) != 1 || subs1[0].DedupKey != "branch:demo-service:feat/demo-branch" {
 		t.Fatalf("expected 1 branch subtask before MR, got %+v", subs1)
 	}
 
-	// Add an opened GitLab merge_request link on group/log-hub!42.
+	// Add an opened GitLab merge_request link on group/demo-service!42.
 	conn, err := store.CreateConnection(ctx, domain.IntegrationConnection{
 		ID:        "conn-gl",
 		Kind:      "code_host",
@@ -62,7 +62,7 @@ func TestDeterministicSubtasksPruneBranchCoveredByMergeRequestAndCountOpenMR(t *
 		TaskID:        task.ID,
 		ConnectionID:  conn.ID,
 		RemoteKind:    "merge_request",
-		RemoteKey:     "group/log-hub!42",
+		RemoteKey:     "group/demo-service!42",
 		Title:         "feat: demo",
 		RemoteState:   "opened",
 		StateCategory: "in_progress",
@@ -76,7 +76,7 @@ func TestDeterministicSubtasksPruneBranchCoveredByMergeRequestAndCountOpenMR(t *
 		t.Fatalf("SyncTaskDeterministicSubtasks #2: %v", err)
 	}
 	subs2, _ := store.ListTaskSubtasks(ctx, task.ID, false)
-	if len(subs2) != 1 || subs2[0].DedupKey != "mr:group/log-hub!42" || subs2[0].Status != "in_progress" {
+	if len(subs2) != 1 || subs2[0].DedupKey != "mr:group/demo-service!42" || subs2[0].Status != "in_progress" {
 		t.Fatalf("expected branch subtask pruned and replaced by mr subtask, got %+v", subs2)
 	}
 

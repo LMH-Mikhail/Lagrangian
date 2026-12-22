@@ -82,6 +82,22 @@ type SenderHub interface {
 	SendViaSession(ctx context.Context, botID, target, markdown string) (bool, error)
 }
 
+// SupportedDrivers returns the list of registered BotChannel driver identifiers.
+func SupportedDrivers() []string {
+	return []string{"wecom_aibot", "wecom_webhook", "wecom_app", "generic_webhook"}
+}
+
+// IsSupportedDriver reports whether driver is a registered BotChannel adapter.
+func IsSupportedDriver(driver string) bool {
+	d := strings.ToLower(strings.TrimSpace(driver))
+	for _, s := range SupportedDrivers() {
+		if s == d {
+			return true
+		}
+	}
+	return false
+}
+
 // NewChannel creates a concrete BotChannel adapter for instance + decrypted secret.
 func NewChannel(inst domain.BotInstance, secret string, hub SenderHub) (components.BotChannel, error) {
 	driver := strings.ToLower(strings.TrimSpace(inst.Driver))

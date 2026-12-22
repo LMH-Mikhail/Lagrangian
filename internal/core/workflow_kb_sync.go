@@ -61,9 +61,10 @@ type kbWorkflowTemplateFrontmatter struct {
 	Inputs             []domain.WorkflowInputField          `yaml:"inputs"`
 	PreflightChecks    []domain.WorkflowPreflightCheck      `yaml:"preflight_checks"`
 	Guardrails         domain.WorkflowGuardrails            `yaml:"guardrails"`
-	OutputContract     domain.WorkflowOutputContract        `yaml:"output_contract"`
-	MulticaDefaults    *domain.WorkflowOrchestratorDefaults `yaml:"multica_defaults"`
-	RunnerDefaults     *kbTemplateRunnerDefaults            `yaml:"runner_defaults"`
+	OutputContract       domain.WorkflowOutputContract        `yaml:"output_contract"`
+	OrchestratorDefaults *domain.WorkflowOrchestratorDefaults `yaml:"orchestrator_defaults"`
+	MulticaDefaults      *domain.WorkflowOrchestratorDefaults `yaml:"multica_defaults"`
+	RunnerDefaults       *kbTemplateRunnerDefaults            `yaml:"runner_defaults"`
 	// Optional top-level aliases for runner fields
 	WorkspaceMode  string   `yaml:"workspace_mode"`
 	DeliveryPolicy string   `yaml:"delivery_policy"`
@@ -137,31 +138,35 @@ func ParseKBWorkflowTemplateMarkdown(kbID, relPath, commitSHA, raw string) (doma
 	outContract.RequiredSections = cleanStrings(outContract.RequiredSections)
 	outContract.WritebackRules = strings.TrimSpace(outContract.WritebackRules)
 
-	var multicaDefs *domain.WorkflowOrchestratorDefaults
-	if fm.MulticaDefaults != nil {
-		md := *fm.MulticaDefaults
-		md.Workspace = strings.TrimSpace(md.Workspace)
-		md.Agent = strings.TrimSpace(md.Agent)
-		md.Project = strings.TrimSpace(md.Project)
-		md.Priority = strings.TrimSpace(md.Priority)
-		md.Status = strings.TrimSpace(md.Status)
-		md.TitleTemplate = strings.TrimSpace(md.TitleTemplate)
-		multicaDefs = &md
+	var orchDefs *domain.WorkflowOrchestratorDefaults
+	rawOrchDefs := fm.OrchestratorDefaults
+	if rawOrchDefs == nil {
+		rawOrchDefs = fm.MulticaDefaults
+	}
+	if rawOrchDefs != nil {
+		od := *rawOrchDefs
+		od.Workspace = strings.TrimSpace(od.Workspace)
+		od.Agent = strings.TrimSpace(od.Agent)
+		od.Project = strings.TrimSpace(od.Project)
+		od.Priority = strings.TrimSpace(od.Priority)
+		od.Status = strings.TrimSpace(od.Status)
+		od.TitleTemplate = strings.TrimSpace(od.TitleTemplate)
+		orchDefs = &od
 	}
 
 	titleTpl := strings.TrimSpace(fm.TitleTemplate)
-	if titleTpl == "" && multicaDefs != nil {
-		titleTpl = multicaDefs.TitleTemplate
+	if titleTpl == "" && orchDefs != nil {
+		titleTpl = orchDefs.TitleTemplate
 	}
 
 	spec := &domain.WorkflowTemplateContractSpec{
-		Targets:         targets,
-		TitleTemplate:   titleTpl,
-		Inputs:          inputs,
-		PreflightChecks: checks,
-		Guardrails:      guardrails,
-		OutputContract:  outContract,
-		MulticaDefaults: multicaDefs,
+		Targets:              targets,
+		TitleTemplate:        titleTpl,
+		Inputs:               inputs,
+		PreflightChecks:      checks,
+		Guardrails:           guardrails,
+		OutputContract:       outContract,
+		OrchestratorDefaults: orchDefs,
 	}
 
 	wsMode := "readonly"
@@ -308,24 +313,32 @@ func normalizeVerificationStatus(raw string) string {
 	}
 }
 
-func normalizeWorkflowTargets(in []string) []string {
-	allowed := map[string]bool{
-		"agent_direct":      true,
-		"multica":           true,
-		"lagrangian_runner": true,
+func normalizeWorkflowTarget(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "agent_direct":
+		return "agent_direct"
+	case "orchestrator", "external_orchestrator", "multica":
+		return "orchestrator"
+	case "lagrangian_runner":
+		return "lagrangian_runner"
+	default:
+		return ""
 	}
+}
+
+func normalizeWorkflowTargets(in []string) []string {
 	seen := map[string]bool{}
 	out := make([]string, 0, len(in))
 	for _, raw := range in {
-		t := strings.ToLower(strings.TrimSpace(raw))
-		if !allowed[t] || seen[t] {
+		t := normalizeWorkflowTarget(raw)
+		if t == "" || seen[t] {
 			continue
 		}
 		seen[t] = true
 		out = append(out, t)
 	}
 	if len(out) == 0 {
-		return []string{"agent_direct", "multica", "lagrangian_runner"}
+		return []string{"agent_direct", "orchestrator", "lagrangian_runner"}
 	}
 	return out
 }
@@ -551,7 +564,7 @@ func isBuiltinTemplateID(id string) bool {
 type WorkflowTemplateListOptions struct {
 	IncludeUnverified bool
 	IncludeHidden     bool
-	Target            string // optional: "agent_direct" | "multica" | "lagrangian_runner"
+	Target            string // optional: "agent_direct" | "orchestrator" | "lagrangian_runner" (legacy alias: "multica")
 }
 
 func (s *Service) ListWorkflowTemplatesWithOptions(ctx context.Context, opts WorkflowTemplateListOptions) ([]domain.WorkflowTemplate, error) {
@@ -591,12 +604,16 @@ func (s *Service) ListWorkflowTemplatesWithOptions(ctx context.Context, opts Wor
 }
 
 func templateSupportsTarget(tpl domain.WorkflowTemplate, target string) bool {
+	normTarget := normalizeWorkflowTarget(target)
+	if normTarget == "" {
+		return false
+	}
 	if tpl.ContractSpec == nil || len(tpl.ContractSpec.Targets) == 0 {
 		// Legacy manual/builtin templates default to lagrangian_runner & agent_direct.
-		return target == "lagrangian_runner" || target == "agent_direct"
+		return normTarget == "lagrangian_runner" || normTarget == "agent_direct"
 	}
 	for _, t := range tpl.ContractSpec.Targets {
-		if strings.EqualFold(strings.TrimSpace(t), target) {
+		if normalizeWorkflowTarget(t) == normTarget {
 			return true
 		}
 	}

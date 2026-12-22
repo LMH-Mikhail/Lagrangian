@@ -19,14 +19,10 @@ func (s *Server) registerPhase2Routes() {
 	s.mux.HandleFunc("POST /api/v1/integrations/connections/{id}/test", s.auth(s.handleTestConnection))
 
 	// CodeHost (GitLab / GitHub) & Jira live remote queries
-	s.mux.HandleFunc("GET /api/v1/integrations/connections/{id}/codehost/projects", s.auth(s.handleGitLabProjects))
+	s.mux.HandleFunc("GET /api/v1/integrations/connections/{id}/codehost/projects", s.auth(s.handleCodeHostProjects))
 	s.mux.HandleFunc("GET /api/v1/integrations/connections/{id}/codehost/branches", s.auth(s.handleCodeHostBranches))
-	s.mux.HandleFunc("GET /api/v1/integrations/connections/{id}/codehost/mrs", s.auth(s.handleGitLabMRs))
-	s.mux.HandleFunc("GET /api/v1/integrations/connections/{id}/codehost/commits", s.auth(s.handleGitLabCommits))
-	s.mux.HandleFunc("GET /api/v1/integrations/connections/{id}/gitlab/projects", s.auth(s.handleGitLabProjects))
-	s.mux.HandleFunc("GET /api/v1/integrations/connections/{id}/gitlab/branches", s.auth(s.handleCodeHostBranches))
-	s.mux.HandleFunc("GET /api/v1/integrations/connections/{id}/gitlab/mrs", s.auth(s.handleGitLabMRs))
-	s.mux.HandleFunc("GET /api/v1/integrations/connections/{id}/gitlab/commits", s.auth(s.handleGitLabCommits))
+	s.mux.HandleFunc("GET /api/v1/integrations/connections/{id}/codehost/mrs", s.auth(s.handleCodeHostMRs))
+	s.mux.HandleFunc("GET /api/v1/integrations/connections/{id}/codehost/commits", s.auth(s.handleCodeHostCommits))
 	s.mux.HandleFunc("GET /api/v1/integrations/connections/{id}/jira/issues", s.auth(s.handleJiraIssues))
 	s.mux.HandleFunc("GET /api/v1/integrations/issues/detail", s.auth(s.handleGetIssueDetail))
 
@@ -125,10 +121,10 @@ func (s *Server) handleTestConnection(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-// --- GitLab / Jira Query Handlers ---
+// --- CodeHost / IssueTracker Query Handlers ---
 
-func (s *Server) handleGitLabProjects(w http.ResponseWriter, r *http.Request) {
-	projects, err := s.svc.GitLabProjects(r.Context(), r.PathValue("id"), r.URL.Query().Get("q"))
+func (s *Server) handleCodeHostProjects(w http.ResponseWriter, r *http.Request) {
+	projects, err := s.svc.CodeHostProjects(r.Context(), r.PathValue("id"), r.URL.Query().Get("q"))
 	if err != nil {
 		handleServiceError(w, err)
 		return
@@ -136,9 +132,9 @@ func (s *Server) handleGitLabProjects(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"projects": projects})
 }
 
-func (s *Server) handleGitLabMRs(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleCodeHostMRs(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	mrs, err := s.svc.GitLabMergeRequests(
+	mrs, err := s.svc.CodeHostMergeRequests(
 		r.Context(),
 		r.PathValue("id"),
 		q.Get("project"),
@@ -153,9 +149,9 @@ func (s *Server) handleGitLabMRs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"merge_requests": mrs})
 }
 
-func (s *Server) handleGitLabCommits(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleCodeHostCommits(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	commits, err := s.svc.GitLabRemoteCommits(r.Context(), r.PathValue("id"), q.Get("project"), q.Get("branch"))
+	commits, err := s.svc.CodeHostRemoteCommits(r.Context(), r.PathValue("id"), q.Get("project"), q.Get("branch"))
 	if err != nil {
 		handleServiceError(w, err)
 		return

@@ -349,9 +349,9 @@ func (g *Gateway) ToolCatalog(allowWrite bool) []ToolSpec {
 		},
 		{
 			Name:        "lagrangian_list_workflow_templates",
-			Description: "列出已核验且可用的自动执行模板清单（含知识库同步的唯一真源模板、必填入参 Schema、前置检查、护栏与适用执行入口），供 Agent 直接执行、创建 Multica 任务或创建 Lagrangian 自动执行任务时复用",
+			Description: "列出已核验且可用的自动执行模板清单（含知识库同步的唯一真源模板、必填入参 Schema、前置检查、护栏与适用执行入口），供 Agent 直接执行、外部编排平台任务下发或 Lagrangian 自动执行复用",
 			InputSchema: objSchema(map[string]any{
-				"target":             propStr("可选：按执行入口过滤（agent_direct / multica / lagrangian_runner）"),
+				"target":             propStr("可选：按执行入口过滤（agent_direct / orchestrator / lagrangian_runner）"),
 				"include_unverified": propBool("可选：是否包含尚未核验的 draft 模板（默认 false，仅返回已核验可用模板）"),
 			}, nil),
 		},
@@ -360,7 +360,7 @@ func (g *Gateway) ToolCatalog(allowWrite bool) []ToolSpec {
 			Description: "校验指定自动执行模板的核验状态与必填入参，并输出标准化的五段式执行指令（入参表 + 前置就绪检查门禁 + 并发与轮次护栏 + 渲染后的流程正文 + 固定输出与回填契约）。缺参或未核验时直接返回逐字段校验错误",
 			InputSchema: objSchema(map[string]any{
 				"template_id":    propStr("模板 ID（来自 lagrangian_list_workflow_templates）"),
-				"target":         propStr("执行入口：agent_direct / multica / lagrangian_runner"),
+				"target":         propStr("执行入口：agent_direct / orchestrator / lagrangian_runner"),
 				"inputs":         map[string]any{"type": "object", "description": "模板输入参数键值对对象"},
 				"title_override": propStr("可选：自定义标题覆盖模板默认标题"),
 			}, []string{"template_id", "inputs"}),
@@ -377,7 +377,7 @@ func (g *Gateway) ToolCatalog(allowWrite bool) []ToolSpec {
 				"connection_id":  propStr("可选：外部编排连接 ID 或名称（留空默认第一个启用连接）"),
 				"workspace":      propStr("可选：目标工作区名称/Slug/ID（留空使用模板或连接默认）"),
 				"assignee_agent": propStr("可选：指派的 Agent 名称或 UUID（留空使用模板默认）"),
-				"parent_issue":   propStr("可选：父任务编号（如 CLOUD-287）或 UUID"),
+				"parent_issue":   propStr("可选：父任务编号（如 TASK-123）或 UUID"),
 				"project":        propStr("可选：项目名称或 UUID"),
 				"priority":       propStr("可选：优先级"),
 				"status":         propStr("可选：初始状态"),

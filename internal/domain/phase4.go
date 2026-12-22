@@ -163,7 +163,7 @@ type BotRoute struct {
 	BotID     string            `json:"bot_id"` // optional: empty routes to all enabled bots with matching Role
 	Name      string            `json:"name"`
 	Role      string            `json:"role"`
-	EventKind string            `json:"event_kind"` // "inspection" | "nightly_digest" | "report" | "task_alert" | "inbound_command"
+	EventKind string            `json:"event_kind"` // "inspection" | "report" | "task_alert" | "inbound_command"
 	CronExpr  string            `json:"cron_expr"`
 	Filter    map[string]string `json:"filter,omitempty"`
 	Enabled   bool              `json:"enabled"`

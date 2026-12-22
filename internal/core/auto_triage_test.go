@@ -293,7 +293,7 @@ func TestAutoTriageABCAndLiveSnapshotDebounce(t *testing.T) {
 	foundSupport := false
 	foundGamma := false
 	for _, tk := range tasks {
-		if tk.Title == "日常排查与临时支持" {
+		if tk.Title == "Support & Triage" {
 			foundSupport = true
 			sd, _ := svc.GetTaskDetail(ctx, tk.ID)
 			if len(sd.Subtasks) == 0 || sd.Subtasks[0].Category != "investigation" {

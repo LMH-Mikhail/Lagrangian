@@ -83,7 +83,7 @@ type WorkflowOutputContract struct {
 }
 
 // WorkflowOrchestratorDefaults carries optional neutral dispatch hints for
-// external orchestrators (e.g. Multica) declared inside a user's template file.
+// external orchestrators declared inside a user's template file.
 type WorkflowOrchestratorDefaults struct {
 	Workspace     string `json:"workspace,omitempty" yaml:"workspace,omitempty"`
 	Agent         string `json:"agent,omitempty" yaml:"agent,omitempty"`
@@ -96,17 +96,32 @@ type WorkflowOrchestratorDefaults struct {
 // WorkflowTemplateContractSpec stores the structured contract metadata parsed
 // from a knowledge-base workflow template (or configured on a template).
 type WorkflowTemplateContractSpec struct {
-	Targets          []string                      `json:"targets,omitempty" yaml:"targets,omitempty"` // "agent_direct" | "multica" | "lagrangian_runner"
-	TitleTemplate    string                        `json:"title_template,omitempty" yaml:"title_template,omitempty"`
-	Inputs           []WorkflowInputField          `json:"inputs,omitempty" yaml:"inputs,omitempty"`
-	PreflightChecks  []WorkflowPreflightCheck      `json:"preflight_checks,omitempty" yaml:"preflight_checks,omitempty"`
-	Guardrails       WorkflowGuardrails            `json:"guardrails,omitempty" yaml:"guardrails,omitempty"`
-	OutputContract   WorkflowOutputContract        `json:"output_contract,omitempty" yaml:"output_contract,omitempty"`
-	MulticaDefaults  *WorkflowOrchestratorDefaults `json:"multica_defaults,omitempty" yaml:"multica_defaults,omitempty"`
+	Targets              []string                      `json:"targets,omitempty" yaml:"targets,omitempty"` // "agent_direct" | "orchestrator" | "lagrangian_runner" (legacy alias: "multica")
+	TitleTemplate        string                        `json:"title_template,omitempty" yaml:"title_template,omitempty"`
+	Inputs               []WorkflowInputField          `json:"inputs,omitempty" yaml:"inputs,omitempty"`
+	PreflightChecks      []WorkflowPreflightCheck      `json:"preflight_checks,omitempty" yaml:"preflight_checks,omitempty"`
+	Guardrails           WorkflowGuardrails            `json:"guardrails,omitempty" yaml:"guardrails,omitempty"`
+	OutputContract       WorkflowOutputContract        `json:"output_contract,omitempty" yaml:"output_contract,omitempty"`
+	OrchestratorDefaults *WorkflowOrchestratorDefaults `json:"orchestrator_defaults,omitempty" yaml:"orchestrator_defaults,omitempty"`
+	// MulticaDefaults is retained as a backward-compatible alias for templates
+	// authored with the legacy `multica_defaults` YAML key.
+	MulticaDefaults *WorkflowOrchestratorDefaults `json:"multica_defaults,omitempty" yaml:"multica_defaults,omitempty"`
+}
+
+// EffectiveOrchestratorDefaults returns neutral OrchestratorDefaults with
+// fallback to legacy MulticaDefaults.
+func (s *WorkflowTemplateContractSpec) EffectiveOrchestratorDefaults() *WorkflowOrchestratorDefaults {
+	if s == nil {
+		return nil
+	}
+	if s.OrchestratorDefaults != nil {
+		return s.OrchestratorDefaults
+	}
+	return s.MulticaDefaults
 }
 
 // RenderedWorkflowSpec is the validated, deterministic output of rendering a
-// workflow template for any execution entry (Agent direct / Multica / Runner).
+// workflow template for any execution entry (Agent direct / External Orchestrator / Runner).
 type RenderedWorkflowSpec struct {
 	TemplateID         string                        `json:"template_id"`
 	TemplateName       string                        `json:"template_name"`
@@ -123,6 +138,7 @@ type RenderedWorkflowSpec struct {
 	RenderedSteps      []WorkflowStep                `json:"rendered_steps,omitempty"`
 	RenderedEdges      []WorkflowEdge                `json:"rendered_edges,omitempty"`
 	ConcurrencyLock    string                        `json:"concurrency_lock,omitempty"`
+	OrchestratorHints  *WorkflowOrchestratorDefaults `json:"orchestrator_hints,omitempty"`
 	MulticaHints       *WorkflowOrchestratorDefaults `json:"multica_hints,omitempty"`
 }
 

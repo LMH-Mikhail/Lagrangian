@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/lagrangian-dev/lagrangian/internal/components"
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
+	"github.com/lagrangian-dev/lagrangian/internal/platform/textutil"
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
@@ -491,7 +492,9 @@ func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriag
 		if ctx.Err() != nil {
 			break
 		}
-		_, _ = s.autoLinkTask(ctx, tid, true)
+		if _, err := s.autoLinkTask(ctx, tid, true); err != nil {
+			log.Printf("[auto_triage] backfill autoLinkTask(%s) failed: %v", tid, err)
+		}
 	}
 
 	// 5. Refresh deterministic subtasks (always) + debounced live state across active tasks
@@ -541,16 +544,7 @@ func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriag
 }
 
 func parseFlexibleTimestamp(raw string) (time.Time, bool) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return time.Time{}, false
-	}
-	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05", "2006-01-02"} {
-		if t, err := time.Parse(layout, s); err == nil {
-			return t, true
-		}
-	}
-	return time.Time{}, false
+	return textutil.ParseFlexibleTime(raw)
 }
 
 func parseMRProjectAndRef(rawID string) (projSlug, mrRef string) {
@@ -1013,7 +1007,7 @@ func (s *Service) resolveOrCreateSupportBucketTask(
 	}
 	bucketTitle := strings.TrimSpace(cfg.SupportBucketTitle)
 	if bucketTitle == "" {
-		bucketTitle = "日常排查与临时支持"
+		bucketTitle = "Support & Triage"
 	}
 	for _, t := range *activeTasks {
 		if strings.EqualFold(strings.TrimSpace(t.Title), bucketTitle) {
@@ -1134,8 +1128,5 @@ func (s *Service) classifyCandidatesWithLLM(
 }
 
 func nonEmpty(a, b string) string {
-	if strings.TrimSpace(a) != "" {
-		return strings.TrimSpace(a)
-	}
-	return strings.TrimSpace(b)
+	return textutil.NonEmpty(a, b)
 }

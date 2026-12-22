@@ -179,7 +179,7 @@ inputs:
 		TemplateID: "env-smoke",
 		Target:     "multica",
 		Inputs: map[string]any{
-			"env_url":      "http://10.0.0.1:8080",
+			"env_url":      "http://example.invalid:8080",
 			"plan_id":      "PLAN-1",
 			"module_scope": "告警中心",
 		},
@@ -190,7 +190,7 @@ inputs:
 	if rendered.Title != "告警中心 冒烟验证（计划 PLAN-1）" {
 		t.Fatalf("unexpected rendered title: %q", rendered.Title)
 	}
-	if rendered.ConcurrencyLock != "ui:http://10.0.0.1:8080" {
+	if rendered.ConcurrencyLock != "ui:http://example.invalid:8080" {
 		t.Fatalf("unexpected concurrency lock: %q", rendered.ConcurrencyLock)
 	}
 	for _, mustContain := range []string{
@@ -287,7 +287,7 @@ inputs:
 	dispRes, dispIssues, err := svc.DispatchWorkflowToOrchestrator(ctx, DispatchOrchestratorTaskRequest{
 		TemplateID: "env-smoke",
 		Inputs: map[string]any{
-			"env_url":      "http://10.0.0.1:8080",
+			"env_url":      "http://example.invalid:8080",
 			"plan_id":      "PLAN-1",
 			"module_scope": "告警中心",
 		},
@@ -436,7 +436,7 @@ runner_defaults:
 		t.Fatalf("expected edge YAML fields preserved, got %+v", savedTpl.Edges)
 	}
 
-	task, err := svc.CreateTask(ctx, CreateTaskInput{Title: "QDM 缺陷修复批次", Status: "in_progress"})
+	task, err := svc.CreateTask(ctx, CreateTaskInput{Title: "PROJ 缺陷修复批次", Status: "in_progress"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -475,8 +475,8 @@ runner_defaults:
 		},
 		BatchItems: []map[string]any{
 			{"issue_key": "DEMO-101"},
-			{"issue_key": "QDM-000", "defect_summary": "告警列表分页错乱"},
-			{"issue_key": "QDM-000", "defect_summary": "报告导出乱码"},
+			{"issue_key": "PROJ-000", "defect_summary": "告警列表分页错乱"},
+			{"issue_key": "PROJ-000", "defect_summary": "报告导出乱码"},
 		},
 	})
 	if err != nil || len(issues) != 0 {
@@ -488,10 +488,10 @@ runner_defaults:
 	if res.Items[0].Rendered.Title != "缺陷修复｜DEMO-101（基线 dev-4.2.0）" {
 		t.Fatalf("unexpected title for Jira item with omitted summary: %q", res.Items[0].Rendered.Title)
 	}
-	if res.Items[1].Rendered.Title != "缺陷修复｜QDM-000 告警列表分页错乱（基线 dev-4.2.0）" {
+	if res.Items[1].Rendered.Title != "缺陷修复｜PROJ-000 告警列表分页错乱（基线 dev-4.2.0）" {
 		t.Fatalf("unexpected title for -000 item 1: %q", res.Items[1].Rendered.Title)
 	}
-	if res.Items[2].Rendered.Title != "缺陷修复｜QDM-000 报告导出乱码（基线 dev-4.2.0）" {
+	if res.Items[2].Rendered.Title != "缺陷修复｜PROJ-000 报告导出乱码（基线 dev-4.2.0）" {
 		t.Fatalf("unexpected title for -000 item 2: %q", res.Items[2].Rendered.Title)
 	}
 	for i, it := range res.Items {
