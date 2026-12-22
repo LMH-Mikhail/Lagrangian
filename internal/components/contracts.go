@@ -328,6 +328,46 @@ type OrchestratorDispatchResult struct {
 	WebURL          string `json:"web_url,omitempty"`
 }
 
+// OrchestratorReplier is an optional AgentOrchestrator extension for platforms
+// that support reading issue comments, posting user feedback, and resuming
+// blocked/review issues from Lagrangian (e.g. via chat bots).
+type OrchestratorReplier interface {
+	ListIssueComments(ctx context.Context, workspace, issueID string) ([]OrchestratorIssueComment, error)
+	ReplyIssue(ctx context.Context, req OrchestratorReplyRequest) (OrchestratorReplyResult, error)
+}
+
+type OrchestratorIssueComment struct {
+	ID         string `json:"id"`
+	AuthorType string `json:"author_type"`
+	AuthorID   string `json:"author_id,omitempty"`
+	AuthorName string `json:"author_name,omitempty"`
+	Content    string `json:"content"`
+	CreatedAt  string `json:"created_at,omitempty"`
+}
+
+type OrchestratorReplyRequest struct {
+	Workspace     string `json:"workspace,omitempty"`
+	IssueID       string `json:"issue_id"`                 // UUID or external identifier (e.g. PROJ-123)
+	Content       string `json:"content"`                  // user feedback message
+	ParentComment string `json:"parent_comment,omitempty"` // optional parent comment ID
+	Resume        bool   `json:"resume"`                   // true: @mention assigned agent and unblock status if blocked
+	AgentName     string `json:"agent_name,omitempty"`     // optional fallback agent name
+	AppURL        string `json:"app_url,omitempty"`
+}
+
+type OrchestratorReplyResult struct {
+	Provider        string `json:"provider"`
+	WorkspaceID     string `json:"workspace_id"`
+	WorkspaceName   string `json:"workspace_name"`
+	ExternalIssueID string `json:"external_issue_id"`
+	ExternalKey     string `json:"external_key"`
+	CommentID       string `json:"comment_id"`
+	IssueStatus     string `json:"issue_status"`
+	StatusChanged   bool   `json:"status_changed"`
+	MentionedAgent  string `json:"mentioned_agent,omitempty"`
+	WebURL          string `json:"web_url,omitempty"`
+}
+
 type ExternalRunSyncOptions struct {
 	AppURL           string
 	Workspaces       []string

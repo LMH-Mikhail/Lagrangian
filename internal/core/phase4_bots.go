@@ -1018,6 +1018,48 @@ func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText s
 		return res, nil
 	}
 
+	// 5.65 Fast-path direct reply to external orchestrator issues (e.g. "回复 CLOUD-3680：..." or "/reply CLOUD-3680 ...")
+	if extRef, extMsg, extResume, ok := parseExternalRunQuickReply(text); ok {
+		if !canBotWriteTools(b) && strings.EqualFold(strings.TrimSpace(b.Options["tool_policy"]), "read_only") {
+			res.Intent = "reply_external_run"
+			res.ReplyMD = "当前机器人处于只读模式，无法向外部编排平台回传回复。"
+			res.Handled = true
+			return res, nil
+		}
+		replyRes, run, err := s.ReplyExternalRun(ctx, extRef, extMsg, extResume)
+		if err == nil {
+			res.Intent = "reply_external_run"
+			var extra []string
+			if replyRes.MentionedAgent != "" {
+				extra = append(extra, fmt.Sprintf("已 `@%s` 唤醒", replyRes.MentionedAgent))
+			}
+			if replyRes.StatusChanged {
+				extra = append(extra, fmt.Sprintf("状态已切换为 `%s`", replyRes.IssueStatus))
+			} else if !extResume {
+				extra = append(extra, "仅留言（未触发续跑）")
+			}
+			statusNote := ""
+			if len(extra) > 0 {
+				statusNote = "\n- 执行动作：" + strings.Join(extra, "，")
+			}
+			linkLine := ""
+			if u := nonEmpty(replyRes.WebURL, run.WebURL); u != "" {
+				linkLine = fmt.Sprintf("\n- 链接：[%s](%s)", replyRes.ExternalKey, u)
+			}
+			res.ReplyMD = fmt.Sprintf("已将反馈回传至 **%s** 工单 **`%s`**（%s）：\n- 评论内容：%s%s%s",
+				nonEmpty(replyRes.Provider, "外部编排"), replyRes.ExternalKey, run.Title, truncateRunes(extMsg, 300), statusNote, linkLine)
+			res.Handled = true
+			return res, nil
+		}
+		// Only intercept error if user explicitly used "/reply"; natural "回复 KEY..." falls through if KEY isn't a synced ExternalRun.
+		if strings.HasPrefix(text, "/reply") {
+			res.Intent = "reply_external_run"
+			res.ReplyMD = fmt.Sprintf("回传外部任务反馈失败：%v", err)
+			res.Handled = true
+			return res, nil
+		}
+	}
+
 	// 5.7 Two-phase confirmation fast-path for high-risk bot actions (/confirm, /cancel-action)
 	if strings.HasPrefix(text, "/confirm") {
 		res.Intent = "confirm_action"

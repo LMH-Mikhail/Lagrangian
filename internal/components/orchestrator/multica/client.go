@@ -33,6 +33,7 @@ type Client struct {
 
 var _ components.AgentOrchestrator = (*Client)(nil)
 var _ components.OrchestratorDispatcher = (*Client)(nil)
+var _ components.OrchestratorReplier = (*Client)(nil)
 
 func init() {
 	components.RegisterOrchestratorDriver(components.OrchestratorDriverSpec{
@@ -130,6 +131,7 @@ type apiIssue struct {
 	ParentIssueID  string `json:"parent_issue_id"`
 	ProjectID      string `json:"project_id"`
 	CreatorID      string `json:"creator_id"`
+	AssigneeType   string `json:"assignee_type"`
 	AssigneeID     string `json:"assignee_id"`
 	CreatedAt      string `json:"created_at"`
 	UpdatedAt      string `json:"updated_at"`
@@ -663,6 +665,14 @@ func (c *Client) getRaw(ctx context.Context, path, workspaceID string, query url
 }
 
 func (c *Client) postJSON(ctx context.Context, path, workspaceID string, payload any, dst any) error {
+	return c.doJSON(ctx, http.MethodPost, path, workspaceID, payload, dst)
+}
+
+func (c *Client) putJSON(ctx context.Context, path, workspaceID string, payload any, dst any) error {
+	return c.doJSON(ctx, http.MethodPut, path, workspaceID, payload, dst)
+}
+
+func (c *Client) doJSON(ctx context.Context, method, path, workspaceID string, payload any, dst any) error {
 	if c.cfg.BaseURL == "" {
 		return fmt.Errorf("Multica 服务地址不能为空")
 	}
@@ -670,7 +680,7 @@ func (c *Client) postJSON(ctx context.Context, path, workspaceID string, payload
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.BaseURL+path, bytes.NewReader(rawReq))
+	req, err := http.NewRequestWithContext(ctx, method, c.cfg.BaseURL+path, bytes.NewReader(rawReq))
 	if err != nil {
 		return err
 	}
@@ -698,7 +708,7 @@ func (c *Client) postJSON(ctx context.Context, path, workspaceID string, payload
 		if len(snippet) > 320 {
 			snippet = snippet[:320]
 		}
-		return fmt.Errorf("Multica API POST %s 返回 HTTP %d: %s", path, resp.StatusCode, snippet)
+		return fmt.Errorf("Multica API %s %s 返回 HTTP %d: %s", method, path, resp.StatusCode, snippet)
 	}
 	if dst != nil && len(bytes.TrimSpace(body)) > 0 {
 		if err := json.Unmarshal(body, dst); err != nil {
@@ -855,6 +865,184 @@ func (c *Client) CreateDispatchTask(ctx context.Context, req components.Orchestr
 		AgentName:       agentName,
 		ProjectName:     projectName,
 		ParentKey:       parentKey,
+		WebURL:          webURL,
+	}, nil
+}
+
+func (c *Client) resolveWorkspace(ctx context.Context, wsQuery string) (apiWorkspace, error) {
+	var allWorkspaces []apiWorkspace
+	if err := c.getJSON(ctx, "/api/workspaces", "", nil, &allWorkspaces); err != nil {
+		return apiWorkspace{}, fmt.Errorf("multica /api/workspaces: %w", err)
+	}
+	if len(allWorkspaces) == 0 {
+		return apiWorkspace{}, fmt.Errorf("未找到可用的 Multica 工作区")
+	}
+	q := strings.TrimSpace(wsQuery)
+	if q == "" {
+		return allWorkspaces[0], nil
+	}
+	matched := filterWorkspaces(allWorkspaces, []string{q})
+	if len(matched) == 0 {
+		return apiWorkspace{}, fmt.Errorf("未找到匹配的 Multica 工作区 %q", q)
+	}
+	return matched[0], nil
+}
+
+// ListIssueComments returns comments on a Multica issue ordered as returned by the API.
+func (c *Client) ListIssueComments(ctx context.Context, workspace, issueID string) ([]components.OrchestratorIssueComment, error) {
+	issueID = strings.TrimSpace(issueID)
+	if issueID == "" {
+		return nil, fmt.Errorf("Multica 工单 ID 不能为空")
+	}
+	ws, err := c.resolveWorkspace(ctx, workspace)
+	if err != nil {
+		return nil, err
+	}
+	agentMap := c.fetchAgentMap(ctx, ws.ID)
+	raw, err := c.getRaw(ctx, "/api/issues/"+url.PathEscape(issueID)+"/comments", ws.ID, nil)
+	if err != nil {
+		return nil, err
+	}
+	var list []apiComment
+	if err := json.Unmarshal(raw, &list); err != nil {
+		var wrapped struct {
+			Comments []apiComment `json:"comments"`
+		}
+		if err2 := json.Unmarshal(raw, &wrapped); err2 != nil {
+			return nil, fmt.Errorf("解析 Multica 评论列表失败: %w", err)
+		}
+		list = wrapped.Comments
+	}
+	out := make([]components.OrchestratorIssueComment, 0, len(list))
+	for _, cm := range list {
+		name := ""
+		if strings.EqualFold(cm.AuthorType, "agent") {
+			name = agentMap[cm.AuthorID]
+		}
+		out = append(out, components.OrchestratorIssueComment{
+			ID:         cm.ID,
+			AuthorType: cm.AuthorType,
+			AuthorID:   cm.AuthorID,
+			AuthorName: name,
+			Content:    strings.TrimSpace(cm.Content),
+			CreatedAt:  cm.CreatedAt,
+		})
+	}
+	return out, nil
+}
+
+// ReplyIssue posts user feedback as a comment on a Multica issue.
+// When req.Resume is true, it mentions the assigned agent via Multica's native
+// mention syntax ([@Agent](mention://agent/<id>)) so the agent wakes up, and
+// unblocks the issue status (blocked -> todo) AFTER posting the comment so the
+// resumed run always sees the new feedback.
+func (c *Client) ReplyIssue(ctx context.Context, req components.OrchestratorReplyRequest) (components.OrchestratorReplyResult, error) {
+	issueRef := strings.TrimSpace(req.IssueID)
+	content := strings.TrimSpace(req.Content)
+	if issueRef == "" {
+		return components.OrchestratorReplyResult{}, fmt.Errorf("Multica 工单标识不能为空")
+	}
+	if content == "" {
+		return components.OrchestratorReplyResult{}, fmt.Errorf("回复内容不能为空")
+	}
+
+	ws, err := c.resolveWorkspace(ctx, req.Workspace)
+	if err != nil {
+		return components.OrchestratorReplyResult{}, err
+	}
+
+	iss, err := c.getIssue(ctx, ws.ID, issueRef)
+	if err != nil || iss.ID == "" {
+		// Fallback: resolve by identifier via /api/issues list if caller passed identifier like PROJ-123
+		if list, lerr := c.listIssues(ctx, ws.ID, url.Values{"include_closed": {"true"}, "limit": {"200"}}); lerr == nil {
+			for _, cand := range list {
+				if strings.EqualFold(strings.TrimSpace(cand.Identifier), issueRef) || cand.ID == issueRef {
+					iss = cand
+					err = nil
+					break
+				}
+			}
+		}
+	}
+	if err != nil || iss.ID == "" {
+		return components.OrchestratorReplyResult{}, fmt.Errorf("未找到 Multica 工单 %q: %v", issueRef, err)
+	}
+
+	mentionedAgent := ""
+	finalContent := content
+	if req.Resume && !strings.Contains(finalContent, "mention://agent/") {
+		agentMap := c.fetchAgentMap(ctx, ws.ID)
+		var agentID, agentName string
+		if iss.AssigneeID != "" {
+			if nm, ok := agentMap[iss.AssigneeID]; ok {
+				agentID, agentName = iss.AssigneeID, nm
+			} else if strings.EqualFold(iss.AssigneeType, "agent") {
+				agentID, agentName = iss.AssigneeID, nonEmptyStr(req.AgentName, iss.AssigneeID)
+			}
+		}
+		if agentID == "" && strings.TrimSpace(req.AgentName) != "" {
+			agentID, agentName = resolveOptionID(agentMap, req.AgentName)
+		}
+		if agentID != "" && agentName != "" {
+			finalContent = fmt.Sprintf("[@%s](mention://agent/%s) %s", agentName, agentID, finalContent)
+			mentionedAgent = agentName
+		}
+	}
+
+	commentPayload := map[string]any{
+		"content": finalContent,
+	}
+	if pid := strings.TrimSpace(req.ParentComment); pid != "" {
+		commentPayload["parent_id"] = pid
+	}
+
+	var rawResp json.RawMessage
+	if err := c.postJSON(ctx, "/api/issues/"+url.PathEscape(iss.ID)+"/comments", ws.ID, commentPayload, &rawResp); err != nil {
+		return components.OrchestratorReplyResult{}, err
+	}
+	var created apiComment
+	_ = json.Unmarshal(rawResp, &created)
+	if created.ID == "" {
+		var wrapped struct {
+			Comment apiComment `json:"comment"`
+		}
+		if json.Unmarshal(rawResp, &wrapped) == nil && wrapped.Comment.ID != "" {
+			created = wrapped.Comment
+		}
+	}
+
+	finalStatus := nonEmptyStr(iss.StatusName, iss.Status)
+	statusChanged := false
+	if req.Resume && strings.EqualFold(strings.TrimSpace(iss.Status), "blocked") {
+		if uerr := c.putJSON(ctx, "/api/issues/"+url.PathEscape(iss.ID), ws.ID, map[string]any{"status": "todo"}, nil); uerr == nil {
+			finalStatus = "todo"
+			statusChanged = true
+		}
+	}
+
+	appURL := strings.TrimRight(strings.TrimSpace(req.AppURL), "/")
+	if appURL == "" && c.cfg.Options != nil {
+		appURL = strings.TrimRight(strings.TrimSpace(c.cfg.Options["app_url"]), "/")
+	}
+	if appURL == "" {
+		appURL = c.cfg.BaseURL
+	}
+	webURL := ""
+	wsSlug := nonEmptyStr(ws.Slug, ws.Name)
+	if appURL != "" && wsSlug != "" && iss.ID != "" {
+		webURL = fmt.Sprintf("%s/%s/issues/%s", appURL, url.PathEscape(wsSlug), url.PathEscape(iss.ID))
+	}
+
+	return components.OrchestratorReplyResult{
+		Provider:        "multica",
+		WorkspaceID:     ws.ID,
+		WorkspaceName:   nonEmptyStr(ws.Name, ws.Slug),
+		ExternalIssueID: iss.ID,
+		ExternalKey:     nonEmptyStr(iss.Identifier, issueRef),
+		CommentID:       created.ID,
+		IssueStatus:     finalStatus,
+		StatusChanged:   statusChanged,
+		MentionedAgent:  mentionedAgent,
 		WebURL:          webURL,
 	}, nil
 }

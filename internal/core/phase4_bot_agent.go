@@ -290,9 +290,10 @@ func isBotToolBatchParallelSafe(calls []components.ToolCall) bool {
 		"query_remote_commits":   true,
 		"list_repos":             true,
 		"browse_repo_code":       true,
-		"list_auto_runs":         true,
-		"get_auto_run_detail":    true,
-		"search_knowledge":       true,
+		"list_auto_runs":                      true,
+		"get_auto_run_detail":                 true,
+		"list_external_runs_needing_feedback": true,
+		"search_knowledge":                    true,
 	}
 	for _, tc := range calls {
 		if !readOnlyTools[tc.Name] {
@@ -321,6 +322,8 @@ func formatBotToolProgressLabel(toolName, rawArgs string) string {
 		"get_orbit_snapshot":                  "读取全局星轨态势",
 		"list_tasks":                          "查询任务台账",
 		"get_task_detail":                     "查看任务详情",
+		"list_external_runs_needing_feedback": "查询待反馈的外部编排任务",
+		"reply_external_run":                  "向外部编排任务回传反馈",
 		"create_task":                         "新建任务",
 		"update_task":                         "更新任务信息",
 		"add_task_progress":                   "追加任务进展",
@@ -434,6 +437,7 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 	kbs, _ := store.ListKnowledgeBases(ctx)
 	hasIssueTracker := false
 	hasCodeHost := false
+	hasOrchestrator := false
 	for _, c := range conns {
 		if !c.Enabled {
 			continue
@@ -444,16 +448,23 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 		if c.Kind == "code_host" {
 			hasCodeHost = true
 		}
+		if c.Kind == "agent_orchestrator" {
+			hasOrchestrator = true
+		}
 	}
 	hasKB := len(kbs) > 0
 	allowWrite := canBotWriteTools(b)
 	allowDecisionReply := !strings.EqualFold(strings.TrimSpace(b.Options["tool_policy"]), "read_only")
 	openDecisions, _ := store.ListAutoRunDecisions(ctx, "open", "", 20)
 	pendingActions, _ := store.ListBotPendingActions(ctx, b.ID, normalizeBotSenderKey(sender), "pending", 10)
+	var pendingExternalRuns []domain.ExternalRun
+	if hasOrchestrator {
+		pendingExternalRuns, _ = s.ListExternalRunsNeedingFeedback(ctx, 10)
+	}
 
 	enableAutoPickup := s.Config().Components.Runner.EnableAutoPickup
-	tools := buildDynamicBotTools(b, hasIssueTracker, hasCodeHost, hasKB, allowWrite, allowDecisionReply, enableAutoPickup)
-	sysPrompt := buildBotSystemPrompt(b, hasIssueTracker, hasCodeHost, hasKB, allowWrite, allowDecisionReply, enableAutoPickup, openDecisions, pendingActions)
+	tools := buildDynamicBotTools(b, hasIssueTracker, hasCodeHost, hasKB, hasOrchestrator, allowWrite, allowDecisionReply, enableAutoPickup)
+	sysPrompt := buildBotSystemPrompt(b, hasIssueTracker, hasCodeHost, hasKB, hasOrchestrator, allowWrite, allowDecisionReply, enableAutoPickup, openDecisions, pendingActions, pendingExternalRuns)
 
 	messages := filterBotConversationHistory(history, historyLimit)
 	messages = append(messages, components.ChatMessage{
@@ -613,7 +624,7 @@ func (s *Service) runBotExternalRunner(ctx context.Context, b domain.BotInstance
 	return cliProv.Generate(ctx, bld.String(), components.GenerateOptions{})
 }
 
-func buildBotSystemPrompt(b domain.BotInstance, hasIssueTracker, hasCodeHost, hasKB, allowWrite, allowDecisionReply, enableAutoPickup bool, openDecisions []domain.AutoRunDecision, pendingActions []domain.BotPendingAction) string {
+func buildBotSystemPrompt(b domain.BotInstance, hasIssueTracker, hasCodeHost, hasKB, hasOrchestrator, allowWrite, allowDecisionReply, enableAutoPickup bool, openDecisions []domain.AutoRunDecision, pendingActions []domain.BotPendingAction, pendingExternalRuns []domain.ExternalRun) string {
 	var parts []string
 	parts = append(parts,
 		"你是 Lagrangian 工程工作台的通用助手，通过工具获取真实实时数据并执行操作后再回答用户。",
@@ -635,6 +646,14 @@ func buildBotSystemPrompt(b domain.BotInstance, hasIssueTracker, hasCodeHost, ha
 	if hasCodeHost {
 		caps = append(caps, "代码托管（query_merge_requests 查 MR/PR、query_codehost_branches 搜远端分支、query_remote_commits 查远端提交）")
 	}
+	if hasOrchestrator {
+		orchCap := "外部编排平台（list_external_runs_needing_feedback 查受阻/失败/待验收外部任务与评论"
+		if allowWrite || allowDecisionReply {
+			orchCap += "、reply_external_run 直接将用户反馈回传评论并唤醒 Agent 续跑"
+		}
+		orchCap += "）"
+		caps = append(caps, orchCap)
+	}
 	caps = append(caps, "知识库（search_knowledge 检索；manage_knowledge 查库/目录/读全文/双向链接/同步/新建文档/覆写与删库）")
 	caps = append(caps, "工作报告与巡检（run_inspection 实时巡检、generate_report 按配置或自定义周期生成、manage_reports 管理配置/历史快照/推送）")
 	caps = append(caps, "AI 对话（manage_agent_threads 查/同步/忽略恢复/关联解绑任务）")
@@ -653,6 +672,17 @@ func buildBotSystemPrompt(b domain.BotInstance, hasIssueTracker, hasCodeHost, ha
 		}
 		parts = append(parts, strings.Join(dlines, "\n"))
 	}
+	if len(pendingExternalRuns) > 0 && (allowWrite || allowDecisionReply) {
+		var elines []string
+		elines = append(elines, "当前存在等待用户反馈或确认的外部编排任务（如用户回复了其中某项的处理意见，请直接调用 reply_external_run 将回复回传给对应工单；默认 resume=true 唤醒 Agent 并解除 blocked，仅当用户明确要求「仅留言/不重跑」时传 resume=false；切勿只口头回复而不调用工具）：")
+		for _, er := range pendingExternalRuns {
+			key := nonEmpty(er.ExternalKey, er.ExternalRunID)
+			_, reason := externalRunFeedbackReason(er)
+			summary := truncateRunes(strings.ReplaceAll(nonEmpty(er.ResultSummary, er.ErrorMessage), "\n", " "), 140)
+			elines = append(elines, fmt.Sprintf("- [%s] (%s · %s) %s | 摘要：%s", key, nonEmpty(er.Provider, "orchestrator"), reason, truncateRunes(er.Title, 80), summary))
+		}
+		parts = append(parts, strings.Join(elines, "\n"))
+	}
 	if len(pendingActions) > 0 && allowWrite {
 		var alines []string
 		alines = append(alines, "当前会话存在等待用户二次确认的高风险操作（若用户明确回复确认或取消，请立即调用 confirm_pending_action 或 cancel_pending_action，切勿只口头确认）：")
@@ -668,7 +698,7 @@ func buildBotSystemPrompt(b domain.BotInstance, hasIssueTracker, hasCodeHost, ha
 	return strings.Join(parts, "\n")
 }
 
-func buildDynamicBotTools(b domain.BotInstance, hasIssueTracker, hasCodeHost, hasKB, allowWrite, allowDecisionReply, enableAutoPickup bool) []components.ToolDefinition {
+func buildDynamicBotTools(b domain.BotInstance, hasIssueTracker, hasCodeHost, hasKB, hasOrchestrator, allowWrite, allowDecisionReply, enableAutoPickup bool) []components.ToolDefinition {
 	tools := []components.ToolDefinition{
 		{
 			Name:        "list_tasks",
@@ -872,6 +902,35 @@ func buildDynamicBotTools(b domain.BotInstance, hasIssueTracker, hasCodeHost, ha
 				},
 			},
 		)
+	}
+
+	if hasOrchestrator {
+		tools = append(tools, components.ToolDefinition{
+			Name:        "list_external_runs_needing_feedback",
+			Description: "查询外部编排平台（如 Multica）当前处于受阻（blocked）、失败（failed/timeout）或待验收（in_review）的任务列表；若传入 issue_ref 则同时读取该工单的最新评论线程。",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"issue_ref": map[string]any{"type": "string", "description": "可选，外部工单号（如 CLOUD-3680）或记录 ID，填写后额外返回该工单评论"},
+					"limit":     map[string]any{"type": "integer", "description": "返回条数上限，默认 10"},
+				},
+			},
+		})
+		if allowWrite || allowDecisionReply {
+			tools = append(tools, components.ToolDefinition{
+				Name:        "reply_external_run",
+				Description: "将用户反馈回传至外部编排平台（如 Multica）对应工单：写入评论，默认 @负责Agent 唤醒续跑并在原状态为 blocked 时解除阻塞切回 todo。",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"issue_ref": map[string]any{"type": "string", "description": "外部工单号（如 CLOUD-3680）或外部执行记录 ID"},
+						"message":   map[string]any{"type": "string", "description": "要回传给外部编排任务的反馈正文"},
+						"resume":    map[string]any{"type": "boolean", "description": "是否唤醒负责 Agent 并解除 blocked 状态，默认 true；仅当用户明确要求「仅留言不重跑」时传 false"},
+					},
+					"required": []string{"issue_ref", "message"},
+				},
+			})
+		}
 	}
 
 	tools = append(tools, buildBotTaskAndIssueTools(hasIssueTracker, hasCodeHost, allowWrite)...)
@@ -1346,6 +1405,76 @@ func (s *Service) executeBotTool(ctx context.Context, b domain.BotInstance, send
 			"task_title":  dec.TaskTitle,
 			"run_id":      detail.Run.ID,
 			"run_status":  detail.Run.Status,
+		})
+
+	case "list_external_runs_needing_feedback":
+		issueRef := strArg("issue_ref")
+		if issueRef != "" {
+			comments, run, err := s.ListExternalRunComments(ctx, issueRef)
+			if err != nil {
+				return toolErrJSON(err)
+			}
+			// Cap to most recent 10 comments for concise LLM context
+			if len(comments) > 10 {
+				comments = comments[len(comments)-10:]
+			}
+			return mustToolJSON(map[string]any{
+				"external_run": run,
+				"comments":     comments,
+			})
+		}
+		limit := 10
+		if v, ok := args["limit"].(float64); ok && int(v) > 0 && int(v) <= 30 {
+			limit = int(v)
+		}
+		runs, err := s.ListExternalRunsNeedingFeedback(ctx, limit)
+		if err != nil {
+			return toolErrJSON(err)
+		}
+		items := make([]map[string]any, 0, len(runs))
+		for _, r := range runs {
+			_, reason := externalRunFeedbackReason(r)
+			items = append(items, map[string]any{
+				"id":             r.ID,
+				"provider":       r.Provider,
+				"external_key":   r.ExternalKey,
+				"title":          r.Title,
+				"issue_status":   r.IssueStatus,
+				"run_status":     r.RunStatus,
+				"feedback_label": reason,
+				"agent_name":     r.AgentName,
+				"task_title":     r.TaskTitle,
+				"summary":        truncateRunes(nonEmpty(r.ResultSummary, r.ErrorMessage), 500),
+				"web_url":        r.WebURL,
+			})
+		}
+		return mustToolJSON(map[string]any{"count": len(items), "external_runs": items})
+
+	case "reply_external_run":
+		if !allowWrite && !allowDecisionReply {
+			return toolErrJSON(fmt.Errorf("当前机器人未开启回复权限（tool_policy=read_only）"))
+		}
+		issueRef := strArg("issue_ref")
+		message := strArg("message")
+		resume := true
+		if v, ok := args["resume"].(bool); ok {
+			resume = v
+		}
+		replyRes, run, err := s.ReplyExternalRun(ctx, issueRef, message, resume)
+		if err != nil {
+			return toolErrJSON(err)
+		}
+		return mustToolJSON(map[string]any{
+			"ok":              true,
+			"provider":        replyRes.Provider,
+			"external_key":    replyRes.ExternalKey,
+			"title":           run.Title,
+			"comment_id":      replyRes.CommentID,
+			"issue_status":    replyRes.IssueStatus,
+			"status_changed":  replyRes.StatusChanged,
+			"mentioned_agent": replyRes.MentionedAgent,
+			"resume":          resume,
+			"web_url":         nonEmpty(replyRes.WebURL, run.WebURL),
 		})
 
 	case "list_pending_actions":

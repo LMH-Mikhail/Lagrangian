@@ -322,10 +322,10 @@ func TestBotPhase1_TwoPhaseHighRiskConfirmationAndReadOnlyIsolation(t *testing.T
 	}
 
 	// Verify read_only tool catalog hides all write tools and hidden auto_pickup tools
-	roTools := buildDynamicBotTools(botRO, true, true, true, canBotWriteTools(botRO), false, false)
+	roTools := buildDynamicBotTools(botRO, true, true, true, true, canBotWriteTools(botRO), false, false)
 	for _, td := range roTools {
 		switch td.Name {
-		case "create_task", "update_task", "delete_task", "enqueue_auto_run", "cancel_auto_run", "preview_branch_action", "confirm_pending_action", "manage_pickup_rules":
+		case "create_task", "update_task", "delete_task", "enqueue_auto_run", "cancel_auto_run", "preview_branch_action", "confirm_pending_action", "manage_pickup_rules", "reply_external_run":
 			t.Fatalf("read_only bot must not expose write/hidden tool %q", td.Name)
 		}
 		if td.Name == "preflight_and_runner_health" {
@@ -339,7 +339,7 @@ func TestBotPhase1_TwoPhaseHighRiskConfirmationAndReadOnlyIsolation(t *testing.T
 		}
 	}
 	// Even with allowWrite=true, manage_pickup_rules stays hidden when enableAutoPickup=false
-	rwToolsHidden := buildDynamicBotTools(botRW, true, true, true, true, true, false)
+	rwToolsHidden := buildDynamicBotTools(botRW, true, true, true, true, true, true, false)
 	for _, td := range rwToolsHidden {
 		if td.Name == "manage_pickup_rules" {
 			t.Fatalf("rw bot must not expose manage_pickup_rules when enableAutoPickup=false")

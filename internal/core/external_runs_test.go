@@ -255,3 +255,217 @@ func TestResolveAutoLinkedTaskRejectsCrossProductScope(t *testing.T) {
 		t.Fatalf("expected version-mismatched run to remain unlinked, got %q", tid2)
 	}
 }
+
+
+func TestExternalRunFeedbackNotifyAndBotReply(t *testing.T) {
+	svc := setupAutoLinkTestService(t)
+	ctx := context.Background()
+	store, _, _ := svc.requireStore()
+
+	now := time.Now().UTC()
+	freshTS := now.Add(-10 * time.Minute).Format(time.RFC3339)
+	oldTS := now.Add(-12 * time.Hour).Format(time.RFC3339)
+
+	var (
+		issueStatus  = "blocked"
+		actionOrder  []string
+		postedBody   string
+		putStatus    string
+		commentCount int
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/me":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "u-1", "name": "Owner"})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/workspaces":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": "ws-1", "name": "cloud", "slug": "cloud", "issue_prefix": "PLAT"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/agents":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": "ag-1", "name": "auto-test"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/projects":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": "pr-1", "name": "Demo"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/issues":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"id":               "iss-fresh",
+					"workspace_id":     "ws-1",
+					"identifier":       "PLAT-501",
+					"title":            "Fresh blocked smoke run",
+					"status":           issueStatus,
+					"project_id":       "pr-1",
+					"assignee_type":    "agent",
+					"assignee_id":      "ag-1",
+					"updated_at":       freshTS,
+					"last_activity_at": freshTS,
+				},
+				{
+					"id":               "iss-old",
+					"workspace_id":     "ws-1",
+					"identifier":       "PLAT-400",
+					"title":            "Historical blocked run",
+					"status":           "blocked",
+					"project_id":       "pr-1",
+					"assignee_type":    "agent",
+					"assignee_id":      "ag-1",
+					"updated_at":       oldTS,
+					"last_activity_at": oldTS,
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/issues/iss-fresh/task-runs":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"id":           "run-fresh-1",
+					"issue_id":     "iss-fresh",
+					"agent_id":     "ag-1",
+					"status":       "completed",
+					"started_at":   freshTS,
+					"completed_at": freshTS,
+					"result":       map[string]any{"summary": "需要确认是否覆盖测试环境配置"},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/issues/iss-old/task-runs":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"id":           "run-old-1",
+					"issue_id":     "iss-old",
+					"agent_id":     "ag-1",
+					"status":       "completed",
+					"started_at":   oldTS,
+					"completed_at": oldTS,
+					"result":       map[string]any{"summary": "旧历史阻塞，不应刷屏"},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/issues/iss-fresh":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":            "iss-fresh",
+				"workspace_id":  "ws-1",
+				"identifier":    "PLAT-501",
+				"title":         "Fresh blocked smoke run",
+				"status":        issueStatus,
+				"assignee_type": "agent",
+				"assignee_id":   "ag-1",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/issues/iss-fresh/comments":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			postedBody, _ = body["content"].(string)
+			commentCount++
+			actionOrder = append(actionOrder, "post_comment")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":      "cm-900",
+				"content": postedBody,
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/issues/iss-fresh":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			putStatus, _ = body["status"].(string)
+			issueStatus = putStatus
+			actionOrder = append(actionOrder, "put_status")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":     "iss-fresh",
+				"status": issueStatus,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Seed an enabled bot so enqueueRunnerBotMessage writes to outbox
+	enabledTrue := true
+	bot, err := svc.CreateBotInstance(ctx, BotInstanceInput{
+		Name:    "TestFeedbackBot",
+		Driver:  "generic_webhook",
+		Roles:   []string{"report", "task_entry", "all"},
+		Enabled: &enabledTrue,
+		Options: map[string]string{},
+	})
+	if err != nil {
+		t.Fatalf("CreateBotInstance: %v", err)
+	}
+
+	if err := svc.secretStore.Set("conn_mc_fb", "mc-tok"); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := store.CreateConnection(ctx, domain.IntegrationConnection{
+		ID:        "conn-mc-fb",
+		Kind:      "agent_orchestrator",
+		Driver:    "multica",
+		Name:      "MockMultica",
+		BaseURL:   srv.URL,
+		AuthType:  "pat",
+		SecretRef: "conn_mc_fb",
+		Enabled:   true,
+	})
+	if err != nil {
+		t.Fatalf("CreateConnection: %v", err)
+	}
+
+	// 1) SyncExternalRuns notifies ONLY the fresh blocked run (PLAT-501), NOT historical PLAT-400
+	if _, err := svc.SyncExternalRuns(ctx, conn.ID); err != nil {
+		t.Fatalf("SyncExternalRuns: %v", err)
+	}
+	outbox, err := store.ListOutboxMessages(ctx, "", 20)
+	if err != nil {
+		t.Fatalf("ListOutboxMessages: %v", err)
+	}
+	fbCount := 0
+	for _, m := range outbox {
+		if strings.Contains(m.Title, "PLAT-400") {
+			t.Fatalf("historical blocked run PLAT-400 must not trigger bot notification: %+v", m)
+		}
+		if strings.Contains(m.Title, "PLAT-501") && strings.Contains(m.ContentMD, "回复 PLAT-501") {
+			fbCount++
+		}
+	}
+	if fbCount != 1 {
+		t.Fatalf("expected exactly 1 feedback notification for PLAT-501, got %d (outbox=%+v)", fbCount, outbox)
+	}
+
+	// 2) Re-syncing unchanged must not duplicate outbox notification
+	if _, err := svc.SyncExternalRuns(ctx, conn.ID); err != nil {
+		t.Fatalf("second SyncExternalRuns: %v", err)
+	}
+	outbox2, _ := store.ListOutboxMessages(ctx, "", 20)
+	if len(outbox2) != len(outbox) {
+		t.Fatalf("expected deduplicated outbox count %d, got %d", len(outbox), len(outbox2))
+	}
+
+	// 3) Quick-reply via bot posts comment with [@auto-test](mention://agent/ag-1) BEFORE PUT status=todo
+	cmdRes, err := svc.HandleBotInbound(ctx, bot.ID, "user-1", "回复 PLAT-501：使用标准命令重跑")
+	if err != nil || !cmdRes.Handled || cmdRes.Intent != "reply_external_run" {
+		t.Fatalf("expected quick reply handled, got res=%+v err=%v", cmdRes, err)
+	}
+	if !strings.Contains(postedBody, "[@auto-test](mention://agent/ag-1)") || !strings.Contains(postedBody, "使用标准命令重跑") {
+		t.Fatalf("unexpected posted comment content: %q", postedBody)
+	}
+	if putStatus != "todo" {
+		t.Fatalf("expected blocked issue status unblocked to todo, got %q", putStatus)
+	}
+	if len(actionOrder) != 2 || actionOrder[0] != "post_comment" || actionOrder[1] != "put_status" {
+		t.Fatalf("expected comment posted BEFORE status update, got %v", actionOrder)
+	}
+
+	// 4) comment-only reply ("仅留言") must NOT mention agent or change status
+	actionOrder = nil
+	postedBody = ""
+	putStatus = ""
+	issueStatus = "blocked"
+	cmdRes2, err := svc.HandleBotInbound(ctx, bot.ID, "user-1", "回复 PLAT-501：仅留言，先记一下原因")
+	if err != nil || !cmdRes2.Handled {
+		t.Fatalf("expected comment-only quick reply handled, got res=%+v err=%v", cmdRes2, err)
+	}
+	if strings.Contains(postedBody, "mention://agent/") || putStatus != "" {
+		t.Fatalf("comment-only reply must not mention agent or alter status: body=%q putStatus=%q", postedBody, putStatus)
+	}
+	if commentCount != 2 {
+		t.Fatalf("expected 2 total comments posted, got %d", commentCount)
+	}
+}

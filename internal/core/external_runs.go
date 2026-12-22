@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"regexp"
@@ -14,6 +16,66 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
+
+const externalRunFreshNotifyWindow = 2 * time.Hour
+
+// externalRunFeedbackReason reports whether an ExternalRun requires user attention
+// (blocked, failed/timeout, or in_review) and returns a human-readable label.
+func externalRunFeedbackReason(er domain.ExternalRun) (bool, string) {
+	ist := strings.ToLower(strings.TrimSpace(er.IssueStatus))
+	rst := strings.ToLower(strings.TrimSpace(er.RunStatus))
+	if ist == "blocked" {
+		return true, "受阻待处理"
+	}
+	if rst == "failed" || rst == "timeout" {
+		return true, "执行失败"
+	}
+	if ist == "in_review" {
+		return true, "待验收 / 待确认"
+	}
+	return false, ""
+}
+
+func externalRunFeedbackDigest(er domain.ExternalRun) string {
+	raw := strings.TrimSpace(er.ResultSummary) + "|" + strings.TrimSpace(er.ErrorMessage)
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:4])
+}
+
+func formatExternalRunFeedbackNotificationMD(er domain.ExternalRun, reason string) (string, string) {
+	key := nonEmpty(er.ExternalKey, er.ExternalRunID)
+	provider := nonEmpty(er.Provider, "外部编排")
+	title := fmt.Sprintf("外部任务需反馈 · %s（%s）", key, reason)
+
+	var lines []string
+	lines = append(lines, fmt.Sprintf("### %s 任务需要你的反馈（%s）", provider, reason), "")
+	if er.WebURL != "" {
+		lines = append(lines, fmt.Sprintf("- **外部工单**：[`%s`](%s) %s", key, er.WebURL, strings.TrimSpace(er.Title)))
+	} else {
+		lines = append(lines, fmt.Sprintf("- **外部工单**：`%s` %s", key, strings.TrimSpace(er.Title)))
+	}
+	if er.TaskTitle != "" {
+		lines = append(lines, fmt.Sprintf("- **关联任务**：%s", er.TaskTitle))
+	}
+	meta := fmt.Sprintf("工单状态 `%s` · 运行状态 `%s`", nonEmpty(er.IssueStatus, "unknown"), nonEmpty(er.RunStatus, "unknown"))
+	if er.AgentName != "" {
+		meta += fmt.Sprintf(" · Agent `%s`", er.AgentName)
+	}
+	lines = append(lines, "- **当前状态**："+meta)
+
+	summary := strings.TrimSpace(er.ResultSummary)
+	if summary == "" {
+		summary = strings.TrimSpace(er.ErrorMessage)
+	}
+	if summary != "" {
+		lines = append(lines, "", "**最新反馈 / 阻塞说明：**", truncateRunes(summary, 700))
+	}
+	lines = append(lines,
+		"",
+		fmt.Sprintf("回复 **`回复 %s：你的处理意见`** 即可直接回传至 %s 并唤醒续跑（若仅留言不触发续跑，请在内容中说明「仅留言」）。", key, provider),
+	)
+	return title, strings.Join(lines, "\n")
+}
 
 func (s *Service) buildOrchestrator(conn domain.IntegrationConnection) (components.AgentOrchestrator, error) {
 	spec, ok := components.GetOrchestratorDriver(conn.Driver)
@@ -123,6 +185,153 @@ func (s *Service) LinkExternalRunTask(ctx context.Context, runID, taskID string)
 	return store.LinkExternalRunTask(ctx, runID, taskID, "manual")
 }
 
+// ListExternalRunsNeedingFeedback returns recent external orchestrator runs
+// currently in blocked / failed / timeout / in_review states, deduplicated by
+// external issue so the latest run per issue is surfaced cleanly.
+func (s *Service) ListExternalRunsNeedingFeedback(ctx context.Context, limit int) ([]domain.ExternalRun, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 || limit > 50 {
+		limit = 15
+	}
+	runs, err := store.ListExternalRuns(ctx, storage.ExternalRunFilter{Limit: 120})
+	if err != nil {
+		return nil, err
+	}
+	cutoff := time.Now().UTC().AddDate(0, 0, -14)
+	seenIssue := map[string]bool{}
+	out := make([]domain.ExternalRun, 0, limit)
+	for _, er := range runs {
+		issueDedup := strings.ToLower(nonEmpty(er.ExternalIssueID, nonEmpty(er.ExternalKey, er.ID)))
+		if seenIssue[issueDedup] {
+			continue
+		}
+		seenIssue[issueDedup] = true
+		if needs, _ := externalRunFeedbackReason(er); !needs {
+			continue
+		}
+		if evTime, ok := parseFlexibleTimestamp(nonEmpty(er.CompletedAt, er.StartedAt)); ok && evTime.Before(cutoff) {
+			continue
+		}
+		out = append(out, er)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (s *Service) resolveExternalRunByRef(ctx context.Context, store *storage.Store, ref string) (domain.ExternalRun, error) {
+	q := strings.TrimSpace(ref)
+	if q == "" {
+		return domain.ExternalRun{}, fmt.Errorf("%w: 外部任务编号或 ID 不能为空", ErrValidation)
+	}
+	if er, err := store.GetExternalRun(ctx, q); err == nil {
+		return er, nil
+	}
+	runs, err := store.ListExternalRuns(ctx, storage.ExternalRunFilter{Limit: 200})
+	if err != nil {
+		return domain.ExternalRun{}, err
+	}
+	ql := strings.ToLower(q)
+	for _, er := range runs {
+		if strings.EqualFold(strings.TrimSpace(er.ExternalKey), q) ||
+			strings.EqualFold(strings.TrimSpace(er.ExternalIssueID), q) ||
+			strings.EqualFold(strings.TrimSpace(er.ExternalRunID), q) {
+			return er, nil
+		}
+	}
+	for _, er := range runs {
+		if strings.Contains(strings.ToLower(er.Title), ql) {
+			return er, nil
+		}
+	}
+	return domain.ExternalRun{}, fmt.Errorf("%w: 未找到匹配的外部编排任务 %q", storage.ErrNotFound, q)
+}
+
+// ListExternalRunComments reads the live comment thread for a synced external orchestrator issue.
+func (s *Service) ListExternalRunComments(ctx context.Context, ref string) ([]components.OrchestratorIssueComment, domain.ExternalRun, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return nil, domain.ExternalRun{}, err
+	}
+	run, err := s.resolveExternalRunByRef(ctx, store, ref)
+	if err != nil {
+		return nil, domain.ExternalRun{}, err
+	}
+	conn, err := store.GetConnection(ctx, run.ConnectionID)
+	if err != nil {
+		return nil, domain.ExternalRun{}, err
+	}
+	orch, err := s.buildOrchestrator(conn)
+	if err != nil {
+		return nil, domain.ExternalRun{}, err
+	}
+	replier, ok := orch.(components.OrchestratorReplier)
+	if !ok {
+		return nil, domain.ExternalRun{}, fmt.Errorf("%w: 外部编排驱动 %s 暂不支持读取评论", ErrValidation, conn.Driver)
+	}
+	comments, err := replier.ListIssueComments(ctx, run.WorkspaceName, nonEmpty(run.ExternalIssueID, run.ExternalKey))
+	return comments, run, err
+}
+
+// ReplyExternalRun sends user feedback back to an external orchestrator issue
+// (e.g. Multica) and optionally wakes the assigned agent and unblocks the issue.
+func (s *Service) ReplyExternalRun(ctx context.Context, ref, message string, resume bool) (components.OrchestratorReplyResult, domain.ExternalRun, error) {
+	store, _, err := s.requireStore()
+	if err != nil {
+		return components.OrchestratorReplyResult{}, domain.ExternalRun{}, err
+	}
+	msg := strings.TrimSpace(message)
+	if msg == "" {
+		return components.OrchestratorReplyResult{}, domain.ExternalRun{}, fmt.Errorf("%w: 回复内容不能为空", ErrValidation)
+	}
+	run, err := s.resolveExternalRunByRef(ctx, store, ref)
+	if err != nil {
+		return components.OrchestratorReplyResult{}, domain.ExternalRun{}, err
+	}
+	conn, err := store.GetConnection(ctx, run.ConnectionID)
+	if err != nil {
+		return components.OrchestratorReplyResult{}, domain.ExternalRun{}, err
+	}
+	orch, err := s.buildOrchestrator(conn)
+	if err != nil {
+		return components.OrchestratorReplyResult{}, domain.ExternalRun{}, err
+	}
+	replier, ok := orch.(components.OrchestratorReplier)
+	if !ok {
+		return components.OrchestratorReplyResult{}, domain.ExternalRun{}, fmt.Errorf("%w: 外部编排驱动 %s 暂不支持回传回复", ErrValidation, conn.Driver)
+	}
+	appURL := ""
+	if conn.Options != nil {
+		appURL = strings.TrimSpace(conn.Options["app_url"])
+	}
+	replyRes, err := replier.ReplyIssue(ctx, components.OrchestratorReplyRequest{
+		Workspace: run.WorkspaceName,
+		IssueID:   nonEmpty(run.ExternalIssueID, run.ExternalKey),
+		Content:   msg,
+		Resume:    resume,
+		AgentName: run.AgentName,
+		AppURL:    appURL,
+	})
+	if err != nil {
+		return components.OrchestratorReplyResult{}, run, err
+	}
+	if replyRes.StatusChanged && replyRes.IssueStatus != "" {
+		run.IssueStatus = replyRes.IssueStatus
+		run.SyncedAt = time.Now().UTC()
+		if updated, _, uerr := store.UpsertExternalRun(ctx, run); uerr == nil {
+			run = updated
+		}
+		if run.TaskID != "" {
+			_, _ = s.SyncTaskDeterministicSubtasks(ctx, run.TaskID)
+		}
+	}
+	return replyRes, run, nil
+}
+
 // SyncExternalRuns pulls runs from either a single agent_orchestrator connection
 // (when connectionID is set) or all enabled agent_orchestrator connections.
 func (s *Service) SyncExternalRuns(ctx context.Context, connectionID string) (domain.ExternalRunSyncResult, error) {
@@ -185,8 +394,18 @@ func (s *Service) SyncExternalRuns(ctx context.Context, connectionID string) (do
 		_, _ = store.UpdateConnection(ctx, conn)
 
 		res.Fetched += len(records)
+		existingRuns, _ := store.ListExternalRuns(ctx, storage.ExternalRunFilter{ConnectionID: conn.ID, Limit: 300})
+		prevByRunID := make(map[string]domain.ExternalRun, len(existingRuns))
+		for _, prev := range existingRuns {
+			if prev.ExternalRunID != "" {
+				prevByRunID[prev.ExternalRunID] = prev
+			}
+		}
+
 		dirtyTaskIDs := map[string]bool{}
+		cfg := s.Config()
 		for _, rec := range records {
+			prevRun, hadPrev := prevByRunID[rec.ExternalRunID]
 			taskID, linkSource := resolveAutoLinkedTask(ctx, store, activeTasks, rec)
 			saved, changed, uerr := store.UpsertExternalRun(ctx, domain.ExternalRun{
 				ConnectionID:    conn.ID,
@@ -222,6 +441,42 @@ func (s *Service) SyncExternalRuns(ctx context.Context, connectionID string) (do
 						res.AutoLinked++
 					}
 					dirtyTaskIDs[saved.TaskID] = true
+				}
+				if needsFeedback, reason := externalRunFeedbackReason(saved); needsFeedback {
+					shouldNotify := false
+					if hadPrev {
+						prevNeeds, _ := externalRunFeedbackReason(prevRun)
+						if !prevNeeds ||
+							!strings.EqualFold(prevRun.IssueStatus, saved.IssueStatus) ||
+							!strings.EqualFold(prevRun.RunStatus, saved.RunStatus) ||
+							(strings.TrimSpace(saved.ResultSummary) != "" && strings.TrimSpace(saved.ResultSummary) != strings.TrimSpace(prevRun.ResultSummary)) {
+							shouldNotify = true
+						}
+					} else {
+						// Brand-new synced run: notify only if recent so historical backlog never floods bots.
+						evTime, hasEvTime := parseFlexibleTimestamp(nonEmpty(saved.CompletedAt, saved.StartedAt))
+						if !hasEvTime || now.Sub(evTime) <= externalRunFreshNotifyWindow {
+							shouldNotify = true
+						}
+					}
+					if shouldNotify {
+						if saved.TaskID != "" && saved.TaskTitle == "" {
+							for _, tk := range activeTasks {
+								if tk.ID == saved.TaskID {
+									saved.TaskTitle = tk.Title
+									break
+								}
+							}
+						}
+						notifyTitle, notifyMD := formatExternalRunFeedbackNotificationMD(saved, reason)
+						dedupeKey := fmt.Sprintf("extrun_feedback:%s:%s:%s:%s",
+							nonEmpty(saved.ExternalRunID, saved.ID),
+							strings.ToLower(strings.TrimSpace(saved.IssueStatus)),
+							strings.ToLower(strings.TrimSpace(saved.RunStatus)),
+							externalRunFeedbackDigest(saved),
+						)
+						s.enqueueRunnerBotMessage(ctx, cfg, notifyTitle, notifyMD, dedupeKey)
+					}
 				}
 			}
 		}
@@ -600,4 +855,28 @@ func externalRunStatusLabel(st string) string {
 	default:
 		return "排队中"
 	}
+}
+
+
+var externalRunQuickReplyRe = regexp.MustCompile(`^(?:/reply|回复)\s+([A-Za-z][A-Za-z0-9_-]*-\d+|extrun-[a-zA-Z0-9]+)(?:\s*[:：]\s*|\s+)([\s\S]+)$`)
+
+func parseExternalRunQuickReply(text string) (ref, msg string, resume, ok bool) {
+	trimmed := strings.TrimSpace(text)
+	m := externalRunQuickReplyRe.FindStringSubmatch(trimmed)
+	if len(m) != 3 {
+		return "", "", false, false
+	}
+	ref = strings.TrimSpace(m[1])
+	msg = strings.TrimSpace(m[2])
+	if ref == "" || msg == "" {
+		return "", "", false, false
+	}
+	resume = true
+	for _, marker := range []string{"仅留言", "不重跑", "不唤醒", "不触发续跑"} {
+		if strings.Contains(msg, marker) {
+			resume = false
+			break
+		}
+	}
+	return ref, msg, resume, true
 }
