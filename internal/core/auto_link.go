@@ -966,7 +966,7 @@ func (s *Service) syncTaskRemoteCommits(
 	getCodeHostClient func(context.Context, domain.IntegrationConnection) (components.CodeHost, error),
 	periodic bool,
 ) (boundCount, upgradedCount int) {
-	if len(bindings) == 0 || len(remoteRepos) == 0 {
+	if len(remoteRepos) == 0 && len(connByID) == 0 {
 		return 0, 0
 	}
 

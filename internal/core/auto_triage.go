@@ -386,6 +386,12 @@ func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriag
 							}
 						}
 					case "create_deliverable":
+						// Already-merged MRs whose original task was archived must not spawn new in_progress tasks.
+						if strings.EqualFold(mr.State, "merged") || strings.EqualFold(mr.State, "closed") {
+							s.markAutoLinkSettled("triage_ignore:" + cid)
+							res.NoiseIgnored++
+							continue
+						}
 						if cfg.AutoTriage.AutoCreateDeliverableTask {
 							title := strings.TrimSpace(dec.NewTaskTitle)
 							if title == "" {
@@ -1101,7 +1107,8 @@ func (s *Service) classifyCandidatesWithLLM(
 1. 严格区分不同产品线与版本前缀，禁止跨产品线错配（例如产品A的问题绝不可挂到产品B任务下）。
 2. 能归入已有主任务时优先 link_existing；单条长对话同时处理多个主任务时，task_ids 可填多个。
 3. 无法归入已有主任务时：
-   - A类（有明确代码/文档/MR/工单交付）-> create_deliverable；
+   - A类（未合并 MR、活跃特性分支、有明确交付的对话）-> create_deliverable；
+   - 已合并的历史 MR（state=merged）若不属于任何当前活跃主任务（例如原任务已归档），必须返回 ignore_noise，严禁为已合并 MR 新建进行中任务；
    - B类（纯排查、故障分析、临时协助，无代码或工单交付）-> route_support_bucket；
    - C类（个人电脑/浏览器/工具账号故障、环境运维杂项、纯闲聊问答）-> ignore_noise。`)
 

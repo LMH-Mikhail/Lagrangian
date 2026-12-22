@@ -549,8 +549,16 @@ func TestAutoTriageMergedMRDeletedBranchAndOrphanFeatureBranch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateTask: %v", err)
 	}
+	// Separate task with zero RepoBindings to verify merged-MR commit backfill even when len(bindings) == 0
+	mergedOnlyTask, err := svc.CreateTask(ctx, CreateTaskInput{
+		Title:  "历史合并专项",
+		Status: "in_progress",
+	})
+	if err != nil {
+		t.Fatalf("CreateTask mergedOnlyTask: %v", err)
+	}
 
-	// Also seed a local-path binding on the same repo to verify storage.ListWorkspaceRepos bound_tasks enrichment fix
+	// Also seed a local-path binding on the first task to verify storage.ListWorkspaceRepos bound_tasks enrichment fix
 	if _, err := store.CreateRepoBinding(ctx, domain.RepoBinding{
 		ID:         uuid.NewString(),
 		TaskID:     task.ID,
@@ -573,7 +581,7 @@ func TestAutoTriageMergedMRDeletedBranchAndOrphanFeatureBranch(t *testing.T) {
 			capturedPrompt = prompt
 			resp := llmTriageResponse{
 				Decisions: []llmTriageDecision{
-					{CandidateID: "mr:acme/demo-app!42", Action: "link_existing", TaskIDs: []string{task.ID}, Reason: "Widget 修复已合并 MR"},
+					{CandidateID: "mr:acme/demo-app!42", Action: "link_existing", TaskIDs: []string{mergedOnlyTask.ID}, Reason: "Widget 修复已合并 MR"},
 					{CandidateID: "branch:acme/demo-app|feat/new-unmerged-work", Action: "link_existing", TaskIDs: []string{task.ID}, Reason: "Widget 新特性分支"},
 				},
 			}
@@ -601,23 +609,36 @@ func TestAutoTriageMergedMRDeletedBranchAndOrphanFeatureBranch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetTaskDetail: %v", err)
 	}
+	mergedDetail, err := svc.GetTaskDetail(ctx, mergedOnlyTask.ID)
+	if err != nil {
+		t.Fatalf("GetTaskDetail mergedOnlyTask: %v", err)
+	}
 
-	// Verify merged MR linked with canonical remote_kind="merge_request" and NO phantom RepoBinding for deleted source branch
+	// Verify merged MR linked with canonical remote_kind="merge_request", ZERO RepoBindings (deleted source branch), AND commits still backfilled!
 	foundMR := false
-	for _, rl := range detail.RemoteLinks {
+	for _, rl := range mergedDetail.RemoteLinks {
 		if rl.RemoteKey == "acme/demo-app!42" && rl.RemoteKind == "merge_request" && rl.RemoteState == "merged" {
 			foundMR = true
 		}
 	}
 	if !foundMR {
-		t.Fatalf("expected canonical merge_request RemoteLink acme/demo-app!42, got %+v", detail.RemoteLinks)
+		t.Fatalf("expected canonical merge_request RemoteLink acme/demo-app!42, got %+v", mergedDetail.RemoteLinks)
+	}
+	if len(mergedDetail.Repos) != 0 {
+		t.Fatalf("deleted source branch of merged MR must NOT create a RepoBinding, got %+v", mergedDetail.Repos)
+	}
+	foundMRCommit := false
+	for _, cm := range mergedDetail.Commits {
+		if cm.SHA == "abc1234567890" {
+			foundMRCommit = true
+		}
+	}
+	if !foundMRCommit {
+		t.Fatalf("expected commit abc1234567890 backfilled directly from merged MR !42 even with 0 RepoBindings, got %+v", mergedDetail.Commits)
 	}
 
 	foundUnmergedBranch := false
 	for _, rb := range detail.Repos {
-		if rb.BranchName == "fix/deleted-after-merge" {
-			t.Fatalf("deleted source branch of merged MR must NOT create a RepoBinding: %+v", rb)
-		}
 		if rb.BranchName == "feat/new-unmerged-work" {
 			foundUnmergedBranch = true
 		}
@@ -625,16 +646,13 @@ func TestAutoTriageMergedMRDeletedBranchAndOrphanFeatureBranch(t *testing.T) {
 	if !foundUnmergedBranch {
 		t.Fatalf("expected orphan self-authored branch feat/new-unmerged-work bound, got %+v", detail.Repos)
 	}
-
-	// Verify commits were backfilled BOTH from the deleted-branch merged MR (!42) AND the new feature branch
-	shas := map[string]bool{}
+	foundBranchCommit := false
 	for _, cm := range detail.Commits {
-		shas[cm.SHA] = true
+		if cm.SHA == "def9876543210" {
+			foundBranchCommit = true
+		}
 	}
-	if !shas["abc1234567890"] {
-		t.Fatalf("expected commit abc1234567890 backfilled directly from merged MR !42, got %+v", detail.Commits)
-	}
-	if !shas["def9876543210"] {
+	if !foundBranchCommit {
 		t.Fatalf("expected commit def9876543210 backfilled from unbound feature branch, got %+v", detail.Commits)
 	}
 }
