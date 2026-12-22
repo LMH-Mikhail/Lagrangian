@@ -490,41 +490,41 @@ async function saveOrbitSettings() {
   gap: 8px;
   padding: 7px 14px;
   border-radius: 9px;
-  border: 1px solid var(--border);
-  background: var(--bg-soft, transparent);
-  color: var(--text);
-  font-size: 13px;
+  border: none;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 13.5px;
   font-weight: 500;
   cursor: pointer;
-  transition: all 0.16s ease;
+  transition: background 0.16s ease, color 0.16s ease;
 }
 
 .sector-tab:hover {
-  border-color: var(--accent);
+  background: var(--bg-hover);
+  color: var(--text-primary);
 }
 
 .sector-tab.active {
-  background: var(--accent-soft, rgba(59, 130, 246, 0.12));
-  border-color: var(--accent);
-  color: var(--accent);
+  background: var(--bg-active);
+  color: var(--accent-primary);
   font-weight: 600;
 }
 
 .sector-tab-meta {
-  font-size: 11.5px;
+  font-size: 12px;
   opacity: 0.78;
 }
 
 .sector-config-card {
-  border: 1px solid var(--border);
+  border: none;
   border-radius: 10px;
-  padding: 14px 16px;
+  padding: 16px 18px;
   gap: 14px;
-  background: var(--panel-bg, transparent);
+  background: var(--bg-surface);
 }
 
 .cfg-heading {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
 }
 
@@ -541,9 +541,9 @@ async function saveOrbitSettings() {
 }
 
 .rule-label {
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 600;
-  color: var(--text-soft, var(--text));
+  color: var(--text-secondary);
 }
 
 .count-pills {
@@ -553,19 +553,18 @@ async function saveOrbitSettings() {
 }
 
 .count-pill {
-  padding: 5px 12px;
+  padding: 6px 13px;
   border-radius: 7px;
-  border: 1px solid var(--border);
-  background: transparent;
-  color: var(--text);
-  font-size: 12.5px;
+  border: none;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 13.5px;
   cursor: pointer;
 }
 
 .count-pill.active {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
+  background: var(--accent-primary);
+  color: var(--accent-primary-ink);
   font-weight: 600;
 }
 
@@ -576,9 +575,10 @@ async function saveOrbitSettings() {
 }
 
 .cap-card {
-  border: 1px solid var(--border);
+  border: none;
   border-radius: 8px;
   padding: 10px 12px;
+  background: var(--bg-elevated);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -592,7 +592,7 @@ async function saveOrbitSettings() {
 }
 
 .cap-title {
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 600;
   white-space: nowrap;
 }
@@ -601,22 +601,23 @@ async function saveOrbitSettings() {
   width: 76px;
   flex: 0 0 76px;
   padding: 5px 8px;
-  font-size: 13px;
+  font-size: 14px;
 }
 
 .node-search {
-  width: 190px;
-  flex: 0 0 190px;
+  width: 210px;
+  flex: 0 0 210px;
   padding: 6px 10px;
-  font-size: 12.5px;
+  font-size: 13.5px;
 }
 
 .node-list {
   display: flex;
   flex-direction: column;
+  gap: 6px;
   max-height: 440px;
   overflow-y: auto;
-  border: 1px solid var(--border);
+  border: none;
   border-radius: 8px;
 }
 
@@ -626,10 +627,8 @@ async function saveOrbitSettings() {
   justify-content: space-between;
   gap: 16px;
   padding: 10px 14px;
-  border-bottom: 1px solid var(--border);
-}
-
-.node-row:last-child {
+  border-radius: 8px;
+  background: var(--bg-elevated);
   border-bottom: none;
 }
 

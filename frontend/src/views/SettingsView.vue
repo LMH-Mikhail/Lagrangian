@@ -1854,7 +1854,7 @@ async function copySnippet(text: string, label: string) {
         <div class="sys-sticky-head">
           <div class="row" style="justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap">
             <div class="row" style="gap: 4px; align-items: center">
-              <h2 style="margin: 0; font-size: 16px">接入概览</h2>
+              <h2 style="margin: 0">接入概览</h2>
               <span class="help-tip" title="按需启用各模块，未使用的外部集成可直接跳过。">?</span>
             </div>
             <span class="badge tabular" style="font-size: 12px">
@@ -1875,7 +1875,7 @@ async function copySnippet(text: string, label: string) {
             <div
               v-for="sec in sectionsInGroup(grp.key).filter((s) => s.key !== 'cli_reference')"
               :key="sec.key"
-              class="sys-row"
+              class="sys-action-row"
             >
               <div class="row" style="gap: 8px; flex-wrap: wrap; min-width: 0; flex: 1">
                 <span
@@ -1888,7 +1888,7 @@ async function copySnippet(text: string, label: string) {
                         : 'var(--text-muted)',
                   }"
                 ></span>
-                <strong style="font-size: 13.5px">{{ sec.title }}</strong>
+                <strong style="font-size: 14px">{{ sec.title }}</strong>
                 <span class="help-tip" :title="sec.description">?</span>
                 <span
                   class="badge"
@@ -1930,7 +1930,7 @@ async function copySnippet(text: string, label: string) {
       <div v-else-if="activeSection === 'system'" class="card sys-shell">
         <div class="sys-sticky-head">
           <div class="row" style="justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
-            <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+            <h2 style="margin: 0">{{ currentMeta.title }}</h2>
             <button class="primary" :disabled="saving" @click="saveSystem">
               {{ saving ? '保存中…' : '保存基础设置' }}
             </button>
@@ -2378,7 +2378,7 @@ async function copySnippet(text: string, label: string) {
       <div v-else-if="activeSection === 'code_host'" class="card sys-shell">
         <div class="sys-sticky-head">
           <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-            <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+            <h2 style="margin: 0">{{ currentMeta.title }}</h2>
             <button class="primary" @click="showAddCodeHostModal = true">+ 添加平台连接</button>
           </div>
         </div>
@@ -2673,7 +2673,7 @@ async function copySnippet(text: string, label: string) {
       <div v-else-if="activeSection === 'issue_tracker'" class="card sys-shell">
         <div class="sys-sticky-head">
           <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-            <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+            <h2 style="margin: 0">{{ currentMeta.title }}</h2>
             <button class="primary" @click="showAddJiraModal = true">+ 添加 Jira 连接</button>
           </div>
         </div>
@@ -2925,7 +2925,7 @@ async function copySnippet(text: string, label: string) {
       <div v-else-if="activeSection === 'knowledge_base'" class="card sys-shell">
         <div class="sys-sticky-head">
           <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-            <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+            <h2 style="margin: 0">{{ currentMeta.title }}</h2>
             <div class="row" style="gap: 8px">
               <button class="ghost" @click="showAddWikiModal = true">+ 连接外部 Wiki</button>
               <button class="primary" @click="openAddKBModal">+ 添加知识库</button>
@@ -3166,7 +3166,7 @@ async function copySnippet(text: string, label: string) {
         <div class="sys-sticky-head">
           <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
             <div class="row" style="gap: 4px">
-              <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+              <h2 style="margin: 0">{{ currentMeta.title }}</h2>
               <span class="help-tip" title="先选择或添加电脑节点，再配置该节点上 Codex / Antigravity 对话目录的同步规则。">?</span>
             </div>
             <button class="primary" @click="showAddWorkstation = !showAddWorkstation">
@@ -3421,7 +3421,7 @@ async function copySnippet(text: string, label: string) {
       <div v-else-if="activeSection === 'mcp_gateway'" class="card sys-shell">
         <div class="sys-sticky-head">
           <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-            <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+            <h2 style="margin: 0">{{ currentMeta.title }}</h2>
             <button class="primary" :disabled="saving" @click="saveMCPConfig">保存设置</button>
           </div>
         </div>
@@ -3578,7 +3578,7 @@ async function copySnippet(text: string, label: string) {
       <!-- 7. AI Model & Bot Panels -->
       <div v-else-if="activeSection === 'llm_provider' || activeSection === 'bot_channel'" class="card sys-shell">
         <div class="sys-sticky-head">
-          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+          <h2 style="margin: 0">{{ currentMeta.title }}</h2>
         </div>
         <div class="sys-tab-body">
           <LLMReportBotSettingsPanel
@@ -3591,7 +3591,7 @@ async function copySnippet(text: string, label: string) {
       <!-- Orbit Star Map Layering Settings -->
       <div v-else-if="activeSection === 'orbit_layout'" class="card sys-shell">
         <div class="sys-sticky-head">
-          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+          <h2 style="margin: 0">{{ currentMeta.title }}</h2>
         </div>
         <div class="sys-tab-body">
           <OrbitSettingsPanel
@@ -3605,7 +3605,7 @@ async function copySnippet(text: string, label: string) {
       <!-- Storage & Retention Cleanup Panel -->
       <div v-else-if="activeSection === 'storage_retention'" class="card sys-shell">
         <div class="sys-sticky-head">
-          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+          <h2 style="margin: 0">{{ currentMeta.title }}</h2>
         </div>
         <div class="sys-tab-body">
           <StorageRetentionPanel
@@ -3618,7 +3618,7 @@ async function copySnippet(text: string, label: string) {
       <!-- 9. CLI Command Reference -->
       <div v-else-if="activeSection === 'cli_reference'" class="card sys-shell">
         <div class="sys-sticky-head">
-          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+          <h2 style="margin: 0">{{ currentMeta.title }}</h2>
         </div>
         <div class="sys-tab-body">
           <CliReferencePanel
@@ -3634,7 +3634,7 @@ async function copySnippet(text: string, label: string) {
       <!-- 8. Autonomous Runner Panel -->
       <div v-else class="card sys-shell">
         <div class="sys-sticky-head">
-          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+          <h2 style="margin: 0">{{ currentMeta.title }}</h2>
         </div>
         <div class="sys-tab-body">
           <RunnerSettingsPanel
@@ -3651,10 +3651,8 @@ async function copySnippet(text: string, label: string) {
 <style scoped>
 .settings-layout {
   display: grid;
-  grid-template-columns: 204px minmax(0, 1fr);
-  gap: 24px;
-  max-width: 1080px;
-  margin: 0 auto;
+  grid-template-columns: 224px minmax(0, 1fr);
+  gap: 16px;
   height: calc(100vh - 98px);
   min-height: 0;
   align-items: stretch;
@@ -3663,10 +3661,8 @@ async function copySnippet(text: string, label: string) {
   height: 100%;
   overflow-y: auto;
   gap: 10px;
-  padding: 4px 2px;
-  background: transparent;
+  padding: 14px 10px;
   border: none;
-  box-shadow: none;
 }
 .panel-col {
   height: 100%;
@@ -3692,7 +3688,7 @@ async function copySnippet(text: string, label: string) {
   border-radius: 7px;
   padding: 8px 10px;
   color: var(--text-secondary);
-  font-size: 13px;
+  font-size: 14px;
   transition: background 0.14s ease, color 0.14s ease;
 }
 .nav-item:hover {
@@ -3780,7 +3776,7 @@ async function copySnippet(text: string, label: string) {
   padding: 12px 14px;
   border-radius: 8px;
   background: var(--bg-code);
-  border: 1px solid var(--hairline);
+  border: none;
   color: var(--text-code);
   font-family: var(--font-mono);
   font-size: 13px;
@@ -3814,103 +3810,100 @@ async function copySnippet(text: string, label: string) {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  padding: 10px 16px;
-  background: var(--bg-surface);
-  border-bottom: 1px solid rgba(128, 128, 128, 0.08);
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-panel);
+  margin-bottom: 6px;
 }
 .sys-status-chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 9px;
+  padding: 4px 10px;
   border-radius: 999px;
-  font-size: 12px;
-  background: var(--bg-panel);
+  font-size: 13px;
+  background: var(--bg-elevated);
   border: none;
   color: var(--text-primary);
 }
 .sys-status-arrow {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-secondary);
 }
 .sys-status-head,
 .sys-status-item {
   display: grid;
-  grid-template-columns: 40px 130px 1fr 148px 92px;
-  gap: 10px;
+  grid-template-columns: 44px 160px 1fr 180px 104px;
+  gap: 12px;
   align-items: center;
-  padding: 7px 16px;
-  border-bottom: 1px solid rgba(128, 128, 128, 0.08);
+  padding: 6px 6px;
+  border-bottom: none;
 }
 .sys-status-head {
-  font-size: 11.5px;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--text-secondary);
   background: transparent;
-  padding-top: 8px;
-  padding-bottom: 6px;
+  padding-top: 6px;
+  padding-bottom: 4px;
 }
-.sys-status-item:last-child {
-  border-bottom: none;
+.sys-status-item {
+  border-radius: 8px;
 }
-.sys-status-item input,
-.sys-status-item select {
-  height: 30px;
-  padding-top: 3px;
-  padding-bottom: 3px;
-  font-size: 13px;
+.sys-status-item:hover {
+  background: var(--bg-subtle);
 }
 .sys-color-swatch {
-  width: 30px;
-  height: 30px;
+  width: 36px;
+  height: 36px;
   padding: 2px;
   border-radius: 6px;
   cursor: pointer;
 }
 .sys-icon-btn {
-  width: 26px;
-  height: 26px;
+  width: 30px;
+  height: 30px;
   padding: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 13px;
+  font-size: 14px;
 }
 /* Time Chips */
 .sys-time-chips {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 8px;
 }
 .sys-time-chip {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 2px 6px 2px 8px;
+  gap: 4px;
+  padding: 3px 8px 3px 10px;
   border-radius: 7px;
-  background: var(--bg-surface);
+  background: var(--bg-elevated);
   border: none;
 }
 .sys-time-input {
-  width: 96px;
-  height: 26px;
+  width: 102px;
+  height: 28px;
   border: none !important;
   background: transparent !important;
   padding: 0 !important;
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-variant-numeric: tabular-nums;
 }
 .sys-time-del {
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
   padding: 0;
   border: none;
   border-radius: 4px;
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1;
 }
 .sys-time-del:hover:not(:disabled) {
@@ -3918,41 +3911,9 @@ async function copySnippet(text: string, label: string) {
   background: var(--bg-hover);
 }
 .sys-add-chip-btn {
-  height: 30px;
-  padding: 0 10px;
-  font-size: 12px;
-}
-/* Collapsible Template Editor */
-.sys-disclosure {
-  border-top: 1px solid var(--hairline);
-}
-.sys-disclosure-summary {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 12px 16px;
+  height: 34px;
+  padding: 0 12px;
   font-size: 13px;
-  color: var(--text-secondary);
-  cursor: pointer;
-  list-style: none;
-  user-select: none;
-}
-.sys-disclosure-summary::-webkit-details-marker {
-  display: none;
-}
-.sys-disclosure-summary:hover {
-  color: var(--text-primary);
-  background: var(--bg-hover);
-}
-.sys-disclosure-body {
-  padding: 0 16px 14px;
-}
-.sys-sync-msg {
-  padding: 10px 16px;
-  border-top: 1px solid var(--hairline);
-  font-size: 12px;
-  color: var(--text-secondary);
 }
 
 @media (max-width: 900px) {
@@ -3967,16 +3928,6 @@ async function copySnippet(text: string, label: string) {
   }
   .sys-status-head {
     display: none;
-  }
-  .sys-row {
-    flex-direction: column;
-    align-items: flex-start;
-  }
-  .sys-row-control,
-  .sys-ctrl-md,
-  .sys-ctrl-lg {
-    width: 100%;
-    justify-content: flex-start;
   }
 }
 </style>

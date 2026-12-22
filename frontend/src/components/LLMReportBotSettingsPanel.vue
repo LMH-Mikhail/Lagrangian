@@ -1144,7 +1144,7 @@ async function runInboundTest() {
             </label>
 
             <template v-if="routeForm.event_kind === 'report'">
-              <div class="stack" style="gap: 8px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--hairline); background: var(--bg-canvas)">
+              <div class="stack" style="gap: 8px; padding: 10px 12px; border-radius: 8px; background: var(--bg-canvas)">
                 <span style="font-size: 12.5px; font-weight: 500">
                   订阅的工作报告模板（全不选表示订阅全部模板）
                 </span>

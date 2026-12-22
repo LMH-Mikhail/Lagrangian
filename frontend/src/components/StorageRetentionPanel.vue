@@ -334,9 +334,9 @@ onMounted(() => {
 
 <style scoped>
 .sub-card {
-  padding: 14px 16px;
+  padding: 16px 18px;
   border-radius: 10px;
-  border: 1px solid var(--hairline);
+  border: none;
   background: var(--bg-surface);
 }
 .storage-grid {
@@ -345,47 +345,47 @@ onMounted(() => {
   gap: 10px;
 }
 .stat-tile {
-  padding: 10px 12px;
+  padding: 12px 14px;
   border-radius: 8px;
-  border: 1px solid var(--hairline);
-  background: var(--bg-panel);
+  border: none;
+  background: var(--bg-elevated);
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
 .stat-title {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text-secondary);
 }
 .stat-val {
-  font-size: 16px;
+  font-size: 17px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 .table-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  gap: 6px 14px;
+  gap: 8px 14px;
 }
 .table-row {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 4px 8px;
+  padding: 6px 10px;
   border-radius: 6px;
-  background: var(--bg-panel);
-  border: 1px solid var(--hairline);
+  background: var(--bg-elevated);
+  border: none;
 }
 .days-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 10px 14px;
+  gap: 12px 16px;
 }
 .field {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  font-size: 12.5px;
+  gap: 6px;
+  font-size: 13.5px;
 }
 .report-list {
   display: flex;
@@ -397,11 +397,11 @@ onMounted(() => {
   justify-content: space-between;
   align-items: center;
   gap: 10px;
-  padding: 6px 10px;
+  padding: 8px 12px;
   border-radius: 7px;
-  background: var(--bg-panel);
-  border: 1px solid var(--hairline);
-  font-size: 12.5px;
+  background: var(--bg-elevated);
+  border: none;
+  font-size: 13.5px;
 }
 .banner {
   padding: 9px 12px;

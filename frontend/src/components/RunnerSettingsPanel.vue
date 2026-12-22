@@ -1373,7 +1373,7 @@ async function deleteRunner(r: AgentRunner) {
   border-radius: 8px;
   background: var(--bg-code);
   color: var(--text-code);
-  border: 1px solid var(--hairline);
+  border: none;
   font-size: 13px;
   overflow-x: auto;
 }

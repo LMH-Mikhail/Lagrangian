@@ -478,9 +478,9 @@ async function copyCommand(id: string, text: string) {
 <style scoped>
 .sub-card {
   background: var(--bg-surface);
-  border: 1px solid var(--hairline);
+  border: none;
   border-radius: 10px;
-  padding: 14px 16px;
+  padding: 16px 18px;
 }
 .cat-bar {
   display: flex;
@@ -488,12 +488,12 @@ async function copyCommand(id: string, text: string) {
   gap: 6px;
 }
 .cat-pill {
-  padding: 5px 12px;
-  font-size: 12.5px;
+  padding: 6px 13px;
+  font-size: 13.5px;
   border-radius: 999px;
   background: var(--bg-elevated);
   color: var(--text-secondary);
-  border: 1px solid var(--hairline);
+  border: none;
 }
 .cat-pill:hover {
   background: var(--bg-hover);
@@ -539,9 +539,9 @@ async function copyCommand(id: string, text: string) {
   border-radius: var(--radius);
   background: var(--bg-code);
   color: var(--text-code);
-  border: 1px solid var(--hairline);
+  border: none;
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.6;
   overflow-x: auto;
   white-space: pre;
