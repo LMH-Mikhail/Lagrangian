@@ -1,3 +1,7 @@
+// 本文件实现任务、进展记录、附件以及本地仓库/提交关联的核心领域用例，
+// 包含任务详情聚合与基于 Git PatchID 的 Rebase 提交归并逻辑。
+// 关键不变量：用户手动修改状态会写入 StatusLockedAt 防止自动流程覆盖；
+// 用户编辑自动生成的进展会将其转为人工记录并清空自动去重键。
 package core
 
 import (
@@ -16,6 +20,7 @@ import (
 
 // --- Tasks ---
 
+// CreateTaskInput 定义创建任务时的请求字段；Status 留空时默认取配置中的首个任务状态。
 type CreateTaskInput struct {
 	Title           string                `json:"title"`
 	Description     string                `json:"description"`
@@ -30,6 +35,7 @@ type CreateTaskInput struct {
 	AutoScope       *domain.TaskAutoScope `json:"auto_scope,omitempty"`
 }
 
+// CreateTask 校验标题与状态合法性后创建新任务；若初始状态属于 done 分类则自动填充 CompletedAt。
 func (s *Service) CreateTask(ctx context.Context, in CreateTaskInput) (domain.Task, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -74,6 +80,7 @@ func (s *Service) CreateTask(ctx context.Context, in CreateTaskInput) (domain.Ta
 	return store.CreateTask(ctx, task)
 }
 
+// UpdateTaskInput 定义任务局部更新（Patch）字段，nil 指针表示保持原值不变。
 type UpdateTaskInput struct {
 	Title           *string               `json:"title"`
 	Description     *string               `json:"description"`
@@ -89,6 +96,8 @@ type UpdateTaskInput struct {
 	Archived        *bool                 `json:"archived"`
 }
 
+// UpdateTask 局部更新任务属性。状态实际变更时会记录 StatusLockedAt（阻止后台自动态势覆盖人工状态），
+// 并在满足配置条件时异步触发阶段进展提炼。
 func (s *Service) UpdateTask(ctx context.Context, id string, in UpdateTaskInput) (domain.Task, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -115,6 +124,7 @@ func (s *Service) UpdateTask(ctx context.Context, id string, in UpdateTaskInput)
 			return domain.Task{}, fmt.Errorf("%w: 未知任务状态 %q", ErrValidation, st)
 		}
 		now := time.Now().UTC()
+		// 记录人工切换状态时间点，在无更新的工程活动产生前禁止自动态势引擎改写状态。
 		if st != task.Status {
 			task.StatusLockedAt = now.Format(time.RFC3339Nano)
 		}
@@ -166,6 +176,7 @@ func (s *Service) UpdateTask(ctx context.Context, id string, in UpdateTaskInput)
 	return updated, nil
 }
 
+// DeleteTask 按任务 ID 删除任务及其级联数据。
 func (s *Service) DeleteTask(ctx context.Context, id string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -174,6 +185,7 @@ func (s *Service) DeleteTask(ctx context.Context, id string) error {
 	return store.DeleteTask(ctx, id)
 }
 
+// ListTasks 按过滤条件查询任务列表。
 func (s *Service) ListTasks(ctx context.Context, f storage.TaskFilter) ([]domain.Task, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -182,6 +194,8 @@ func (s *Service) ListTasks(ctx context.Context, f storage.TaskFilter) ([]domain
 	return store.ListTasks(ctx, f)
 }
 
+// GetTaskDetail 聚合返回任务本体及关联子任务、进展（含按进展归组的附件）、仓库绑定、
+// 有效提交、远端链接与 AI 对话线程。
 func (s *Service) GetTaskDetail(ctx context.Context, id string) (domain.TaskDetail, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -244,6 +258,7 @@ func (s *Service) GetTaskDetail(ctx context.Context, id string) (domain.TaskDeta
 
 // --- Progress & Attachments ---
 
+// AddProgressInput 定义新增任务进展记录的入参；提供 DedupKey 时走幂等 Upsert 语义。
 type AddProgressInput struct {
 	Title      string `json:"title"`
 	Body       string `json:"body"`
@@ -252,6 +267,8 @@ type AddProgressInput struct {
 	DedupKey   string `json:"dedup_key,omitempty"`
 }
 
+// AddProgress 为指定任务写入进展条目。若标题为空则截取正文首行作为默认标题；
+// 携带 DedupKey 时按 (task_id, dedup_key) 幂等更新，否则追加新记录。
 func (s *Service) AddProgress(ctx context.Context, taskID string, in AddProgressInput) (domain.ProgressEntry, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -296,12 +313,15 @@ func (s *Service) AddProgress(ctx context.Context, taskID string, in AddProgress
 	return store.CreateProgress(ctx, entry)
 }
 
+// UpdateProgressInput 定义局部更新任务进展的字段。
 type UpdateProgressInput struct {
 	Title      *string `json:"title,omitempty"`
 	Body       *string `json:"body,omitempty"`
 	OccurredOn *string `json:"occurred_on,omitempty"`
 }
 
+// UpdateProgress 更新单条进展记录。若原记录由自动草稿或 AI 提炼产生，
+// 人工编辑后会将其转为 manual 并清除自动去重键与指纹，防止后续自动同步覆盖用户修改。
 func (s *Service) UpdateProgress(ctx context.Context, taskID, progressID string, in UpdateProgressInput) (domain.ProgressEntry, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -335,6 +355,7 @@ func (s *Service) UpdateProgress(ctx context.Context, taskID, progressID string,
 	existing.Title = title
 	existing.Body = body
 	existing.OccurredOn = occurredOn
+	// 人工改写自动进展后脱离自动去重通道，避免后续后台同步按 auto:YYYY-MM-DD 覆盖人工内容。
 	if existing.Source == "auto_sync" || existing.Source == "auto_digest" || strings.HasPrefix(existing.DedupKey, "auto:") {
 		existing.Source = "manual"
 		existing.DedupKey = ""
@@ -344,6 +365,7 @@ func (s *Service) UpdateProgress(ctx context.Context, taskID, progressID string,
 	return store.UpdateProgress(ctx, existing)
 }
 
+// DeleteProgress 删除指定任务下的单条进展记录。
 func (s *Service) DeleteProgress(ctx context.Context, taskID, progressID string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -352,6 +374,7 @@ func (s *Service) DeleteProgress(ctx context.Context, taskID, progressID string)
 	return store.DeleteProgress(ctx, taskID, progressID)
 }
 
+// UploadAttachment 保存任务或进展附件到本地附件目录并写入元数据索引。
 func (s *Service) UploadAttachment(ctx context.Context, taskID, progressID, filename, mimeType string, content io.Reader) (domain.Attachment, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -373,6 +396,7 @@ func (s *Service) UploadAttachment(ctx context.Context, taskID, progressID, file
 	}, content)
 }
 
+// GetAttachment 返回附件元数据及其在本地附件存储中的绝对文件路径。
 func (s *Service) GetAttachment(ctx context.Context, attachmentID string) (domain.Attachment, string, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -381,6 +405,7 @@ func (s *Service) GetAttachment(ctx context.Context, attachmentID string) (domai
 	return store.GetAttachment(ctx, attachmentID)
 }
 
+// DeleteAttachment 删除指定任务下的附件记录与对应磁盘文件。
 func (s *Service) DeleteAttachment(ctx context.Context, taskID, attachmentID string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -391,6 +416,7 @@ func (s *Service) DeleteAttachment(ctx context.Context, taskID, attachmentID str
 
 // --- Repo Bindings & Commits ---
 
+// BindRepoInput 定义为任务绑定仓库分支的参数。
 type BindRepoInput struct {
 	WorkstationID string `json:"workstation_id"`
 	RepoName      string `json:"repo_name"`
@@ -399,6 +425,7 @@ type BindRepoInput struct {
 	RemoteURL     string `json:"remote_url"`
 }
 
+// BindRepo 为任务绑定一个仓库与分支组合；RepoName 留空时从 RepoPath 末级目录推导。
 func (s *Service) BindRepo(ctx context.Context, taskID string, in BindRepoInput) (domain.RepoBinding, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -428,6 +455,7 @@ func (s *Service) BindRepo(ctx context.Context, taskID string, in BindRepoInput)
 	})
 }
 
+// UnbindRepo 解除任务与指定仓库绑定记录的关联。
 func (s *Service) UnbindRepo(ctx context.Context, taskID, bindingID string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -436,6 +464,8 @@ func (s *Service) UnbindRepo(ctx context.Context, taskID, bindingID string) erro
 	return store.DeleteRepoBinding(ctx, taskID, bindingID)
 }
 
+// CommitCandidates 扫描任务已绑定且当前宿主机可直接访问的本地仓库分支，
+// 返回候选提交列表、不可访问仓库的告警提示以及是否已绑定/已替代标记。
 func (s *Service) CommitCandidates(ctx context.Context, taskID string, limit int) ([]domain.CommitCandidate, []string, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -490,6 +520,7 @@ func (s *Service) CommitCandidates(ctx context.Context, taskID string, limit int
 	return candidates, warnings, nil
 }
 
+// BindCommitInput 定义单条待绑定提交的元数据。
 type BindCommitInput struct {
 	RepoName    string `json:"repo_name"`
 	BranchName  string `json:"branch_name"`
@@ -501,6 +532,8 @@ type BindCommitInput struct {
 	Source      string `json:"source"`
 }
 
+// BindCommits 批量将提交关联到指定任务，自动跳过缺少关键字段、已绑定或已被 Rebase 替代的提交，
+// 分别返回成功绑定列表与跳过说明。
 func (s *Service) BindCommits(ctx context.Context, taskID string, items []BindCommitInput) ([]domain.CommitLink, []string, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -554,6 +587,7 @@ func (s *Service) BindCommits(ctx context.Context, taskID string, items []BindCo
 	return bound, skipped, nil
 }
 
+// UnbindCommit 解除任务与指定提交关联记录的绑定。
 func (s *Service) UnbindCommit(ctx context.Context, taskID, commitID string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -562,9 +596,9 @@ func (s *Service) UnbindCommit(ctx context.Context, taskID, commitID string) err
 	return store.DeleteCommitLink(ctx, taskID, commitID)
 }
 
-// ReconcileTaskRebases checks active commits bound to taskID against current
-// commits on the task's local bound branches. Only strict 1-to-1 patch-id matches
-// are superseded automatically; same-title commits with distinct patches are preserved.
+// ReconcileTaskRebases 对比任务已绑定的有效提交与本地分支最新提交历史，
+// 仅在缺失提交与新提交按 Git PatchID 构成严格 1 对 1 唯一映射时自动执行替代归并，
+// 避免误合并标题相同但改动不同的独立提交。
 func (s *Service) ReconcileTaskRebases(ctx context.Context, taskID string) (domain.ReconcileResult, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -619,6 +653,7 @@ func (s *Service) ReconcileTaskRebases(ctx context.Context, taskID string) (doma
 		}
 
 		for patchID, missing := range missingByPatch {
+			// 多条缺失提交共享同一 PatchID 时存在歧义，拒绝猜测以防错误替代。
 			if len(missing) != 1 {
 				continue
 			}
@@ -633,6 +668,7 @@ func (s *Service) ReconcileTaskRebases(ctx context.Context, taskID string) (doma
 				}
 				newMatches = append(newMatches, cand)
 			}
+			// 仅当目标分支上存在唯一一条未绑定的同 PatchID 新提交时才执行归并。
 			if len(newMatches) != 1 {
 				continue
 			}

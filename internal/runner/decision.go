@@ -1,3 +1,6 @@
+// decision.go 定义无人值守执行中的「人工决策与挂起协议」及输出检测逻辑。
+// 当 Agent 需要授权、取舍或外部信息时，通过结构化 [[NEED_DECISION]] 标记或语义兜底识别触发挂起，
+// 从而在不阻塞终端、不浪费超时预算的前提下暂停任务并保留工作区现场，待用户回复后自动唤醒续跑。
 package runner
 
 import (
@@ -20,9 +23,8 @@ const decisionProtocolPrompt = `
 - <候选方案 B（可选）>
 [[/NEED_DECISION]]`
 
-// ParseDecisionRequest detects a real structured [[NEED_DECISION]]...[[/NEED_DECISION]]
-// block inside an AI step's output, skipping echoed prompt-template placeholders
-// (e.g. CLIs like `codex exec` that echo the input prompt to stderr/stdout).
+// ParseDecisionRequest 从 AI 输出中提取最后一个有效的 [[NEED_DECISION]]...[[/NEED_DECISION]] 块。
+// 会主动跳过被 CLI 原样回显的 Prompt 模板占位符（如 `codex exec` 回显输入提示词），防止误触发挂起。
 func ParseDecisionRequest(output string) (*domain.PendingDecisionPrompt, bool) {
 	const startTag = "[[NEED_DECISION]]"
 	const endTag = "[[/NEED_DECISION]]"
@@ -101,8 +103,7 @@ func ParseDecisionRequest(output string) (*domain.PendingDecisionPrompt, bool) {
 	return lastValid, true
 }
 
-// stripEchoedProtocol removes echoed [人工决策与挂起协议] prompt template sections
-// before running semantic fallback detection on AI output.
+// stripEchoedProtocol 在执行语义兜底检测前剔除被 CLI 回显的协议模板段落，避免误命中提示词本身。
 func stripEchoedProtocol(output string) string {
 	const placeholderHint = "<简洁明确地描述需要用户决策的问题>"
 	idx := strings.LastIndex(output, placeholderHint)
@@ -115,10 +116,9 @@ func stripEchoedProtocol(output string) string {
 	return strings.TrimSpace(output)
 }
 
-// LooksLikePendingConfirmation performs a fast deterministic pre-check on the
-// trailing section of an AI output to see whether it appears to pause and ask
-// the human for confirmation, choice, or missing information (excluding polite
-// closing offers after a completed task).
+// LooksLikePendingConfirmation 对 AI 输出末尾 900 字符做快速确定性预检，
+// 判断其是否在未输出协议标签的情况下向用户索要确认、选项或缺失信息；
+// 已主动剔除任务完成后的常规礼貌结束语，降低误挂起概率。
 func LooksLikePendingConfirmation(output string) (string, bool) {
 	cleaned := stripEchoedProtocol(output)
 	if cleaned == "" {
@@ -158,8 +158,8 @@ func LooksLikePendingConfirmation(output string) (string, bool) {
 	return "", false
 }
 
-// ExtractFallbackQuestion extracts a concise user-facing question from the tail
-// of an AI response when no LLM classifier is available.
+// ExtractFallbackQuestion 在未注入大模型分类器（如远端 Agent 节点）时，
+// 从输出尾部抽取最多 4 行非空、非代码围栏正文作为面向用户的精简提问。
 func ExtractFallbackQuestion(tail string) string {
 	lines := strings.Split(strings.TrimSpace(tail), "\n")
 	var picked []string
@@ -177,6 +177,8 @@ func ExtractFallbackQuestion(tail string) string {
 	return truncateText(q, 500)
 }
 
+// detectDecisionFromOutput 按三层优先级判定当前输出是否需要挂起等待人工决策：
+// 1) 结构化协议块；2) 注入的 LLM 语义分类器；3) 无分类器时的强关键词确定性兜底。
 func detectDecisionFromOutput(ctx context.Context, opts ExecuteOptions, stageName, output string) (*domain.PendingDecisionPrompt, bool) {
 	if dec, ok := ParseDecisionRequest(output); ok {
 		return dec, true

@@ -1,3 +1,6 @@
+// 文件职责：装配并执行机器人对话中的工作站、代码仓库浏览、远端分支检索及分支操作 Tool Calling 工具。
+// 关键不变量：纯远端 fetch 不改动本地工作区允许直接执行；涉及切分支/建分支等本地工作区变更的操作必须先生成预览并走 C# 两阶段确认。
+
 package core
 
 import (
@@ -10,6 +13,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+// buildBotRepoTools 按代码托管接入状态与写入权限动态装配仓库与分支相关工具定义。
 func buildBotRepoTools(hasCodeHost, allowWrite bool) []components.ToolDefinition {
 	tools := []components.ToolDefinition{
 		{
@@ -134,6 +138,7 @@ func buildBotRepoTools(hasCodeHost, allowWrite bool) []components.ToolDefinition
 	return tools
 }
 
+// executeBotRepoTool 分发执行工作站、代码仓库与分支操作工具，严格复用工作区消歧与二次确认机制。
 func (s *Service) executeBotRepoTool(
 	ctx context.Context,
 	store *storage.Store,
@@ -284,7 +289,7 @@ func (s *Service) executeBotRepoTool(
 		if project == "" {
 			return toolErrJSON(fmt.Errorf("project 不能为空")), true
 		}
-		// If user passed short repo name instead of group/repo, resolve RelPath automatically.
+		// 若用户输入短仓库名而非完整 group/repo 路径，自动从已同步工作区仓库补全 RelPath 以适配代码托管 API。
 		if !strings.Contains(project, "/") {
 			if wr, _, rerr := s.resolveBotWorkspaceRepo(ctx, "", project); rerr == nil && strings.Contains(wr.RelPath, "/") {
 				project = wr.RelPath
@@ -400,7 +405,7 @@ func (s *Service) executeBotRepoTool(
 			return toolErrJSON(err), true
 		}
 
-		// Remote fetch has no working-tree mutation: execute directly.
+		// fetch 仅刷新远端引用不修改本地工作区文件，可直接执行；其余切/建分支操作强制走 C# 二次确认。
 		if op == "fetch" {
 			execJob, execErr := s.ExecuteBranchAction(ctx, job.ID)
 			if execErr != nil {

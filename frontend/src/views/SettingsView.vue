@@ -1,4 +1,14 @@
 <script setup lang="ts">
+/**
+ * 系统接入与全局配置中心视图（SettingsView）。
+ *
+ * 模块结构与配置持久化约定：
+ * - 左侧按“上手引导 + 3 阶段 10 个核心模块 + 命令行手册”组织，支持外部视图通过 `initialSection` 精准深链定位；
+ * - 组件配置隔离持久化：系统基础/状态流/自动归类走 `PATCH /api/v1/config/system`，本地 Git 与 MCP 网关走 `PUT /api/v1/config/components/:kind`，
+ *   避免单一表单覆盖其他独立子面板（LLM / Bot / Runner / Orbit / WorkspaceRepo）的配置；
+ * - 外部连接校验门禁：新增或修改地址/凭据的外部连接（GitLab/GitHub、Jira、Confluence）通过字段指纹（`*Fingerprint`）强制要求先通过连通性测试再保存，
+ *   敏感凭据仅提交服务端加密落库，前端不回显明文。
+ */
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
@@ -185,6 +195,10 @@ const showAddJiraModal = ref(false)
 const showAddKBModal = ref(false)
 const showAddWikiModal = ref(false)
 
+/**
+ * 深拷贝 `AppConfig` 作为本地编辑草稿，并为老版本配置文件缺失的嵌套段（`progress_digest / auto_triage / workflow_template_sync`）
+ * 补齐中性默认值，确保双向绑定表单不会访问 `undefined`。
+ */
 function cloneConfig(cfg: AppConfig): AppConfig {
   const copy = JSON.parse(JSON.stringify(cfg)) as AppConfig
   if (!copy.progress_digest) {
@@ -239,6 +253,7 @@ function cloneConfig(cfg: AppConfig): AppConfig {
   return copy
 }
 
+/** 归一化外部传入的路由分区标识（如历史别名 `workspace_repo` 统一归口至 `code_host`）。 */
 function normalizeSectionKey(raw?: string): SectionKey {
   if (raw === 'workspace_repo') return 'code_host'
   if (raw && sections.some((s) => s.key === raw)) return raw as SectionKey
@@ -404,6 +419,8 @@ const jiraDraftVerified = reactive({
   statuses: [] as string[],
 })
 
+// 新建外部连接（代码托管 / Jira / Wiki）使用“连接参数指纹”实现强校验门禁：
+// 仅当最近一次连通性测试对应的参数指纹与当前表单完全一致时，才允许点击保存；改动任一关键字段即自动失效。
 const gitlabFingerprint = computed(() =>
   [gitlabForm.driver, gitlabForm.base_url.trim(), gitlabForm.auth_type, gitlabForm.username.trim(), gitlabForm.secret.trim()].join('|'),
 )
@@ -452,6 +469,7 @@ const editVerified = reactive({
   statuses: [] as string[],
 })
 
+// 编辑既有连接时的增量校验逻辑：若原连接健康且未改动地址/鉴权参数，允许直接保存别名或巡检选项；否则强制重新测试连通性
 const editFingerprint = computed(() =>
   [editForm.base_url.trim(), editForm.auth_type, editForm.username.trim(), editForm.secret.trim()].join('|'),
 )
@@ -518,6 +536,7 @@ const wikiConnections = computed(() =>
   connections.value.filter((c) => c.kind === 'wiki_provider'),
 )
 
+/** 按组件类别聚合健康态：同一 `kind` 存在多个槽位时按严重度优先展示（`degraded > ready > planned > disabled`）。 */
 const statusByKind = computed(() => {
   const rank: Record<string, number> = {
     degraded: 4,
@@ -699,6 +718,7 @@ function selectSection(key: SectionKey) {
 
 // --- Phase 1: Base System & Local Git ---
 
+/** 局部提交系统级基础设置（服务端口、任务状态流、进展摘要时间点、自动归类与模板同步），不影响其他组件配置。 */
 async function saveSystem() {
   saving.value = true
   msg.value = ''
@@ -1033,6 +1053,7 @@ async function addJiraConnection() {
   }
 }
 
+/** 编辑既有外部连接：若原连接为健康状态的 Jira，异步预拉取远端工单状态清单供巡检标签点选。 */
 function startEditConn(conn: IntegrationConnection) {
   if (editingConnId.value === conn.id) {
     cancelEditConn()
@@ -1380,6 +1401,10 @@ function onKBSourceTypeChange() {
 
 // --- Phase 2: Knowledge Bases ---
 
+/**
+ * 新增知识库：对 `wiki` 类型按 `spaceKey[:rootPageId]` 约定编码至 `branch` 字段透传后端；
+ * 若首次同步报错仍保留弹窗并提示原因，便于用户就地修正配置。
+ */
 async function addKnowledgeBase() {
   if (!kbForm.name.trim() || !kbForm.location.trim()) {
     errMsg.value = kbForm.source_type === 'wiki'

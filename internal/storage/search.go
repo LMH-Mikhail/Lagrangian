@@ -1,3 +1,5 @@
+// search.go 实现全局命令面板的跨实体子串检索（任务、远端链接、工作区仓库、知识库文档、Agent 会话与执行记录）。
+// 查询统一走 SQLite WAL 只读连接池，避免交互式输入阻塞写事务。
 package storage
 
 import (
@@ -5,6 +7,7 @@ import (
 	"strings"
 )
 
+// GlobalSearchHit 表示全局搜索返回的标准化单条命中结果。
 type GlobalSearchHit struct {
 	Kind      string `json:"kind"` // "task" | "remote_link" | "repo" | "knowledge_doc" | "agent_thread" | "auto_run" | "external_run"
 	ID        string `json:"id"`
@@ -19,6 +22,7 @@ type GlobalSearchHit struct {
 	WebURL    string `json:"web_url,omitempty"`
 }
 
+// GlobalSearchResult 按业务实体分组返回全局搜索命中结果。
 type GlobalSearchResult struct {
 	Query         string            `json:"query"`
 	Tasks         []GlobalSearchHit `json:"tasks"`
@@ -29,7 +33,12 @@ type GlobalSearchResult struct {
 	Runs          []GlobalSearchHit `json:"runs"`
 }
 
-// GlobalSearch runs a fast cross-entity substring search on the WAL read pool.
+// GlobalSearch 在 SQLite WAL 只读连接池上执行跨实体子串检索。
+//
+// 设计说明：
+//   - 采用 LOWER(...) LIKE 子串匹配而非 FTS5，确保中英文、CJK 短词、工单号片段及路径片段均能直接命中；
+//   - limitPerGroup 限制每组返回条数（默认 6、上限 20），保证输入联想响应延迟可控；
+//   - 各分组独立容错，单表查询异常不会阻断其余分组结果返回；Runs 分组优先展示 AutoRun，剩余配额由 ExternalRun 补足。
 func (s *Store) GlobalSearch(ctx context.Context, query string, limitPerGroup int) (GlobalSearchResult, error) {
 	q := strings.TrimSpace(query)
 	out := GlobalSearchResult{

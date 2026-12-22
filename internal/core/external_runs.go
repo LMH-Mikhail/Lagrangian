@@ -1,3 +1,7 @@
+// 本文件实现外部 Agent 编排平台（agent_orchestrator，如 Multica）执行记录的拉取同步、
+// 保守两级自动关联任务、跨产品作用域冲突纠偏，以及待反馈状态推送与评论双向回传。
+// 关键不变量：自动关联严格校检产品/版本作用域避免跨产品错配，纠偏永不覆写人工绑定（manual）；
+// 首次同步发现的新记录受 2 小时新鲜度窗口限制，防止历史积压数据刷屏机器人。
 package core
 
 import (
@@ -19,8 +23,8 @@ import (
 
 const externalRunFreshNotifyWindow = 2 * time.Hour
 
-// externalRunFeedbackReason reports whether an ExternalRun requires user attention
-// (blocked, failed/timeout, or in_review) and returns a human-readable label.
+// externalRunFeedbackReason 判断外部执行记录是否处于需人工介入状态（blocked / failed / timeout / in_review），
+// 并返回面向用户的中文状态标签。
 func externalRunFeedbackReason(er domain.ExternalRun) (bool, string) {
 	ist := strings.ToLower(strings.TrimSpace(er.IssueStatus))
 	rst := strings.ToLower(strings.TrimSpace(er.RunStatus))
@@ -159,6 +163,7 @@ func parseExternalRunSyncOptions(conn domain.IntegrationConnection) components.E
 	}
 }
 
+// ListExternalRuns 按过滤条件查询已同步的外部编排执行记录。
 func (s *Service) ListExternalRuns(ctx context.Context, filter storage.ExternalRunFilter) ([]domain.ExternalRun, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -167,6 +172,8 @@ func (s *Service) ListExternalRuns(ctx context.Context, filter storage.ExternalR
 	return store.ListExternalRuns(ctx, filter)
 }
 
+// LinkExternalRunTask 手动将外部执行记录绑定到指定任务（传空 taskID 表示解除绑定），
+// 标记 LinkSource="manual" 以保护其不被后续自动纠偏改写。
 func (s *Service) LinkExternalRunTask(ctx context.Context, runID, taskID string) (domain.ExternalRun, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -185,9 +192,8 @@ func (s *Service) LinkExternalRunTask(ctx context.Context, runID, taskID string)
 	return store.LinkExternalRunTask(ctx, runID, taskID, "manual")
 }
 
-// ListExternalRunsNeedingFeedback returns recent external orchestrator runs
-// currently in blocked / failed / timeout / in_review states, deduplicated by
-// external issue so the latest run per issue is surfaced cleanly.
+// ListExternalRunsNeedingFeedback 返回近 14 天处于受阻、失败、超时或待验收状态的外部执行记录，
+// 按外部工单去重，仅保留每个外部工单的最新一次运行状态供集中处理。
 func (s *Service) ListExternalRunsNeedingFeedback(ctx context.Context, limit int) ([]domain.ExternalRun, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -251,7 +257,8 @@ func (s *Service) resolveExternalRunByRef(ctx context.Context, store *storage.St
 	return domain.ExternalRun{}, fmt.Errorf("%w: 未找到匹配的外部编排任务 %q", storage.ErrNotFound, q)
 }
 
-// ListExternalRunComments reads the live comment thread for a synced external orchestrator issue.
+// ListExternalRunComments 通过外部编排驱动实时拉取指定执行记录对应工单的评论时间线；
+// ref 支持内部 ID、ExternalKey、ExternalIssueID、ExternalRunID 或标题子串匹配。
 func (s *Service) ListExternalRunComments(ctx context.Context, ref string) ([]components.OrchestratorIssueComment, domain.ExternalRun, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -277,8 +284,8 @@ func (s *Service) ListExternalRunComments(ctx context.Context, ref string) ([]co
 	return comments, run, err
 }
 
-// ReplyExternalRun sends user feedback back to an external orchestrator issue
-// (e.g. Multica) and optionally wakes the assigned agent and unblocks the issue.
+// ReplyExternalRun 将用户处理意见回传至外部编排平台对应工单，并在 resume=true 时触发解除阻塞与唤醒续跑；
+// 若远端工单状态发生变化，会同步更新本地 ExternalRun 记录并刷新关联任务的确定性子任务。
 func (s *Service) ReplyExternalRun(ctx context.Context, ref, message string, resume bool) (components.OrchestratorReplyResult, domain.ExternalRun, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -332,8 +339,8 @@ func (s *Service) ReplyExternalRun(ctx context.Context, ref, message string, res
 	return replyRes, run, nil
 }
 
-// SyncExternalRuns pulls runs from either a single agent_orchestrator connection
-// (when connectionID is set) or all enabled agent_orchestrator connections.
+// SyncExternalRuns 拉取单个（connectionID 非空）或全部已启用 agent_orchestrator 连接的执行记录，
+// 完成自动任务关联、状态变更反馈通知入队、确定性子任务刷新与历史跨作用域纠偏。
 func (s *Service) SyncExternalRuns(ctx context.Context, connectionID string) (domain.ExternalRunSyncResult, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -453,7 +460,7 @@ func (s *Service) SyncExternalRuns(ctx context.Context, connectionID string) (do
 							shouldNotify = true
 						}
 					} else {
-						// Brand-new synced run: notify only if recent so historical backlog never floods bots.
+						// 首次同步发现的新记录仅在 2 小时新鲜度窗口内触发机器人提醒，避免历史积压工单一次性刷屏。
 						evTime, hasEvTime := parseFlexibleTimestamp(nonEmpty(saved.CompletedAt, saved.StartedAt))
 						if !hasEvTime || now.Sub(evTime) <= externalRunFreshNotifyWindow {
 							shouldNotify = true
@@ -493,9 +500,8 @@ func (s *Service) SyncExternalRuns(ctx context.Context, connectionID string) (do
 	return res, nil
 }
 
-// reconcileCrossScopeExternalRuns repairs historical auto-linked external runs
-// whose currently bound task has a hard product/version scope conflict (never
-// overriding manual links).
+// reconcileCrossScopeExternalRuns 巡检并修复历史自动关联记录中的硬性产品/版本作用域冲突，
+// 严格跳过用户手工绑定（LinkSource=="manual"）记录，并在解绑/改绑后同步受影响任务的子任务。
 func (s *Service) reconcileCrossScopeExternalRuns(ctx context.Context, store *storage.Store, tasks []domain.Task) int {
 	if len(tasks) == 0 {
 		return 0
@@ -571,16 +577,12 @@ func externalRecordConflictsWithTask(recScopes map[string]bool, recScopeVersions
 	return false
 }
 
-// resolveAutoLinkedTask performs conservative 2-tier task matching:
-//  1. Inherit existing task link by external key or parent issue key.
-//  2. Score active tasks by shared issue keys or specific title/project tokens.
-//
-// Returns ("", "") when no high-confidence match exists so unrelated runs stay
-// cleanly unlinked until the user optionally binds them.
+// resolveAutoLinkedTask 执行保守两级任务自动匹配：
+//  1. 优先继承同 ExternalKey 或 ParentKey 的既有任务关联（仍需通过产品/版本作用域兼容校验）；
+//  2. 基于作用域命中、标题包含、AutoScope 关键词与分词重合度对活跃任务打分，仅在最高分 >= 4
+//     且严格领先次高分时建立关联，宁缺毋滥以防止跨任务误绑定。
 func resolveAutoLinkedTask(ctx context.Context, store *storage.Store, tasks []domain.Task, rec components.ExternalRunRecord) (string, string) {
-	// Build generic scope prefixes from active tasks (product_line or leading ASCII identifier)
-	// so runs explicitly tagged with one product/version never cross-link into another
-	// (including rejecting previously mis-linked Tier-1 inherited keys).
+	// 从活跃任务派生通用产品前缀与版本号，确保显式归属某产品/版本的记录绝不跨界挂入其他任务（含一级键继承）。
 	knownScopes := map[string]bool{}
 	taskScopes := make([]string, len(tasks))
 	taskVersions := make([]string, len(tasks))
@@ -669,7 +671,7 @@ func resolveAutoLinkedTask(ctx context.Context, store *storage.Store, tasks []do
 		}
 	}
 
-	// Require strong, unambiguous match (score >= 4 and strictly ahead of runner-up).
+	// 要求最高分达到强置信阈值且严格高于次高分，消除同分歧义。
 	if bestScore >= 4 && bestScore > secondScore {
 		return bestTaskID, "auto"
 	}
@@ -681,8 +683,7 @@ var (
 	inlineScopeRe  = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])([a-z][a-z]{1,11})(?:[\s_-]*v?(\d+\.\d+(?:\.\d+)?))?(?:$|[^a-z])`)
 )
 
-// extractScopePrefixAndVersion derives a neutral scope prefix (e.g. product code)
-// and optional semantic version from a task's explicit product_line or leading title token.
+// extractScopePrefixAndVersion 从任务显式 ProductLine 或标题首部提取中性的产品作用域前缀及可选语义版本号。
 func extractScopePrefixAndVersion(title, productLine string) (string, string) {
 	pl := strings.ToLower(strings.TrimSpace(productLine))
 	if pl != "" {

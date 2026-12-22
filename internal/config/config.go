@@ -1,5 +1,5 @@
-// Package config manages the external YAML configuration for Lagrangian.
-// Zero personal data or environment-specific paths are hardcoded.
+// Package config 管理 Lagrangian 的外部 YAML 配置文件（L3 配置与策略层）。
+// 设计约束：默认值严格遵循中性、跨平台、零个人/组织假设原则；写入磁盘采用临时文件 + 原子重命名（0600 权限）。
 package config
 
 import (
@@ -14,8 +14,11 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// CurrentVersion 表示当前配置文件 Schema 版本号。
 const CurrentVersion = 1
 
+// Config 是 lagrangian-server 的顶层运行时配置结构，覆盖服务监听、存储路径、
+// 工作流状态机、Git 策略、可插拔组件槽位、星轨布局以及自动归类与摘要策略。
 type Config struct {
 	Version    int              `yaml:"version" json:"version"`
 	Server     ServerConfig     `yaml:"server" json:"server"`
@@ -29,8 +32,7 @@ type Config struct {
 	WorkflowTemplateSync WorkflowTemplateSyncConfig `yaml:"workflow_template_sync,omitempty" json:"workflow_template_sync"`
 }
 
-// WorkflowTemplateSyncConfig controls one-way synchronization of verified
-// execution templates from a configured Knowledge Base directory (L3 policy).
+// WorkflowTemplateSyncConfig 控制从指定知识库目录单向同步已核验工作流模板的 L3 策略。
 type WorkflowTemplateSyncConfig struct {
 	Enabled               bool   `yaml:"enabled" json:"enabled"`
 	KnowledgeBaseID       string `yaml:"knowledge_base_id,omitempty" json:"knowledge_base_id,omitempty"`
@@ -39,6 +41,7 @@ type WorkflowTemplateSyncConfig struct {
 	HideBuiltinTemplates  bool   `yaml:"hide_builtin_templates" json:"hide_builtin_templates"`
 }
 
+// DefaultWorkflowTemplateSyncConfig 返回默认关闭的中性知识库模板同步配置。
 func DefaultWorkflowTemplateSyncConfig() WorkflowTemplateSyncConfig {
 	return WorkflowTemplateSyncConfig{
 		Enabled:               false,
@@ -60,8 +63,7 @@ func (w *WorkflowTemplateSyncConfig) normalize() {
 	}
 }
 
-// AutoTriageConfig controls zero-manual activity triage, subtask syncing,
-// and debounced live snapshot maintenance (L3 user policy, neutral defaults).
+// AutoTriageConfig 控制零手工活动归类、子任务同步与防抖实时快照维护的 L3 用户策略。
 type AutoTriageConfig struct {
 	Enabled                   bool   `yaml:"enabled" json:"enabled"`
 	DebounceMinutes           int    `yaml:"debounce_minutes" json:"debounce_minutes"`
@@ -74,6 +76,7 @@ type AutoTriageConfig struct {
 	LLMRoute                  string `yaml:"llm_route,omitempty" json:"llm_route,omitempty"`
 }
 
+// DefaultAutoTriageConfig 返回中性的默认活动归类与防抖刷新策略。
 func DefaultAutoTriageConfig() AutoTriageConfig {
 	return AutoTriageConfig{
 		Enabled:                   true,
@@ -105,7 +108,7 @@ func (a *AutoTriageConfig) normalize() {
 	}
 }
 
-// ProgressDigestConfig controls automatic task progress drafting and AI summarization.
+// ProgressDigestConfig 控制任务日间规则草稿滚动与定时 AI 进展提炼策略。
 type ProgressDigestConfig struct {
 	Enabled        bool     `yaml:"enabled" json:"enabled"`
 	AutoDraft      bool     `yaml:"auto_draft" json:"auto_draft"`                 // roll rule-based daytime draft on new activity
@@ -115,6 +118,7 @@ type ProgressDigestConfig struct {
 	Template       string   `yaml:"template,omitempty" json:"template,omitempty"` // optional custom Markdown outline/instructions
 }
 
+// DefaultProgressDigestConfig 返回默认开启日间草稿与 18:30 提炼的进展摘要配置。
 func DefaultProgressDigestConfig() ProgressDigestConfig {
 	return ProgressDigestConfig{
 		Enabled:        true,
@@ -124,7 +128,7 @@ func DefaultProgressDigestConfig() ProgressDigestConfig {
 	}
 }
 
-// EffectiveDailyTimes returns the deduplicated, sorted list of local HH:MM digest times.
+// EffectiveDailyTimes 返回去重并按字典序排序的本地 "HH:MM" 定时提炼时刻列表。
 func (p ProgressDigestConfig) EffectiveDailyTimes() []string {
 	seen := make(map[string]struct{}, len(p.DailyTimes)+1)
 	out := make([]string, 0, len(p.DailyTimes)+1)
@@ -150,7 +154,7 @@ func (p ProgressDigestConfig) EffectiveDailyTimes() []string {
 	return out
 }
 
-// MatchesTime reports whether hhmm (local "HH:MM") matches any configured daily digest time.
+// MatchesTime 判断给定本地时刻 hhmm（"HH:MM"）是否命中任意已配置的每日提炼时刻。
 func (p ProgressDigestConfig) MatchesTime(hhmm string) bool {
 	target := strings.TrimSpace(hhmm)
 	if target == "" {
@@ -171,7 +175,7 @@ func (p *ProgressDigestConfig) normalize() {
 	p.Template = strings.TrimSpace(p.Template)
 }
 
-// OrbitSectorConfig controls per-sector ring layering on the Orbit Star Map.
+// OrbitSectorConfig 控制星轨视图中单个扇区的环层数、每环容量、排序及节点手动钉选环位。
 type OrbitSectorConfig struct {
 	RingCount      int            `yaml:"ring_count" json:"ring_count"`
 	RingCapacities []int          `yaml:"ring_capacities" json:"ring_capacities"`
@@ -179,11 +183,12 @@ type OrbitSectorConfig struct {
 	NodeRings      map[string]int `yaml:"node_rings,omitempty" json:"node_rings,omitempty"`
 }
 
-// OrbitConfig stores user-customizable ring layering settings across all 5 orbit sectors.
+// OrbitConfig 存储星轨视图全部 5 个扇区的用户可定制环层布局配置。
 type OrbitConfig struct {
 	Sectors map[string]OrbitSectorConfig `yaml:"sectors,omitempty" json:"sectors"`
 }
 
+// OrbitSectorKeys 定义星轨视图支持的 5 个固定扇区标识。
 var OrbitSectorKeys = []string{"tasks", "products", "components", "repos", "issues"}
 
 func defaultOrbitRingCapacities(ringCount int) []int {
@@ -199,6 +204,7 @@ func defaultOrbitRingCapacities(ringCount int) []int {
 	return out
 }
 
+// DefaultOrbitSectorConfig 返回单个扇区的默认双环布局配置。
 func DefaultOrbitSectorConfig() OrbitSectorConfig {
 	return OrbitSectorConfig{
 		RingCount:      2,
@@ -208,6 +214,7 @@ func DefaultOrbitSectorConfig() OrbitSectorConfig {
 	}
 }
 
+// DefaultOrbitConfig 返回包含全部 5 个扇区默认布局的星轨配置。
 func DefaultOrbitConfig() OrbitConfig {
 	sectors := make(map[string]OrbitSectorConfig, len(OrbitSectorKeys))
 	for _, k := range OrbitSectorKeys {
@@ -216,6 +223,8 @@ func DefaultOrbitConfig() OrbitConfig {
 	return OrbitConfig{Sectors: sectors}
 }
 
+// ServerConfig 控制 HTTP 服务的运行模式、监听地址/端口以及 Bearer Token 鉴权开关。
+// 安全约定：standalone 默认仅监听 127.0.0.1；server 模式默认监听 0.0.0.0 且应配合 AuthEnabled 使用。
 type ServerConfig struct {
 	Mode        string `yaml:"mode" json:"mode"`                     // "standalone" | "server"
 	Host        string `yaml:"host,omitempty" json:"host,omitempty"` // Optional override; empty derives from mode
@@ -224,7 +233,7 @@ type ServerConfig struct {
 	APITokenRef string `yaml:"api_token_ref" json:"api_token_ref"`
 }
 
-// EffectiveHost returns the listen host derived from Mode unless explicitly overridden.
+// EffectiveHost 返回实际监听地址：显式配置 Host 时优先使用，否则按 Mode 推导（server→0.0.0.0，standalone→127.0.0.1）。
 func (s ServerConfig) EffectiveHost() string {
 	if h := strings.TrimSpace(s.Host); h != "" {
 		return h
@@ -235,12 +244,14 @@ func (s ServerConfig) EffectiveHost() string {
 	return "127.0.0.1"
 }
 
+// StorageConfig 定义本地数据根目录、SQLite 数据库路径与附件存储目录。
 type StorageConfig struct {
 	DataDir        string `yaml:"data_dir" json:"data_dir"`
 	DBPath         string `yaml:"db_path" json:"db_path"`
 	AttachmentsDir string `yaml:"attachments_dir" json:"attachments_dir"`
 }
 
+// StatusSpec 描述单个自定义任务状态及其归属的通用分类（todo/active/blocked/done）。
 type StatusSpec struct {
 	Key      string `yaml:"key" json:"key"`
 	Label    string `yaml:"label" json:"label"`
@@ -248,18 +259,19 @@ type StatusSpec struct {
 	Color    string `yaml:"color" json:"color"`
 }
 
+// WorkflowConfig 定义工作台可定制的任务状态流。
 type WorkflowConfig struct {
 	TaskStatuses []StatusSpec `yaml:"task_statuses" json:"task_statuses"`
 }
 
+// GitConfig 配置提交作者别名匹配、Rebase 自动对账开关以及基线主分支识别模式。
 type GitConfig struct {
 	AuthorAliases       []string `yaml:"author_aliases" json:"author_aliases"`
 	AutoReconcileRebase bool     `yaml:"auto_reconcile_rebase" json:"auto_reconcile_rebase"`
 	BaseBranchPatterns  []string `yaml:"base_branch_patterns,omitempty" json:"base_branch_patterns,omitempty"`
 }
 
-// ComponentSlot is a generic declarative slot for pluggable components
-// activated across Phases 2-4.
+// ComponentSlot 是可插拔组件的通用声明式配置槽位（凭据仅记录 SecretRef 引用）。
 type ComponentSlot struct {
 	ID        string            `yaml:"id" json:"id"`
 	Name      string            `yaml:"name" json:"name"`
@@ -269,12 +281,15 @@ type ComponentSlot struct {
 	Options   map[string]string `yaml:"options,omitempty" json:"options,omitempty"`
 }
 
+// MCPConfig 控制内置 MCP Server 网关的启用状态、传输协议与写操作授权边界。
 type MCPConfig struct {
 	Enabled    bool   `yaml:"enabled" json:"enabled"`
 	Transport  string `yaml:"transport" json:"transport"` // "stdio" | "http_sse"
 	AllowWrite bool   `yaml:"allow_write" json:"allow_write"`
 }
 
+// RunnerConfig 控制 7x24 自主执行引擎的并发度、允许执行窗口、Worktree 根目录及人工决策免打扰窗口。
+// 注意：EnableAutoPickup 为隐藏内部门控，默认 false，不得在前端 UI 中暴露。
 type RunnerConfig struct {
 	Enabled          bool   `yaml:"enabled" json:"enabled"`
 	EnableAutoPickup bool   `yaml:"enable_auto_pickup" json:"enable_auto_pickup"` // Hidden internal flag, default false
@@ -286,6 +301,7 @@ type RunnerConfig struct {
 	AskDigestTime    string `yaml:"ask_digest_time,omitempty" json:"ask_digest_time,omitempty"` // e.g. "09:30"; daily flush time for deferred questions
 }
 
+// ComponentsConfig 聚合平台全部可插拔组件槽位及 MCP、Runner 子系统配置。
 type ComponentsConfig struct {
 	CodeHosts      []ComponentSlot `yaml:"code_hosts" json:"code_hosts"`
 	IssueTrackers  []ComponentSlot `yaml:"issue_trackers" json:"issue_trackers"`
@@ -297,7 +313,7 @@ type ComponentsConfig struct {
 	Runner         RunnerConfig    `yaml:"runner" json:"runner"`
 }
 
-// Default returns a clean, portable baseline configuration with zero personal data.
+// Default 生成零个人数据、跨平台可移植的默认基线配置。
 func Default(layout paths.Layout) Config {
 	return Config{
 		Version: CurrentVersion,
@@ -348,6 +364,7 @@ func Default(layout paths.Layout) Config {
 	}
 }
 
+// DefaultStatuses 返回平台内置的 7 态中性任务状态流。
 func DefaultStatuses() []StatusSpec {
 	return []StatusSpec{
 		{Key: "backlog", Label: "待规划", Category: "todo", Color: "#8b949e"},
@@ -360,8 +377,8 @@ func DefaultStatuses() []StatusSpec {
 	}
 }
 
-// Load reads config from filePath and normalizes empty defaults against layout.
-// Returns (cfg, exists, err). When exists is false, cfg holds Default(layout).
+// Load 从 filePath 读取 YAML 配置，并依据 layout 补全缺省字段与执行合法性校验。
+// 文件不存在时返回 (Default(layout), false, nil)，不视为错误。
 func Load(filePath string, layout paths.Layout) (Config, bool, error) {
 	cfg := Default(layout)
 	raw, err := os.ReadFile(filePath)
@@ -381,7 +398,7 @@ func Load(filePath string, layout paths.Layout) (Config, bool, error) {
 	return cfg, true, nil
 }
 
-// Save writes cfg atomically to filePath.
+// Save 校验并规范化配置后，通过 0600 临时文件 + os.Rename 原子写入 filePath，防止半写损坏。
 func Save(filePath string, cfg Config, layout paths.Layout) error {
 	cfg.Normalize(layout)
 	if err := cfg.Validate(); err != nil {
@@ -401,6 +418,7 @@ func Save(filePath string, cfg Config, layout paths.Layout) error {
 	return os.Rename(tmp, filePath)
 }
 
+// Normalize 填充缺失默认值、避免 nil 切片导致 JSON 序列化为 null，并对星轨与定时配置做边界收敛。
 func (c *Config) Normalize(layout paths.Layout) {
 	if c.Version == 0 {
 		c.Version = CurrentVersion
@@ -513,6 +531,7 @@ func (c *Config) normalizeOrbit() {
 	}
 }
 
+// Validate 校验运行模式、端口范围、任务状态键唯一性以及每日摘要时刻格式（HH:MM）。
 func (c Config) Validate() error {
 	if c.Server.Mode != "standalone" && c.Server.Mode != "server" {
 		return fmt.Errorf("invalid server.mode %q: must be standalone or server", c.Server.Mode)
@@ -556,7 +575,7 @@ func validateHHMM(dt string) error {
 	return nil
 }
 
-// HasStatus reports whether key exists in the configured workflow statuses.
+// HasStatus 判断指定状态键是否存在于当前工作流配置中。
 func (c Config) HasStatus(key string) bool {
 	for _, st := range c.Workflow.TaskStatuses {
 		if st.Key == key {
@@ -566,7 +585,7 @@ func (c Config) HasStatus(key string) bool {
 	return false
 }
 
-// StatusCategory returns the category ("todo"|"active"|"blocked"|"done") for key.
+// StatusCategory 返回状态键对应的通用状态分类（"todo"|"active"|"blocked"|"done"），未找到返回空串。
 func (c Config) StatusCategory(key string) string {
 	for _, st := range c.Workflow.TaskStatuses {
 		if st.Key == key {

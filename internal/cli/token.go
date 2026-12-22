@@ -1,3 +1,5 @@
+// token.go 实现服务端 Bearer API Token 的查看（token show）与热更新（token set）终端命令。
+// 令牌存取全部经由 platform/secrets 加密后端完成，更新后运行中的服务端可在 2 秒内自动热生效。
 package cli
 
 import (
@@ -10,7 +12,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/core"
 )
 
-// RunTokenShow prints the current active API token from the platform secret store.
+// RunTokenShow 从平台加密凭据库读取并输出当前生效的 Bearer API Token；若未开启鉴权则给出启用指引。
 func RunTokenShow(svc *core.Service, out io.Writer) error {
 	tok, authEnabled, err := svc.GetAPIToken()
 	if err != nil {
@@ -25,8 +27,8 @@ func RunTokenShow(svc *core.Service, out io.Writer) error {
 	return nil
 }
 
-// RunTokenSet updates the API token via positional argument, --generate, or
-// interactive prompt (with double-entry confirmation when entered interactively).
+// RunTokenSet 支持通过位置参数、--generate 随机强令牌或终端交互式双次确认更新 API Token，
+// 并按强度策略校验后加密持久化至平台凭据库。
 func RunTokenSet(svc *core.Service, in io.Reader, out io.Writer, argToken string, generate bool) (string, error) {
 	if !svc.IsInitialized() {
 		return "", core.ErrNotSetup

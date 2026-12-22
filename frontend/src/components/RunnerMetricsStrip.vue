@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * RunnerMetricsStrip — 自动执行引擎核心指标摘要条（纯展示 + 时间窗切换）
+ *
+ * 契约边界：
+ * - Props：`metrics` 后端聚合的执行成功率、耗时与失败热点；`windowDays` 当前统计窗口（7/30/0=全部）；`loading` 切换中禁用态。
+ * - Emits：`change-window` 向父级通知用户选择的统计窗口天数，由父级重新拉取汇总数据。
+ */
 import type { RunnerMetricsSummary } from '../types/models'
 
 const props = defineProps<{
@@ -28,6 +35,7 @@ function fmtDur(sec?: number): string {
   return rm > 0 ? `${h}h ${rm}m` : `${h}h`
 }
 
+// 无终态样本时返回空样式，避免全部任务仍在排队/运行阶段时被误渲染为红色低成功率告警
 function rateToneClass(rate: number, completed: number): string {
   if (completed === 0) return ''
   if (rate >= 80) return 'kpi-ok'

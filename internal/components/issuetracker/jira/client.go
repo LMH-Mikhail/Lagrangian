@@ -1,6 +1,12 @@
-// Package jira implements the components.IssueTracker adapter for Jira
-// Data Center / Server (REST API v2) and Jira Cloud without hardcoding any
-// organization domain, project key, or localized status names.
+// Package jira 实现面向 Jira Data Center / Server（REST API v2）及 Jira Cloud 的
+// L2 components.IssueTracker 适配器。
+//
+// 架构与安全约定：
+//   - 严格保持组织/语言中性：不在代码中硬编码任何域名、项目前缀或具体语言状态名，
+//     而是通过 ListStatuses 动态探测实例状态，并通过 statusCategory 映射中性状态分类（todo/in_progress/done）；
+//   - 认证支持 Personal Access Token（Bearer）与 Basic Auth（Base64 username:secret），凭据仅存于内存；
+//   - BuildJQL 统一执行 JQL 字符串转义与精确工单号识别（避免注入风险）；
+//   - DownloadAttachment 强制校验目标 URL Host 与已配置 BaseURL 一致，并限制最大下载字节数，防范 SSRF 与凭据泄露。
 package jira
 
 import (
@@ -94,7 +100,7 @@ func (c *Client) Health(ctx context.Context) components.Status {
 	}
 }
 
-// TestConnection verifies credentials against GET /rest/api/2/myself.
+// TestConnection 调用 GET /rest/api/2/myself 验证凭据有效性并返回当前用户标识。
 func (c *Client) TestConnection(ctx context.Context) (string, error) {
 	var me struct {
 		Name        string `json:"name"`
@@ -116,8 +122,8 @@ func (c *Client) TestConnection(ctx context.Context) (string, error) {
 	}
 }
 
-// ListStatuses queries GET /rest/api/2/status to discover the actual localized
-// status names configured on the target Jira instance.
+// ListStatuses 调用 GET /rest/api/2/status 动态拉取目标 Jira 实例真实配置的状态名列表，
+// 供 L3 配置页筛选使用，避免在代码中硬编码特定语言的状态文案。
 func (c *Client) ListStatuses(ctx context.Context) ([]string, error) {
 	var raw []struct {
 		Name string `json:"name"`
@@ -138,8 +144,8 @@ func (c *Client) ListStatuses(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
-// SearchIssues builds a safe JQL query from configurable project, status whitelist,
-// assignee ("currentUser()" supported), and keyword / exact key.
+// SearchIssues 将结构化 IssueQuery 编译为安全 JQL 并调用 GET /rest/api/2/search，
+// 返回包含归一化 StatusCategory（todo/in_progress/done）的工单摘要列表。
 func (c *Client) SearchIssues(ctx context.Context, query components.IssueQuery) ([]components.IssueItem, error) {
 	jql := BuildJQL(query)
 	q := url.Values{}
@@ -195,8 +201,8 @@ func (c *Client) SearchIssues(ctx context.Context, query components.IssueQuery) 
 	return items, nil
 }
 
-// GetIssueDetail fetches full description, recent comments, and attachment
-// metadata for a single Jira issue via GET /rest/api/2/issue/{key}.
+// GetIssueDetail 调用 GET /rest/api/2/issue/{key} 获取单个工单的正文描述、
+// 最近 15 条评论以及附件元数据（不直接下载附件二进制内容）。
 func (c *Client) GetIssueDetail(ctx context.Context, key string) (components.IssueDetail, error) {
 	cleanKey := strings.ToUpper(strings.TrimSpace(key))
 	if cleanKey == "" {
@@ -310,8 +316,9 @@ func (c *Client) GetIssueDetail(ctx context.Context, key string) (components.Iss
 	return det, nil
 }
 
-// DownloadAttachment downloads a Jira attachment using the connection's auth
-// credentials, restricting requests to the configured Jira host to prevent SSRF.
+// DownloadAttachment 使用当前连接的认证凭据下载 Jira 附件。
+// 安全边界：强制校验目标 Host 必须与已配置 BaseURL 的 Host 一致（防止 SSRF 导致 Authorization 头泄露到第三方主机），
+// 并使用 maxBytes+1 限流读取，超出上限立即中止并返回明确错误。
 func (c *Client) DownloadAttachment(ctx context.Context, contentURL string, maxBytes int64) ([]byte, string, error) {
 	if c.cfg.BaseURL == "" {
 		return nil, "", fmt.Errorf("Jira base_url 未配置")
@@ -367,7 +374,11 @@ func (c *Client) DownloadAttachment(ctx context.Context, contentURL string, maxB
 	return data, resp.Header.Get("Content-Type"), nil
 }
 
-// BuildJQL constructs a deterministic JQL expression from structured query filters.
+// BuildJQL 将结构化筛选条件编译为确定性 JQL：
+//   - 当未显式指定 Statuses 且 ExcludeDone=true 时，自动注入语言无关的 statusCategory != Done；
+//   - Assignee 为 "currentUser()" 或 "me" 时映射为 JQL 函数 currentUser()；
+//   - Keyword 符合标准工单号格式（如 PROJ-123）时走精确 key =，否则走 summary ~ 模糊匹配；
+//   - 所有字面量均经 quoteJQL 转义，防止 JQL 语法破坏。
 func BuildJQL(query components.IssueQuery) string {
 	var clauses []string
 	if proj := strings.TrimSpace(query.ProjectKey); proj != "" {
@@ -406,6 +417,8 @@ func BuildJQL(query components.IssueQuery) string {
 	return strings.Join(clauses, " AND ") + " ORDER BY updated DESC"
 }
 
+// normalizeJiraStatusCategory 将 Jira statusCategory 的 key（new/indeterminate/done）或标准英文名
+// 映射为平台统一的中性三态（todo / in_progress / done）。
 func normalizeJiraStatusCategory(key, name string) string {
 	switch strings.ToLower(strings.TrimSpace(key)) {
 	case "new":

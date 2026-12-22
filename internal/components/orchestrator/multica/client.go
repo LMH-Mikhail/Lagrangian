@@ -1,6 +1,14 @@
-// Package multica implements the components.AgentOrchestrator adapter for
-// Multica servers via its REST API, without hardcoding any organization
-// domains, workspace slugs, user accounts, or issue key prefixes.
+// Package multica 实现面向 Multica 自主 Agent 编排平台的 L2 components.AgentOrchestrator、
+// components.OrchestratorDispatcher 与 components.OrchestratorReplier 适配器。
+//
+// 认证与上游协议兼容策略：
+//   - 认证使用 Bearer Token（PAT），工作区上下文通过 X-Workspace-ID 请求头透传，
+//     NormalizeBaseURL 会自动剥离末尾 /api 防止重复拼接；
+//   - 上游不同版本接口可能返回裸 JSON 数组或 {"issues"/"runs"/"comments": [...]} 包装对象，
+//     统一通过泛型辅助函数 unmarshalListOrWrapped / unmarshalObjectOrWrapped 兼容；
+//   - 同步时间窗内对活跃状态（in_progress / in_review / running / queued）始终放行，避免长耗时任务被截断；
+//   - ReplyIssue 在 Resume=true 时自动注入 Multica 原生 Agent @mention 语法唤醒执行，并严格遵守
+//     “先提交评论、再执行 blocked -> todo 解阻”的顺序，消除 Agent 被提前唤醒却读不到最新人工反馈的竞态。
 package multica
 
 import (
@@ -174,7 +182,7 @@ type apiAutopilotRun struct {
 	CreatedAt   string `json:"created_at"`
 }
 
-// TestConnection verifies credentials against GET /api/me and GET /api/workspaces.
+// TestConnection 依次调用 GET /api/me 与 GET /api/workspaces 验证 Bearer Token 有效性并返回可见工作区摘要。
 func (c *Client) TestConnection(ctx context.Context) (string, error) {
 	var me apiUser
 	if err := c.getJSON(ctx, "/api/me", "", nil, &me); err != nil {
@@ -209,8 +217,8 @@ func (c *Client) TestConnection(ctx context.Context) (string, error) {
 	return label, nil
 }
 
-// SyncRuns pulls execution runs matching the configured personal/filter scope
-// across target workspaces.
+// SyncRuns 按配置的归属范围（我创建的 / 指派给我的 / Autopilot 过滤）与时间窗口拉取目标工作区内的运行记录。
+// 当调用方未设置任何筛选开关时，默认仅同步当前认证用户创建的工单，避免拉取全工作区无关噪声。
 func (c *Client) SyncRuns(ctx context.Context, opts components.ExternalRunSyncOptions) ([]components.ExternalRunRecord, error) {
 	var me apiUser
 	if err := c.getJSON(ctx, "/api/me", "", nil, &me); err != nil {
@@ -433,8 +441,7 @@ func (c *Client) syncWorkspace(
 	return out, nil
 }
 
-// unmarshalListOrWrapped decodes a JSON payload that is either a top-level array
-// or an object wrapping the array under one of the provided keys.
+// unmarshalListOrWrapped 兼容 Multica 接口两种列表响应形态：顶层 JSON 数组或按候选键包装的对象字段。
 func unmarshalListOrWrapped[T any](raw []byte, keys ...string) ([]T, error) {
 	var list []T
 	if err := json.Unmarshal(raw, &list); err == nil {
@@ -455,7 +462,7 @@ func unmarshalListOrWrapped[T any](raw []byte, keys ...string) ([]T, error) {
 	return nil, nil
 }
 
-// unmarshalObjectOrWrapped decodes a JSON object either directly or nested under key.
+// unmarshalObjectOrWrapped 兼容单对象接口返回直接对象或嵌套在指定键下的对象（如 {"issue":{...}}）。
 func unmarshalObjectOrWrapped[T any](raw []byte, key string, isEmpty func(T) bool) T {
 	var direct T
 	if err := json.Unmarshal(raw, &direct); err == nil && !isEmpty(direct) {
@@ -690,8 +697,7 @@ func (c *Client) doJSON(ctx context.Context, method, path, workspaceID string, p
 	return nil
 }
 
-// ListDispatchTargets discovers workspaces, agents, and projects available for
-// dispatching standardized tasks to Multica.
+// ListDispatchTargets 发现目标工作区及其可用 Agent / Project 清单，供任务派发选择与校验使用。
 func (c *Client) ListDispatchTargets(ctx context.Context, workspaceFilter []string) ([]components.OrchestratorWorkspaceTargets, error) {
 	var allWorkspaces []apiWorkspace
 	if err := c.getJSON(ctx, "/api/workspaces", "", nil, &allWorkspaces); err != nil {
@@ -720,8 +726,8 @@ func (c *Client) ListDispatchTargets(ctx context.Context, workspaceFilter []stri
 	return out, nil
 }
 
-// CreateDispatchTask creates a Multica issue from a validated & rendered
-// workflow specification.
+// CreateDispatchTask 根据校验并渲染后的标准工作流规格在目标 Multica 工作区创建任务，
+// 支持按名称或 ID 解析 Agent、Project 与父工单，并拼装可直达前端的 WebURL。
 func (c *Client) CreateDispatchTask(ctx context.Context, req components.OrchestratorDispatchRequest) (components.OrchestratorDispatchResult, error) {
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
@@ -888,11 +894,11 @@ func (c *Client) ListIssueComments(ctx context.Context, workspace, issueID strin
 	return out, nil
 }
 
-// ReplyIssue posts user feedback as a comment on a Multica issue.
-// When req.Resume is true, it mentions the assigned agent via Multica's native
-// mention syntax ([@Agent](mention://agent/<id>)) so the agent wakes up, and
-// unblocks the issue status (blocked -> todo) AFTER posting the comment so the
-// resumed run always sees the new feedback.
+// ReplyIssue 向 Multica 工单提交人工反馈评论；当 req.Resume 为 true 时：
+//  1. 自动按受指派 Agent（或回退 AgentName）在评论前缀拼装原生唤醒语法 [@Agent](mention://agent/<id>)；
+//  2. 必须先完成 POST /comments 评论落库，随后再将 blocked 状态 PUT 更新为 todo 解阻，
+//     防止状态先变更触发调度器立刻重启 Agent 却尚未读取到本条人工指令（防竞态）。
+// 若直接按 issueRef 查询失败（调用方传入 PROJ-123 类人类可读标识而非 UUID），自动回退在工单列表中按 Identifier 匹配。
 func (c *Client) ReplyIssue(ctx context.Context, req components.OrchestratorReplyRequest) (components.OrchestratorReplyResult, error) {
 	issueRef := strings.TrimSpace(req.IssueID)
 	content := strings.TrimSpace(req.Content)
@@ -961,6 +967,7 @@ func (c *Client) ReplyIssue(ctx context.Context, req components.OrchestratorRepl
 
 	finalStatus := textutil.NonEmpty(iss.StatusName, iss.Status)
 	statusChanged := false
+	// 严格在评论提交成功后再解除 blocked 状态（blocked -> todo），确保被唤醒的下一轮运行必然可见新评论。
 	if req.Resume && strings.EqualFold(strings.TrimSpace(iss.Status), "blocked") {
 		if uerr := c.putJSON(ctx, "/api/issues/"+url.PathEscape(iss.ID), ws.ID, map[string]any{"status": "todo"}, nil); uerr == nil {
 			finalStatus = "todo"
@@ -1052,6 +1059,8 @@ func matchesAnyToken(filters []string, candidates ...string) bool {
 	return false
 }
 
+// normalizeRunStatus 将 Multica 上游多样化的执行状态词映射为平台标准的五态枚举
+// （queued / running / succeeded / failed / canceled）。
 func normalizeRunStatus(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "completed", "succeeded", "success", "done":

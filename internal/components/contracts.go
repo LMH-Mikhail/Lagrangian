@@ -1,7 +1,12 @@
-// Package components defines the pluggable extension contracts and runtime
-// registry for Lagrangian. Concrete adapters (GitLab, Jira, WeCom, Codex,
-// Antigravity, LLM providers, local/remote KnowledgeBases) register against
-// these interfaces without coupling to core business logic.
+// Package components 定义 Lagrangian L1 平台内核与 L2 外部组件适配器之间的可插拔契约与运行时注册表。
+//
+// 架构边界：
+//   - L1 内核仅依赖本包声明的通用接口（如 CodeHost、IssueTracker、BotChannel、LLMProvider、
+//     AgentOrchestrator、WikiProvider 等），不耦合任何特定厂商 SDK 或个人工作流规则；
+//   - L2 具体适配器（GitLab、GitHub、Jira、WeCom、Codex、Antigravity、Multica、Confluence 等）
+//     实现这些契约并完成外部协议/数据结构向中性模型的转换；
+//   - 高级能力通过可选扩展接口（如 MergeRequestCommitLister、ToolCallingLLMProvider、
+//     OrchestratorDispatcher、OrchestratorReplier）按需探测，避免强迫所有驱动实现冗余方法。
 package components
 
 import (
@@ -9,6 +14,7 @@ import (
 	"time"
 )
 
+// Kind 标识可插拔组件的功能域分类，用于运行时注册表归类、配置槽位映射与健康视图分组。
 type Kind string
 
 const (
@@ -25,6 +31,11 @@ const (
 	KindWikiProvider      Kind = "wiki_provider"
 )
 
+// HealthState 表示组件或配置槽位在健康快照中的生命周期状态：
+//   - HealthReady：适配器已激活且最近一次探测/运行正常；
+//   - HealthDegraded：已启用但配置缺失、凭据失效或上游连接异常；
+//   - HealthDisabled：未配置或用户主动停用；
+//   - HealthPlanned：配置已声明且启用，但尚无对应运行时实例覆盖（等待适配器挂载）。
 type HealthState string
 
 const (
@@ -45,7 +56,8 @@ type Status struct {
 	CheckedAt time.Time   `json:"checked_at"`
 }
 
-// Component is the base lifecycle contract implemented by every plugin.
+// Component 是所有 L2 组件适配器必须实现的基础生命周期契约，
+// 用于在 Registry 中统一编目并输出健康状态快照。
 type Component interface {
 	ID() string
 	Kind() Kind
@@ -54,7 +66,8 @@ type Component interface {
 	Health(ctx context.Context) Status
 }
 
-// CodeHost abstracts remote Git platforms (GitLab, GitHub, Gitea, etc.).
+// CodeHost 抽象远端代码托管平台（GitLab、GitHub、Gitea 等）的只读查询与建分支能力。
+// L1 仅消费标准化后的 Project / MergeRequest / RemoteCommit / Branch / Tree 模型，屏蔽各平台 API 差异。
 type CodeHost interface {
 	Component
 	TestConnection(ctx context.Context) (string, error)
@@ -72,8 +85,8 @@ type CodeHost interface {
 	GetFileRaw(ctx context.Context, project, ref, filePath string, maxBytes int64) ([]byte, bool, error)
 }
 
-// MergeRequestCommitLister is an optional CodeHost extension for platforms
-// that expose direct per-MR/PR commit listings by numeric identifier.
+// MergeRequestCommitLister 是 CodeHost 的可选扩展契约，
+// 供支持按 MR/PR 编号直接拉取精确提交列表的平台实现（如 GitLab），用于已删分支或准确归因场景。
 type MergeRequestCommitLister interface {
 	ListMergeRequestCommits(ctx context.Context, project string, iid int) ([]RemoteCommit, error)
 }
@@ -140,7 +153,9 @@ type CodeHostUser struct {
 	Email    string `json:"email"`
 }
 
-// IssueTracker abstracts external issue systems (Jira, Linear, GitHub Issues, etc.).
+// IssueTracker 抽象外部工单系统（Jira、Linear、GitHub Issues 等）。
+// 契约保持语言与厂商中性：通过 StatusCategory（todo/in_progress/done）与 ExcludeDone 表达通用状态语义，
+// 避免在 L1 中硬编码具体语言的工单状态名。
 type IssueTracker interface {
 	Component
 	TestConnection(ctx context.Context) (string, error)
@@ -191,14 +206,15 @@ type IssueDetail struct {
 	Attachments  []IssueAttachment `json:"attachments,omitempty"`
 }
 
-// BotChannel abstracts multi-instance IM bot connectors (WeCom, Feishu, Slack, etc.).
+// BotChannel 抽象多实例 IM 机器人投递通道（WeCom、Feishu、Slack、通用 Webhook 等），
+// 由 L1 Outbox 与调度层统一驱动 Markdown 推送，屏蔽底层 HTTP/WebSocket 协议差异。
 type BotChannel interface {
 	Component
 	Roles() []string
 	SendMarkdown(ctx context.Context, target, markdown string) error
 }
 
-// AgentSource abstracts local or cross-machine coding agent thread readers (Codex, Antigravity, etc.).
+// AgentSource 抽象本机或跨工作节点编码 Agent 的对话会话读取器（如 Codex、Antigravity）。
 type AgentSource interface {
 	Component
 	ListThreads(ctx context.Context) ([]AgentThreadMeta, error)
@@ -213,14 +229,14 @@ type AgentThreadMeta struct {
 	UpdatedAt     time.Time `json:"updated_at"`
 }
 
-// LLMProvider abstracts local (Ollama, CLI) and remote (OpenAI-compatible) LLM backends.
+// LLMProvider 抽象本地（Ollama、CLI 命令封装）与远端（OpenAI 兼容接口）大语言模型后端。
 type LLMProvider interface {
 	Component
 	Generate(ctx context.Context, prompt string, opts GenerateOptions) (string, error)
 }
 
-// ToolCallingLLMProvider is an optional extension implemented by providers that
-// support multi-turn chat messages and structured function/tool calling.
+// ToolCallingLLMProvider 是 LLMProvider 的可选扩展契约，
+// 为支持多轮消息上下文与结构化 Tool Calling 的模型后端提供统一调用入口（供机器人动态工具编排使用）。
 type ToolCallingLLMProvider interface {
 	LLMProvider
 	ChatWithTools(ctx context.Context, messages []ChatMessage, tools []ToolDefinition, opts GenerateOptions) (ChatResponse, error)
@@ -259,7 +275,7 @@ type GenerateOptions struct {
 	MaxTokens   int     `json:"max_tokens"`
 }
 
-// KnowledgeSource abstracts local directories and remote Git knowledge repositories.
+// KnowledgeSource 抽象本地目录与远端 Git 知识库的数据同步与全文检索能力。
 type KnowledgeSource interface {
 	Component
 	Sync(ctx context.Context) error
@@ -273,17 +289,16 @@ type KnowledgeHit struct {
 	Snippet string `json:"snippet"`
 }
 
-// AgentOrchestrator abstracts external autonomous agent execution platforms
-// (e.g. Multica) whose issue/run records can be synced into Lagrangian.
+// AgentOrchestrator 抽象外部自主 Agent 编排执行平台（如 Multica），
+// 用于将外部工单与任务运行记录同步回 Lagrangian 统一观测。
 type AgentOrchestrator interface {
 	Component
 	TestConnection(ctx context.Context) (string, error)
 	SyncRuns(ctx context.Context, opts ExternalRunSyncOptions) ([]ExternalRunRecord, error)
 }
 
-// OrchestratorDispatcher is an optional capability implemented by
-// AgentOrchestrator drivers that support dispatching standardized tasks back
-// into the external orchestration platform.
+// OrchestratorDispatcher 是 AgentOrchestrator 的可选扩展契约，
+// 供支持将标准化工作流任务反向派发到外部编排平台的驱动实现。
 type OrchestratorDispatcher interface {
 	AgentOrchestrator
 	ListDispatchTargets(ctx context.Context, workspaceFilter []string) ([]OrchestratorWorkspaceTargets, error)
@@ -328,9 +343,8 @@ type OrchestratorDispatchResult struct {
 	WebURL          string `json:"web_url,omitempty"`
 }
 
-// OrchestratorReplier is an optional AgentOrchestrator extension for platforms
-// that support reading issue comments, posting user feedback, and resuming
-// blocked/review issues from Lagrangian (e.g. via chat bots).
+// OrchestratorReplier 是 AgentOrchestrator 的可选扩展契约，
+// 供支持读取工单评论、回写人工反馈并在需要时唤醒/解除阻塞（如通过聊天机器人）的平台实现。
 type OrchestratorReplier interface {
 	ListIssueComments(ctx context.Context, workspace, issueID string) ([]OrchestratorIssueComment, error)
 	ReplyIssue(ctx context.Context, req OrchestratorReplyRequest) (OrchestratorReplyResult, error)
@@ -400,9 +414,8 @@ type ExternalRunRecord struct {
 	WebURL          string
 }
 
-// WikiProvider abstracts external Wiki / documentation platforms (e.g. Confluence)
-// for both space/subtree local mirroring and online search/read/create/update.
-// Delete is intentionally excluded from the contract to prevent destructive writes.
+// WikiProvider 抽象外部 Wiki/文档平台（如 Confluence），支持空间/子树本地镜像同步与在线检索读写。
+// 契约有意不包含 Delete 能力，从接口边界上避免误操作导致团队 Wiki 发生破坏性删除。
 type WikiProvider interface {
 	Component
 	TestConnection(ctx context.Context) (string, error)

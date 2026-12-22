@@ -1,3 +1,5 @@
+// integrations_kb.go 注册外部集成连接（CodeHost / IssueTracker / Wiki / 编排平台）、
+// 远端实时代理查询、工单本地跟进态、任务远端链接同步以及多知识库（含 FTS5 检索与双链图谱）的 HTTP 路由与处理器。
 package httpapi
 
 import (
@@ -9,6 +11,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/core"
 )
 
+// registerIntegrationKBRoutes 分组注册外部集成连接、远端实时查询、任务远端关联、多知识库及外部 Wiki 路由（统一受 s.auth 保护）。
 func (s *Server) registerIntegrationKBRoutes() {
 	// External integration connections (GitLab / Jira)
 	s.mux.HandleFunc("GET /api/v1/integrations/connections", s.auth(s.handleListConnections))

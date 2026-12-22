@@ -1,3 +1,7 @@
+// 文件职责：装配并执行机器人对话中的星轨总览、知识库、工作报告及 AI 对话历史相关 Tool Calling 工具。
+// 关键不变量：写操作受 allowWrite 策略严格门控；覆写已有文档与删除知识库/报告配置/历史快照均走 C# 两阶段确认，
+// 且严禁通过对话通道传入明文凭据参数。
+
 package core
 
 import (
@@ -10,6 +14,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+// buildBotKnowledgeReportsOrbitAgentTools 按当前机器人的写权限动态装配星轨、知识库、报告与 AI 对话工具定义。
 func buildBotKnowledgeReportsOrbitAgentTools(allowWrite bool) []components.ToolDefinition {
 	kbActions := []string{"list_bases", "list_docs", "read_doc", "doc_links"}
 	if allowWrite {
@@ -158,6 +163,8 @@ func kbCandidatesJSON(hint string, bases []domain.KnowledgeBase) string {
 	})
 }
 
+// executeBotKnowledgeReportsOrbitAgentTool 分发执行星轨、知识库、报告与 AI 对话工具；
+// 返回的 bool 指示该工具名是否归属本模块，以便主路由继续向下游工具组尝试匹配。
 func (s *Service) executeBotKnowledgeReportsOrbitAgentTool(
 	ctx context.Context,
 	store *storage.Store,
@@ -344,6 +351,7 @@ func (s *Service) executeBotKnowledgeReportsOrbitAgentTool(
 			if !allowWrite {
 				return toolErrJSON(fmt.Errorf("当前机器人未开启写入权限")), true
 			}
+			// 安全门控：禁止经由对话或 LLM 参数传递明文密钥，需鉴权的远端知识库必须在 Web 加密表单配置。
 			if args.has("secret") || args.has("token") || args.has("password") {
 				return toolErrJSON(fmt.Errorf("出于安全策略，禁止通过机器人对话传入明文密钥/Token；如需配置鉴权远端知识库，请前往白屏「知识库」管理界面操作")), true
 			}
@@ -378,7 +386,7 @@ func (s *Service) executeBotKnowledgeReportsOrbitAgentTool(
 			if kb.ReadOnly {
 				return toolErrJSON(fmt.Errorf("知识库「%s」为只读模式，无法写入文档", kb.Name)), true
 			}
-			// Check whether document already exists: overwrite requires C# confirmation, new doc executes directly.
+			// 区分新建与覆写：已有文档的覆写属于破坏性变更，必须挂起为 C# 待确认预览；全新文档允许直接写入。
 			if existing, rerr := s.ReadKnowledgeDoc(ctx, kb.ID, relPath); rerr == nil {
 				previewMD := fmt.Sprintf("**高风险操作待确认：覆写已有知识库文档**\n- 知识库：**%s**（`%s`）\n- 文档路径：`%s`\n- 原内容大小：%d 字节 → 新内容长度：%d 字符\n- 新内容摘要：%s",
 					kb.Name, kb.ID, existing.Doc.RelPath, existing.Doc.SizeBytes, len([]rune(content)), truncateRunes(content, 200))

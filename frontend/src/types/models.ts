@@ -1,3 +1,22 @@
+/**
+ * 前端全局领域模型与前后端 API 响应契约定义。
+ *
+ * 按业务领域分段组织：
+ * 1. 系统配置、星轨布局、自动归类与进展提炼配置；
+ * 2. 任务台账、子任务、进展日志、附件与代码/提交关联；
+ * 3. 外部系统连接（代码托管 / 工单跟踪 / 外部 Wiki）；
+ * 4. 知识库文档、全文检索与关系图谱；
+ * 5. 星轨快照（OrbitSnapshot）；
+ * 6. 工作站节点、Agent 对话同步与 MCP 网关；
+ * 7. 多模型路由（LLM）、工作报告与聊天机器人/Outbox；
+ * 8. 自主执行引擎（AutoRun）、工作流模板（DAG/契约）与外部编排器；
+ * 9. 工作区代码仓库目录、分支安全操作作业与全局检索。
+ */
+
+// =========================================================================
+// 1. 系统配置、工作流状态与平台级自动化策略
+// =========================================================================
+
 export interface StatusSpec {
   key: string
   label: string
@@ -95,6 +114,11 @@ export interface AutoTriageConfig {
   llm_route?: string
 }
 
+// =========================================================================
+// 2. 任务台账、实时态势、子任务、进展与本地代码/提交绑定
+// =========================================================================
+
+/** 任务级实时态势快照：由规则引擎或 AI 汇总关联工单、MR、提交与对话产出。 */
 export interface TaskLiveSnapshot {
   summary: string
   completed_items: string[]
@@ -179,6 +203,7 @@ export interface ComponentStatus {
   checked_at: string
 }
 
+/** 任务自动吸附规则（AutoScope）：声明命中的工单前缀/关键词与后续动作模式。 */
 export interface TaskAutoScope {
   enabled: boolean
   issue_prefixes?: string[]
@@ -219,6 +244,7 @@ export interface AutoLinkCycleResult {
   warnings?: string[]
 }
 
+/** 任务主实体：承载状态流、优先级、阻塞信息、聚合计数与可选自动托管状态。 */
 export interface Task {
   id: string
   title: string
@@ -316,6 +342,7 @@ export interface CommitCandidate {
   bound_task_id?: string
 }
 
+/** 任务详情聚合载荷：单次详情请求返回主任务及全部子实体集合。 */
 export interface TaskDetail {
   task: Task
   subtasks: TaskSubtask[]
@@ -327,6 +354,11 @@ export interface TaskDetail {
   agent_threads?: AgentThread[]
 }
 
+// =========================================================================
+// 3. 外部系统连接（代码托管、工单跟踪、编排器）与本地跟进状态
+// =========================================================================
+
+/** 外部集成连接配置（凭据仅服务端加密存储，前端通过 `has_secret` 感知是否已配置）。 */
 export interface IntegrationConnection {
   id: string
   kind: 'code_host' | 'issue_tracker' | 'agent_orchestrator' | string
@@ -430,6 +462,7 @@ export interface IssueFollowup {
   created_at: string
 }
 
+/** 任务与外部实体（工单 / MR / Wiki 页面）的双向关联记录。 */
 export interface RemoteLink {
   id: string
   task_id: string
@@ -443,6 +476,10 @@ export interface RemoteLink {
   synced_at: string
   created_at: string
 }
+
+// =========================================================================
+// 4. 多源知识库（本地目录 / 远端 Git / Wiki）、全文检索与关系图谱
+// =========================================================================
 
 export interface KnowledgeBase {
   id: string
@@ -544,6 +581,11 @@ export interface KnowledgeGraph {
   groups: string[]
 }
 
+// =========================================================================
+// 5. 星轨总览（Orbit）拓扑快照与 Git Rebase 归并结果
+// =========================================================================
+
+/** 星轨节点：`ring` 1..4 分别对应任务、工单、代码仓库、系统组件四类实体。 */
 export interface OrbitNode {
   id: string
   ring: 1 | 2 | 3 | 4
@@ -592,6 +634,10 @@ export interface ReconcileResult {
   }>
   warnings: string[]
 }
+
+// =========================================================================
+// 6. 工作站节点（Workstation）、Agent 对话同步与 MCP 网关
+// =========================================================================
 
 export interface WorkstationAgentSource {
   id: string
@@ -715,7 +761,9 @@ export interface MCPClientCreated extends MCPClient {
   token: string
 }
 
-// --- Phase 4: Multi-LLM Router, Configurable Report Engine, Multi-Bot WeCom & Outbox ---
+// =========================================================================
+// 7. 多模型路由（LLM）、定时工作报告引擎、聊天机器人与 Outbox 投递队列
+// =========================================================================
 
 export interface LLMProfile {
   id: string
@@ -790,6 +838,10 @@ export interface ReportEvidenceSummary {
   known_remote_keys?: string[]
 }
 
+/**
+ * 工作报告快照事实核验结果：
+ * 核验未通过时将标记 `dispatch_blocked = true` 阻断自动推送，需人工审阅微调或确认放行（`manually_approved`）。
+ */
 export interface FactCheckResult {
   enabled: boolean
   passed: boolean
@@ -863,6 +915,7 @@ export interface BotInstance {
   updated_at: string
 }
 
+/** 机器人推送/订阅规则：结构化实时巡检/告警自带 Cron；工作报告订阅（`event_kind: 'report'`）不设独立 Cron，由模板定时生成后触发。 */
 export interface BotRoute {
   id: string
   bot_id: string
@@ -911,7 +964,9 @@ export interface OutboxFlushResult {
   dead: number
 }
 
-// --- Phase 4.5: 7x24 Autonomous Task Runner & Customizable Workflow Templates ---
+// =========================================================================
+// 8. 自主执行引擎（AutoRun）、可编排工作流模板（DAG/契约）与外部编排器
+// =========================================================================
 
 export type WorkflowStepKind =
   | 'agent_prompt'
@@ -1265,6 +1320,7 @@ export interface RunRepoTarget {
   diff_summary?: string
 }
 
+/** 单次自主执行的完整执行契约快照（冻结入队时的步骤、护栏、仓库与上下文引用，避免模板后续变更影响历史记录）。 */
 export interface RunContract {
   batch_id?: string
   batch_title?: string
@@ -1295,6 +1351,7 @@ export interface RunContract {
   inactivity_timeout_sec?: number
 }
 
+/** 自主执行任务主记录：跟踪调度模式、Worktree 隔离路径、阶段状态机、失败分类与心跳。 */
 export interface AutoRun {
   id: string
   task_id: string
@@ -1490,7 +1547,9 @@ export interface RunnerMetricsSummary {
   hotspot_stages: RunnerStageMetrics[]
 }
 
-// --- Workspace Git Repository Catalog & Branch Management ---
+// =========================================================================
+// 9. 工作区代码仓库目录、分支安全预览/执行作业与跨视图上下文
+// =========================================================================
 
 export interface BoundTaskRef {
   task_id: string
@@ -1610,6 +1669,7 @@ export interface BranchActionJob {
   finished_at?: string
 }
 
+/** 全局跨实体检索（⌘K）单条命中项，携带跳转到目标视图所需的定位字段。 */
 export interface GlobalSearchHit {
   kind: 'task' | 'remote_link' | 'repo' | 'knowledge_doc' | 'agent_thread' | 'auto_run' | 'external_run' | string
   id: string
@@ -1634,6 +1694,7 @@ export interface GlobalSearchResult {
   runs: GlobalSearchHit[]
 }
 
+/** 从任务台账一键启动工作流模板时跨视图传递给 `RunnerView` 的预填上下文。 */
 export interface TemplateLaunchContext {
   template_id: string
   task_id: string

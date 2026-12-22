@@ -1,3 +1,6 @@
+// step_progress.go 定义单次会话连续执行模式（single_session）下的步骤进度协议与 Markdown 回填解析器。
+// 通过轻量协议行 [[STEP_START:k]] / [[STEP_DONE:k:status]] 在流式输出中实时点亮前端分步进度；
+// 并在会话结束后剥离协议标记、从最终 Markdown 标题/列表段落中提取各步结果摘要与详文。
 package runner
 
 import (
@@ -47,8 +50,8 @@ func normalizeStepMarkerStatus(raw string) string {
 	}
 }
 
-// parseStepMarkers scans streaming or completed CLI output for [[STEP_START:k]]
-// and [[STEP_DONE:k:status]] markers.
+// parseStepMarkers 扫描流式或完整 CLI 输出中的 [[STEP_START:k]] 与 [[STEP_DONE:k:status]] 标记，
+// 推导各步骤完成状态及当前活跃步骤序号，供监控面板实时刷新。
 func parseStepMarkers(raw string, totalSteps int) parsedStepProgress {
 	res := parsedStepProgress{
 		Started: map[int]bool{},
@@ -92,8 +95,7 @@ func parseStepMarkers(raw string, totalSteps int) parsedStepProgress {
 	return res
 }
 
-// stripStepMarkers removes standalone [[STEP_START:...]] and [[STEP_DONE:...]]
-// protocol lines from final user-facing Markdown output.
+// stripStepMarkers 从最终面向用户的 Markdown 结果中剔除独立的步骤进度协议行，保持阅读整洁。
 func stripStepMarkers(raw string) string {
 	if strings.TrimSpace(raw) == "" {
 		return ""
@@ -115,8 +117,9 @@ type stepSectionExtract struct {
 	Body    string
 }
 
-// extractStepSectionsFromMarkdown parses numbered step sections from final AI
-// Markdown output (supporting "## 步骤 k：...", "### k. ...", "k. 标题", "**步骤 k：...**").
+// extractStepSectionsFromMarkdown 从最终 AI Markdown 输出中按编号解析各步骤小节
+// （兼容 "## 步骤 k：..."、"### k. ..."、空行后 "k. 标题"、"**步骤 k：...**" 及 "- 步骤 k：..."），
+// 同时忽略代码围栏内的伪标题，用于在协议标记缺失时回填分步摘要与日志。
 func extractStepSectionsFromMarkdown(md string, totalSteps int) map[int]stepSectionExtract {
 	out := map[int]stepSectionExtract{}
 	if totalSteps <= 0 || strings.TrimSpace(md) == "" {
@@ -248,6 +251,8 @@ func firstSubstantiveSummaryLine(body string, maxRunes int) string {
 	return ""
 }
 
+// singleSessionStepPartitions 将启用步骤划分为「单次会话内连续执行的业务步骤」
+// 与「必须在会话外由平台独立执行的后置门禁（scope_guard / llm_review / deliver）」。
 func singleSessionStepPartitions(steps []domain.WorkflowStep) (execSteps, postSteps []domain.WorkflowStep) {
 	for _, st := range steps {
 		if !st.Enabled {

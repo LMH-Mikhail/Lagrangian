@@ -1,3 +1,7 @@
+// 文件职责：管理工作报告异步生成任务（ReportGenerationJob）的进程内生命周期、分阶段进度与取消控制。
+// 关键不变量：所有状态读写受 reportJobsMu 互斥锁保护，对外始终返回深拷贝快照；
+// 已终态/已取消的任务不会被后续延迟回调回写覆盖，且仅保留最近有限条历史任务防止内存泄漏。
+
 package core
 
 import (
@@ -12,8 +16,10 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+// maxRetainedFinishedReportJobs 限制内存中保留的已结束报告任务数量，避免长周期运行导致内存无界增长。
 const maxRetainedFinishedReportJobs = 20
 
+// reportJobEntry 保存单次报告生成任务的实时快照、各阶段起始时间及用于中途终止的 cancel 句柄。
 type reportJobEntry struct {
 	job       domain.ReportGenerationJob
 	stepStart map[string]time.Time
@@ -30,6 +36,7 @@ func defaultReportGenerationSteps() []domain.ReportGenerationStep {
 	}
 }
 
+// cloneReportJob 返回任务快照的深拷贝，避免调用方并发读取切片或指针字段时触发数据竞争。
 func cloneReportJob(j domain.ReportGenerationJob) domain.ReportGenerationJob {
 	out := j
 	if len(j.Steps) > 0 {
@@ -88,6 +95,8 @@ func (s *Service) registerReportJob(title, configID, trigger, periodStart, perio
 	return cloneReportJob(job)
 }
 
+// pruneReportJobsLocked 在持有 reportJobsMu 时裁剪过期的已结束任务；
+// 运行中（running）任务始终保留，不会被淘汰。
 func (s *Service) pruneReportJobsLocked() {
 	finished := 0
 	kept := make([]string, 0, len(s.reportJobOrder))
@@ -206,6 +215,8 @@ func (s *Service) appendReportJobLog(jobID, line string) {
 	})
 }
 
+// finalizeReportJob 将任务收敛至终态并补齐尚未结束的步骤状态。
+// 若任务已先被手动取消，则忽略后续异步完成回写，防止竞态覆盖 canceled 状态。
 func (s *Service) finalizeReportJob(jobID, status, snapshotID, llmModel, errMsg string) {
 	now := time.Now().UTC()
 	s.mutateReportJob(jobID, func(e *reportJobEntry) {
@@ -246,8 +257,8 @@ func (s *Service) finalizeReportJob(jobID, status, snapshotID, llmModel, errMsg 
 	})
 }
 
-// StartReportGenerationJob starts report generation asynchronously in the background
-// so clients can observe step-by-step progress across page refreshes and cancel mid-run.
+// StartReportGenerationJob 在后台异步启动报告生成流水线，使前端刷新页面后仍可持续观测
+// 分阶段进度并随时取消；后台上下文绑定至 schedulerCtx（而非 HTTP 请求 ctx），避免请求断开误杀任务。
 func (s *Service) StartReportGenerationJob(ctx context.Context, in GenerateReportInput) (domain.ReportGenerationJob, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -293,6 +304,7 @@ func (s *Service) StartReportGenerationJob(ctx context.Context, in GenerateRepor
 	return job, nil
 }
 
+// ListReportJobs 按最近创建倒序返回进程内缓存的报告生成任务快照。
 func (s *Service) ListReportJobs(limit int) []domain.ReportGenerationJob {
 	if limit <= 0 || limit > 50 {
 		limit = 20
@@ -311,6 +323,7 @@ func (s *Service) ListReportJobs(limit int) []domain.ReportGenerationJob {
 	return out
 }
 
+// GetReportJob 返回指定报告生成任务的实时快照副本；不存在时返回 storage.ErrNotFound。
 func (s *Service) GetReportJob(id string) (domain.ReportGenerationJob, error) {
 	s.reportJobsMu.RLock()
 	defer s.reportJobsMu.RUnlock()
@@ -321,6 +334,8 @@ func (s *Service) GetReportJob(id string) (domain.ReportGenerationJob, error) {
 	return cloneReportJob(e.job), nil
 }
 
+// CancelReportJob 取消正在运行中的报告生成任务并立即将其收敛为 canceled 终态；
+// 对已处于终态的任务保持幂等，直接返回当前快照。
 func (s *Service) CancelReportJob(id string) (domain.ReportGenerationJob, error) {
 	var cancelFn context.CancelFunc
 	var found bool

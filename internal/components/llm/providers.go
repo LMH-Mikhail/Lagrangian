@@ -1,5 +1,11 @@
-// Package llm implements pluggable LLMProvider adapters for OpenAI-compatible
-// APIs, local/remote Ollama servers, and local CLI command wrappers.
+// Package llm 实现面向大语言模型后端的 L2 components.LLMProvider 与
+// components.ToolCallingLLMProvider 适配器，支持三种驱动：
+//   - openai_compat：OpenAI 兼容 Chat Completions API（含推理模型思考链耗尽 max_tokens 自动扩容重试）；
+//   - ollama：本地/远端 Ollama /api/chat（默认显式 think=false 抑制多余思考耗时，兼容原生 tool_calls）；
+//   - cli_command：本地 CLI 模型封装（支持一次性命令行调用、常驻 NDJSON stream-json 预热池、
+//     以及面向非原生 Tool Calling CLI 的紧凑 JSON 协议桥接与多层响应解包）。
+//
+// 凭据保护：API Key 仅由 L1 解密后通过内存参数注入，不写入日志与健康状态明细。
 package llm
 
 import (
@@ -20,8 +26,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
-// NewProvider builds an LLMProvider instance from a persisted LLMProfile and
-// its decrypted secret (if any).
+// NewProvider 根据持久化的 LLMProfile 与解密后的密钥构造对应的 LLMProvider 实例。
 func NewProvider(profile domain.LLMProfile, secret string) (components.LLMProvider, error) {
 	driver := strings.ToLower(strings.TrimSpace(profile.Driver))
 	timeout := time.Duration(profile.TimeoutSec) * time.Second
@@ -79,11 +84,16 @@ func (p *openAICompatProvider) Health(_ context.Context) components.Status {
 	}
 }
 
+// isEffectivelyEmptyContent 判断模型正文去除常见 Markdown 装饰符后是否几乎为空，
+// 用于识别推理模型在思考链阶段耗尽 max_tokens、未输出有效正文的情况。
 func isEffectivelyEmptyContent(s string) bool {
 	cleaned := strings.TrimSpace(strings.Trim(s, "#*-_`> \t\r\n"))
 	return len([]rune(cleaned)) < 4
 }
 
+// Generate 调用 OpenAI 兼容 /chat/completions 接口执行单轮生成。
+// 上游兼容策略：若推理模型因 reasoning_content 耗尽输出预算导致 finish_reason=="length" 且正文实质为空，
+// 首次尝试会自动倍增 max_tokens（下限 8192、上限 16384）重试一次，避免返回残缺空文本。
 func (p *openAICompatProvider) Generate(ctx context.Context, prompt string, opts components.GenerateOptions) (string, error) {
 	base := strings.TrimRight(strings.TrimSpace(p.profile.BaseURL), "/")
 	if base == "" {
@@ -221,6 +231,8 @@ func (p *openAICompatProvider) Generate(ctx context.Context, prompt string, opts
 	return "", errors.New("模型未返回有效内容")
 }
 
+// ChatWithTools 适配 OpenAI 标准 function/tool calling 协议，将平台中性 ChatMessage 与
+// ToolDefinition 编码为上游 wire 格式，并将返回的 tool_calls 规范化回统一结构（缺失 id 时补齐默认编号）。
 func (p *openAICompatProvider) ChatWithTools(ctx context.Context, messages []components.ChatMessage, tools []components.ToolDefinition, opts components.GenerateOptions) (components.ChatResponse, error) {
 	base := strings.TrimRight(strings.TrimSpace(p.profile.BaseURL), "/")
 	if base == "" {
@@ -434,6 +446,7 @@ func (p *ollamaProvider) Health(_ context.Context) components.Status {
 	}
 }
 
+// Generate 调用 Ollama /api/chat（默认显式设置 think=false 关闭冗长思考输出，兼顾本地响应速度）。
 func (p *ollamaProvider) Generate(ctx context.Context, prompt string, opts components.GenerateOptions) (string, error) {
 	base := strings.TrimRight(strings.TrimSpace(p.profile.BaseURL), "/")
 	if base == "" {
@@ -515,6 +528,8 @@ func (p *ollamaProvider) Generate(ctx context.Context, prompt string, opts compo
 	return text, nil
 }
 
+// ChatWithTools 适配 Ollama 原生 tool_calls 协议：注意 Ollama 要求历史消息中 function.arguments
+// 为 JSON 对象而非字符串，且返回不含 tool_call_id，需在适配层完成双向格式转换。
 func (p *ollamaProvider) ChatWithTools(ctx context.Context, messages []components.ChatMessage, tools []components.ToolDefinition, opts components.GenerateOptions) (components.ChatResponse, error) {
 	base := strings.TrimRight(strings.TrimSpace(p.profile.BaseURL), "/")
 	if base == "" {
@@ -675,6 +690,9 @@ func (p *cliProvider) Health(_ context.Context) components.Status {
 	}
 }
 
+// Generate 按 CommandTemplate 调用本地 CLI 模型：
+// 若模板启用了双向 stream-json，则复用常驻预热池以消除进程冷启动延迟；
+// 否则按引号安全切分参数，支持 {{model}} / {{prompt}} 占位符（未声明 {{prompt}} 时通过 stdin 传入）。
 func (p *cliProvider) Generate(ctx context.Context, prompt string, opts components.GenerateOptions) (string, error) {
 	tpl := strings.TrimSpace(p.profile.CommandTemplate)
 	if tpl == "" {
@@ -794,6 +812,9 @@ func (p *cliProvider) ChatWithTools(
 	return resp, nil
 }
 
+// chatWithToolsStreamJSON 在常驻 NDJSON CLI 进程上执行多轮 Tool Calling：
+// 若 ctx 绑定了会话槽位且同一 poolKey 的 worker 仍存活，则在第 2 轮起只投递增量工具结果；
+// 任何异常都会立即销毁损坏的 worker 并清空会话绑定，避免状态错位。
 func (p *cliProvider) chatWithToolsStreamJSON(
 	ctx context.Context,
 	tpl, model string,
@@ -971,9 +992,8 @@ func buildCLIToolChatPrompt(messages []components.ChatMessage, tools []component
 	return b.String()
 }
 
-// formatCompactCLITools serializes tool definitions into a compact one-line-per-tool
-// catalog (~80% smaller than raw JSON schemas) while preserving exact tool names,
-// parameter names, required markers, and enum values.
+// formatCompactCLITools 将 JSON Schema 形式的工具定义压缩为单行紧凑清单（体积缩减约 80%），
+// 完整保留工具名、参数名、必填星标（*）与枚举值（[a|b]），以降低 CLI 模式下的提示词开销。
 func formatCompactCLITools(tools []components.ToolDefinition) string {
 	var b strings.Builder
 	for _, t := range tools {
@@ -1078,6 +1098,12 @@ type cliToolChatEnvelope struct {
 	Arguments json.RawMessage `json:"arguments"`
 }
 
+// parseCLIToolChatResponse 对 CLI 模型输出执行四级容错解析：
+//  1. 直接解包标准 JSON 或外层 CLI 信封（如 {"response":"...","structured_output":{...}}）；
+//  2. 提取 Markdown 围栏中的 ```json 代码块；
+//  3. 截取正文中首尾 {...} 包裹的 JSON 对象；
+//  4. 若均不匹配，回退视为模型直接回复的纯文本终态内容。
+// 所有解析出的工具名均按当前允许的工具白名单过滤，阻断幻觉工具调用。
 func parseCLIToolChatResponse(raw string, tools []components.ToolDefinition) components.ChatResponse {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -1248,7 +1274,7 @@ func firstNonEmptyString(vals ...string) string {
 	return ""
 }
 
-// splitCommandArgs splits a command template respecting single and double quotes.
+// splitCommandArgs 按类 Shell 规则切分命令模板，正确处理单双引号包裹的含空格参数，避免直接交给 sh -c 引发注入。
 func splitCommandArgs(raw string) []string {
 	var out []string
 	var cur strings.Builder

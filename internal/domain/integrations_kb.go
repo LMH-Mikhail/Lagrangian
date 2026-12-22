@@ -1,9 +1,12 @@
+// integrations_kb.go 定义外部系统集成连接（CodeHost / IssueTracker）、远端关联对象、
+// 本地工单跟进状态以及知识库（本地目录/远端 Git 镜像）文档与图谱领域模型。
+// 安全红线：IntegrationConnection 与 KnowledgeBase 均仅保存 SecretRef（json:"-"），严禁明文凭据出库或序列化。
 package domain
 
 import "time"
 
-// IntegrationConnection stores metadata for an external CodeHost or IssueTracker.
-// Raw secrets are never stored here; only SecretRef is persisted.
+// IntegrationConnection 存储外部代码托管（CodeHost）或工单系统（IssueTracker）的连接元数据。
+// 零明文凭据原则：原始 Token/密码统一托管在 platform/secrets，此处仅持久化 SecretRef 引用键。
 type IntegrationConnection struct {
 	ID            string            `json:"id"`
 	Kind          string            `json:"kind"`      // "code_host" | "issue_tracker"
@@ -22,6 +25,7 @@ type IntegrationConnection struct {
 	UpdatedAt     time.Time         `json:"updated_at"`
 }
 
+// RemoteLink 表示本地任务与外部工单（issue）或合并请求（merge_request）的双向映射及归一化状态。
 type RemoteLink struct {
 	ID            string    `json:"id"`
 	TaskID        string    `json:"task_id"`
@@ -37,8 +41,7 @@ type RemoteLink struct {
 	CreatedAt      time.Time `json:"created_at"`
 }
 
-// IssueFollowup records local-only tracking state (paused / pending_retest / verified)
-// without writing back to external Jira.
+// IssueFollowup 记录仅存于本地的工单跟进状态（如暂缓、待复测、已验证），不会反向改写外部工单系统。
 type IssueFollowup struct {
 	ID           string    `json:"id"`
 	ConnectionID string    `json:"connection_id"`
@@ -53,6 +56,7 @@ type IssueFollowup struct {
 	CreatedAt    time.Time `json:"created_at"`
 }
 
+// KnowledgeBase 表示一个受管知识库来源（本地目录或远端 Git 仓库只读镜像）。
 type KnowledgeBase struct {
 	ID            string    `json:"id"`
 	Name          string    `json:"name"`
@@ -71,6 +75,7 @@ type KnowledgeBase struct {
 	UpdatedAt     time.Time `json:"updated_at"`
 }
 
+// KnowledgeDoc 表示知识库中已建索引的单篇文档元信息与内容指纹。
 type KnowledgeDoc struct {
 	ID            string    `json:"id"`
 	KBID          string    `json:"kb_id"`
@@ -81,11 +86,13 @@ type KnowledgeDoc struct {
 	UpdatedAt     time.Time `json:"updated_at"`
 }
 
+// KnowledgeDocContent 聚合文档元信息与 Markdown 原始正文。
 type KnowledgeDocContent struct {
 	Doc     KnowledgeDoc `json:"doc"`
 	Content string       `json:"content"`
 }
 
+// KnowledgeSearchHit 表示知识库全文检索命中的单条文档及高亮片段。
 type KnowledgeSearchHit struct {
 	DocID   string `json:"doc_id"`
 	KBID    string `json:"kb_id"`
@@ -95,6 +102,7 @@ type KnowledgeSearchHit struct {
 	Snippet string `json:"snippet"`
 }
 
+// KnowledgeGraphNode 表示知识库双向链接图谱中的单个文档节点及出入度统计。
 type KnowledgeGraphNode struct {
 	ID       string `json:"id"`
 	Title    string `json:"title"`
@@ -104,11 +112,13 @@ type KnowledgeGraphNode struct {
 	OutLinks int    `json:"out_links"`
 }
 
+// KnowledgeGraphEdge 表示知识库文档之间的有向引用边。
 type KnowledgeGraphEdge struct {
 	Source string `json:"source"`
 	Target string `json:"target"`
 }
 
+// KnowledgeGraph 汇总单个知识库的文档引用图谱与目录分组信息。
 type KnowledgeGraph struct {
 	KBID   string               `json:"kb_id"`
 	KBName string               `json:"kb_name"`

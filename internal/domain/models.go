@@ -1,11 +1,12 @@
-// Package domain defines the pure business entities shared across core services,
-// storage repositories, HTTP APIs, and pluggable components.
+// Package domain 定义跨核心服务（core）、存储层（storage）、HTTP API 与可插拔组件共享的纯业务领域实体。
+// 本文件承载工作站节点、核心任务（Task / Subtask / Progress / Attachment）、Git 提交绑定与 Rebase 对账、
+// 以及四环星轨视图（Orbit）数据结构。
 package domain
 
 import "time"
 
-// WorkstationNode represents any client/development host (macOS, Windows, or Linux)
-// connected to a Lagrangian instance, avoiding any single-device assumption.
+// WorkstationNode 表示接入 Lagrangian 的任意开发机或宿主节点（macOS/Windows/Linux），
+// 消除对单一设备的假设，统一支持本地直连（local_direct）与远端推送（remote_push）两种接入形态。
 type WorkstationNode struct {
 	ID              string    `json:"id"`
 	Name            string    `json:"name"`
@@ -17,7 +18,7 @@ type WorkstationNode struct {
 	CreatedAt       time.Time `json:"created_at"`
 }
 
-// TaskAutoScope configures per-task automatic Jira issue triage and auto-run defaults.
+// TaskAutoScope 配置单个任务的外部工单自动归类匹配规则与默认自主执行参数。
 type TaskAutoScope struct {
 	Enabled           bool            `json:"enabled"`
 	IssuePrefixes     []string        `json:"issue_prefixes,omitempty"`
@@ -29,6 +30,7 @@ type TaskAutoScope struct {
 	ExtraContext      string          `json:"extra_context,omitempty"`
 }
 
+// TaskLiveSnapshot 保存基于任务全量工程证据生成的防抖实时态势快照。
 type TaskLiveSnapshot struct {
 	Summary             string   `json:"summary"`
 	CompletedItems      []string `json:"completed_items"`
@@ -40,6 +42,7 @@ type TaskLiveSnapshot struct {
 	EvidenceFingerprint string   `json:"evidence_fingerprint,omitempty"`
 }
 
+// TaskSubtask 表示任务下属的可追踪子项，支持人工维护与规则/AI 自动派生（ManualLocked 为 true 时自动同步不覆盖）。
 type TaskSubtask struct {
 	ID           string            `json:"id"`
 	TaskID       string            `json:"task_id"`
@@ -58,6 +61,7 @@ type TaskSubtask struct {
 	CompletedAt  *time.Time        `json:"completed_at,omitempty"`
 }
 
+// Task 是平台核心的一级聚合实体，串联进展日志、关联仓库分支、提交记录、外部工单与 Agent 对话。
 type Task struct {
 	ID                    string            `json:"id"`
 	Title                 string            `json:"title"`
@@ -91,6 +95,7 @@ type Task struct {
 	OpenMRCount     int `json:"open_mr_count,omitempty"`
 }
 
+// TaskDetail 聚合单个任务的完整详情视图（任务本体、子任务、进展、附件、仓库、提交、外部链接与对话线索）。
 type TaskDetail struct {
 	Task         Task            `json:"task"`
 	Subtasks     []TaskSubtask   `json:"subtasks"`
@@ -102,6 +107,7 @@ type TaskDetail struct {
 	AgentThreads []AgentThread   `json:"agent_threads"`
 }
 
+// ProgressEntry 记录任务在特定日期的进展条目，支持 DedupKey 幂等更新与 EvidenceFingerprint 变更防抖。
 type ProgressEntry struct {
 	ID                  string       `json:"id"`
 	TaskID              string       `json:"task_id"`
@@ -116,6 +122,7 @@ type ProgressEntry struct {
 	Attachments         []Attachment `json:"attachments,omitempty"`
 }
 
+// Attachment 表示归属任务或某条进展的本地受管文件附件（StorageRelPath 不对外暴露）。
 type Attachment struct {
 	ID             string    `json:"id"`
 	TaskID         string    `json:"task_id"`
@@ -129,6 +136,7 @@ type Attachment struct {
 	CreatedAt      time.Time `json:"created_at"`
 }
 
+// RepoBinding 表示任务与指定工作站下某个 Git 仓库及开发分支的绑定关系。
 type RepoBinding struct {
 	ID            string    `json:"id"`
 	TaskID        string    `json:"task_id"`
@@ -140,6 +148,7 @@ type RepoBinding struct {
 	CreatedAt     time.Time `json:"created_at"`
 }
 
+// CommitLink 记录绑定至任务的 Git 提交，携带稳定的 PatchID 并在 Rebase 重写后通过 SupersededBy 指向新提交 SHA。
 type CommitLink struct {
 	ID           string    `json:"id"`
 	TaskID       string    `json:"task_id"`
@@ -155,6 +164,7 @@ type CommitLink struct {
 	CreatedAt    time.Time `json:"created_at"`
 }
 
+// CommitCandidate 表示扫描工作区分支后待用户确认或自动绑定的候选提交。
 type CommitCandidate struct {
 	RepoName     string `json:"repo_name"`
 	RepoPath     string `json:"repo_path"`
@@ -169,6 +179,7 @@ type CommitCandidate struct {
 	BoundTaskID  string `json:"bound_task_id,omitempty"`
 }
 
+// ReconcileReplacement 记录一次 Rebase 之后通过 Patch-ID 匹配完成的旧 SHA → 新 SHA 无痛替换。
 type ReconcileReplacement struct {
 	RepoName   string `json:"repo_name"`
 	BranchName string `json:"branch_name"`
@@ -178,15 +189,15 @@ type ReconcileReplacement struct {
 	PatchID    string `json:"patch_id"`
 }
 
+// ReconcileResult 汇总一轮 Rebase 提交对账的扫描分支数、替换清单与告警信息。
 type ReconcileResult struct {
 	ScannedBranches int                    `json:"scanned_branches"`
 	Replaced        []ReconcileReplacement `json:"replaced"`
 	Warnings        []string               `json:"warnings"`
 }
 
-// OrbitNode represents an interactive orbital element rendered in the
-// Lagrangian 4-Ring Orbit View:
-// Ring 1 = tasks, Ring 2 = Jira issues, Ring 3 = projects (default main branch), Ring 4 = components/nodes.
+// OrbitNode 表示星轨四环视图中的单个可交互节点：
+// 第 1 环=任务，第 2 环=外部工单，第 3 环=代码项目，第 4 环=组件/节点。
 type OrbitNode struct {
 	ID       string            `json:"id"`
 	Ring     int               `json:"ring"` // 1 = tasks, 2 = issues, 3 = projects, 4 = components
@@ -198,7 +209,7 @@ type OrbitNode struct {
 	Meta     map[string]string `json:"meta,omitempty"`
 }
 
-// OrbitEdge links tasks (Ring 1), Jira issues (Ring 2), and projects (Ring 3).
+// OrbitEdge 表示星轨视图中任务、工单与项目之间的关联连线。
 type OrbitEdge struct {
 	FromID string `json:"from_id"`
 	ToID   string `json:"to_id"`
@@ -206,6 +217,7 @@ type OrbitEdge struct {
 	Branch string `json:"branch,omitempty"`
 }
 
+// OrbitSnapshot 封装星轨工作台渲染所需的完整节点、连线与汇总指标快照。
 type OrbitSnapshot struct {
 	CenterLabel string      `json:"center_label"`
 	Mode        string      `json:"mode"`
@@ -215,6 +227,7 @@ type OrbitSnapshot struct {
 	Stats       OrbitStats  `json:"stats"`
 }
 
+// OrbitStats 提供星轨中心展示的关键工作台聚合统计。
 type OrbitStats struct {
 	TotalTasks            int `json:"total_tasks"`
 	ActiveTasks           int `json:"active_tasks"`

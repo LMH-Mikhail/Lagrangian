@@ -1,3 +1,5 @@
+// 本文件提供跨任务、进展、知识库与 AI 对话的全局聚合搜索入口，
+// 以及针对 AI 对话线程的批量忽略、批量关联任务与历史归类状态对账用例。
 package core
 
 import (
@@ -8,6 +10,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+// GlobalSearch 在任务、进展、知识库文档与 AI 对话间执行跨模块聚合检索，每组最多返回 limitPerGroup 条。
 func (s *Service) GlobalSearch(ctx context.Context, query string, limitPerGroup int) (storage.GlobalSearchResult, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -16,18 +19,24 @@ func (s *Service) GlobalSearch(ctx context.Context, query string, limitPerGroup 
 	return store.GlobalSearch(ctx, query, limitPerGroup)
 }
 
+// BatchAgentThreadActionInput 定义 AI 对话批量操作请求参数。
 type BatchAgentThreadActionInput struct {
 	Action    string   `json:"action"` // "ignore" | "link" | "reconcile"
 	ThreadIDs []string `json:"thread_ids"`
 	TaskID    string   `json:"task_id,omitempty"`
 }
 
+// BatchAgentThreadActionResult 返回批量对话操作实际处理成功条数或历史状态对账修复条数。
 type BatchAgentThreadActionResult struct {
 	Action     string `json:"action"`
 	Processed  int    `json:"processed"`
 	Reconciled int64  `json:"reconciled,omitempty"`
 }
 
+// BatchAgentThreadAction 执行 AI 对话批量处理：
+//   - reconcile：批量对账修复历史已忽略/已关联对话的 triage_state；
+//   - ignore：批量将指定对话标记为忽略；
+//   - link：校验目标任务存在后将指定对话批量关联至该任务。
 func (s *Service) BatchAgentThreadAction(ctx context.Context, in BatchAgentThreadActionInput) (BatchAgentThreadActionResult, error) {
 	store, _, err := s.requireStore()
 	if err != nil {

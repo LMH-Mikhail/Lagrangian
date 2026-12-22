@@ -1,4 +1,12 @@
 <script setup lang="ts">
+/**
+ * OrbitSettingsPanel — 星轨总览层级排布配置面板
+ *
+ * 契约边界：
+ * - Props：`config` 当前全局配置（含各星区轨道规则）；`snapshot` 可选的实时星轨节点快照（为空时挂载后自动拉取）。
+ * - Emits：`updated` 在持久化保存后回传最新 `AppConfig`，供父级同步全局状态。
+ * - 核心不变量：每个星区的每一层均受硬容量上限约束；减少层数或下调上限时即时裁剪溢出固定项，保证草稿与排布预览始终一致。
+ */
 import { computed, onMounted, ref, watch } from 'vue'
 import { api } from '../api/client'
 import type { AppConfig, OrbitConfig, OrbitSectorConfig, OrbitSnapshot } from '../types/models'
@@ -84,11 +92,15 @@ function updateCurrentSector(updater: (sc: OrbitSectorConfig) => OrbitSectorConf
   errMsg.value = ''
 }
 
+/**
+ * 在层数或单层上限变更后裁剪超额的手动固定节点：
+ * - 对当前快照中的节点按确定性顺序逐层校验余量，超额固定项自动释放为默认自动排布；
+ * - 对暂未出现在当前快照中的历史固定 ID 保留并钳位至新层数上限，避免临时未加载节点丢配置。
+ */
 function pruneExcessPins(sc: OrbitSectorConfig): Record<string, number> {
   const presentIds = new Set(sectorNodes.value.map((n) => n.id))
   const byRingCount = new Array<number>(sc.ring_count + 1).fill(0)
   const next: Record<string, number> = {}
-  // Walk current sector nodes in deterministic order so pins stay aligned with capacities
   for (const node of sectorNodes.value) {
     const raw = sc.node_rings?.[node.id]
     if (!raw || raw < 1) continue
@@ -98,7 +110,6 @@ function pruneExcessPins(sc: OrbitSectorConfig): Record<string, number> {
       byRingCount[r]++
     }
   }
-  // Preserve pins for nodes not currently loaded in snapshot (clamped to ring_count)
   for (const [id, raw] of Object.entries(sc.node_rings || {})) {
     if (presentIds.has(id) || !raw || raw < 1) continue
     next[id] = Math.min(sc.ring_count, Math.floor(raw))
@@ -137,6 +148,7 @@ function setSortOrder(order: 'newest_first' | 'oldest_first') {
   updateCurrentSector((sc) => ({ ...sc, sort_order: order }))
 }
 
+// 统计目标层已占用固定名额时排除当前 nodeId 自身，防止已固定在该层的节点把自己所在选项误标为已满
 function isRingPinFullForNode(nodeId: string, ring: number): boolean {
   const cap = currentCfg.value.ring_capacities[ring - 1] ?? 1
   const pinnedCounts = countPinnedPerRing(

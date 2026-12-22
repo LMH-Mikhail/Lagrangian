@@ -1,3 +1,8 @@
+// 文件职责：自主执行引擎（AutoRunner）核心编排服务，涵盖工作流模板、执行器配置、单条/批量入队、
+// 本机调度与执行循环（含 Steer、主备 Failover 与自动重试）、远端节点认领/上报、人工决策挂起与恢复，以及隐藏自动接单规则。
+// 关键不变量：本机并发调度受 runnerDispatchMu 串行化保护，同时满足全局并发、单 Runner 并发与串行批次互斥；
+// 自动接单能力受隐藏特性开关 enable_auto_pickup 严格门控，默认关闭。
+
 package core
 
 import (
@@ -19,10 +24,12 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+// ErrFeatureDisabled 在调用受隐藏开关门控且当前未启用的能力（如 auto_pickup_rules）时返回。
 var ErrFeatureDisabled = errors.New("feature disabled")
 
-// --- Workflow Templates (6 customizable built-ins + custom user templates) ---
+// --- 工作流模板管理（内置可定制模板 + 用户自定义模板） ---
 
+// WorkflowTemplateInput 表示创建或更新自主执行工作流模板的入参载荷。
 type WorkflowTemplateInput struct {
 	ID                 string                `json:"id"`
 	Name               string                `json:"name"`
@@ -46,6 +53,7 @@ type WorkflowTemplateInput struct {
 	Enabled            *bool    `json:"enabled"`
 }
 
+// ListWorkflowTemplates 返回对用户可见的全部工作流模板列表（默认包含未验证模板、隐藏已标记隐藏项）。
 func (s *Service) ListWorkflowTemplates(ctx context.Context) ([]domain.WorkflowTemplate, error) {
 	return s.ListWorkflowTemplatesWithOptions(ctx, WorkflowTemplateListOptions{
 		IncludeUnverified: true,
@@ -53,6 +61,7 @@ func (s *Service) ListWorkflowTemplates(ctx context.Context) ([]domain.WorkflowT
 	})
 }
 
+// CreateWorkflowTemplate 校验并规范化步骤、有向边及安全门禁参数，创建自定义工作流模板。
 func (s *Service) CreateWorkflowTemplate(ctx context.Context, in WorkflowTemplateInput) (domain.WorkflowTemplate, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -118,6 +127,7 @@ func (s *Service) CreateWorkflowTemplate(ctx context.Context, in WorkflowTemplat
 	})
 }
 
+// UpdateWorkflowTemplate 局部更新工作流模板；知识库同步来源的只读模板禁止在此修改，以维护单一真源。
 func (s *Service) UpdateWorkflowTemplate(ctx context.Context, id string, in WorkflowTemplateInput) (domain.WorkflowTemplate, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -195,6 +205,7 @@ func (s *Service) UpdateWorkflowTemplate(ctx context.Context, id string, in Work
 	})
 }
 
+// ResetBuiltinWorkflowTemplate 将已被用户修改的内置工作流模板恢复为平台出厂默认定义。
 func (s *Service) ResetBuiltinWorkflowTemplate(ctx context.Context, id string) (domain.WorkflowTemplate, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -235,6 +246,7 @@ func (s *Service) ResetBuiltinWorkflowTemplate(ctx context.Context, id string) (
 	})
 }
 
+// DeleteWorkflowTemplate 删除指定的自定义工作流模板。
 func (s *Service) DeleteWorkflowTemplate(ctx context.Context, id string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -245,6 +257,7 @@ func (s *Service) DeleteWorkflowTemplate(ctx context.Context, id string) error {
 
 // --- Agent Runners ---
 
+// AgentRunnerInput 表示创建或更新自主执行器（本机 CLI 或远端工作节点）的配置入参。
 type AgentRunnerInput struct {
 	Name            string `json:"name"`
 	Driver          string `json:"driver"`         // "codex_cli" | "claude_code" | "generic_cli"
@@ -258,6 +271,7 @@ type AgentRunnerInput struct {
 	Enabled              *bool    `json:"enabled"`
 }
 
+// ListAgentRunners 返回全部已注册的自主执行器列表。
 func (s *Service) ListAgentRunners(ctx context.Context) ([]domain.AgentRunner, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -266,6 +280,7 @@ func (s *Service) ListAgentRunners(ctx context.Context) ([]domain.AgentRunner, e
 	return store.ListAgentRunners(ctx)
 }
 
+// CreateAgentRunner 校验执行模式与超时/并发参数并创建执行器；remote_worker 模式必须绑定 workstation_id。
 func (s *Service) CreateAgentRunner(ctx context.Context, in AgentRunnerInput) (domain.AgentRunner, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -310,6 +325,7 @@ func (s *Service) CreateAgentRunner(ctx context.Context, in AgentRunnerInput) (d
 	})
 }
 
+// UpdateAgentRunner 更新执行器配置（含备用 Failover 链与并发上限），成功后立即触发一次本机队列调度检查。
 func (s *Service) UpdateAgentRunner(ctx context.Context, id string, in AgentRunnerInput) (domain.AgentRunner, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -354,6 +370,7 @@ func (s *Service) UpdateAgentRunner(ctx context.Context, id string, in AgentRunn
 	return updated, err
 }
 
+// DeleteAgentRunner 删除指定的自主执行器配置。
 func (s *Service) DeleteAgentRunner(ctx context.Context, id string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -364,6 +381,7 @@ func (s *Service) DeleteAgentRunner(ctx context.Context, id string) error {
 
 // --- Explicit Run Enqueue, Local Execution, Remote Claim & Report ---
 
+// EnqueueAutoRunInput 表示提交单条或批量自主执行任务的完整契约与调度配置。
 type EnqueueAutoRunInput struct {
 	TaskID             string             `json:"task_id"`
 	TemplateID         string             `json:"template_id"`
@@ -390,6 +408,7 @@ type EnqueueAutoRunInput struct {
 	ScheduleID         string             `json:"schedule_id,omitempty"`
 }
 
+// EnqueueAutoRun 组装运行契约、校验环境锁与调度参数后创建排队中的 AutoRun，并反向同步工单关联至父任务。
 func (s *Service) EnqueueAutoRun(ctx context.Context, in EnqueueAutoRunInput) (domain.AutoRunDetail, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -418,8 +437,8 @@ func replaceIssuePlaceholders(raw string, ir domain.RunIssueRef) string {
 	return repl.Replace(raw)
 }
 
-// EnqueueAutoRunBatch splits a shared run specification with multiple mounted
-// external issues into N isolated AutoRun records (1 per issue) sharing one batch_id.
+// EnqueueAutoRunBatch 将挂载了多个外部工单的共享契约按工单去重拆分为 N 条独立 AutoRun（共享同一 batch_id），
+// 并替换每条子任务目标、说明与步骤中的 {issue_key}/{issue_title}/{issue_url} 占位符，确保子任务间工作区与范围严格隔离。
 func (s *Service) EnqueueAutoRunBatch(ctx context.Context, in EnqueueAutoRunInput) (string, []domain.AutoRunDetail, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -526,8 +545,7 @@ func (s *Service) EnqueueAutoRunBatch(ctx context.Context, in EnqueueAutoRunInpu
 	return batchID, created, nil
 }
 
-// CancelAutoRunBatch cancels all still-queued AutoRuns belonging to batchID
-// without interrupting an already running or completed run.
+// CancelAutoRunBatch 仅取消指定批次中仍处于 queued 状态的待执行子任务，不打断已运行中或已结束的记录。
 func (s *Service) CancelAutoRunBatch(ctx context.Context, batchID string) (int, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -552,9 +570,8 @@ func (s *Service) CancelAutoRunBatch(ctx context.Context, batchID string) (int, 
 	return canceled, nil
 }
 
-// DeleteAutoRun deletes a non-running AutoRun record, releasing any residual
-// env locks and cleaning up its temporary local git worktree directory while
-// preserving git branches, commits, and historical task progress entries.
+// DeleteAutoRun 删除非运行态的 AutoRun 记录，释放残留环境锁并尽力清理临时本地 Worktree，
+// 同时保留 Git 分支提交与任务台账中的历史进展记录。
 func (s *Service) DeleteAutoRun(ctx context.Context, runID string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -577,8 +594,7 @@ func (s *Service) DeleteAutoRun(ctx context.Context, runID string) error {
 	return store.DeleteAutoRun(ctx, detail.Run.ID)
 }
 
-// DeleteAutoRunBatch deletes all AutoRuns belonging to batchID when none of
-// them are currently claimed or running.
+// DeleteAutoRunBatch 在确认批次内不存在 claimed/running 子任务后，整批删除该 batchID 下的全部记录。
 func (s *Service) DeleteAutoRunBatch(ctx context.Context, batchID string) (int, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -614,8 +630,7 @@ func (s *Service) DeleteAutoRunBatch(ctx context.Context, batchID string) (int, 
 	return deleted, nil
 }
 
-// UpdateAutoRun edits an existing AutoRun in place (disallowed while claimed/running),
-// clears prior logs/errors, rebuilds its stages, and resets status back to queued.
+// UpdateAutoRun 原地编辑非运行态（非 claimed/running）的 AutoRun 参数并重置为 queued 状态，清空旧日志与报错。
 func (s *Service) UpdateAutoRun(ctx context.Context, runID string, in EnqueueAutoRunInput) (domain.AutoRunDetail, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -898,6 +913,7 @@ func (s *Service) resolveRunTemplate(ctx context.Context, store *storage.Store, 
 	}, nil
 }
 
+// ListAutoRuns 按任务与状态条件查询自主执行记录列表（按创建时间倒序）。
 func (s *Service) ListAutoRuns(ctx context.Context, taskID, status string, limit int) ([]domain.AutoRun, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -906,6 +922,7 @@ func (s *Service) ListAutoRuns(ctx context.Context, taskID, status string, limit
 	return store.ListAutoRuns(ctx, taskID, status, limit)
 }
 
+// GetAutoRunDetail 返回单次自主执行的完整聚合详情（运行主记录、分阶段记录与挂起决策）。
 func (s *Service) GetAutoRunDetail(ctx context.Context, runID string) (domain.AutoRunDetail, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -914,6 +931,8 @@ func (s *Service) GetAutoRunDetail(ctx context.Context, runID string) (domain.Au
 	return store.GetAutoRunDetail(ctx, strings.TrimSpace(runID))
 }
 
+// CancelAutoRun 触发在途本机运行上下文取消、将未终态记录标记为 canceled、释放其环境锁，
+// 并异步唤醒本机调度器以释放并发槽给后续排队任务。
 func (s *Service) CancelAutoRun(ctx context.Context, runID string) (domain.AutoRun, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -944,6 +963,7 @@ func (s *Service) CancelAutoRun(ctx context.Context, runID string) (domain.AutoR
 	return updated, err
 }
 
+// CleanupRunWorktree 在移除临时本地 Worktree 前先归档验收截图与产物目录，确保清理现场后产物仍可回看。
 func (s *Service) CleanupRunWorktree(ctx context.Context, runID string) (domain.AutoRun, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -977,8 +997,9 @@ func (s *Service) CleanupRunWorktree(ctx context.Context, runID string) (domain.
 	})
 }
 
-// ExecuteAutoRunNow executes a queued local_runner AutoRun synchronously (used
-// by manual trigger & background local worker).
+// ExecuteAutoRunNow 同步执行一条 local_runner 自主任务的主循环（供手动触发与本机后台调度器调用）：
+// 解析本地/镜像仓库 -> 装载断点与上下文附件 -> 运行 L2 执行器 -> 依次处理运行中 Steer（不消耗重试预算）、
+// 额度/鉴权故障自动切换备用执行器（Failover）与网络/无响应瞬时故障退避重试 -> 最终调用 finalizeAutoRun 统一收尾。
 func (s *Service) ExecuteAutoRunNow(ctx context.Context, runID string) (domain.AutoRunDetail, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -1152,7 +1173,7 @@ func (s *Service) ExecuteAutoRunNow(ctx context.Context, runID string) (domain.A
 			detail.Run.WorktreePath = outcome.WorktreePath
 		}
 
-		// 1. Live Mid-Run Steer: immediately continue in-place on same worktree & session
+		// 1. 运行中实时插话（Steer）：保留原 Worktree 与会话立即原地继续，且不消耗故障重试额度。
 		if outcome.Status == "steered" || outcome.SteerRequested != nil {
 			attemptCount-- // steering does not consume retry budget
 			_, _ = store.AppendAutoRunEvent(context.Background(), domain.AutoRunEvent{
@@ -1165,7 +1186,7 @@ func (s *Service) ExecuteAutoRunNow(ctx context.Context, runID string) (domain.A
 			continue
 		}
 
-		// 2. Auto-failover on quota/auth errors or auto-retry on inactivity/network errors
+		// 2. 自动容错：额度/鉴权失败优先沿备用链 Failover（清空旧 CLISessionID）；瞬时网络/无响应故障按退避自动断点重试。
 		if outcome.Status == "failed" && runCtx.Err() == nil {
 			cat := outcome.FailureCategory
 			if cat == "" {
@@ -1219,8 +1240,8 @@ func (s *Service) ExecuteAutoRunNow(ctx context.Context, runID string) (domain.A
 	return s.finalizeAutoRun(context.Background(), detail.Run.ID, outcome)
 }
 
-// ClaimNextRemoteRun lets a remote lagrangian-agent worker atomically claim the
-// next eligible queued run assigned to its workstation.
+// ClaimNextRemoteRun 供远端 lagrangian-agent 按 FIFO 顺序原子认领分配给该工作站的下一条可执行任务；
+// 认领前同时校验工作站并发上限、单 Runner 并发上限、父依赖与串行批次互斥约束。
 func (s *Service) ClaimNextRemoteRun(ctx context.Context, workstationID, runnerID string) (*domain.ClaimedAutoRun, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -1300,14 +1321,14 @@ func (s *Service) ClaimNextRemoteRun(ctx context.Context, workstationID, runnerI
 	return nil, nil
 }
 
-// ReportRemoteRun ingests execution results reported back by a remote
-// lagrangian-agent worker, optionally runs server-side independent LLM review,
-// writes back task progress/commit, and notifies bots via Outbox.
+// RemoteRunReportInput 表示远端工作节点上报自主执行阶段与终态结果的入参载荷。
 type RemoteRunReportInput struct {
 	WorkstationID string                `json:"workstation_id"`
 	Outcome       runner.ExecuteOutcome `json:"outcome"`
 }
 
+// ReportRemoteRun 接收远端工作节点上报的执行结果，必要时在服务端兜底识别隐式待确认提问并执行独立 LLM 审校，
+// 随后经 finalizeAutoRun 统一完成任务进展回写、提交关联、产物归档与机器人 Outbox 通知。
 func (s *Service) ReportRemoteRun(ctx context.Context, runID string, in RemoteRunReportInput) (domain.AutoRunDetail, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -1353,6 +1374,9 @@ func (s *Service) ReportRemoteRun(ctx context.Context, runID string, in RemoteRu
 	return s.finalizeAutoRun(ctx, detail.Run.ID, out)
 }
 
+// finalizeAutoRun 统一收口本机与远端运行的终态或人工决策挂起态：
+//   - waiting_input：保留 Worktree 并释放并发槽，根据 ask_window 立即推送决策卡片或静默留存至次日汇总；
+//   - 终态（succeeded/needs_review/failed/canceled）：释放环境锁、更新下游依赖、回写任务进展与提交、归档产物并通知机器人。
 func (s *Service) finalizeAutoRun(ctx context.Context, runID string, out runner.ExecuteOutcome) (domain.AutoRunDetail, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -1877,9 +1901,8 @@ func (s *Service) runAutoRunnerTick(ctx context.Context, now time.Time) {
 	s.dispatchLocalAutoRuns(ctx, now)
 }
 
-// dispatchLocalAutoRuns claims and launches eligible queued local_runner runs
-// while enforcing global max_concurrent, per-runner max_concurrent, and serial
-// batch ordering (no concurrent runs within a serial batch).
+// dispatchLocalAutoRuns 在 runnerDispatchMu 互斥锁下按 FIFO 扫描并拉起满足条件的 local_runner 排队任务，
+// 严格执行全局 max_concurrent、单 Runner max_concurrent、前置依赖以及串行批次内单活约束。
 func (s *Service) dispatchLocalAutoRuns(ctx context.Context, now time.Time) {
 	store, cfg, err := s.requireStore()
 	if err != nil || !cfg.Components.Runner.Enabled {
@@ -1966,9 +1989,8 @@ func (s *Service) dispatchLocalAutoRuns(ctx context.Context, now time.Time) {
 	}
 }
 
-// tryDispatchResumedLocalRun launches a specific decision-resumed local run
-// immediately only if global concurrency, runner concurrency, and serial batch
-// ordering allow it; otherwise leaves it queued for the next dispatch slot.
+// tryDispatchResumedLocalRun 尝试立即拉起单条刚恢复的本机运行（如人工决策答复或断点续跑），
+// 仅在全局/Runner 并发及串行批次约束均允许时直接启动，否则保留在 queued 队列等待下个调度槽。
 func (s *Service) tryDispatchResumedLocalRun(ctx context.Context, now time.Time, runID string) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -2023,8 +2045,9 @@ func (s *Service) tryDispatchResumedLocalRun(ctx context.Context, now time.Time,
 	}()
 }
 
-// --- Hidden Internal Auto-Pickup Rules (Feature Flag Gated) ---
+// --- 隐藏内部自动接单规则（受 enable_auto_pickup 开关严格门控，默认关闭且不在前端暴露） ---
 
+// AutoPickupRuleInput 表示创建基于任务状态与标签自动入队规则的入参载荷。
 type AutoPickupRuleInput struct {
 	Name           string   `json:"name"`
 	TaskStatus     string   `json:"task_status"`
@@ -2037,6 +2060,7 @@ type AutoPickupRuleInput struct {
 	Enabled        *bool    `json:"enabled"`
 }
 
+// requireAutoPickupEnabled 强制门控隐藏能力：未在配置显式开启 components.runner.enable_auto_pickup 时返回 ErrFeatureDisabled。
 func (s *Service) requireAutoPickupEnabled() error {
 	if !s.Config().Components.Runner.EnableAutoPickup {
 		return fmt.Errorf("%w: 标签规则自动拾取功能当前处于隐藏关闭状态（需启用 components.runner.enable_auto_pickup）", ErrFeatureDisabled)
@@ -2044,6 +2068,7 @@ func (s *Service) requireAutoPickupEnabled() error {
 	return nil
 }
 
+// ListAutoPickupRules 返回全部自动接单规则（受 enable_auto_pickup 隐藏开关保护）。
 func (s *Service) ListAutoPickupRules(ctx context.Context) ([]domain.AutoPickupRule, error) {
 	if err := s.requireAutoPickupEnabled(); err != nil {
 		return nil, err
@@ -2055,6 +2080,7 @@ func (s *Service) ListAutoPickupRules(ctx context.Context) ([]domain.AutoPickupR
 	return store.ListAutoPickupRules(ctx)
 }
 
+// CreateAutoPickupRule 创建自动接单规则（受 enable_auto_pickup 隐藏开关保护）。
 func (s *Service) CreateAutoPickupRule(ctx context.Context, in AutoPickupRuleInput) (domain.AutoPickupRule, error) {
 	if err := s.requireAutoPickupEnabled(); err != nil {
 		return domain.AutoPickupRule{}, err
@@ -2087,6 +2113,7 @@ func (s *Service) CreateAutoPickupRule(ctx context.Context, in AutoPickupRuleInp
 	})
 }
 
+// DeleteAutoPickupRule 删除指定自动接单规则（受 enable_auto_pickup 隐藏开关保护）。
 func (s *Service) DeleteAutoPickupRule(ctx context.Context, id string) error {
 	if err := s.requireAutoPickupEnabled(); err != nil {
 		return err
@@ -2098,6 +2125,7 @@ func (s *Service) DeleteAutoPickupRule(ctx context.Context, id string) error {
 	return store.DeleteAutoPickupRule(ctx, strings.TrimSpace(id))
 }
 
+// EvaluateAutoPickupRules 扫描匹配任务状态与全部必需标签的未归档任务并自动入队（同一任务已有活跃运行时跳过防重）。
 func (s *Service) EvaluateAutoPickupRules(ctx context.Context, now time.Time) (int, error) {
 	if err := s.requireAutoPickupEnabled(); err != nil {
 		return 0, err
@@ -2149,10 +2177,9 @@ func (s *Service) EvaluateAutoPickupRules(ctx context.Context, now time.Time) (i
 
 // --- Helpers ---
 
-// isRunEligibleForExecution checks whether a queued run can start now.
-// Serial batches always block until any active or waiting_input sibling in the
-// same batch reaches a terminal state. Runs resuming from a user-answered
-// human-in-the-loop decision bypass schedule_window / scheduled_at constraints.
+// isRunEligibleForExecution 综合校验排队任务当前是否满足启动条件：
+// 1) 父运行依赖已满足；2) 串行批次中无正在活跃或挂起等待决策的兄弟任务；
+// 3) 若该运行刚收到人工决策答复，允许跳过定时窗口直接续跑，否则需满足 schedule_window / scheduled_at。
 func isRunEligibleForExecution(ctx context.Context, store *storage.Store, r domain.AutoRun, now time.Time) bool {
 	if !isParentDependencySatisfied(ctx, store, r) {
 		return false
@@ -2445,6 +2472,7 @@ func (s *Service) loadRunResumeState(ctx context.Context, runID string) (int, st
 	return last.StageSeq, last.ContextSnapshot, answered
 }
 
+// ListAutoRunDecisions 按状态（open/deferred/notified/answered 等）与 runID 查询工作流人工决策记录。
 func (s *Service) ListAutoRunDecisions(ctx context.Context, statusFilter, runID string, limit int) ([]domain.AutoRunDecision, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -2453,6 +2481,9 @@ func (s *Service) ListAutoRunDecisions(ctx context.Context, statusFilter, runID 
 	return store.ListAutoRunDecisions(ctx, statusFilter, runID, limit)
 }
 
+// AnswerAutoRunDecision 提交用户对挂起工作流决策的答复或取消指令：
+// 拒绝重复提交已处理的决策；确认答复后将挂起的 AutoRun 重新入队并在本机模式下尝试按并发门控立即断点续跑，
+// 取消时直接终止运行并释放可能持有的环境锁。
 func (s *Service) AnswerAutoRunDecision(ctx context.Context, codeOrID, answer, answeredBy string, cancelRun bool) (domain.AutoRunDecision, domain.AutoRunDetail, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -2528,8 +2559,8 @@ func (s *Service) AnswerAutoRunDecision(ctx context.Context, codeOrID, answer, a
 	return updatedDec, detail, nil
 }
 
-// FlushDeferredDecisions sends one consolidated bot digest containing all
-// decisions deferred during quiet hours once the configured digest time arrives.
+// FlushDeferredDecisions 在退出静默时段且到达每日汇总时刻（ask_digest_time）后，
+// 将夜间留存的全部 deferred 决策合并为一条汇总卡片推送给机器人并流转为 notified 态（force=true 可手动强制推送）。
 func (s *Service) FlushDeferredDecisions(ctx context.Context, now time.Time, force bool) (int, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {

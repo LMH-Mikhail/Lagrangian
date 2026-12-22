@@ -1,3 +1,5 @@
+// runner.go 实现工作流模板（内置/手动/知识库只读同步）、Agent Runner 执行器、
+// AutoRun 执行记录与阶段状态、内部自动接单规则、人机协同决策及共享环境互斥锁的持久化。
 package storage
 
 import (
@@ -33,6 +35,8 @@ func marshalContractSpec(spec *domain.WorkflowTemplateContractSpec) string {
 	return marshalJSON(spec, "{}")
 }
 
+// EnsureBuiltinWorkflowTemplates 使用 INSERT OR IGNORE 幂等初始化内置工作流模板，
+// 既确保首次启动开箱可用，又不会覆盖用户后续对内置模板的个性化调整。
 func (s *Store) EnsureBuiltinWorkflowTemplates(ctx context.Context) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	for _, tpl := range domain.BuiltinWorkflowTemplates() {
@@ -62,6 +66,7 @@ func (s *Store) EnsureBuiltinWorkflowTemplates(ctx context.Context) error {
 	return nil
 }
 
+// ListWorkflowTemplates 返回全部工作流模板（排序优先级：知识库同步 > 手动创建 > 内置模板）。
 func (s *Store) ListWorkflowTemplates(ctx context.Context) ([]domain.WorkflowTemplate, error) {
 	if err := s.EnsureBuiltinWorkflowTemplates(ctx); err != nil {
 		return nil, err
@@ -88,6 +93,7 @@ func (s *Store) ListWorkflowTemplates(ctx context.Context) ([]domain.WorkflowTem
 	return out, rows.Err()
 }
 
+// GetWorkflowTemplate 按 ID 查询单个工作流模板；未命中返回 ErrNotFound。
 func (s *Store) GetWorkflowTemplate(ctx context.Context, id string) (domain.WorkflowTemplate, error) {
 	_ = s.EnsureBuiltinWorkflowTemplates(ctx)
 	row := s.db.QueryRowContext(ctx, `
@@ -101,6 +107,7 @@ func (s *Store) GetWorkflowTemplate(ctx context.Context, id string) (domain.Work
 	return t, err
 }
 
+// CreateWorkflowTemplate 持久化新的工作流模板并补全默认来源与验证状态。
 func (s *Store) CreateWorkflowTemplate(ctx context.Context, t domain.WorkflowTemplate) (domain.WorkflowTemplate, error) {
 	if t.ID == "" {
 		t.ID = "wf-" + uuid.NewString()[:8]
@@ -146,6 +153,7 @@ func (s *Store) CreateWorkflowTemplate(ctx context.Context, t domain.WorkflowTem
 	return t, nil
 }
 
+// UpdateWorkflowTemplate 通过回调修改并持久化指定工作流模板；未命中返回 ErrNotFound。
 func (s *Store) UpdateWorkflowTemplate(ctx context.Context, id string, fn func(*domain.WorkflowTemplate) error) (domain.WorkflowTemplate, error) {
 	t, err := s.GetWorkflowTemplate(ctx, id)
 	if err != nil {
@@ -181,8 +189,8 @@ func (s *Store) UpdateWorkflowTemplate(ctx context.Context, id string, fn func(*
 	return t, nil
 }
 
-// UpsertKBWorkflowTemplate atomically inserts or replaces a read-only template
-// synced from a Knowledge Base markdown file.
+// UpsertKBWorkflowTemplate 写入或更新从知识库 Markdown 同步而来的只读工作流模板。
+// 若模板 ID 与非知识库来源（builtin / manual）发生碰撞，拒绝覆盖并返回 ErrConflict。
 func (s *Store) UpsertKBWorkflowTemplate(ctx context.Context, t domain.WorkflowTemplate) (domain.WorkflowTemplate, bool, error) {
 	t.Builtin = false
 	t.SourceKind = "knowledge_base"
@@ -235,8 +243,7 @@ func (s *Store) UpsertKBWorkflowTemplate(ctx context.Context, t domain.WorkflowT
 	return updated, false, uerr
 }
 
-// PruneKBWorkflowTemplates removes KB-synced templates whose backing files no
-// longer exist under the configured Knowledge Base and path prefix.
+// PruneKBWorkflowTemplates 清理源 Markdown 文件已被移除的知识库同步模板（仅删除 source_kind='knowledge_base'）。
 func (s *Store) PruneKBWorkflowTemplates(ctx context.Context, kbID string, keepIDs map[string]bool) (int, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id FROM workflow_templates WHERE source_kind = 'knowledge_base'
@@ -263,6 +270,7 @@ func (s *Store) PruneKBWorkflowTemplates(ctx context.Context, kbID string, keepI
 	return removed, nil
 }
 
+// DeleteWorkflowTemplate 删除手动创建的工作流模板；内置模板或只读模板受保护，尝试删除返回 ErrConflict。
 func (s *Store) DeleteWorkflowTemplate(ctx context.Context, id string) error {
 	t, err := s.GetWorkflowTemplate(ctx, id)
 	if err != nil {
@@ -334,6 +342,7 @@ func scanWorkflowTemplate(row mcpRowScanner) (domain.WorkflowTemplate, error) {
 
 // --- Agent Runners ---
 
+// ListAgentRunners 返回全部 Agent Runner 执行器配置。
 func (s *Store) ListAgentRunners(ctx context.Context) ([]domain.AgentRunner, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, name, driver, execution_mode, workstation_id, command_template,
@@ -356,6 +365,7 @@ func (s *Store) ListAgentRunners(ctx context.Context) ([]domain.AgentRunner, err
 	return out, rows.Err()
 }
 
+// GetAgentRunner 按 ID 查询单个 Agent Runner 配置；未命中返回 ErrNotFound。
 func (s *Store) GetAgentRunner(ctx context.Context, id string) (domain.AgentRunner, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, name, driver, execution_mode, workstation_id, command_template,
@@ -370,6 +380,7 @@ func (s *Store) GetAgentRunner(ctx context.Context, id string) (domain.AgentRunn
 	return r, err
 }
 
+// CreateAgentRunner 创建新的 Agent Runner 配置，默认无输出超时（inactivity_timeout_sec）为 600 秒。
 func (s *Store) CreateAgentRunner(ctx context.Context, r domain.AgentRunner) (domain.AgentRunner, error) {
 	if r.ID == "" {
 		r.ID = "runner-" + uuid.NewString()[:8]
@@ -398,6 +409,7 @@ func (s *Store) CreateAgentRunner(ctx context.Context, r domain.AgentRunner) (do
 	return r, nil
 }
 
+// UpdateAgentRunner 通过回调修改并持久化指定 Agent Runner 配置；未命中返回 ErrNotFound。
 func (s *Store) UpdateAgentRunner(ctx context.Context, id string, fn func(*domain.AgentRunner) error) (domain.AgentRunner, error) {
 	r, err := s.GetAgentRunner(ctx, id)
 	if err != nil {
@@ -428,6 +440,7 @@ func (s *Store) UpdateAgentRunner(ctx context.Context, id string, fn func(*domai
 	return r, nil
 }
 
+// DeleteAgentRunner 删除指定 Agent Runner 配置；未命中返回 ErrNotFound。
 func (s *Store) DeleteAgentRunner(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM agent_runners WHERE id = ?`, id)
 	if err != nil {
@@ -459,6 +472,7 @@ func scanAgentRunner(row mcpRowScanner) (domain.AgentRunner, error) {
 
 // --- Auto Runs & Stages ---
 
+// CreateAutoRun 在单事务内创建 AutoRun 主记录及其初始 pending 阶段列表，返回完整详情视图。
 func (s *Store) CreateAutoRun(ctx context.Context, run domain.AutoRun, stageNames []string) (domain.AutoRunDetail, error) {
 	if run.ID == "" {
 		run.ID = "run-" + uuid.NewString()[:8]
@@ -531,6 +545,7 @@ func (s *Store) CreateAutoRun(ctx context.Context, run domain.AutoRun, stageName
 	return s.GetAutoRunDetail(ctx, run.ID)
 }
 
+// ListAutoRuns 按任务与状态筛选 AutoRun 列表，关联返回任务、模板与 Runner 展示名称。
 func (s *Store) ListAutoRuns(ctx context.Context, taskID, status string, limit int) ([]domain.AutoRun, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
@@ -582,6 +597,7 @@ func (s *Store) ListAutoRuns(ctx context.Context, taskID, status string, limit i
 	return out, rows.Err()
 }
 
+// GetAutoRunDetail 聚合查询单个 AutoRun 的主记录、阶段日志、决策记录、事件流与纠偏指令；未命中返回 ErrNotFound。
 func (s *Store) GetAutoRunDetail(ctx context.Context, runID string) (domain.AutoRunDetail, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT ar.id, ar.task_id, COALESCE(t.title, ''), ar.template_id, COALESCE(wt.name, ar.template_id),
@@ -641,6 +657,7 @@ func (s *Store) GetAutoRunDetail(ctx context.Context, runID string) (domain.Auto
 	return domain.AutoRunDetail{Run: r, Stages: stages, Decisions: decisions, Events: events, Steers: steers}, sRows.Err()
 }
 
+// UpdateAutoRun 通过回调原地更新 AutoRun 运行态字段（状态、阶段、产物、心跳与错误分类等）。
 func (s *Store) UpdateAutoRun(ctx context.Context, runID string, fn func(*domain.AutoRun) error) (domain.AutoRun, error) {
 	detail, err := s.GetAutoRunDetail(ctx, runID)
 	if err != nil {
@@ -684,6 +701,8 @@ func (s *Store) UpdateAutoRun(ctx context.Context, runID string, fn func(*domain
 	return r, nil
 }
 
+// ReplaceAutoRunConfig 在单事务内重置 AutoRun 参数并重新入队：清空旧执行产物、重建阶段列表，
+// 同时自动取消关联的未回答人工决策。
 func (s *Store) ReplaceAutoRunConfig(ctx context.Context, run domain.AutoRun, stageNames []string) (domain.AutoRunDetail, error) {
 	now := time.Now().UTC()
 	run.UpdatedAt = now
@@ -747,6 +766,7 @@ func (s *Store) ReplaceAutoRunConfig(ctx context.Context, run domain.AutoRun, st
 	return s.GetAutoRunDetail(ctx, run.ID)
 }
 
+// UpsertAutoRunStage 按 (run_id, stage) 幂等更新或插入执行阶段日志，保留首次写入的 started_at。
 func (s *Store) UpsertAutoRunStage(ctx context.Context, st domain.AutoRunStage) error {
 	var stRaw, finRaw string
 	if st.StartedAt != nil && !st.StartedAt.IsZero() {
@@ -776,6 +796,7 @@ func (s *Store) UpsertAutoRunStage(ctx context.Context, st domain.AutoRunStage) 
 	return err
 }
 
+// CountActiveAutoRuns 统计指定执行模式（及可选工作站）下处于 claimed/running 的并发任务数。
 func (s *Store) CountActiveAutoRuns(ctx context.Context, executionMode, workstationID string) (int, error) {
 	var n int
 	var err error
@@ -793,6 +814,7 @@ func (s *Store) CountActiveAutoRuns(ctx context.Context, executionMode, workstat
 	return n, err
 }
 
+// CountActiveAutoRunsByRunner 统计指定 Runner 当前并发占用数，用于执行器级并发限流。
 func (s *Store) CountActiveAutoRunsByRunner(ctx context.Context, runnerID string) (int, error) {
 	rid := strings.TrimSpace(runnerID)
 	if rid == "" {
@@ -806,10 +828,8 @@ func (s *Store) CountActiveAutoRunsByRunner(ctx context.Context, runnerID string
 	return n, err
 }
 
-// HasBlockingBatchSibling reports whether another AutoRun sharing batchID is
-// currently active or suspended waiting for human input ('claimed', 'running',
-// or 'waiting_input'). Used to serialize runs within a serial batch so shared
-// environments are never overwritten concurrently.
+// HasBlockingBatchSibling 检查同一 serial batch_id 下是否已有其他活跃或挂起等待人工输入的 Run，
+// 用于串行化同批次执行，防止并发操作相互覆盖共享环境。
 func (s *Store) HasBlockingBatchSibling(ctx context.Context, batchID, excludeRunID string) (bool, error) {
 	bid := strings.TrimSpace(batchID)
 	if bid == "" {
@@ -838,6 +858,7 @@ func (s *Store) HasBlockingBatchSibling(ctx context.Context, batchID, excludeRun
 	return false, rows.Err()
 }
 
+// HasActiveRunForTask 判断指定任务是否已存在排队或运行中的 AutoRun，防止重复触发。
 func (s *Store) HasActiveRunForTask(ctx context.Context, taskID string) (bool, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx, `
@@ -897,6 +918,7 @@ func scanAutoRun(row mcpRowScanner) (domain.AutoRun, error) {
 
 // --- Hidden Internal Auto-Pickup Rules ---
 
+// ListAutoPickupRules 返回隐藏内部能力 auto_pickup_rules 的全部规则（默认门控关闭，前端不可见）。
 func (s *Store) ListAutoPickupRules(ctx context.Context) ([]domain.AutoPickupRule, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, name, task_status, required_tags_json, template_id, runner_id,
@@ -927,6 +949,7 @@ func (s *Store) ListAutoPickupRules(ctx context.Context) ([]domain.AutoPickupRul
 	return out, rows.Err()
 }
 
+// CreateAutoPickupRule 持久化一条内部自动接单规则。
 func (s *Store) CreateAutoPickupRule(ctx context.Context, r domain.AutoPickupRule) (domain.AutoPickupRule, error) {
 	if r.ID == "" {
 		r.ID = "pickup-" + uuid.NewString()[:8]
@@ -950,6 +973,7 @@ func (s *Store) CreateAutoPickupRule(ctx context.Context, r domain.AutoPickupRul
 	return r, nil
 }
 
+// DeleteAutoPickupRule 删除指定的内部自动接单规则；未命中返回 ErrNotFound。
 func (s *Store) DeleteAutoPickupRule(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM auto_pickup_rules WHERE id = ?`, id)
 	if err != nil {
@@ -982,6 +1006,7 @@ func (s *Store) nextDecisionShortCode(ctx context.Context) string {
 	return fmt.Sprintf("D%d", maxNum+1)
 }
 
+// CreateAutoRunDecision 创建一条人机协同挂起决策，自动分配递增短码（如 D1、D2）便于机器人快捷回复。
 func (s *Store) CreateAutoRunDecision(ctx context.Context, d domain.AutoRunDecision) (domain.AutoRunDecision, error) {
 	if d.ID == "" {
 		d.ID = "dec-" + uuid.NewString()[:8]
@@ -1018,6 +1043,7 @@ func (s *Store) CreateAutoRunDecision(ctx context.Context, d domain.AutoRunDecis
 	return s.GetAutoRunDecision(ctx, d.ID)
 }
 
+// GetAutoRunDecision 支持按完整 ID、短码（D12 / #D12 / 12）兼容查找决策记录；未命中返回 ErrNotFound。
 func (s *Store) GetAutoRunDecision(ctx context.Context, codeOrID string) (domain.AutoRunDecision, error) {
 	key := strings.TrimSpace(codeOrID)
 	normCode := strings.ToUpper(strings.TrimPrefix(key, "#"))
@@ -1044,6 +1070,7 @@ func (s *Store) GetAutoRunDecision(ctx context.Context, codeOrID string) (domain
 	return d, err
 }
 
+// ListAutoRunDecisions 按状态（open/pending 映射为 deferred+notified）与 runID 列出决策记录。
 func (s *Store) ListAutoRunDecisions(ctx context.Context, statusFilter, runID string, limit int) ([]domain.AutoRunDecision, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
@@ -1092,6 +1119,7 @@ func (s *Store) ListAutoRunDecisions(ctx context.Context, statusFilter, runID st
 	return out, rows.Err()
 }
 
+// UpdateAutoRunDecision 通过回调更新决策状态、答复内容及通知/答复时间。
 func (s *Store) UpdateAutoRunDecision(ctx context.Context, id string, fn func(*domain.AutoRunDecision) error) (domain.AutoRunDecision, error) {
 	d, err := s.GetAutoRunDecision(ctx, id)
 	if err != nil {
@@ -1149,10 +1177,14 @@ func scanAutoRunDecision(row mcpRowScanner) (domain.AutoRunDecision, error) {
 
 // --- Runner Environment Locks ---
 
+// NormalizeEnvLockKey 将共享环境锁标识规范化为去空白小写形式。
 func NormalizeEnvLockKey(raw string) string {
 	return strings.ToLower(strings.TrimSpace(raw))
 }
 
+// TryAcquireEnvLock 以原子方式尝试获取共享环境互斥锁（INSERT OR IGNORE 抢占主键）。
+// 支持同一 runID 重入刷新阶段（如 waiting_input 恢复后继续执行）；
+// 锁被其他 Run 占用时返回 (false, 当前持锁记录, nil)。
 func (s *Store) TryAcquireEnvLock(ctx context.Context, envKey, runID, stage string) (bool, domain.EnvLockRecord, error) {
 	key := NormalizeEnvLockKey(envKey)
 	runID = strings.TrimSpace(runID)
@@ -1217,6 +1249,7 @@ func (s *Store) TryAcquireEnvLock(ctx context.Context, envKey, runID, stage stri
 	return false, cur, nil
 }
 
+// GetEnvLock 查询指定环境锁的当前持锁者及其关联任务信息；未加锁返回 ErrNotFound。
 func (s *Store) GetEnvLock(ctx context.Context, envKey string) (domain.EnvLockRecord, error) {
 	key := NormalizeEnvLockKey(envKey)
 	if key == "" {
@@ -1237,6 +1270,7 @@ func (s *Store) GetEnvLock(ctx context.Context, envKey string) (domain.EnvLockRe
 	return rec, err
 }
 
+// ListEnvLocks 按加锁时间升序列出所有活跃的共享环境互斥锁。
 func (s *Store) ListEnvLocks(ctx context.Context) ([]domain.EnvLockRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT l.env_key, l.holder_run_id, l.holder_stage, l.acquired_at, l.updated_at,
@@ -1261,6 +1295,7 @@ func (s *Store) ListEnvLocks(ctx context.Context) ([]domain.EnvLockRecord, error
 	return out, rows.Err()
 }
 
+// ReleaseEnvLock 释放指定环境锁；runID 非空时仅校验持锁者一致才释放，runID 为空时强制管理员解锁。
 func (s *Store) ReleaseEnvLock(ctx context.Context, envKey, runID string) (bool, error) {
 	key := NormalizeEnvLockKey(envKey)
 	if key == "" {
@@ -1282,6 +1317,7 @@ func (s *Store) ReleaseEnvLock(ctx context.Context, envKey, runID string) (bool,
 	return n > 0, nil
 }
 
+// ReleaseEnvLocksByRun 释放指定 Run 持有的全部环境锁，并返回被释放的 env_key 列表。
 func (s *Store) ReleaseEnvLocksByRun(ctx context.Context, runID string) ([]string, error) {
 	runID = strings.TrimSpace(runID)
 	if runID == "" {
@@ -1308,6 +1344,7 @@ func (s *Store) ReleaseEnvLocksByRun(ctx context.Context, runID string) ([]strin
 	return keys, nil
 }
 
+// CleanupStaleEnvLocks 清理非 waiting_input 状态 Run 残留的陈旧环境锁（用于服务异常重启后的锁回收）。
 func (s *Store) CleanupStaleEnvLocks(ctx context.Context) (int, error) {
 	res, err := s.db.ExecContext(ctx, `
 		DELETE FROM runner_env_locks

@@ -1,5 +1,5 @@
-// Package httpapi exposes Lagrangian's REST API, Bearer token authentication,
-// Setup Wizard endpoints, and embedded Vue 3 SPA static asset hosting.
+// Package httpapi 实现 Lagrangian 的 HTTP 传输层，涵盖 REST API 路由、
+// 主访问令牌（Bearer Token）鉴权、统一错误码映射、自适应 Gzip 压缩以及内嵌 Vue 3 SPA 静态资源托管。
 package httpapi
 
 import (
@@ -25,6 +25,7 @@ import (
 
 const maxUploadBytes = 25 << 20 // 25 MiB per attachment
 
+// Server 持有核心业务服务、路由复用器、内嵌前端资源及通用 MCP 网关实例。
 type Server struct {
 	svc        *core.Service
 	mux        *http.ServeMux
@@ -32,6 +33,7 @@ type Server struct {
 	mcpGateway *mcp.Gateway
 }
 
+// NewServer 构建 HTTP 服务器实例，初始化内嵌 SPA 资源与 MCP 网关并注册全部路由分组。
 func NewServer(svc *core.Service) *Server {
 	assets, _ := webdist.Assets()
 	s := &Server{
@@ -44,6 +46,7 @@ func NewServer(svc *core.Service) *Server {
 	return s
 }
 
+// ServeHTTP 为所有请求注入基础安全头（nosniff），并在满足压缩白名单条件时包裹自适应 Gzip 响应写入器。
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if shouldAttemptGzip(r) {
@@ -55,6 +58,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
+// registerRoutes 按业务域完成全部 HTTP 路由分组注册：
+//   - 公开探测：/api/v1/health（无需鉴权）；
+//   - 核心台账与系统配置：受主 Bearer Token 中间件 s.auth 保护；
+//   - 子域路由：外部集成/知识库/Wiki、Agent/独立鉴权 MCP、LLM/报告/机器人、Runner、工作区仓库；
+//   - 前端兜底：非 /api/* 路径交由内嵌 SPA 静态资源托管。
 func (s *Server) registerRoutes() {
 	// Public health probe only (initialization is handled exclusively via terminal CLI)
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
@@ -112,6 +120,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/", s.handleSPA)
 }
 
+// auth 是主 API 鉴权中间件，供 Web UI、CLI 与工作站代理调用。
+// 鉴权契约：
+//   - 实例尚未完成初始化时返回 428 Precondition Required (setup_required)；
+//   - 仅校验主访问令牌（与 /mcp 端点的独立 MCP 客户端 Token 严格隔离）；令牌缺失或无效返回 401。
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !s.svc.IsInitialized() {
@@ -127,6 +139,8 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// extractBearer 优先从 Authorization: Bearer 头提取令牌，
+// 若缺失则回退读取查询参数 ?token=（兼容浏览器直接打开附件下载链接或 SSE 订阅等无法自定义请求头的场景）。
 func extractBearer(r *http.Request) string {
 	raw := strings.TrimSpace(r.Header.Get("Authorization"))
 	if strings.HasPrefix(strings.ToLower(raw), "bearer ") {
@@ -387,6 +401,8 @@ func (s *Server) handleDeleteAttachment(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
+// handleDownloadAttachment 提供任务附件的安全预览与下载。
+// 除显式传 ?download=1 外，对图片、PDF、纯文本、Markdown、HTML 及 SVG 返回 inline 预览，并统一附加 nosniff 防 MIME 嗅探。
 func (s *Server) handleDownloadAttachment(w http.ResponseWriter, r *http.Request) {
 	att, fullPath, err := s.svc.GetAttachment(r.Context(), r.PathValue("aid"))
 	if err != nil {
@@ -508,6 +524,9 @@ func (s *Server) handleReconcileRebases(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, res)
 }
 
+// handleSPA 托管内嵌 Vue 3 SPA 静态资源：
+//   - 未匹配的 /api/* 路径直接返回 404 JSON，避免误把前端 HTML 返回给 API 调用方；
+//   - 命中静态资源文件直接流式返回，其余前端路由回退到 index.html 以支持 History 路由模式。
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") {
 		writeError(w, http.StatusNotFound, "not_found", "API 路径不存在")
@@ -537,10 +556,12 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 
 // --- JSON Helpers ---
 
+// decodeJSON 按默认 4 MiB 体积上限解析 JSON 请求体，防止超大报文耗尽内存。
 func decodeJSON(r *http.Request, dst any) error {
 	return decodeJSONLimit(r, dst, 4<<20)
 }
 
+// decodeJSONLimit 按指定字节上限解析 JSON 请求体（大批量同步或日志上报端点可按需放宽）。
 func decodeJSONLimit(r *http.Request, dst any, maxBytes int64) error {
 	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, maxBytes))
 	if err := dec.Decode(dst); err != nil {
@@ -564,6 +585,13 @@ func writeError(w http.ResponseWriter, status int, code, msg string) {
 	})
 }
 
+// handleServiceError 将核心层与存储层哨兵错误统一映射为标准 HTTP 状态码与 error.code：
+//   - core.ErrNotSetup        -> 428 setup_required
+//   - core.ErrValidation      -> 400 validation_error
+//   - core.ErrFeatureDisabled -> 403 feature_disabled（如隐藏功能门控关闭）
+//   - storage.ErrNotFound     -> 404 not_found
+//   - storage.ErrConflict     -> 409 conflict
+//   - 其他未分类错误           -> 500 internal_error
 func handleServiceError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, core.ErrNotSetup):

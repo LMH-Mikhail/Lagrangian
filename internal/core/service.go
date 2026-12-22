@@ -1,5 +1,8 @@
-// Package core implements Lagrangian's domain use cases and orchestrates
-// configuration, persistence, Git reconciliation, and component registries.
+// Package core 实现 Lagrangian 平台内核用例编排，负责配置加载与热更新、
+// SQLite 存储生命周期、组件注册表同步、任务与仓库编排及 API Token 鉴权。
+//
+// 并发不变量：Service.mu 保护配置、初始化标记与存储句柄，带 Locked 后缀的方法
+// 要求调用方已持有 s.mu 写锁；各子系统独立状态锁不得在持有 s.mu 期间执行长耗时 I/O。
 package core
 
 import (
@@ -28,7 +31,9 @@ import (
 )
 
 var (
+	// ErrValidation 表示请求参数、业务规则或外部校验未通过（传输层映射为 400）。
 	ErrValidation = errors.New("validation error")
+	// ErrNotSetup 表示实例尚未完成初始化配置，存储与核心服务不可用。
 	ErrNotSetup   = errors.New("instance is not initialized")
 )
 
@@ -38,7 +43,8 @@ const (
 	orbitIssuesCacheTTL = 15 * time.Second
 )
 
-// runnerRuntimeState groups autonomous runner cancellation, steering, cron, and env-lock coordination state.
+// runnerRuntimeState 聚合自主执行器（AutoRunner）的调度上下文、Cron 去重记录、
+// 运行取消句柄、实时引导通道与环境互斥锁协调器。
 type runnerRuntimeState struct {
 	schedulerCtx     context.Context
 	cronExecuted     map[string]bool
@@ -48,7 +54,7 @@ type runnerRuntimeState struct {
 	envLockCoord     *envLockCoordinator
 }
 
-// syncRuntimeState groups background auto-link, auto-triage, codehost identity, and orbit caches.
+// syncRuntimeState 聚合后台自动关联、自动归类、CodeHost 身份缓存与星轨工单缓存状态。
 type syncRuntimeState struct {
 	autoLinkMu        sync.Mutex
 	autoLinkRunning   bool
@@ -61,14 +67,14 @@ type syncRuntimeState struct {
 	orbitIssuesAt     time.Time
 }
 
-// reportJobState groups asynchronous report generation job tracking.
+// reportJobState 管理异步工作报告生成任务的内存状态与顺序队列。
 type reportJobState struct {
 	reportJobsMu   sync.RWMutex
 	reportJobs     map[string]*reportJobEntry
 	reportJobOrder []string
 }
 
-// botRuntimeState groups bot hub lifecycle, LLM provider cooldowns, and in-flight turn cancellation.
+// botRuntimeState 维护聊天机器人中心生命周期、LLM 供应商冷却窗口与在途会话取消句柄。
 type botRuntimeState struct {
 	botHub           *bot.AIBotHub
 	llmCooldownMu    sync.RWMutex
@@ -77,6 +83,8 @@ type botRuntimeState struct {
 	botInFlight      map[string]map[string]context.CancelFunc
 }
 
+// Service 是 Lagrangian 内核领域服务聚合根，持有配置、持久化存储、凭据存储、
+// 组件注册表以及后台调度/同步/机器人运行时状态，支持多协程安全并发调用。
 type Service struct {
 	mu            sync.RWMutex
 	layout        paths.Layout
@@ -95,6 +103,9 @@ type Service struct {
 	botRuntimeState
 }
 
+// NewService 基于目录布局与配置文件路径创建内核服务实例。
+// 若配置文件已存在，会立即打开 SQLite 存储并预加载 API Token 缓存；
+// 若尚未初始化，则返回未就绪实例供 Setup 向导完成首次初始化。
 func NewService(layout paths.Layout, configPath string, secretStore secrets.Store) (*Service, error) {
 	cfg, exists, err := config.Load(configPath, layout)
 	if err != nil {
@@ -122,7 +133,9 @@ func NewService(layout paths.Layout, configPath string, secretStore secrets.Stor
 	return svc, nil
 }
 
+// Close 优雅释放服务资源：先关闭外部 LLM CLI 流式进程池，再取消所有在途 AutoRun 并关闭 SQLite 存储。
 func (s *Service) Close() error {
+	// 先于 s.mu 加锁关闭外部 CLI 进程池，避免子进程退出耗时阻塞核心锁。
 	llm.CloseCLIStreamPools()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -164,6 +177,7 @@ func (s *Service) loadAPITokenLocked() {
 
 // --- Setup & Config ---
 
+// SetupStatus 描述实例当前初始化状态、运行环境与生效的默认配置快照。
 type SetupStatus struct {
 	Initialized   bool          `json:"initialized"`
 	ConfigPath    string        `json:"config_path"`
@@ -173,6 +187,7 @@ type SetupStatus struct {
 	DefaultConfig config.Config `json:"default_config"`
 }
 
+// SetupStatus 返回实例当前的初始化引导状态与宿主机基础信息。
 func (s *Service) SetupStatus() SetupStatus {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -190,6 +205,7 @@ func (s *Service) SetupStatus() SetupStatus {
 	}
 }
 
+// SetupInitInput 定义首次初始化向导提交的基础服务、存储目录、鉴权与 Git 作者别名配置。
 type SetupInitInput struct {
 	Mode          string   `json:"mode"`
 	Host          string   `json:"host"`
@@ -200,11 +216,14 @@ type SetupInitInput struct {
 	AuthorAliases []string `json:"author_aliases"`
 }
 
+// SetupInitResult 返回初始化落盘后的完整配置以及自动生成的明文 Token（仅首次生成时非空）。
 type SetupInitResult struct {
 	Config         config.Config `json:"config"`
 	GeneratedToken string        `json:"generated_token,omitempty"`
 }
 
+// InitSetup 执行实例初始化：校验并加密持久化 API Token（若启用鉴权）、写入 config.yaml、
+// 打开 SQLite 存储并同步组件注册表。
 func (s *Service) InitSetup(input SetupInitInput) (SetupInitResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -264,24 +283,28 @@ func (s *Service) InitSetup(input SetupInitInput) (SetupInitResult, error) {
 	return SetupInitResult{Config: cfg, GeneratedToken: generatedToken}, nil
 }
 
+// IsInitialized 返回实例是否已完成初始化。
 func (s *Service) IsInitialized() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.initialized
 }
 
+// Config 返回当前生效配置的只读值拷贝。
 func (s *Service) Config() config.Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.cfg
 }
 
+// UpdateConfig 全量保存并热生效新配置，若存储路径变更则自动重连 SQLite。
 func (s *Service) UpdateConfig(next config.Config) (config.Config, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.saveConfigLocked(next)
 }
 
+// SystemConfigPatch 用于局部更新平台级基础设置，未提供的指针字段保持原值不变。
 type SystemConfigPatch struct {
 	Server               *config.ServerConfig               `json:"server,omitempty"`
 	Storage              *config.StorageConfig              `json:"storage,omitempty"`
@@ -292,8 +315,8 @@ type SystemConfigPatch struct {
 	WorkflowTemplateSync *config.WorkflowTemplateSyncConfig `json:"workflow_template_sync,omitempty"`
 }
 
-// UpdateSystemConfig updates only base system settings (server/storage/workflow/orbit)
-// without touching any pluggable component configurations.
+// UpdateSystemConfig 仅局部更新系统级配置（Server/Storage/Workflow/Orbit 等），
+// 不影响已配置的外部组件插槽与凭据引用。
 func (s *Service) UpdateSystemConfig(patch SystemConfigPatch) (config.Config, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -301,9 +324,9 @@ func (s *Service) UpdateSystemConfig(patch SystemConfigPatch) (config.Config, er
 	next := s.cfg
 	if patch.Server != nil {
 		srv := *patch.Server
-		// Preserve secret reference managed by credential store.
+		// 强制保留凭据存储管理的 APITokenRef，防止普通配置表单覆盖或清空令牌引用。
 		srv.APITokenRef = s.cfg.Server.APITokenRef
-		// Clear host so EffectiveHost() derives cleanly from mode (standalone=127.0.0.1, server=0.0.0.0).
+		// 切换运行模式时清空显式 Host，使 EffectiveHost() 按模式重新推导默认监听地址（standalone=127.0.0.1, server=0.0.0.0）。
 		if srv.Mode != s.cfg.Server.Mode {
 			srv.Host = ""
 		}
@@ -335,6 +358,7 @@ func (s *Service) UpdateSystemConfig(patch SystemConfigPatch) (config.Config, er
 	return s.saveConfigLocked(next)
 }
 
+// ComponentConfigInput 封装单个组件族的配置更新入参。
 type ComponentConfigInput struct {
 	Git    *config.GitConfig      `json:"git,omitempty"`
 	Slots  []config.ComponentSlot `json:"slots,omitempty"`
@@ -342,7 +366,7 @@ type ComponentConfigInput struct {
 	Runner *config.RunnerConfig   `json:"runner,omitempty"`
 }
 
-// UpdateComponentConfig updates a single component family independently.
+// UpdateComponentConfig 按组件族独立更新配置并触发注册表同步。
 func (s *Service) UpdateComponentConfig(kind components.Kind, in ComponentConfigInput) (config.Config, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -387,7 +411,7 @@ func (s *Service) UpdateComponentConfig(kind components.Kind, in ComponentConfig
 	case components.KindAutoRunner:
 		if in.Runner != nil {
 			r := *in.Runner
-			// Preserve hidden internal EnableAutoPickup flag so UI config saves cannot toggle it.
+			// 保留隐藏内部开关 EnableAutoPickup，防止前端配置保存接口意外开启或覆写该门控。
 			r.EnableAutoPickup = s.cfg.Components.Runner.EnableAutoPickup
 			next.Components.Runner = r
 		}
@@ -416,8 +440,7 @@ func (s *Service) saveConfigLocked(next config.Config) (config.Config, error) {
 	return s.cfg, nil
 }
 
-// ValidateAPIToken enforces the token strength policy: at least 10 characters,
-// no whitespace, and containing uppercase, lowercase, digit, and special symbol.
+// ValidateAPIToken 校验访问令牌强度：至少 10 个字符、不含空白，且同时包含大写、小写、数字与特殊符号。
 func ValidateAPIToken(token string) error {
 	if token == "" {
 		return fmt.Errorf("%w: 访问令牌不能为空", ErrValidation)
@@ -462,7 +485,8 @@ func ValidateAPIToken(token string) error {
 	return nil
 }
 
-// GetAPIToken reads the current active API token from the platform secret store.
+// GetAPIToken 从平台加密凭据库读取当前生效的 API Token 及鉴权开关状态。
+// 实例未初始化时返回 ErrNotSetup。
 func (s *Service) GetAPIToken() (token string, authEnabled bool, err error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -486,9 +510,8 @@ func (s *Service) GetAPIToken() (token string, authEnabled bool, err error) {
 	return tok, true, nil
 }
 
-// SetAPIToken updates the API token in the platform secret store (either a
-// validated custom token or a newly generated strong token) and ensures
-// auth_enabled and api_token_ref are persisted in config.yaml.
+// SetAPIToken 更新平台凭据库中的 API Token（支持自动生成高强度令牌或写入经强度校验的自定义令牌），
+// 同时确保 config.yaml 开启 auth_enabled 并记录 api_token_ref。
 func (s *Service) SetAPIToken(newToken string, generate bool) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -530,6 +553,9 @@ func (s *Service) SetAPIToken(newToken string, generate bool) (string, error) {
 	return tok, nil
 }
 
+// VerifyToken 使用常量时间比对校验客户端提交的 Bearer Token。
+// 未初始化或未启用鉴权时直接放行；缓存过期或比对失败时会自动回源凭据库刷新，
+// 以保证 CLI 修改令牌后无需重启运行中的服务端即可热生效。
 func (s *Service) VerifyToken(candidate string) bool {
 	s.mu.RLock()
 	if !s.initialized || !s.cfg.Server.AuthEnabled {
@@ -544,8 +570,7 @@ func (s *Service) VerifyToken(candidate string) bool {
 		return true
 	}
 
-	// Reload from secret store when cache TTL expired or token mismatched so
-	// CLI `token set` updates take effect without restarting the running server.
+	// 缓存过期或令牌失配时升级为写锁回源凭据库，兼容外部进程（如 CLI `token set`）热更新令牌。
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.initialized || !s.cfg.Server.AuthEnabled {
@@ -558,10 +583,12 @@ func (s *Service) VerifyToken(candidate string) bool {
 	return subtle.ConstantTimeCompare([]byte(candidate), []byte(s.cachedToken)) == 1
 }
 
+// ComponentStatuses 返回聚合了配置注册表、数据库集成连接与实时运行态的组件健康快照。
 func (s *Service) ComponentStatuses(ctx context.Context) []components.Status {
 	return s.liveComponentStatuses(ctx)
 }
 
+// ListWorkstations 返回已注册的所有工作站节点列表。
 func (s *Service) ListWorkstations(ctx context.Context) ([]domain.WorkstationNode, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -630,7 +657,7 @@ func randomToken() string {
 		}
 		return charset[n.Int64()]
 	}
-	// Guarantee at least one char from each required class plus 24 mixed chars.
+	// 先保证 4 类必填字符各至少出现 1 次，再补充 24 位随机混合字符并通过 Fisher-Yates 洗牌打散位置。
 	buf := make([]byte, 28)
 	buf[0] = pick(uppers)
 	buf[1] = pick(lowers)
@@ -639,7 +666,7 @@ func randomToken() string {
 	for i := 4; i < len(buf); i++ {
 		buf[i] = pick(all)
 	}
-	// Fisher-Yates shuffle with crypto/rand
+	// 使用 crypto/rand 执行 Fisher-Yates 洗牌，消除固定前 4 位字符类别特征。
 	for i := len(buf) - 1; i > 0; i-- {
 		jBig, err := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
 		if err != nil {

@@ -1,3 +1,8 @@
+// 本文件实现零手工工程活动自动归类与分流引擎（Auto-Triage）：扫描未归属的 AI 对话、
+// 外部编排执行记录、本人孤立 MR 与特性分支，先经真实工单号确定性快路径直接绑定，
+// 其余候选交由 LLM 按产品作用域输出归属决策并触发关联任务的提交回填与态势刷新。
+// 关键不变量：已合并/关闭的历史 MR 严禁新建进行中任务；全量周期通过 autoTriageMu 防重入，
+// 且非强制模式下对忽略项施加 24h 冷却并对单轮 AI 态势刷新设置数量上限。
 package core
 
 import (
@@ -23,6 +28,7 @@ import (
 const orphanCodeLookbackDays = 14
 const triageIgnoreCooldownTTL = 24 * time.Hour
 
+// AutoTriageCycleResult 记录单次自动归类周期中各类候选活动的评估数、归属数、新建任务数与刷新统计。
 type AutoTriageCycleResult struct {
 	ThreadsEvaluated        int      `json:"threads_evaluated"`
 	OrphanMRsEvaluated      int      `json:"orphan_mrs_evaluated"`
@@ -109,9 +115,12 @@ func (s *Service) triggerAutoTriageAsync() {
 	}()
 }
 
-// RunAutoTriageCycle executes zero-manual triage of newly synced/updated agent
-// threads, unlinked self-authored open MRs, and unlinked external runs, then
-// refreshes deterministic subtasks and debounced live snapshots across active tasks.
+// RunAutoTriageCycle 执行一轮完整自动归类：
+// 1. 收集指纹有变化的近期 AI 对话、未关联外部执行记录与近 14 天孤立 MR/特性分支；
+// 2. 优先按任务已关联的真实工单号执行确定性绑定（零 LLM 消耗）；
+// 3. 剩余候选经 LLM 语义归类（关联既有任务 / 新建交付任务 / 路由排查桶 / 忽略噪声）；
+// 4. 对新增代码活动的任务立即回填远端提交，并优先刷新受影响任务的确定性子任务与防抖态势快照。
+// 当 force=false 且配置未启用或上一轮仍在运行时直接返回空结果。
 func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriageCycleResult, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -121,6 +130,7 @@ func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriag
 		return AutoTriageCycleResult{}, nil
 	}
 
+	// 非阻塞防重入：避免同步高频触发与定时任务重叠执行重复调用 LLM。
 	s.autoTriageMu.Lock()
 	if s.autoTriageRunning {
 		s.autoTriageMu.Unlock()
@@ -185,7 +195,7 @@ func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriag
 	}
 	res.ExternalRunsEvaluated = len(candExtRuns)
 
-	// 3. Collect self-authored open/recent-merged MRs and recent unbound feature branches
+	// 3. 收集本人近期未关联的 MR 与特性分支；去重基线包含已归档任务，避免已归档任务的历史 MR/分支被反复误判为孤立活动。
 	allTasksForDedup, _ := store.ListTasks(ctx, storage.TaskFilter{IncludeArchived: true})
 	if len(allTasksForDedup) == 0 {
 		allTasksForDedup = activeTasks
@@ -195,8 +205,7 @@ func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriag
 	affectedTaskIDs := map[string]bool{}
 	codeChangedTaskIDs := map[string]bool{}
 
-	// 3b. Deterministic fast-path: if an orphan MR or branch contains a real (non-placeholder)
-	// issue key already linked to an active task, bind it directly without spending LLM tokens.
+	// 3b. 确定性快路径：若孤立 MR 或分支命中某活跃任务已绑定的真实（非占位）工单号，直接归属，省去 LLM 推理开销与错配风险。
 	issueKeyToTaskID := map[string]string{}
 	for _, t := range activeTasks {
 		if rls, err := store.ListRemoteLinks(ctx, t.ID); err == nil {
@@ -387,7 +396,7 @@ func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriag
 							}
 						}
 					case "create_deliverable":
-						// Already-merged MRs whose original task was archived must not spawn new in_progress tasks.
+						// 防御红线：已合入或关闭的历史 MR（如原任务已归档）绝不允许据此新建进行中任务，强制转入冷却忽略。
 						if strings.EqualFold(mr.State, "merged") || strings.EqualFold(mr.State, "closed") {
 							s.markAutoLinkSettled("triage_ignore:" + cid)
 							res.NoiseIgnored++
@@ -497,8 +506,7 @@ func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriag
 		}
 	}
 
-	// 5. Refresh deterministic subtasks (always) + debounced live state across active tasks
-	// Process affected tasks first so newly linked activities reflect immediately.
+	// 5. 刷新全量活跃任务的确定性子任务与防抖态势快照；本轮有新归属活动的任务排在队首以保证立即可见。
 	ordered := make([]domain.Task, 0, len(activeTasks))
 	for _, t := range activeTasks {
 		if affectedTaskIDs[t.ID] {
@@ -517,7 +525,7 @@ func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriag
 			break
 		}
 		_, _ = s.SyncTaskDeterministicSubtasks(ctx, t.ID)
-		// Cap per-cycle AI refreshes to avoid long stalls on large backlogs unless forced
+		// 非强制模式下单轮最多触发 6 次 AI 态势刷新，防止待办任务较多时单周期耗时过长。
 		if !force && refreshedAI >= 6 {
 			continue
 		}
@@ -747,7 +755,7 @@ func (s *Service) collectOrphanCodeActivities(
 				if sb != "" && isPublicOrBaseBranch(sb, defaultBr, cfg.Git.BaseBranchPatterns...) {
 					sb = ""
 				}
-				// If an open MR's source branch is already bound to a task, AutoLink will discover it without LLM triage.
+				// 若打开中的 MR 源分支已绑定到任务，交由 AutoLink 确定性发现即可，无需进入 LLM 归类队列。
 				if stateLow == "opened" && sb != "" {
 					if boundBranches[strings.ToLower(repoName)+"|"+sb] || (repoSlug != "" && boundBranches[strings.ToLower(repoSlug)+"|"+sb]) {
 						continue
@@ -763,7 +771,7 @@ func (s *Service) collectOrphanCodeActivities(
 				}
 				seenMR[candID] = true
 
-				// Only bind a RepoBinding for merged MRs if the source branch still exists on remote.
+				// 仅当远端仍存在该源分支时才允许顺带创建 RepoBinding，防止为「合入即删分支」的历史 MR 生成死分支绑定。
 				sourceExists := false
 				if sb != "" {
 					if stateLow == "opened" || stateLow == "open" {
@@ -1018,7 +1026,7 @@ func (s *Service) resolveOrCreateSupportBucketTask(
 	if err != nil {
 		return "", err
 	}
-	// Persist resolved support bucket ID into config for stable reuse
+	// 将已解析的排查桶任务 ID 回写配置，避免用户微调标题后重复创建多个排查桶任务。
 	at := s.Config().AutoTriage
 	at.SupportBucketTaskID = tid
 	_, _ = s.UpdateSystemConfig(SystemConfigPatch{AutoTriage: &at})

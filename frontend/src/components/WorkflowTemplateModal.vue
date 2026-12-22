@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * WorkflowTemplateModal — 工作流模板新建/编辑全屏弹窗（Teleport 至 body）
+ *
+ * 契约边界：
+ * - Props：`open` 显隐、`isCreating` / `isBuiltin` 决定 ID 输入与「恢复默认」按钮可见性、`busy` 提交态、`modelValue` 表单草稿、`llmProfiles` 审校模型候选。
+ * - Emits：`update:modelValue` 同步草稿；`close` / `save` / `reset` 将关闭、持久化保存与内置模板重置委派给父级。
+ */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import WorkflowFlowEditor, {
   PRESET_STAGES,
@@ -40,6 +47,7 @@ watch(
   () => props.open,
   (val) => {
     if (!val) return
+    // 每次打开弹窗按模板既有结构自动落位模式：新建或已定义自定义 steps 时进入自由流程图，否则沿用经典 8 阶段视图
     if (props.isCreating || (props.modelValue.steps && props.modelValue.steps.length > 0)) {
       editorMode.value = 'custom'
     } else {
@@ -60,6 +68,7 @@ onMounted(() => window.addEventListener('keydown', onKeydown))
 onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 
 function handleSave() {
+  // 经典预设模式下保存前主动清空 steps 与 edges，确保后端执行引擎按 stages 管线调度而不被旧自定义步骤残留覆盖
   if (editorMode.value === 'preset') {
     form.value.steps = []
     form.value.edges = []

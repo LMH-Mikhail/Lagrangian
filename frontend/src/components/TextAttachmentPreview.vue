@@ -1,4 +1,12 @@
 <script setup lang="ts">
+/**
+ * TextAttachmentPreview — 文本/配置/日志/Diff 附件语法高亮预览组件
+ *
+ * 契约边界：
+ * - Props：`attachment` 目标附件元信息（内部监听变更并自动中止旧请求、拉取新内容）。
+ * - Emits：无（预览截断提示、自动换行切换与剪贴板复制均在组件内闭环）。
+ * - 性能保护：单次预览硬性限制 512KB / 5000 行，通过 ReadableStream 流式截断 + 空字节二进制嗅探避免大文件或二进制文件卡死页面。
+ */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { attachmentAccessURL } from '../api/client'
 import type { Attachment } from '../types/models'
@@ -13,6 +21,7 @@ interface CachedTextEntry {
   loadedBytes: number
 }
 
+// 模块级按附件 ID 缓存已解码与截断的预览结果，重复打开同一附件免于再次拉取与高亮解析
 const textCache = new Map<string, CachedTextEntry>()
 
 const props = defineProps<{
@@ -69,6 +78,7 @@ function escapeHtml(input: string): string {
     .replace(/'/g, '&#39;')
 }
 
+// 逐字符扫描分离 YAML/配置行尾注释：忽略单双引号包裹内的 `#`，并要求 `#` 前置空白避免误切 URL 锚点或色值
 function splitInlineComment(raw: string): { value: string; comment: string } {
   let inSingle = false
   let inDouble = false
@@ -120,6 +130,7 @@ function highlightYamlScalar(raw: string): string {
 
 function highlightYamlLines(lines: string[]): string[] {
   const out: string[] = []
+  // 追踪 YAML 块标量（| / >）的起始缩进，块内缩进更深的行统一按字符串着色，避免正文冒号或 # 被误解析为键值/注释
   let blockScalarIndent: number | null = null
 
   for (const line of lines) {
@@ -332,6 +343,7 @@ async function copyContent() {
 }
 
 async function loadAttachment(att: Attachment) {
+  // 切换附件时先中止前一个在途请求，防止慢响应覆盖当前选中附件的内容
   if (activeController) {
     activeController.abort()
     activeController = null
@@ -370,6 +382,7 @@ async function loadAttachment(att: Attachment) {
     let decoded = ''
     let totalRead = 0
 
+    // 优先使用 ReadableStream 按块流式读取：达到 MAX_PREVIEW_BYTES 上限后立即 cancel 响应流，避免将数十 MB 日志完整下载进内存
     if (resp.body?.getReader) {
       const reader = resp.body.getReader()
       const chunks: Uint8Array[] = []
@@ -410,6 +423,7 @@ async function loadAttachment(att: Attachment) {
 
     if (controller.signal.aborted) return
 
+    // 以 NUL 字符嗅探二进制内容，避免将误标 MIME 的二进制附件渲染成乱码
     const binary = decoded.includes('\u0000')
     let normalized = decoded.replace(/\r\n?/g, '\n')
     if (!binary) {

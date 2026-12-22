@@ -1,3 +1,7 @@
+// 文件职责：管理机器人实例（BotInstance）、主动推送与订阅路由（BotRoute）、可靠发件箱（Outbox）、入站交互路由及后台调度器。
+// 关键不变量：机器人凭据经 secretStore 加密保存；发件箱通过 DedupeKey 防重与指数退避重试保证至少一次可靠投递；
+// 报告类路由（event_kind="report"）采用订阅制不设独立 Cron，杜绝与 ReportConfig 双 Cron 重复触发。
+
 package core
 
 import (
@@ -17,6 +21,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+// BotInstanceInput 表示创建或更新机器人实例的配置入参；Secret 仅写入加密 secretStore，不落入配置表。
 type BotInstanceInput struct {
 	Name    string            `json:"name"`
 	Driver  string            `json:"driver"` // "wecom_aibot" | "wecom_webhook" | "wecom_app" | "generic_webhook"
@@ -26,6 +31,8 @@ type BotInstanceInput struct {
 	Enabled *bool             `json:"enabled"`
 }
 
+// BotRouteInput 表示创建或更新机器人主动推送/事件订阅路由的入参。
+// 当 EventKind 为 "report" 时，CronExpr 会被强制清空，改为订阅工作报告模板的定时生成事件。
 type BotRouteInput struct {
 	BotID     string            `json:"bot_id"`
 	Name      string            `json:"name"`
@@ -36,6 +43,7 @@ type BotRouteInput struct {
 	Enabled   *bool             `json:"enabled"`
 }
 
+// ListBotInstances 返回全部已配置的机器人实例（不含明文凭据）。
 func (s *Service) ListBotInstances(ctx context.Context) ([]domain.BotInstance, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -44,6 +52,7 @@ func (s *Service) ListBotInstances(ctx context.Context) ([]domain.BotInstance, e
 	return store.ListBotInstances(ctx)
 }
 
+// CreateBotInstance 校验驱动类型并加密持久化凭据，创建后异步同步长连接 Hub 以拉起双向监听。
 func (s *Service) CreateBotInstance(ctx context.Context, in BotInstanceInput) (domain.BotInstance, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -94,6 +103,7 @@ func (s *Service) CreateBotInstance(ctx context.Context, in BotInstanceInput) (d
 	return created, nil
 }
 
+// UpdateBotInstance 局部更新机器人实例配置与凭据，并触发长连接 Hub 重新同步连接状态。
 func (s *Service) UpdateBotInstance(ctx context.Context, id string, in BotInstanceInput) (domain.BotInstance, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -140,6 +150,7 @@ func (s *Service) UpdateBotInstance(ctx context.Context, id string, in BotInstan
 	return updated, nil
 }
 
+// DeleteBotInstance 删除机器人实例、回收其加密凭据，并断开对应的长连接会话。
 func (s *Service) DeleteBotInstance(ctx context.Context, id string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -159,6 +170,7 @@ func (s *Service) DeleteBotInstance(ctx context.Context, id string) error {
 	return nil
 }
 
+// TestBotInstance 构造一条测试消息经 Outbox 立即投递至指定机器人，验证凭据与通道连通性。
 func (s *Service) TestBotInstance(ctx context.Context, id, target, message string) (domain.OutboxMessage, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -188,6 +200,7 @@ func (s *Service) TestBotInstance(ctx context.Context, id, target, message strin
 
 // --- Bot Routes ---
 
+// ListBotRoutes 返回全部机器人推送与事件订阅路由配置。
 func (s *Service) ListBotRoutes(ctx context.Context) ([]domain.BotRoute, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -196,6 +209,7 @@ func (s *Service) ListBotRoutes(ctx context.Context) ([]domain.BotRoute, error) 
 	return store.ListBotRoutes(ctx)
 }
 
+// CreateBotRoute 创建机器人推送或订阅路由；report 类路由按订阅制强制忽略独立 CronExpr。
 func (s *Service) CreateBotRoute(ctx context.Context, in BotRouteInput) (domain.BotRoute, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -235,6 +249,7 @@ func (s *Service) CreateBotRoute(ctx context.Context, in BotRouteInput) (domain.
 	})
 }
 
+// UpdateBotRoute 更新指定机器人推送或订阅路由，并持续强制 report 类路由不携带独立 CronExpr。
 func (s *Service) UpdateBotRoute(ctx context.Context, id string, in BotRouteInput) (domain.BotRoute, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -272,6 +287,7 @@ func (s *Service) UpdateBotRoute(ctx context.Context, id string, in BotRouteInpu
 	})
 }
 
+// DeleteBotRoute 删除指定机器人推送/订阅路由。
 func (s *Service) DeleteBotRoute(ctx context.Context, id string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -280,9 +296,8 @@ func (s *Service) DeleteBotRoute(ctx context.Context, id string) error {
 	return store.DeleteBotRoute(ctx, strings.TrimSpace(id))
 }
 
-// TriggerBotRoute executes a single routing rule (manually or via Cron),
-// generates the appropriate payload (inspection / report / task_alert),
-// enqueues into the matching bots' outboxes, and immediately flushes due items.
+// TriggerBotRoute 手动或由 Cron 触发单条路由，生成巡检/报告/阻塞告警内容并写入 Outbox 立即投递。
+// Cron 触发且配置 silent_when_empty 且无待关注条目时静默跳过；成功入队后同步写入机器人会话记忆以承接后续追问。
 func (s *Service) TriggerBotRoute(ctx context.Context, routeID string, dedupeSuffix string) ([]domain.OutboxMessage, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -406,6 +421,7 @@ func (s *Service) TriggerBotRoute(ctx context.Context, routeID string, dedupeSuf
 
 // --- Outbox Delivery & Disconnect Recovery ---
 
+// ListOutboxMessages 按状态筛选并列出机器人发件箱历史与待投递消息。
 func (s *Service) ListOutboxMessages(ctx context.Context, status string, limit int) ([]domain.OutboxMessage, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -414,6 +430,7 @@ func (s *Service) ListOutboxMessages(ctx context.Context, status string, limit i
 	return store.ListOutboxMessages(ctx, status, limit)
 }
 
+// RetryOutboxMessage 重置指定失败/死信发件箱消息的重试计数并立即触发一次 Outbox 刷新投递。
 func (s *Service) RetryOutboxMessage(ctx context.Context, id string) (domain.OutboxFlushResult, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -425,6 +442,7 @@ func (s *Service) RetryOutboxMessage(ctx context.Context, id string) (domain.Out
 	return s.FlushOutbox(ctx)
 }
 
+// DeleteOutboxMessage 删除指定的发件箱消息记录。
 func (s *Service) DeleteOutboxMessage(ctx context.Context, id string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -433,6 +451,7 @@ func (s *Service) DeleteOutboxMessage(ctx context.Context, id string) error {
 	return store.DeleteOutboxMessage(ctx, strings.TrimSpace(id))
 }
 
+// EnqueueOutboxForBot 向指定机器人实例写入一条待投递发件箱消息；提供 DedupeKey 时由存储层保证幂等去重。
 func (s *Service) EnqueueOutboxForBot(ctx context.Context, botID, role, target, title, contentMD, dedupeKey string) (domain.OutboxMessage, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -456,8 +475,8 @@ func (s *Service) EnqueueOutboxForBot(ctx context.Context, botID, role, target, 
 	return msg, err
 }
 
-// EnqueueOutboxByRole fans out a message exclusively to enabled bots carrying
-// the matching role tag, ensuring independent bots never cross-deliver.
+// EnqueueOutboxByRole 将消息按职责标签（role）精确扇出至已启用且具备该职责的机器人，
+// 通过 "<dedupeBase>:<botID>" 组合去重键确保每台独立机器人各自幂等且不越权串发。
 func (s *Service) EnqueueOutboxByRole(ctx context.Context, role, target, title, contentMD, dedupeBase string) ([]domain.OutboxMessage, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -495,8 +514,8 @@ func (s *Service) EnqueueOutboxByRole(ctx context.Context, role, target, title, 
 	return out, nil
 }
 
-// FlushOutbox delivers all due pending/failed outbox messages with exponential
-// backoff retry on transient disconnect/network errors.
+// FlushOutbox 拉取所有到期可投递的 Outbox 消息并调用通道驱动发送：
+// 瞬时网络或断连错误按指数退避（15s 起步、上限 5m）自动重试，超过 MaxAttempts 后转入 dead 死信态。
 func (s *Service) FlushOutbox(ctx context.Context) (domain.OutboxFlushResult, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -554,8 +573,9 @@ func (s *Service) FlushOutbox(ctx context.Context) (domain.OutboxFlushResult, er
 
 // --- Inbound Interactive Bot Router ---
 
-// HandleBotInbound processes an interactive message directed to a specific bot,
-// enforcing role isolation so each bot only performs capabilities within its roles.
+// HandleBotInbound 处理发往指定机器人的入站交互消息：
+// 先执行角色隔离校验与确定性斜杠命令/两阶段确认快路径，其余自然语言消息统一进入动态 Tool Calling 对话引擎，
+// 并在成功回复后自动将本轮问答持久化至多轮会话记忆。
 func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText string) (domain.BotInboundResult, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -1087,6 +1107,9 @@ func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText s
 
 // --- Background Scheduler (Outbox Retry + Cron + WeCom AI Bot WS Hub) ---
 
+// StartBackgroundWorkers 启动全局后台常驻工作协程：
+// 包含双向机器人长连接 Hub、CLI 模型预热、启动期孤立环境锁与中断运行自恢复，
+// 以及 Outbox 重试（10s）、Cron 调度（30s）、自主执行轮询（5s）与自动关联巡检（5m）定时循环。
 func (s *Service) StartBackgroundWorkers(ctx context.Context) {
 	s.mu.Lock()
 	if s.botHub == nil {
@@ -1174,6 +1197,8 @@ func (s *Service) StartBackgroundWorkers(ctx context.Context) {
 	}()
 }
 
+// runCronTick 每 30 秒评估一次到期任务，采用分钟级 slotKey（YYYY-MM-DDTHH:MM）拼接业务去重键
+// 写入进程内 cronExecuted 集合，保证 30 秒轮询频率下同一分钟槽内绝不重复触发。
 func (s *Service) runCronTick(ctx context.Context, now time.Time) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -1697,6 +1722,7 @@ func (s *Service) dispatchReportToRoutes(ctx context.Context, routes []domain.Bo
 
 // --- 5-Field Standard Cron Validation & Matching (min hour dom mon dow) ---
 
+// ValidateCronExpr 校验标准 5 段 Cron 表达式（分 时 日 月 周）的语法与各字段数值边界。
 func ValidateCronExpr(expr string) error {
 	fields := strings.Fields(strings.TrimSpace(expr))
 	if len(fields) != 5 {
@@ -1711,6 +1737,7 @@ func ValidateCronExpr(expr string) error {
 	return nil
 }
 
+// MatchCronExpr 判断给定时间 t 是否命中标准 5 段 Cron 表达式（支持逗号列表、区间、步进及周日 0/7 等价）。
 func MatchCronExpr(expr string, t time.Time) bool {
 	fields := strings.Fields(strings.TrimSpace(expr))
 	if len(fields) != 5 {
@@ -1831,6 +1858,8 @@ func botInFlightKey(botID, sender string) string {
 	return strings.TrimSpace(botID) + "|" + normalizeBotSenderKey(sender)
 }
 
+// registerBotInFlight / cancelBotInFlight 按 (botID, sender) 维度登记在途请求取消句柄，
+// 使发送人发送 /stop 时可立即中止同一会话下的卡顿推理或工具调用，不影响其他会话。
 func (s *Service) registerBotInFlight(parent context.Context, botID, sender string) (context.Context, func()) {
 	reqCtx, cancel := context.WithCancel(parent)
 	key := botInFlightKey(botID, sender)

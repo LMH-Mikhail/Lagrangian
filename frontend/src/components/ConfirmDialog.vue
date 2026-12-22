@@ -1,9 +1,17 @@
 <script setup lang="ts">
+/**
+ * ConfirmDialog — 全局单例二次确认弹窗（Teleport 至 body）
+ *
+ * 契约边界：
+ * - 无 Props / Emits，直接绑定 `utils/confirm` 维护的全局响应式状态 `confirmState`。
+ * - 需在应用根节点挂载一次；任意业务模块调用 `askConfirm(...)` 时由本组件承接展示，并通过 `resolveConfirm` 兑现 Promise。
+ */
 import { onBeforeUnmount, onMounted } from 'vue'
 import { confirmState, resolveConfirm } from '../utils/confirm'
 
 function onKeydown(e: KeyboardEvent) {
   if (!confirmState.open) return
+  // 按下 Esc 视为明确取消，确保挂起的 askConfirm Promise 不会悬空
   if (e.key === 'Escape') {
     e.preventDefault()
     resolveConfirm(false)

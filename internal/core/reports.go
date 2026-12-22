@@ -1,3 +1,7 @@
+// 文件职责：负责工作报告配置（ReportConfig）、历史快照（ReportSnapshot）、周期证据汇聚、AI 合成与事实核验阻断机制。
+// 关键不变量：报告正文严格基于周期内真实工程证据生成，开启事实核验且发现未入证工单/提交引用时，
+// 自动阻断定时订阅推送并转为核查提醒，须人工审阅修订或显式放行后方可正式投递；生成与机器人订阅推送正交解耦。
+
 package core
 
 import (
@@ -14,6 +18,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+// DefaultReportTemplate 为未配置自定义模板时的默认卡片式 Markdown 报告模板。
 const DefaultReportTemplate = `### 📊 {{title}}
 
 > **统计周期**：{{period}}
@@ -38,6 +43,8 @@ const DefaultReportTemplate = `### 📊 {{title}}
 {{external_runs}}
 `
 
+// ReportConfigInput 表示创建或更新工作报告模板配置的入参载荷。
+// 定时生成计划（CronExpr）由 ReportConfig 唯一归口管理，推送渠道由机器人订阅规则解耦承接。
 type ReportConfigInput struct {
 	Name           string                   `json:"name"`
 	PeriodType     string                   `json:"period_type"`
@@ -53,6 +60,8 @@ type ReportConfigInput struct {
 	Enabled        *bool                    `json:"enabled"`
 }
 
+// GenerateReportInput 表示触发一次工作报告生成的参数集合。
+// Trigger 为 "cron" 时会在核验通过后自动投递给订阅该模板的机器人路由；"manual" 默认仅存档不自动推送。
 type GenerateReportInput struct {
 	ConfigID        string   `json:"config_id"`
 	Title           string   `json:"title"`
@@ -68,6 +77,7 @@ type GenerateReportInput struct {
 	DispatchBotRole string   `json:"dispatch_bot_role"`
 }
 
+// ListReportConfigs 返回全部已保存的工作报告模板配置列表。
 func (s *Service) ListReportConfigs(ctx context.Context) ([]domain.ReportConfig, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -76,6 +86,7 @@ func (s *Service) ListReportConfigs(ctx context.Context) ([]domain.ReportConfig,
 	return store.ListReportConfigs(ctx)
 }
 
+// CreateReportConfig 校验名称、Cron 表达式与自定义周期规则，创建新的工作报告模板配置（默认启用事实核验）。
 func (s *Service) CreateReportConfig(ctx context.Context, in ReportConfigInput) (domain.ReportConfig, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -126,6 +137,7 @@ func (s *Service) CreateReportConfig(ctx context.Context, in ReportConfigInput) 
 	})
 }
 
+// UpdateReportConfig 按局部更新语义修改指定报告模板配置，切换非 custom 周期时自动清理旧 PeriodRule。
 func (s *Service) UpdateReportConfig(ctx context.Context, id string, in ReportConfigInput) (domain.ReportConfig, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -174,6 +186,7 @@ func (s *Service) UpdateReportConfig(ctx context.Context, id string, in ReportCo
 	})
 }
 
+// DeleteReportConfig 删除指定工作报告模板配置（已生成的历史快照仍保留）。
 func (s *Service) DeleteReportConfig(ctx context.Context, id string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -182,6 +195,7 @@ func (s *Service) DeleteReportConfig(ctx context.Context, id string) error {
 	return store.DeleteReportConfig(ctx, strings.TrimSpace(id))
 }
 
+// ListReportSnapshots 查询历史工作报告快照列表，可按 configID 过滤。
 func (s *Service) ListReportSnapshots(ctx context.Context, configID string, limit int) ([]domain.ReportSnapshot, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -190,6 +204,7 @@ func (s *Service) ListReportSnapshots(ctx context.Context, configID string, limi
 	return store.ListReportSnapshots(ctx, configID, limit)
 }
 
+// GetReportSnapshot 返回指定 ID 的历史工作报告快照完整内容（含证据汇总与事实核验结果）。
 func (s *Service) GetReportSnapshot(ctx context.Context, id string) (domain.ReportSnapshot, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -198,6 +213,7 @@ func (s *Service) GetReportSnapshot(ctx context.Context, id string) (domain.Repo
 	return store.GetReportSnapshot(ctx, strings.TrimSpace(id))
 }
 
+// DeleteReportSnapshot 删除指定的历史工作报告快照。
 func (s *Service) DeleteReportSnapshot(ctx context.Context, id string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -206,6 +222,7 @@ func (s *Service) DeleteReportSnapshot(ctx context.Context, id string) error {
 	return store.DeleteReportSnapshot(ctx, strings.TrimSpace(id))
 }
 
+// UpdateReportSnapshotInput 表示人工编辑历史报告快照、手动确认放行事实核验及放行后立即推送的入参。
 type UpdateReportSnapshotInput struct {
 	Title                *string `json:"title,omitempty"`
 	RenderedMD           *string `json:"rendered_md,omitempty"`
@@ -216,9 +233,8 @@ type UpdateReportSnapshotInput struct {
 	Target               string  `json:"target,omitempty"`
 }
 
-// UpdateReportSnapshot allows human editing of a generated report snapshot
-// (with automatic fact re-verification), manual fact-check approval, and
-// optional immediate bot dispatch after approval.
+// UpdateReportSnapshot 支持人工微调历史报告正文（自动重跑事实核验）、显式人工放行核验阻断，
+// 以及在核验通过或放行后按订阅路由/指定角色立即投递至机器人 Outbox。
 func (s *Service) UpdateReportSnapshot(
 	ctx context.Context,
 	id string,
@@ -245,9 +261,8 @@ func (s *Service) UpdateReportSnapshot(
 		}
 
 		if mdEdited && sn.FactCheck.Enabled && (in.ApproveFactCheck == nil || !*in.ApproveFactCheck) {
-			// Carry forward previously verified tokens from prevMD (excluding tokens
-			// that appeared in prior warnings) so fixing a flagged hallucination
-			// passes re-verification cleanly without re-flagging corpus-backed IDs.
+			// 仅保留修改前正文中已核实通过的语料（剔除曾触发告警的幻觉编号），
+			// 确保用户修正告警项后重验能顺利通过，同时不会误伤原证据集已背书的合法引用。
 			verifiedPrevCorpus := stripWarnedTokensFromCorpus(prevMD, prevWarnings)
 			recheck := verifyReportFacts(sn.RenderedMD, sn.Evidence, verifiedPrevCorpus)
 			if recheck.Passed {
@@ -324,9 +339,8 @@ func stripWarnedTokensFromCorpus(corpus string, warnings []string) string {
 	return out
 }
 
-// GenerateReport collects evidence across configured data sources for the period,
-// renders via custom template + optional LLM Router synthesis, runs fact-checking
-// when enabled, persists a snapshot, and optionally dispatches to matching bots.
+// GenerateReport 同步执行完整的报告生成流水线：解析统计周期 -> 采集多源工程证据 -> 可选 LLM 合成（失败回退模板直出）
+// -> 事实核验（未通过时阻断自动推送）-> 落库快照并按触发来源执行订阅分发。
 func (s *Service) GenerateReport(ctx context.Context, in GenerateReportInput) (domain.ReportSnapshot, error) {
 	trig := strings.TrimSpace(in.Trigger)
 	if trig == "" {
@@ -919,6 +933,8 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 		s.finishReportJobStep(jobID, "verify", "skipped", 94, "未开启事实核验")
 	}
 
+	// 自动投递分流：仅在显式指定推送角色或 Cron 定时触发时进入自动投递；
+	// 手动生成默认仅落盘快照供人工审阅微调，不自动推送。核验未通过时强制阻断正文投递并改为核查提醒。
 	triggerKind := strings.ToLower(strings.TrimSpace(in.Trigger))
 	explicitDispatchRole := strings.TrimSpace(in.DispatchBotRole)
 	var subRoutes []domain.BotRoute
@@ -984,6 +1000,7 @@ func (s *Service) generateReportTracked(ctx context.Context, in GenerateReportIn
 	return snap, nil
 }
 
+// DispatchReportSnapshot 将已保存的报告快照手动投递至指定机器人或匹配职责的机器人 Outbox，并立即触发一次投递刷新。
 func (s *Service) DispatchReportSnapshot(ctx context.Context, snapshotID, botID, role, target string) ([]domain.OutboxMessage, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -1018,6 +1035,8 @@ var (
 	reEvidenceHex  = regexp.MustCompile(`\b([0-9a-f]{7,40})\b`)
 )
 
+// verifyReportFacts 交叉比对报告正文中的工单号与反引号提交哈希是否真实存在于本周期结构化证据及语料中；
+// 只要发现任一未出现在证据集中的编号即标记 Passed=false，由上游阻断自动推送。
 func verifyReportFacts(markdown string, ev domain.ReportEvidenceSummary, evidenceCorpus ...string) domain.FactCheckResult {
 	res := domain.FactCheckResult{Enabled: true, Passed: true}
 	knownKeys := map[string]bool{}
@@ -1299,9 +1318,8 @@ func dateInRange(d, start, end string) bool {
 	return d >= start && d <= end
 }
 
-// stripOuterMarkdownFence removes a single outer ```markdown / ```md / ``` code
-// fence that some LLMs wrap around an entire Markdown document, while preserving
-// any inner code blocks inside the report body.
+// stripOuterMarkdownFence 仅剥离部分模型包裹在整篇报告最外层的单一 markdown 代码围栏，
+// 避免破坏正文内部合法的嵌套代码块。
 func stripOuterMarkdownFence(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if !strings.HasPrefix(trimmed, "```") {

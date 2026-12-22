@@ -1,3 +1,5 @@
+// llm_reports_bots.go 实现 LLM 模型配置与场景路由、工作报告模板与历史快照、
+// 聊天机器人实例/主动推送路由、多轮对话记忆、高风险动作确认及 Outbox 可靠投递队列的持久化。
 package storage
 
 import (
@@ -15,6 +17,7 @@ import (
 
 // --- LLM Profiles & Scenario Routes ---
 
+// ListLLMProfiles 按创建时间升序返回全部 LLM 模型配置。
 func (s *Store) ListLLMProfiles(ctx context.Context) ([]domain.LLMProfile, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, name, driver, base_url, model, secret_ref, command_template,
@@ -39,6 +42,7 @@ func (s *Store) ListLLMProfiles(ctx context.Context) ([]domain.LLMProfile, error
 	return out, rows.Err()
 }
 
+// GetLLMProfile 按 ID 查询单个 LLM 配置；未命中返回 ErrNotFound。
 func (s *Store) GetLLMProfile(ctx context.Context, id string) (domain.LLMProfile, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, name, driver, base_url, model, secret_ref, command_template,
@@ -53,6 +57,7 @@ func (s *Store) GetLLMProfile(ctx context.Context, id string) (domain.LLMProfile
 	return p, err
 }
 
+// CreateLLMProfile 创建新的 LLM 配置记录（凭据仅存 secret_ref）。
 func (s *Store) CreateLLMProfile(ctx context.Context, p domain.LLMProfile) (domain.LLMProfile, error) {
 	if p.ID == "" {
 		p.ID = uuid.NewString()
@@ -81,6 +86,7 @@ func (s *Store) CreateLLMProfile(ctx context.Context, p domain.LLMProfile) (doma
 	return p, nil
 }
 
+// UpdateLLMProfile 通过回调原地修改并持久化指定 LLM 配置；未命中返回 ErrNotFound。
 func (s *Store) UpdateLLMProfile(ctx context.Context, id string, fn func(*domain.LLMProfile) error) (domain.LLMProfile, error) {
 	p, err := s.GetLLMProfile(ctx, id)
 	if err != nil {
@@ -113,6 +119,7 @@ func (s *Store) UpdateLLMProfile(ctx context.Context, id string, fn func(*domain
 	return p, nil
 }
 
+// DeleteLLMProfile 删除 LLM 配置并自动清空 llm_routes 中指向该配置的主/备路由引用。
 func (s *Store) DeleteLLMProfile(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM llm_profiles WHERE id = ?`, id)
 	if err != nil {
@@ -126,6 +133,7 @@ func (s *Store) DeleteLLMProfile(ctx context.Context, id string) error {
 	return nil
 }
 
+// ListLLMRoutes 返回全部业务场景到 LLM 配置的路由映射。
 func (s *Store) ListLLMRoutes(ctx context.Context) ([]domain.LLMRoute, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT scenario, profile_id, fallback_profile_id, updated_at
@@ -148,6 +156,7 @@ func (s *Store) ListLLMRoutes(ctx context.Context) ([]domain.LLMRoute, error) {
 	return out, rows.Err()
 }
 
+// UpsertLLMRoutes 在单事务内批量更新各业务场景的主/备 LLM 路由配置。
 func (s *Store) UpsertLLMRoutes(ctx context.Context, routes []domain.LLMRoute) ([]domain.LLMRoute, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -201,6 +210,7 @@ func scanLLMProfile(row mcpRowScanner) (domain.LLMProfile, error) {
 
 // --- Report Configs & Snapshots ---
 
+// ListReportConfigs 返回全部工作报告模板配置。
 func (s *Store) ListReportConfigs(ctx context.Context) ([]domain.ReportConfig, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, name, period_type, period_rule_json, sources_json, exclude_task_ids_json, exclude_tags_json,
@@ -222,6 +232,7 @@ func (s *Store) ListReportConfigs(ctx context.Context) ([]domain.ReportConfig, e
 	return out, rows.Err()
 }
 
+// GetReportConfig 按 ID 查询单个工作报告模板；未命中返回 ErrNotFound。
 func (s *Store) GetReportConfig(ctx context.Context, id string) (domain.ReportConfig, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, name, period_type, period_rule_json, sources_json, exclude_task_ids_json, exclude_tags_json,
@@ -235,6 +246,7 @@ func (s *Store) GetReportConfig(ctx context.Context, id string) (domain.ReportCo
 	return c, err
 }
 
+// CreateReportConfig 持久化新建工作报告模板（含统计周期规则、数据源、排除项与定时 Cron）。
 func (s *Store) CreateReportConfig(ctx context.Context, c domain.ReportConfig) (domain.ReportConfig, error) {
 	if c.ID == "" {
 		c.ID = uuid.NewString()
@@ -264,6 +276,7 @@ func (s *Store) CreateReportConfig(ctx context.Context, c domain.ReportConfig) (
 	return c, nil
 }
 
+// UpdateReportConfig 通过回调更新工作报告模板；未命中返回 ErrNotFound。
 func (s *Store) UpdateReportConfig(ctx context.Context, id string, fn func(*domain.ReportConfig) error) (domain.ReportConfig, error) {
 	c, err := s.GetReportConfig(ctx, id)
 	if err != nil {
@@ -294,6 +307,7 @@ func (s *Store) UpdateReportConfig(ctx context.Context, id string, fn func(*doma
 	return c, nil
 }
 
+// DeleteReportConfig 删除指定工作报告模板；未命中返回 ErrNotFound。
 func (s *Store) DeleteReportConfig(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM report_configs WHERE id = ?`, id)
 	if err != nil {
@@ -305,6 +319,7 @@ func (s *Store) DeleteReportConfig(ctx context.Context, id string) error {
 	return nil
 }
 
+// CreateReportSnapshot 归档一份已生成的工作报告快照（含原始证据与事实核验结果）。
 func (s *Store) CreateReportSnapshot(ctx context.Context, snap domain.ReportSnapshot) (domain.ReportSnapshot, error) {
 	if snap.ID == "" {
 		snap.ID = uuid.NewString()
@@ -329,6 +344,7 @@ func (s *Store) CreateReportSnapshot(ctx context.Context, snap domain.ReportSnap
 	return snap, nil
 }
 
+// ListReportSnapshots 按创建时间倒序查询报告历史快照，可按 configID 过滤。
 func (s *Store) ListReportSnapshots(ctx context.Context, configID string, limit int) ([]domain.ReportSnapshot, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 30
@@ -364,6 +380,7 @@ func (s *Store) ListReportSnapshots(ctx context.Context, configID string, limit 
 	return out, rows.Err()
 }
 
+// GetReportSnapshot 按 ID 查询单份报告快照；未命中返回 ErrNotFound。
 func (s *Store) GetReportSnapshot(ctx context.Context, id string) (domain.ReportSnapshot, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, config_id, title, period_start, period_end, sources_json,
@@ -377,6 +394,7 @@ func (s *Store) GetReportSnapshot(ctx context.Context, id string) (domain.Report
 	return sn, err
 }
 
+// UpdateReportSnapshot 通过回调更新报告快照正文、标题、事实核验结果或发布状态。
 func (s *Store) UpdateReportSnapshot(ctx context.Context, id string, fn func(*domain.ReportSnapshot) error) (domain.ReportSnapshot, error) {
 	sn, err := s.GetReportSnapshot(ctx, id)
 	if err != nil {
@@ -398,6 +416,7 @@ func (s *Store) UpdateReportSnapshot(ctx context.Context, id string, fn func(*do
 	return sn, nil
 }
 
+// DeleteReportSnapshot 删除指定历史报告快照；未命中返回 ErrNotFound。
 func (s *Store) DeleteReportSnapshot(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM report_snapshots WHERE id = ?`, id)
 	if err != nil {
@@ -454,6 +473,7 @@ func scanReportSnapshot(row mcpRowScanner) (domain.ReportSnapshot, error) {
 
 // --- Bot Instances, Routes & Outbox Queue ---
 
+// ListBotInstances 返回全部聊天机器人实例配置与运行态摘要。
 func (s *Store) ListBotInstances(ctx context.Context) ([]domain.BotInstance, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, name, driver, secret_ref, roles_json, options_json, enabled,
@@ -475,6 +495,7 @@ func (s *Store) ListBotInstances(ctx context.Context) ([]domain.BotInstance, err
 	return out, rows.Err()
 }
 
+// GetBotInstance 按 ID 查询单个机器人实例；未命中返回 ErrNotFound。
 func (s *Store) GetBotInstance(ctx context.Context, id string) (domain.BotInstance, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, name, driver, secret_ref, roles_json, options_json, enabled,
@@ -488,6 +509,7 @@ func (s *Store) GetBotInstance(ctx context.Context, id string) (domain.BotInstan
 	return b, err
 }
 
+// CreateBotInstance 创建机器人实例并依据启用状态设置初始运行态（idle / disabled）。
 func (s *Store) CreateBotInstance(ctx context.Context, b domain.BotInstance) (domain.BotInstance, error) {
 	if b.ID == "" {
 		b.ID = uuid.NewString()
@@ -520,6 +542,7 @@ func (s *Store) CreateBotInstance(ctx context.Context, b domain.BotInstance) (do
 	return b, nil
 }
 
+// UpdateBotInstance 通过回调修改机器人配置、角色与扩展选项；未命中返回 ErrNotFound。
 func (s *Store) UpdateBotInstance(ctx context.Context, id string, fn func(*domain.BotInstance) error) (domain.BotInstance, error) {
 	b, err := s.GetBotInstance(ctx, id)
 	if err != nil {
@@ -550,6 +573,7 @@ func (s *Store) UpdateBotInstance(ctx context.Context, id string, fn func(*domai
 	return b, nil
 }
 
+// UpdateBotHeartbeat 刷新机器人在线状态、心跳时间与最近通道错误。
 func (s *Store) UpdateBotHeartbeat(ctx context.Context, id, status, lastErr string) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	_, err := s.db.ExecContext(ctx, `
@@ -560,6 +584,7 @@ func (s *Store) UpdateBotHeartbeat(ctx context.Context, id, status, lastErr stri
 	return err
 }
 
+// DeleteBotInstance 删除机器人实例，并级联清理其推送路由、多轮会话记忆与待确认动作。
 func (s *Store) DeleteBotInstance(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM bot_instances WHERE id = ?`, id)
 	if err != nil {
@@ -576,6 +601,7 @@ func (s *Store) DeleteBotInstance(ctx context.Context, id string) error {
 
 // --- Bot Multi-Turn Chat Memory ---
 
+// AppendBotChatMessage 向 (bot_id, sender_id) 会话窗口追加一条消息，并按 maxKeep 滚动裁剪旧消息。
 func (s *Store) AppendBotChatMessage(ctx context.Context, botID, senderID, role, content string, maxKeep int) error {
 	botID = strings.TrimSpace(botID)
 	senderID = strings.TrimSpace(senderID)
@@ -607,10 +633,8 @@ func (s *Store) AppendBotChatMessage(ctx context.Context, botID, senderID, role,
 	return nil
 }
 
-// UpsertProactiveBotChatMessage records a proactive push (e.g. scheduled
-// inspection/report) while replacing older snapshots sharing the same prefix,
-// preventing periodic pushes from flooding conversation memory and evicting
-// real user dialogue turns.
+// UpsertProactiveBotChatMessage 将主动推送消息写入对话记忆，并按前缀替换同类别历史推送快照，
+// 防止高频巡检或定时报告占满上下文窗口、挤出真实用户多轮对话。
 func (s *Store) UpsertProactiveBotChatMessage(ctx context.Context, botID, senderID, prefix, content string, maxKeep int) error {
 	botID = strings.TrimSpace(botID)
 	senderID = strings.TrimSpace(senderID)
@@ -629,6 +653,7 @@ func (s *Store) UpsertProactiveBotChatMessage(ctx context.Context, botID, sender
 	return s.AppendBotChatMessage(ctx, botID, senderID, "assistant", content, maxKeep)
 }
 
+// ListBotChatMessages 拉取指定会话最近 limit 条消息，并按时间正序返回以直接拼装 LLM 上下文。
 func (s *Store) ListBotChatMessages(ctx context.Context, botID, senderID string, limit int) ([]domain.BotChatMessage, error) {
 	if limit <= 0 {
 		limit = 16
@@ -661,6 +686,7 @@ func (s *Store) ListBotChatMessages(ctx context.Context, botID, senderID string,
 	return out, rows.Err()
 }
 
+// ClearBotChatMessages 清空指定机器人与发送者的全部多轮记忆。
 func (s *Store) ClearBotChatMessages(ctx context.Context, botID, senderID string) error {
 	_, err := s.db.ExecContext(ctx, `
 		DELETE FROM bot_chat_messages WHERE bot_id = ? AND sender_id = ?
@@ -670,6 +696,7 @@ func (s *Store) ClearBotChatMessages(ctx context.Context, botID, senderID string
 
 // --- Bot Pending High-Risk Action Confirmations ---
 
+// CreateBotPendingAction 创建一条待用户二次确认的高风险动作（默认 15 分钟过期，并分配短码如 C1）。
 func (s *Store) CreateBotPendingAction(ctx context.Context, a domain.BotPendingAction) (domain.BotPendingAction, error) {
 	now := time.Now().UTC()
 	if strings.TrimSpace(a.ID) == "" {
@@ -711,6 +738,7 @@ func (s *Store) CreateBotPendingAction(ctx context.Context, a domain.BotPendingA
 	return a, nil
 }
 
+// ExpireBotPendingActions 将指定会话中已超时的 pending 动作批量置为 expired。
 func (s *Store) ExpireBotPendingActions(ctx context.Context, botID, senderID string, now time.Time) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE bot_pending_actions
@@ -720,6 +748,7 @@ func (s *Store) ExpireBotPendingActions(ctx context.Context, botID, senderID str
 	return err
 }
 
+// ListBotPendingActions 查询会话下的待确认/历史高风险动作；查询待确认项前先自动触发过期收敛。
 func (s *Store) ListBotPendingActions(ctx context.Context, botID, senderID, status string, limit int) ([]domain.BotPendingAction, error) {
 	botID = strings.TrimSpace(botID)
 	senderID = strings.TrimSpace(senderID)
@@ -759,6 +788,7 @@ func (s *Store) ListBotPendingActions(ctx context.Context, botID, senderID, stat
 	return out, rows.Err()
 }
 
+// GetBotPendingActionByCodeOrID 按短码（忽略大小写）或完整 ID 查找待确认动作，查询前自动收敛超时项。
 func (s *Store) GetBotPendingActionByCodeOrID(ctx context.Context, botID, senderID, codeOrID string) (domain.BotPendingAction, error) {
 	botID = strings.TrimSpace(botID)
 	senderID = strings.TrimSpace(senderID)
@@ -779,6 +809,8 @@ func (s *Store) GetBotPendingActionByCodeOrID(ctx context.Context, botID, sender
 	return a, err
 }
 
+// ResolveBotPendingAction 原子将处于 pending 状态的动作流转为终态（如 confirmed / canceled / failed）；
+// 若已被处理或不存在则返回 ErrNotFound，防止重复确认执行。
 func (s *Store) ResolveBotPendingAction(ctx context.Context, id, status, resultMD string) (domain.BotPendingAction, error) {
 	now := time.Now().UTC()
 	res, err := s.db.ExecContext(ctx, `
@@ -820,6 +852,7 @@ func scanBotPendingAction(row mcpRowScanner) (domain.BotPendingAction, error) {
 	return a, nil
 }
 
+// ListBotRoutes 返回全部机器人主动推送与报告订阅路由规则。
 func (s *Store) ListBotRoutes(ctx context.Context) ([]domain.BotRoute, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, bot_id, name, role, event_kind, cron_expr, filter_json, enabled, last_run_at, created_at, updated_at
@@ -840,6 +873,7 @@ func (s *Store) ListBotRoutes(ctx context.Context) ([]domain.BotRoute, error) {
 	return out, rows.Err()
 }
 
+// GetBotRoute 按 ID 查询单条推送路由规则；未命中返回 ErrNotFound。
 func (s *Store) GetBotRoute(ctx context.Context, id string) (domain.BotRoute, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, bot_id, name, role, event_kind, cron_expr, filter_json, enabled, last_run_at, created_at, updated_at
@@ -852,6 +886,7 @@ func (s *Store) GetBotRoute(ctx context.Context, id string) (domain.BotRoute, er
 	return r, err
 }
 
+// CreateBotRoute 新增一条机器人主动推送或报告订阅路由。
 func (s *Store) CreateBotRoute(ctx context.Context, r domain.BotRoute) (domain.BotRoute, error) {
 	if r.ID == "" {
 		r.ID = uuid.NewString()
@@ -872,6 +907,7 @@ func (s *Store) CreateBotRoute(ctx context.Context, r domain.BotRoute) (domain.B
 	return r, nil
 }
 
+// UpdateBotRoute 通过回调更新推送路由的过滤口径、Cron 计划或启用状态。
 func (s *Store) UpdateBotRoute(ctx context.Context, id string, fn func(*domain.BotRoute) error) (domain.BotRoute, error) {
 	r, err := s.GetBotRoute(ctx, id)
 	if err != nil {
@@ -900,12 +936,14 @@ func (s *Store) UpdateBotRoute(ctx context.Context, id string, fn func(*domain.B
 	return r, nil
 }
 
+// MarkBotRouteRan 更新推送路由最近一次执行时间戳。
 func (s *Store) MarkBotRouteRan(ctx context.Context, id string, at time.Time) error {
 	ts := at.UTC().Format(time.RFC3339Nano)
 	_, err := s.db.ExecContext(ctx, `UPDATE bot_routes SET last_run_at = ?, updated_at = ? WHERE id = ?`, ts, ts, id)
 	return err
 }
 
+// DeleteBotRoute 删除指定推送路由；未命中返回 ErrNotFound。
 func (s *Store) DeleteBotRoute(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM bot_routes WHERE id = ?`, id)
 	if err != nil {
@@ -917,7 +955,12 @@ func (s *Store) DeleteBotRoute(ctx context.Context, id string) error {
 	return nil
 }
 
-// EnqueueOutboxMessage inserts an outbox message idempotently (dedupe_key skips duplicates).
+// EnqueueOutboxMessage 将外发消息幂等写入 Outbox 投递队列，返回 (消息, 是否实际新入队, 错误)。
+//
+// Outbox 幂等去重契约：
+//   - 依赖 outbox_messages.dedupe_key 唯一索引与 INSERT OR IGNORE 语义；
+//   - 当调用方传入相同的业务 dedupe_key（例如同一 Cron 周期的巡检、同一报告快照或同一决策告警）时，
+//     重复写入被数据库层直接静默忽略并返回 enqueued=false，彻底杜绝多触发源或进程重启导致的重复推送。
 func (s *Store) EnqueueOutboxMessage(ctx context.Context, m domain.OutboxMessage) (domain.OutboxMessage, bool, error) {
 	if m.ID == "" {
 		m.ID = uuid.NewString()
@@ -953,6 +996,7 @@ func (s *Store) EnqueueOutboxMessage(ctx context.Context, m domain.OutboxMessage
 	return m, true, nil
 }
 
+// ListOutboxMessages 按创建时间倒序查询 Outbox 消息列表，可按状态过滤。
 func (s *Store) ListOutboxMessages(ctx context.Context, status string, limit int) ([]domain.OutboxMessage, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 60
@@ -986,6 +1030,7 @@ func (s *Store) ListOutboxMessages(ctx context.Context, status string, limit int
 	return out, rows.Err()
 }
 
+// ListDueOutboxMessages 按 FIFO 检索当前到期可投递的 pending/failed 消息，供 Outbox Worker 消费。
 func (s *Store) ListDueOutboxMessages(ctx context.Context, now time.Time, limit int) ([]domain.OutboxMessage, error) {
 	if limit <= 0 {
 		limit = 30
@@ -1017,6 +1062,7 @@ func (s *Store) ListDueOutboxMessages(ctx context.Context, now time.Time, limit 
 	return out, rows.Err()
 }
 
+// MarkOutboxSent 标记 Outbox 消息已成功投递并记录发送时间。
 func (s *Store) MarkOutboxSent(ctx context.Context, id string, attempts int) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	_, err := s.db.ExecContext(ctx, `
@@ -1027,6 +1073,7 @@ func (s *Store) MarkOutboxSent(ctx context.Context, id string, attempts int) err
 	return err
 }
 
+// MarkOutboxFailed 记录投递失败原因与下次退避重试时间；当重试次数达到 maxAttempts 时转入 dead 死信终态。
 func (s *Store) MarkOutboxFailed(ctx context.Context, id string, attempts, maxAttempts int, errMsg string, nextRetry time.Time) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	status := "failed"
@@ -1043,6 +1090,7 @@ func (s *Store) MarkOutboxFailed(ctx context.Context, id string, attempts, maxAt
 	return err
 }
 
+// ResetOutboxForRetry 将失败或死信的 Outbox 消息重置为 pending 并立即重新排队投递；未命中返回 ErrNotFound。
 func (s *Store) ResetOutboxForRetry(ctx context.Context, id string) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	res, err := s.db.ExecContext(ctx, `
@@ -1059,6 +1107,7 @@ func (s *Store) ResetOutboxForRetry(ctx context.Context, id string) error {
 	return nil
 }
 
+// DeleteOutboxMessage 删除指定的 Outbox 队列记录；未命中返回 ErrNotFound。
 func (s *Store) DeleteOutboxMessage(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM outbox_messages WHERE id = ?`, id)
 	if err != nil {

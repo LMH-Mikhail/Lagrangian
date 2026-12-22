@@ -1,3 +1,9 @@
+/**
+ * 全局单例确认弹窗控制器。
+ *
+ * 与根级 `ConfirmDialog.vue` 配合使用，提供基于 `Promise<boolean>` 的命令式二次确认能力，
+ * 避免各业务视图重复维护确认弹窗状态与模板。
+ */
 import { reactive } from 'vue'
 
 export interface ConfirmOptions {
@@ -17,6 +23,7 @@ interface ConfirmState {
   danger: boolean
 }
 
+/** 供 `ConfirmDialog.vue` 直接绑定的全局响应式弹窗状态。 */
 export const confirmState = reactive<ConfirmState>({
   open: false,
   title: '',
@@ -28,6 +35,10 @@ export const confirmState = reactive<ConfirmState>({
 
 let pendingResolver: ((ok: boolean) => void) | null = null
 
+/**
+ * 打开全局确认弹窗并返回用户选择结果。
+ * 并发防重入：若上一个确认框尚未关闭，先以 `false` 结算旧 Promise，确保调用方不会永久挂起。
+ */
 export function askConfirm(opts: ConfirmOptions): Promise<boolean> {
   if (pendingResolver) {
     pendingResolver(false)
@@ -45,6 +56,7 @@ export function askConfirm(opts: ConfirmOptions): Promise<boolean> {
   })
 }
 
+/** 关闭弹窗并触发挂起的 Promise 回调（由 `ConfirmDialog.vue` 的确认/取消/遮罩关闭调用）。 */
 export function resolveConfirm(ok: boolean) {
   confirmState.open = false
   if (pendingResolver) {

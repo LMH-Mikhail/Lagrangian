@@ -1,3 +1,7 @@
+// 本文件实现任务子任务管理与实时态势快照（Live State）维护引擎，结合零 LLM 确定性子任务对账
+// （MR/PR、真实工单、特性分支、外部执行）与基于活动指纹 + Debounce 窗口的 AI 态势提炼。
+// 关键不变量：用户手工创建或修改的子任务自动置 ManualLocked=true 防止自动覆写；
+// AI 仅可维护 topic: 类语义子任务；任务自动状态推进受 StatusLockedAt 与未闭合项双重门禁约束。
 package core
 
 import (
@@ -18,6 +22,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+// CreateSubtaskInput 定义手动创建子任务的入参；手动创建的子任务默认锁定，不被自动流程覆盖。
 type CreateSubtaskInput struct {
 	Title     string            `json:"title"`
 	Category  string            `json:"category,omitempty"`
@@ -27,6 +32,7 @@ type CreateSubtaskInput struct {
 	SortOrder int               `json:"sort_order,omitempty"`
 }
 
+// UpdateSubtaskInput 定义子任务局部更新字段；任一字段经人工编辑后都会将子任务置为 ManualLocked。
 type UpdateSubtaskInput struct {
 	Title     *string           `json:"title,omitempty"`
 	Category  *string           `json:"category,omitempty"`
@@ -36,11 +42,13 @@ type UpdateSubtaskInput struct {
 	SortOrder *int              `json:"sort_order,omitempty"`
 }
 
+// RefreshLiveStateOptions 控制任务实时态势刷新的强制模式与触发来源标记。
 type RefreshLiveStateOptions struct {
 	Force  bool   `json:"force,omitempty"`
 	Reason string `json:"reason,omitempty"`
 }
 
+// RefreshLiveStateResult 描述单次任务实时态势刷新的执行结果、是否跳过/降级及状态变更详情。
 type RefreshLiveStateResult struct {
 	TaskID         string                   `json:"task_id"`
 	Snapshot       *domain.TaskLiveSnapshot `json:"snapshot,omitempty"`
@@ -71,6 +79,7 @@ func normalizeSubtaskStatus(raw string) string {
 	}
 }
 
+// ListTaskSubtasks 返回指定任务下所有未删除的子任务列表。
 func (s *Service) ListTaskSubtasks(ctx context.Context, taskID string) ([]domain.TaskSubtask, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -82,6 +91,7 @@ func (s *Service) ListTaskSubtasks(ctx context.Context, taskID string) ([]domain
 	return store.ListTaskSubtasks(ctx, strings.TrimSpace(taskID), false)
 }
 
+// CreateTaskSubtask 手动创建一条子任务，自动置为 manual 来源并开启 ManualLocked 保护。
 func (s *Service) CreateTaskSubtask(ctx context.Context, taskID string, in CreateSubtaskInput) (domain.TaskSubtask, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -109,6 +119,7 @@ func (s *Service) CreateTaskSubtask(ctx context.Context, taskID string, in Creat
 	})
 }
 
+// UpdateTaskSubtask 局部更新子任务内容或状态，并永久置为 ManualLocked=true 避免后续规则或 AI 覆写。
 func (s *Service) UpdateTaskSubtask(ctx context.Context, taskID, subtaskID string, in UpdateSubtaskInput) (domain.TaskSubtask, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -140,11 +151,12 @@ func (s *Service) UpdateTaskSubtask(ctx context.Context, taskID, subtaskID strin
 	if in.SortOrder != nil {
 		existing.SortOrder = *in.SortOrder
 	}
-	// Any manual edit locks the subtask against automated overwrite.
+	// 任意人工编辑均锁定该子任务，后续自动规则与 AI 态势提炼将跳过覆写。
 	existing.ManualLocked = true
 	return store.UpdateTaskSubtask(ctx, existing)
 }
 
+// DeleteTaskSubtask 删除指定任务下的单条子任务（自动生成项在存储层记软删除以防被反复重建）。
 func (s *Service) DeleteTaskSubtask(ctx context.Context, taskID, subtaskID string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -153,8 +165,9 @@ func (s *Service) DeleteTaskSubtask(ctx context.Context, taskID, subtaskID strin
 	return store.DeleteTaskSubtask(ctx, strings.TrimSpace(taskID), strings.TrimSpace(subtaskID))
 }
 
-// SyncTaskDeterministicSubtasks reconciles deterministic, zero-LLM subtasks from
-// bound MRs/PRs, real issues, active feature branches, and linked external runs.
+// SyncTaskDeterministicSubtasks 对账任务的零 LLM 确定性子任务：依次同步 MR/PR、真实工单、
+// 尚未提 MR 的特性分支与近 14 天外部执行记录，清理已失效的 branch:/extrun: 孤立子项，
+// 并在任务尚无态势快照时基于规则初始化基线快照。
 func (s *Service) SyncTaskDeterministicSubtasks(ctx context.Context, taskID string) (int, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -211,7 +224,7 @@ func (s *Service) SyncTaskDeterministicSubtasks(ctx context.Context, taskID stri
 			}); uerr == nil && !skipped {
 				synced++
 			}
-			// Track both full repo slug and basename to avoid duplicate branch subtask when MR exists
+			// 同时记录完整仓库路径与短仓名，同仓已有 MR 时不再重复生成分支子任务。
 			if idx := strings.LastIndexAny(key, "!#"); idx > 0 {
 				prefix := strings.ToLower(strings.TrimSpace(key[:idx]))
 				if prefix != "" {
@@ -642,9 +655,8 @@ func buildLiveStatePrompt(
 	return sb.String()
 }
 
-// extractTaskTopicTokens derives neutral ASCII words and CJK bigrams from a
-// task's title and product line to prioritize relevant turns inside long
-// multi-topic agent threads without hardcoding any domain vocabulary.
+// extractTaskTopicTokens 从任务标题与产品线中提取语言无关的 ASCII 词与中文二元组，
+// 用于在长多主题 AI 对话中优先召回与当前任务相关的历史轮次。
 func extractTaskTopicTokens(title, productLine string) []string {
 	raw := strings.ToLower(strings.TrimSpace(title + " " + productLine))
 	if raw == "" {
@@ -692,10 +704,9 @@ func extractTaskTopicTokens(title, productLine string) []string {
 	return out
 }
 
-// extractLiveStateThreadTimeline builds a chronological, timestamped timeline of
-// recent assistant turns for live-state synthesis. Unlike daily progress digests
-// (which pick at most 2 snippets/day), this preserves late-stage closure turns
-// even inside long multi-topic threads where the very last turn switched topics.
+// extractLiveStateThreadTimeline 构建按时间升序排列的近期助手结论时间线用于实时态势推理。
+// 区别于日报摘要（每日最多 2 条），此处优先保留尾部连续轮次及主题命中轮次的 +1 紧邻后续轮次，
+// 防止长对话切题或确认/推送消息未重复模块名时遗漏收尾结论。
 func extractLiveStateThreadTimeline(
 	ctx context.Context,
 	store *storage.Store,
@@ -853,9 +864,9 @@ func extractJSONObject(raw string) string {
 	return s
 }
 
-// RefreshTaskLiveState reconciles deterministic subtasks and, when activity has
-// changed past the configured debounce window (or Force=true), refreshes the
-// task's top-level live snapshot, semantic subtasks, next_action, blocker, and status.
+// RefreshTaskLiveState 先同步确定性子任务，再在活动指纹发生变化且超过防抖（Debounce）窗口
+// （或 opts.Force=true）时调用 LLM 刷新任务态势快照、语义子任务、下一步动作、阻塞项与建议状态；
+// LLM 失败或输出不可解析时自动降级为规则快照，确保态势视图始终可用。
 func (s *Service) RefreshTaskLiveState(ctx context.Context, taskID string, opts RefreshLiveStateOptions) (RefreshLiveStateResult, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -953,7 +964,7 @@ func (s *Service) RefreshTaskLiveState(ctx context.Context, taskID string, opts 
 				if dk == "" {
 					dk = "topic:" + sanitizeSubtaskSlug(title)
 				}
-				// Never let AI overwrite deterministic keys
+				// 严禁 AI 覆盖由确定性规则维护的 mr:/issue:/branch:/extrun: 命名空间子任务。
 				lowDK := strings.ToLower(dk)
 				if strings.HasPrefix(lowDK, "mr:") || strings.HasPrefix(lowDK, "issue:") || strings.HasPrefix(lowDK, "branch:") || strings.HasPrefix(lowDK, "extrun:") {
 					continue
@@ -993,12 +1004,11 @@ func (s *Service) RefreshTaskLiveState(ctx context.Context, taskID string, opts 
 		}
 	}
 
-	// Re-fetch subtasks after AI upserts to keep fingerprint & status safety check accurate
+	// AI 写入语义子任务后重新拉取子任务列表并重算指纹，防止下一周期误以为指纹又变化而立即重跑 LLM。
 	latestSubs, _ := store.ListTaskSubtasks(ctx, tid, false)
 	if !usedAI {
 		snap = buildRuleLiveSnapshot(detail, latestSubs, fp)
 	} else {
-		// Recompute fingerprint including new AI subtasks so next cycle does not immediately re-trigger
 		snap.EvidenceFingerprint = computeLiveStateFingerprint(detail, latestSubs, extRuns)
 	}
 
@@ -1015,11 +1025,12 @@ func (s *Service) RefreshTaskLiveState(ctx context.Context, taskID string, opts 
 	newStatus := ""
 	if cfg.AutoTriage.AutoUpdateTaskStatus && !detail.Task.Archived && suggestedStatus != "" &&
 		suggestedStatus != detail.Task.Status && cfg.HasStatus(suggestedStatus) {
+		// 若用户近期手工改过状态且此后没有新的工程活动产生，保持人工状态锁定不被 AI 覆写。
 		lockedAt := parseRFC3339Any(statusLockedRaw)
 		latestAct := latestTaskActivityTime(detail, extRuns)
 		statusLocked := !lockedAt.IsZero() && (latestAct.IsZero() || !latestAct.After(lockedAt))
 		if !statusLocked {
-			// Guard against premature done when open MRs or unfinished subtasks remain.
+			// 安全门禁：仍有未合入 MR 或未闭环子任务时，禁止自动将主任务推进为 done。
 			if cfg.StatusCategory(suggestedStatus) == "done" {
 				hasPending := detail.Task.OpenMRCount > 0
 				for _, st := range latestSubs {

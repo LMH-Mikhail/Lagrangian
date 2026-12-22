@@ -1,3 +1,6 @@
+// Command lagrangian-server 是 Lagrangian 单二进制服务端主入口。
+// 支持子命令：init（终端初始化向导）、token show/set（加密凭据库访问令牌管理）、version 及默认 HTTP 服务启动。
+// 启动时自动拉起后台调度器（Outbox 重试、5 字段 Cron、机器人长连接与自主执行队列），并在收到 SIGINT/SIGTERM 后优雅停机。
 package main
 
 import (
@@ -166,7 +169,7 @@ func runServeCommand(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Start Phase 4 background workers (Outbox retry loop, 5-field Cron scheduler, WeCom AI Bot WS Hub)
+	// 启动后台守护协程（Outbox 退避重试、Cron 定时任务、机器人长连接及自主执行调度器）
 	svc.StartBackgroundWorkers(ctx)
 
 	go func() {
@@ -186,6 +189,7 @@ func runServeCommand(args []string) {
 	}
 }
 
+// openService 解析实例目录布局并初始化跨平台加密凭据库与核心 Service，返回服务实例及关闭清理函数。
 func openService(homeFlag, configFlag string) (*core.Service, func()) {
 	layout, err := paths.Resolve(homeFlag)
 	if err != nil {

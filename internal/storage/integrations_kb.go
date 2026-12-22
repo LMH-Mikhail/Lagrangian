@@ -1,3 +1,5 @@
+// integrations_kb.go 实现外部集成连接、远端工单/MR 链接、本地工单跟进态，
+// 以及知识库（KnowledgeBase）文档与 SQLite FTS5 全文检索索引的持久化。
 package storage
 
 import (
@@ -13,6 +15,7 @@ import (
 
 // --- Integration Connections ---
 
+// CreateConnection 持久化新的外部集成连接；凭据仅通过 secret_ref 引用加密存储，不落盘明文。
 func (s *Store) CreateConnection(ctx context.Context, c domain.IntegrationConnection) (domain.IntegrationConnection, error) {
 	optsBytes, _ := json.Marshal(nonNilMap(c.Options))
 	_, err := s.db.ExecContext(ctx, `
@@ -31,6 +34,7 @@ func (s *Store) CreateConnection(ctx context.Context, c domain.IntegrationConnec
 	return c, nil
 }
 
+// UpdateConnection 更新外部集成连接配置与健康检查结果；目标不存在返回 ErrNotFound。
 func (s *Store) UpdateConnection(ctx context.Context, c domain.IntegrationConnection) (domain.IntegrationConnection, error) {
 	optsBytes, _ := json.Marshal(nonNilMap(c.Options))
 	res, err := s.db.ExecContext(ctx, `
@@ -53,6 +57,7 @@ func (s *Store) UpdateConnection(ctx context.Context, c domain.IntegrationConnec
 	return c, nil
 }
 
+// GetConnection 按 ID 查询单个集成连接配置；未命中返回 ErrNotFound。
 func (s *Store) GetConnection(ctx context.Context, id string) (domain.IntegrationConnection, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, kind, driver, name, base_url, auth_type, username, secret_ref,
@@ -66,6 +71,7 @@ func (s *Store) GetConnection(ctx context.Context, id string) (domain.Integratio
 	return c, err
 }
 
+// ListConnections 按集成类别（kind 为空则返回全部）查询连接列表。
 func (s *Store) ListConnections(ctx context.Context, kind string) ([]domain.IntegrationConnection, error) {
 	query := `
 		SELECT id, kind, driver, name, base_url, auth_type, username, secret_ref,
@@ -95,6 +101,7 @@ func (s *Store) ListConnections(ctx context.Context, kind string) ([]domain.Inte
 	return out, rows.Err()
 }
 
+// DeleteConnection 删除指定集成连接；未命中返回 ErrNotFound。
 func (s *Store) DeleteConnection(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM integration_connections WHERE id = ?`, id)
 	if err != nil {
@@ -130,6 +137,9 @@ func scanConnection(row rowScanner) (domain.IntegrationConnection, error) {
 
 // --- Remote Links ---
 
+// UpsertRemoteLink 按 (task_id, connection_id, remote_kind, remote_key) 幂等写入或刷新远端链接。
+// 仅当远端状态/标题发生实质变更（或调用方显式指定 StateChangedAt）时才更新 state_changed_at，
+// 避免例行同步刷新冲掉真实状态流转时间。
 func (s *Store) UpsertRemoteLink(ctx context.Context, l domain.RemoteLink) (domain.RemoteLink, error) {
 	syncedStr := l.SyncedAt.UTC().Format(time.RFC3339Nano)
 	createdStr := l.CreatedAt.UTC().Format(time.RFC3339Nano)
@@ -171,6 +181,7 @@ func (s *Store) UpsertRemoteLink(ctx context.Context, l domain.RemoteLink) (doma
 	return scanRemoteLink(row)
 }
 
+// ListRemoteLinks 通过 WAL 只读池返回指定任务关联的全部远端链接。
 func (s *Store) ListRemoteLinks(ctx context.Context, taskID string) ([]domain.RemoteLink, error) {
 	rows, err := s.reader().QueryContext(ctx, `
 		SELECT id, task_id, connection_id, remote_kind, remote_key, title, remote_state, state_category, web_url, synced_at, state_changed_at, created_at
@@ -192,6 +203,7 @@ func (s *Store) ListRemoteLinks(ctx context.Context, taskID string) ([]domain.Re
 	return out, rows.Err()
 }
 
+// ListAllRemoteLinks 通过 WAL 只读池返回全局所有远端链接，用于巡检与关联反查。
 func (s *Store) ListAllRemoteLinks(ctx context.Context) ([]domain.RemoteLink, error) {
 	rows, err := s.reader().QueryContext(ctx, `
 		SELECT id, task_id, connection_id, remote_kind, remote_key, title, remote_state, state_category, web_url, synced_at, state_changed_at, created_at
@@ -213,6 +225,7 @@ func (s *Store) ListAllRemoteLinks(ctx context.Context) ([]domain.RemoteLink, er
 	return out, rows.Err()
 }
 
+// DeleteRemoteLink 解除任务与指定远端链接的关联；未命中返回 ErrNotFound。
 func (s *Store) DeleteRemoteLink(ctx context.Context, taskID, linkID string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM remote_links WHERE id = ? AND task_id = ?`, linkID, taskID)
 	if err != nil {
@@ -225,8 +238,8 @@ func (s *Store) DeleteRemoteLink(ctx context.Context, taskID, linkID string) err
 	return nil
 }
 
-// UpdateRemoteLinkStateByKey refreshes title/state/category/url across all tasks that
-// linked a given remote issue or MR (e.g. when live search fetches fresh status).
+// UpdateRemoteLinkStateByKey 按 (connection_id, remote_kind, remote_key) 跨任务批量刷新远端状态与标题，
+// 保持所有引用同一工单或 MR 的任务视图实时一致，且仅在实际变化时推进 state_changed_at。
 func (s *Store) UpdateRemoteLinkStateByKey(ctx context.Context, connID, remoteKind, remoteKey, title, remoteState, stateCategory, webURL string, syncedAt time.Time) (int64, error) {
 	if strings.TrimSpace(connID) == "" || strings.TrimSpace(remoteKey) == "" {
 		return 0, nil
@@ -278,6 +291,7 @@ func scanRemoteLink(row rowScanner) (domain.RemoteLink, error) {
 
 // --- Issue Followups (Local Pause / Acceptance State) ---
 
+// UpsertIssueFollowup 按 (connection_id, issue_key) 幂等记录工单的本地跟进态（如暂缓/待验收及原因）。
 func (s *Store) UpsertIssueFollowup(ctx context.Context, f domain.IssueFollowup) (domain.IssueFollowup, error) {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO issue_followups (
@@ -303,6 +317,7 @@ func (s *Store) UpsertIssueFollowup(ctx context.Context, f domain.IssueFollowup)
 	return scanIssueFollowup(row)
 }
 
+// ListIssueFollowups 按连接与本地跟进状态筛选工单跟进记录。
 func (s *Store) ListIssueFollowups(ctx context.Context, connectionID, localState string) ([]domain.IssueFollowup, error) {
 	var conds []string
 	var args []any
@@ -354,6 +369,7 @@ func scanIssueFollowup(row rowScanner) (domain.IssueFollowup, error) {
 
 // --- Knowledge Bases & FTS5 Index ---
 
+// CreateKnowledgeBase 创建知识库配置记录。
 func (s *Store) CreateKnowledgeBase(ctx context.Context, kb domain.KnowledgeBase) (domain.KnowledgeBase, error) {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO knowledge_bases (
@@ -370,6 +386,7 @@ func (s *Store) CreateKnowledgeBase(ctx context.Context, kb domain.KnowledgeBase
 	return kb, nil
 }
 
+// UpdateKnowledgeBaseSync 记录知识库最近同步的提交 SHA、同步时间与错误信息；未命中返回 ErrNotFound。
 func (s *Store) UpdateKnowledgeBaseSync(ctx context.Context, id, commitSHA, syncedAt, lastErr string) error {
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE knowledge_bases SET last_commit_sha = ?, last_synced_at = ?, last_error = ?, updated_at = ?
@@ -385,6 +402,7 @@ func (s *Store) UpdateKnowledgeBaseSync(ctx context.Context, id, commitSHA, sync
 	return nil
 }
 
+// GetKnowledgeBase 查询单个知识库详情及其已索引文档总数；未命中返回 ErrNotFound。
 func (s *Store) GetKnowledgeBase(ctx context.Context, id string) (domain.KnowledgeBase, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT b.id, b.name, b.source_type, b.location, b.branch, b.secret_ref, b.readonly, b.mirror_dir,
@@ -399,6 +417,7 @@ func (s *Store) GetKnowledgeBase(ctx context.Context, id string) (domain.Knowled
 	return kb, err
 }
 
+// ListKnowledgeBases 返回全部知识库及其文档计数。
 func (s *Store) ListKnowledgeBases(ctx context.Context) ([]domain.KnowledgeBase, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT b.id, b.name, b.source_type, b.location, b.branch, b.secret_ref, b.readonly, b.mirror_dir,
@@ -422,6 +441,8 @@ func (s *Store) ListKnowledgeBases(ctx context.Context) ([]domain.KnowledgeBase,
 	return out, rows.Err()
 }
 
+// DeleteKnowledgeBase 在单事务内删除知识库主记录并显式清理 knowledge_fts 虚表行
+// （FTS5 虚表不支持外键级联删除，必须手动清理防止幽灵索引残留）。
 func (s *Store) DeleteKnowledgeBase(ctx context.Context, id string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -461,12 +482,13 @@ func scanKnowledgeBase(row rowScanner) (domain.KnowledgeBase, error) {
 	return kb, nil
 }
 
+// IndexedDoc 封装待写入知识库元数据表与 FTS5 虚表的文档及其正文。
 type IndexedDoc struct {
 	Doc  domain.KnowledgeDoc
 	Body string
 }
 
-// ReplaceKnowledgeDocs atomically replaces all indexed documents and FTS5 rows for kbID.
+// ReplaceKnowledgeDocs 在单事务内原子重建指定知识库的全部文档元数据与 FTS5 索引行。
 func (s *Store) ReplaceKnowledgeDocs(ctx context.Context, kbID string, docs []IndexedDoc) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -498,7 +520,7 @@ func (s *Store) ReplaceKnowledgeDocs(ctx context.Context, kbID string, docs []In
 	return tx.Commit()
 }
 
-// UpsertKnowledgeDoc updates or inserts a single document and its FTS5 entry.
+// UpsertKnowledgeDoc 在单事务内按 (kb_id, rel_path) 增量更新或插入单篇文档并同步重建其 FTS5 索引行。
 func (s *Store) UpsertKnowledgeDoc(ctx context.Context, item IndexedDoc) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -537,7 +559,7 @@ func (s *Store) UpsertKnowledgeDoc(ctx context.Context, item IndexedDoc) error {
 	return tx.Commit()
 }
 
-// DeleteKnowledgeDoc removes a single document and its FTS5 index row.
+// DeleteKnowledgeDoc 在单事务内删除单篇文档元数据并清理对应的 FTS5 索引行。
 func (s *Store) DeleteKnowledgeDoc(ctx context.Context, kbID, relPath string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -561,6 +583,7 @@ func (s *Store) DeleteKnowledgeDoc(ctx context.Context, kbID, relPath string) er
 	return tx.Commit()
 }
 
+// ListKnowledgeDocs 按相对路径升序返回知识库下的全部文档元数据。
 func (s *Store) ListKnowledgeDocs(ctx context.Context, kbID string) ([]domain.KnowledgeDoc, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, kb_id, rel_path, title, content_sha256, size_bytes, updated_at
@@ -584,8 +607,7 @@ func (s *Store) ListKnowledgeDocs(ctx context.Context, kbID string) ([]domain.Kn
 	return out, rows.Err()
 }
 
-// ListKnowledgeDocBodies returns all indexed documents and their raw bodies for a KB
-// so link graphs can be built rapidly from SQLite without rescanning disk.
+// ListKnowledgeDocBodies 直接从 FTS5 表批量读取知识库文档正文，用于构建双向链接图谱而无需重复扫描磁盘。
 func (s *Store) ListKnowledgeDocBodies(ctx context.Context, kbID string) ([]IndexedDoc, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT doc_id, kb_id, rel_path, title, body
@@ -607,8 +629,12 @@ func (s *Store) ListKnowledgeDocBodies(ctx context.Context, kbID string) ([]Inde
 	return out, rows.Err()
 }
 
-// SearchKnowledge performs full-text search via SQLite FTS5, falling back cleanly
-// to substring matching for CJK terms that FTS5 unicode61 does not segment by word.
+// SearchKnowledge 对知识库执行全文检索，优先使用 SQLite FTS5，并在无命中时自动降级为 LIKE 子串补检。
+//
+// FTS5 + CJK LIKE 补检策略说明：
+//   - FTS5 默认 unicode61 分词器按空白与标点切分，无法对无空格连续中文/CJK 短语或词内子串进行分词命中；
+//   - 首先对查询词做双引号包裹与转义后执行 FTS5 MATCH + bm25 相关性排序，兼顾英文分词检索性能与语法安全；
+//   - 当 FTS5 报错或零命中时，平滑回退到 title/rel_path/body 的 LIKE '%q%' 子串补检，确保中文与代码片段可被稳定检索。
 func (s *Store) SearchKnowledge(ctx context.Context, query, kbID string, limit int) ([]domain.KnowledgeSearchHit, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {

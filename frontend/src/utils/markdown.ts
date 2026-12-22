@@ -1,3 +1,11 @@
+/**
+ * Markdown 解析、Frontmatter 提取、双向链接（WikiLink）解析与 XSS 安全净化工具。
+ *
+ * 安全边界：
+ * - 所有经 `marked` 生成的 HTML 必须经过 `DOMPurify.sanitize` 净化后方可交给 `v-html` 渲染；
+ * - 外部 `http(s)` 链接统一附加 `target="_blank" rel="noopener noreferrer"`；
+ * - 通用富文本场景（`renderSafeMarkdown`）中会中和相对/本地文件路径链接，防止点击后破坏 SPA 路由并回退到星轨页。
+ */
 import DOMPurify from 'dompurify'
 import { marked } from 'marked'
 import type { KnowledgeDoc } from '../types/models'
@@ -53,6 +61,10 @@ function topGroup(p: string): string {
   return idx > 0 ? p.slice(0, idx) : ''
 }
 
+/**
+ * 解析文档头部 `---` 包裹的 YAML Frontmatter 块并返回结构化字段与剩余正文。
+ * 兼容标量值、行内数组 `[a, b]`、简单短横线列表及嵌套/多行缩进块（保留于 `block` 供展示）。
+ */
 export function parseFrontmatter(raw: string): {
   fields: FrontmatterField[]
   body: string
@@ -147,6 +159,10 @@ export function parseFrontmatter(raw: string): {
   return { fields, body }
 }
 
+/**
+ * 按优先级将知识库 `[[wikilink]]` 或相对路径解析为目标文档的 `relPath` 与可选标题锚点 `heading`。
+ * 匹配顺序：当前文档锚点 -> 全库精确路径/无扩展名路径 -> 相对当前目录解析 -> 同文件名 stem（多命中时优先同顶层分组与较短路径）。
+ */
 export function resolveWikiTarget(
   rawTarget: string,
   currentRelPath: string,
@@ -223,7 +239,10 @@ function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
-// Transform [[wikilinks]] outside fenced code blocks and inline code spans.
+/**
+ * 在跳过围栏代码块（```）与行内代码片段（`...`）的前提下，将 `[[target|label]]` 转换为带 `data-wiki-*` 元属性的锚点标签，
+ * 供视图层点击委托实现站内跳转与断链提示。
+ */
 function replaceWikiLinks(body: string, currentRelPath: string, docs: KnowledgeDoc[]): string {
   const lines = body.split('\n')
   let inFence = false
@@ -234,7 +253,7 @@ function replaceWikiLinks(body: string, currentRelPath: string, docs: KnowledgeD
     }
     if (inFence) return line
 
-    // Split by inline code spans so `[[literal]]` stays untouched
+    // 按行内代码边界切分，避免把反引号内的 `[[literal]]` 误解析为双链
     const segments = line.split(/(`[^`]+`)/g)
     return segments
       .map((seg, idx) => {
@@ -265,6 +284,10 @@ function replaceWikiLinks(body: string, currentRelPath: string, docs: KnowledgeD
   return out.join('\n')
 }
 
+/**
+ * 知识库文档完整渲染管线：Frontmatter 提取 -> WikiLink 改写 -> marked 渲染 -> DOMPurify 净化 -> 标题 ID 注入与 TOC 生成。
+ * 白名单放行 `data-wiki-target` / `data-wiki-resolved`，以便净化后仍保留双链路由元数据。
+ */
 export function renderKnowledgeMarkdown(
   raw: string,
   currentRelPath: string,
@@ -277,7 +300,7 @@ export function renderKnowledgeMarkdown(
     ADD_ATTR: ['data-wiki-target', 'data-wiki-resolved', 'target', 'rel'],
   })
 
-  // Assign deterministic heading IDs and extract TOC from sanitized HTML
+  // 基于净化后的 DOM 为 h1~h4 分配确定性锚点 ID 并提取目录树（TOC）
   const toc: TocItem[] = []
   const parser = new DOMParser()
   const dom = parser.parseFromString(`<div>${safeHtml}</div>`, 'text/html')
@@ -293,7 +316,7 @@ export function renderKnowledgeMarkdown(
         toc.push({ id, level, text })
       }
     })
-    // Ensure external links open cleanly in new tab
+    // 外链统一在新标签打开并隔离 opener 引用，防止反向 tabnabbing
     container.querySelectorAll('a').forEach((a) => {
       const href = a.getAttribute('href') || ''
       if (/^https?:\/\//i.test(href)) {
@@ -311,6 +334,11 @@ export function renderKnowledgeMarkdown(
   return { frontmatter: fields, html: safeHtml, toc }
 }
 
+/**
+ * 通用安全 Markdown 渲染器（用于任务进展、摘要等非知识库富文本场景）。
+ * 除 DOMPurify 净化与外链隔离外，还会把相对/本地文件路径链接中和为 `data-local-href` + `href="#"`，
+ * 避免浏览器将其当作 SPA 站内路径跳转而意外回退到星轨页，同时允许视图层拦截后按运行产物预览。
+ */
 export function renderSafeMarkdown(raw: string): string {
   const text = (raw || '').trim()
   if (!text) return ''
@@ -335,8 +363,7 @@ export function renderSafeMarkdown(raw: string): string {
     if (/^(mailto:|tel:|data:|blob:|#|\/api\/)/i.test(href)) {
       return
     }
-    // Neutralize relative/local filesystem paths so clicking them never navigates
-    // the SPA browser tab to an invalid route like /s5/ (which falls back to Orbit).
+    // 中和相对路径或本地文件系统路径，防止点击触发无效 SPA 路由跳转
     a.setAttribute('data-local-href', href)
     a.setAttribute('href', '#')
     if (!a.getAttribute('title')) {

@@ -1,3 +1,7 @@
+// 本文件实现以知识库 Markdown（YAML Frontmatter + 正文）为单向真源的工作流模板解析、
+// 单向同步、失效裁剪以及按核验状态与目标入口筛选模板列表的能力。
+// 关键不变量：知识库来源模板入库一律只读（ReadOnly=true）；声明 guardrails.read_only 时
+// 强制收紧 workspace_mode="readonly" 且 diff 配额清零；与内置模板同 ID 时自动加 "kb-" 前缀避让。
 package core
 
 import (
@@ -15,6 +19,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// KBWorkflowTemplateSyncResult 汇总单次知识库工作流模板单向同步的扫描、增删改及核验态统计。
 type KBWorkflowTemplateSyncResult struct {
 	KnowledgeBaseID   string   `json:"knowledge_base_id"`
 	KnowledgeBaseName string   `json:"knowledge_base_name,omitempty"`
@@ -74,8 +79,8 @@ type kbWorkflowTemplateFrontmatter struct {
 	VerifyCommands []string `yaml:"verify_commands"`
 }
 
-// ParseKBWorkflowTemplateMarkdown parses a YAML Frontmatter + Markdown workflow
-// template file from a Knowledge Base into a read-only WorkflowTemplate model.
+// ParseKBWorkflowTemplateMarkdown 解析知识库中带 YAML Frontmatter 的工作流模板 Markdown 文件，
+// 归一化入参 schema、前置检查、执行护栏、输出契约与 Runner 默认值，生成只读 WorkflowTemplate 模型。
 func ParseKBWorkflowTemplateMarkdown(kbID, relPath, commitSHA, raw string) (domain.WorkflowTemplate, error) {
 	norm := strings.ReplaceAll(raw, "\r\n", "\n")
 	norm = strings.TrimPrefix(norm, "\ufeff")
@@ -243,6 +248,7 @@ func ParseKBWorkflowTemplateMarkdown(kbID, relPath, commitSHA, raw string) (doma
 		}
 	}
 
+	// 模板护栏声明只读红线时，强制收紧运行模式为 readonly 并把文件/行变更上限归零，防止 runner_defaults 绕过。
 	if guardrails.ReadOnly {
 		wsMode = "readonly"
 		maxDiffFiles = 0
@@ -412,8 +418,9 @@ func normalizePreflightChecks(in []domain.WorkflowPreflightCheck) []domain.Workf
 	return out
 }
 
-// SyncWorkflowTemplatesFromKB performs one-way synchronization of workflow
-// templates from the configured Knowledge Base and directory prefix.
+// SyncWorkflowTemplatesFromKB 从配置的知识库与路径前缀单向同步工作流模板到数据库：
+// 跳过 README/index 及以下划线或点开头的文件/目录，解析失败仅记录单文件错误不中断整体同步，
+// 同步结束后按 keepIDs 裁剪已从知识库移除的失效模板。syncKBFirst=true 时会先拉取知识库远端更新。
 func (s *Service) SyncWorkflowTemplatesFromKB(ctx context.Context, syncKBFirst bool) (KBWorkflowTemplateSyncResult, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -512,7 +519,7 @@ func (s *Service) SyncWorkflowTemplatesFromKB(ctx context.Context, syncKBFirst b
 			res.Errors = append(res.Errors, perr.Error())
 			continue
 		}
-		// Namespace ID automatically if a KB template reuses a built-in ID so it never fails collision.
+		// 若知识库模板 ID 与平台内置模板冲突，自动加 "kb-" 命名空间前缀避免覆写或主键冲突。
 		if isBuiltinTemplateID(tpl.ID) {
 			tpl.ID = "kb-" + tpl.ID
 		}
@@ -560,13 +567,15 @@ func isBuiltinTemplateID(id string) bool {
 	return false
 }
 
-// WorkflowTemplateListOptions controls filtering when listing templates for UI or MCP.
+// WorkflowTemplateListOptions 控制工作流模板列表查询时的核验态、隐藏内置模板与目标入口过滤行为。
 type WorkflowTemplateListOptions struct {
 	IncludeUnverified bool
 	IncludeHidden     bool
-	Target            string // optional: "agent_direct" | "orchestrator" | "lagrangian_runner" (legacy alias: "multica")
+	Target            string // 可选："agent_direct" | "orchestrator" | "lagrangian_runner"（兼容旧别名 "multica"）
 }
 
+// ListWorkflowTemplatesWithOptions 按配置门控（HideBuiltinTemplates / RequireVerifiedStatus）
+// 与调用方选项过滤并返回可用的工作流模板列表。
 func (s *Service) ListWorkflowTemplatesWithOptions(ctx context.Context, opts WorkflowTemplateListOptions) ([]domain.WorkflowTemplate, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {

@@ -1,3 +1,7 @@
+// 文件职责：装配并执行机器人对话中的系统概览、星轨排布、外部连接、LLM 路由、机器人路由/发件箱及采集源运维工具。
+// 关键不变量：强制执行三重安全护栏——禁止对话传入明文密钥/Token、防自锁保护（禁止停用唯一启用模型或停用/删除机器人实例）、
+// 所有停用/删除/重置等高风险配置变更一律经 C# 两阶段确认后落地；自动接单规则受 enableAutoPickup 隐藏开关门控。
+
 package core
 
 import (
@@ -12,6 +16,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+// buildBotSystemConfigTools 按写权限与隐藏开关 enableAutoPickup 动态装配系统级非敏感配置运维工具。
 func buildBotSystemConfigTools(allowWrite, enableAutoPickup bool) []components.ToolDefinition {
 	sysActions := []string{"status", "get_config", "list_mcp"}
 	if allowWrite {
@@ -206,6 +211,7 @@ func buildBotSystemConfigTools(allowWrite, enableAutoPickup bool) []components.T
 	return tools
 }
 
+// executeBotSystemConfigTool 分发执行系统配置与运维工具，并落实凭据拦截、防自锁与两阶段确认约束。
 func (s *Service) executeBotSystemConfigTool(
 	ctx context.Context,
 	store *storage.Store,
@@ -260,7 +266,7 @@ func (s *Service) executeBotSystemConfigTool(
 			if nextOrbit.Sectors == nil {
 				nextOrbit = config.DefaultOrbitConfig()
 			}
-			// Deep copy sectors map so we don't mutate in-memory config before saving
+			// 深拷贝星区映射，避免在参数校验失败或落盘前意外污染内存中的全局配置副本。
 			copiedSectors := make(map[string]config.OrbitSectorConfig, len(nextOrbit.Sectors))
 			for k, v := range nextOrbit.Sectors {
 				cpCaps := append([]int(nil), v.RingCapacities...)
@@ -357,7 +363,7 @@ func (s *Service) executeBotSystemConfigTool(
 				sc.NodeRings = map[string]int{}
 			}
 
-			// Prune out-of-range or excess pins after ring_count / capacity changes
+			// 调整层数或单层容量后裁剪越界及超容的手动固定节点，但保留暂未出现在当前快照中的历史固定项。
 			snap, err := s.OrbitSnapshot(ctx)
 			if err != nil {
 				return toolErrJSON(err), true
@@ -553,6 +559,7 @@ func (s *Service) executeBotSystemConfigTool(
 
 	case "manage_integrations":
 		action := strings.ToLower(args.str("action"))
+		// 安全门控：阻止通过机器人对话提交明文凭据，凭据写入统一收口到 Web 加密表单。
 		if args.has("secret") || args.has("token") || args.has("password") {
 			return toolErrJSON(fmt.Errorf("出于安全策略，禁止通过机器人对话传入明文密钥/Token；新增或修改凭据请前往白屏「系统设置」操作")), true
 		}
@@ -767,7 +774,7 @@ func (s *Service) executeBotSystemConfigTool(
 			}
 			enable := args.bool("enabled", true)
 			if !enable {
-				// Anti-self-lock guard: disallow disabling the sole remaining enabled LLM profile.
+				// 防自锁保护：禁止通过机器人对话停用最后一个可用 LLM 配置，避免停用后机器人自身彻底失语无法恢复。
 				all, _ := s.ListLLMProfiles(ctx)
 				enabledOthers := 0
 				for _, item := range all {
@@ -1015,6 +1022,7 @@ func (s *Service) executeBotSystemConfigTool(
 			}
 			return mustToolJSON(formatPendingActionPreview(act)), true
 
+		// 防自锁保护：禁止在机器人对话内停用或删除机器人实例，避免误杀当前响应通道导致失联。
 		case "disable_bot", "delete_bot":
 			return toolErrJSON(fmt.Errorf("防自锁保护：不支持通过机器人对话停用或删除机器人实例，请前往白屏系统设置操作")), true
 

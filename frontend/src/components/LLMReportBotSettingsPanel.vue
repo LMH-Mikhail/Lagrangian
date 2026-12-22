@@ -1,4 +1,14 @@
 <script setup lang="ts">
+/**
+ * LLMReportBotSettingsPanel — AI 模型路由与聊天机器人通道配置面板
+ *
+ * 契约边界：
+ * - Props：`section`（`'llm_provider' | 'bot_channel'`）决定渲染「模型接入与场景路由」或「机器人实例、主动推送规则、Outbox 与指令联调」。
+ * - Emits：`changed` 在配置增删改或 Outbox/测试操作后通知父级刷新组件健康摘要。
+ * - 架构边界（生成与推送解耦）：
+ *   1) 实时态巡检/告警（`inspection` / `task_alert`）由机器人推送规则自身持有 Cron、筛选口径与模板；
+ *   2) 工作报告（`event_kind: 'report'`）采用订阅制，不设独立 Cron，完全跟随所订阅 `ReportConfig` 模板的定时生成计划并受事实核验门禁约束。
+ */
 import { onMounted, reactive, ref } from 'vue'
 import { api } from '../api/client'
 import FloatingToast from './FloatingToast.vue'
@@ -159,6 +169,7 @@ onMounted(loadData)
 
 async function loadData() {
   try {
+    // 各子资源独立 catch 降级为空列表，避免单个未启用组件报错阻塞整个配置面板渲染
     const [pRes, rRes, bRes, brRes, rcRes, obRes, rnRes] = await Promise.all([
       api.listLLMProfiles().catch(() => ({ profiles: [] as LLMProfile[] })),
       api.listLLMRoutes().catch(() => ({ routes: [] as LLMRoute[] })),
@@ -232,6 +243,7 @@ async function addLLMProfile() {
       timeout_sec: Number(llmForm.timeout_sec) || 60,
       max_tokens: Number(llmForm.max_tokens) || 4096,
     }
+    // 凭据遵循「只写不回显」安全约定：编辑模式下仅在用户显式输入新密钥时才覆盖后端加密存储
     if (llmForm.secret.trim()) {
       payload.secret = llmForm.secret.trim()
     }
@@ -405,6 +417,7 @@ async function addBot() {
         roles,
         options,
       }
+      // 留空密钥时不下发 secret 字段，保留后端已加密存储的原机器人凭据
       if (botForm.secret.trim()) payload.secret = botForm.secret.trim()
       await api.updateBot(editingBotId.value, payload)
       cancelEditBot()
@@ -497,6 +510,7 @@ function toggleSubscribedReportConfig(id: string) {
   }
 }
 
+// 兼容历史单值键 report_config_id 与现行多值键 report_config_ids，统一归一化为去重后的模板 ID 列表
 function parseSubscribedConfigIDs(f?: Record<string, string>): string[] {
   if (!f) return []
   return [f.report_config_ids || '', f.report_config_id || '']
@@ -506,6 +520,7 @@ function parseSubscribedConfigIDs(f?: Record<string, string>): string[] {
     .filter((s, idx, arr) => s.length > 0 && arr.indexOf(s) === idx)
 }
 
+// 报告订阅规则自身不持有 Cron，展示其所订阅工作报告模板的实际定时计划以明确单一调度真源
 function routeScheduleLabel(r: BotRoute): string {
   if (r.event_kind === 'report') {
     const ids = parseSubscribedConfigIDs(r.filter)
@@ -557,6 +572,8 @@ async function saveBotRoute() {
     errMsg.value = '请填写主动推送规则名称。'
     return
   }
+  // 报告订阅规则（event_kind === 'report'）强制清空 cron_expr 并跳过 Cron 校验，
+  // 杜绝机器人侧与工作报告模板侧出现双 Cron 重复触发或绕过报告事实核验直接推送
   const isReportSub = routeForm.event_kind === 'report'
   const cronTrimmed = isReportSub ? '' : routeForm.cron_expr.trim()
   if (!isReportSub) {
@@ -568,6 +585,7 @@ async function saveBotRoute() {
   }
   busy.value = true
   try {
+    // 按规则类型隔离 filter 字段，避免切换 event_kind 后遗留无关筛选参数污染持久化策略
     const filter: Record<string, string> = {}
     if (routeForm.event_kind === 'inspection') {
       filter.include_tasks = routeForm.include_tasks ? 'true' : 'false'

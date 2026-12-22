@@ -1,3 +1,5 @@
+// repos.go 注册工作区代码仓库（三模式数据源）、只读代码树/文件浏览、项目级默认主分支覆盖、
+// 两阶段安全 Git 分支操作（预览 + 确认执行）以及远端工作站代理认领/上报协议的 HTTP 路由与处理器。
 package httpapi
 
 import (
@@ -11,6 +13,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+// registerRepoRoutes 分组注册三模式仓库源、工作区目录浏览、项目主分支覆盖、安全分支操作队列与远端代理协议路由。
 func (s *Server) registerRepoRoutes() {
 	// Three-mode repository source management (workstation / server_local / remote_host)
 	s.mux.HandleFunc("GET /api/v1/repos/sources", s.auth(s.handleListRepoSources))
@@ -127,6 +130,9 @@ func (s *Server) handleBrowseRepoTree(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+// handleBrowseRepoFile 提供仓库文件的只读预览或下载。
+// 体积与安全边界：JSON 预览模式限制 256 KiB，原始文件流限制 10 MiB；
+// 对 SVG/HTML 响应强制附加 Content-Security-Policy: sandbox 与 nosniff，阻断仓库恶意脚本在工作台同源执行。
 func (s *Server) handleBrowseRepoFile(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	isJSON := strings.EqualFold(strings.TrimSpace(q.Get("format")), "json")

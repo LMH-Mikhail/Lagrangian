@@ -1,3 +1,5 @@
+// llm_reports_bots.go 注册多模型 LLM 路由、工作报告模板/异步生成作业/历史快照，
+// 以及多通道机器人实例、主动推送路由与 Outbox 投递队列管理的 HTTP 路由与处理器。
 package httpapi
 
 import (
@@ -9,6 +11,10 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
+// registerLLMReportBotRoutes 分组注册三大子域接口（统一受主令牌 s.auth 保护）：
+//   - /api/v1/llm/*：模型配置、连通性测试与场景主备路由；
+//   - /api/v1/reports/*：工作报告模板、同步/异步生成作业及快照审阅分发；
+//   - /api/v1/bots/*：机器人实例、入站消息测试、主动推送路由及 Outbox 队列运维。
 func (s *Server) registerLLMReportBotRoutes() {
 	// Unified Multi-LLM Router
 	s.mux.HandleFunc("GET /api/v1/llm/profiles", s.auth(s.handleListLLMProfiles))
@@ -202,6 +208,8 @@ func (s *Server) handleGenerateReport(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, snap)
 }
 
+// handleStartReportJob 异步启动工作报告生成作业并立即返回 202 Accepted；
+// 未显式指定 trigger 时默认标为 "manual"（手动触发仅存档供审阅，不自动触发机器人订阅推送）。
 func (s *Server) handleStartReportJob(w http.ResponseWriter, r *http.Request) {
 	var in core.GenerateReportInput
 	if r.Body != nil {

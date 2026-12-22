@@ -1,3 +1,7 @@
+// 本文件管理多模式代码仓库来源（workstation / server_local / remote_host）的 CRUD、
+// 仓库目录同步以及远端 CodeHost 分支刷新/创建动作。
+// 关键不变量：workstation 模式增改会自动同步 workstation_workspace_configs 供远端 lagrangian-agent 消费；
+// 远端仓库同步绝不将任意近期活跃特性分支误判为仓库默认主分支。
 package core
 
 import (
@@ -20,6 +24,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+// RepoSourceInput 定义创建或更新代码仓库来源的配置参数。
 type RepoSourceInput struct {
 	Name             string   `json:"name"`
 	Mode             string   `json:"mode"` // "workstation" | "server_local" | "remote_host"
@@ -33,6 +38,7 @@ type RepoSourceInput struct {
 	Enabled          *bool    `json:"enabled"`
 }
 
+// SyncRepoSourceResult 封装单次仓库来源同步后的来源元数据、同步仓库数、脏仓库数及异步下发提示。
 type SyncRepoSourceResult struct {
 	Source       domain.RepoSource `json:"source"`
 	SyncedCount  int               `json:"synced_count"`
@@ -64,6 +70,7 @@ func cleanStringList(in []string) []string {
 	return out
 }
 
+// ListRepoSources 返回所有已配置的代码仓库来源列表。
 func (s *Service) ListRepoSources(ctx context.Context) ([]domain.RepoSource, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -72,6 +79,8 @@ func (s *Service) ListRepoSources(ctx context.Context) ([]domain.RepoSource, err
 	return store.ListRepoSources(ctx)
 }
 
+// CreateRepoSource 按模式校验必填项并创建代码仓库来源；
+// workstation 模式会同步预注册缺失工作站并写入 workstation_workspace_configs，确保代理拉取即生效。
 func (s *Service) CreateRepoSource(ctx context.Context, in RepoSourceInput) (domain.RepoSource, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -153,7 +162,7 @@ func (s *Service) CreateRepoSource(ctx context.Context, in RepoSourceInput) (dom
 		return domain.RepoSource{}, err
 	}
 
-	// Keep workstation_workspace_configs in sync for lagrangian-agent
+	// 同步写入 workstation_workspace_configs，使远端 lagrangian-agent 在下次心跳即可拉取最新扫描目录。
 	if mode == "workstation" {
 		if _, getErr := store.GetWorkstation(ctx, wsID); errors.Is(getErr, storage.ErrNotFound) {
 			now := time.Now().UTC()
@@ -174,6 +183,7 @@ func (s *Service) CreateRepoSource(ctx context.Context, in RepoSourceInput) (dom
 	return created, nil
 }
 
+// UpdateRepoSource 局部更新仓库来源配置，并在 workstation 模式下同步刷新对应工作站的扫描目录配置。
 func (s *Service) UpdateRepoSource(ctx context.Context, id string, in RepoSourceInput) (domain.RepoSource, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -244,6 +254,7 @@ func (s *Service) UpdateRepoSource(ctx context.Context, id string, in RepoSource
 	return updated, nil
 }
 
+// DeleteRepoSource 删除指定的仓库来源配置及其关联来源仓库记录。
 func (s *Service) DeleteRepoSource(ctx context.Context, id string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -252,10 +263,10 @@ func (s *Service) DeleteRepoSource(ctx context.Context, id string) error {
 	return store.DeleteRepoSource(ctx, id)
 }
 
-// SyncRepoSource triggers synchronization according to the source's mode:
-//   - server_local: scans local host directories immediately
-//   - workstation:  syncs config to workstation_workspace_configs (picked up by lagrangian-agent)
-//   - remote_host:  queries GitLab/GitHub projects & branches via API and updates workspace_repos
+// SyncRepoSource 按仓库来源模式触发同步：
+//   - server_local：立即扫描服务端宿主机目录并替换该来源的仓库快照；
+//   - workstation：下发扫描配置至 workstation_workspace_configs，由目标工作站 lagrangian-agent 异步上报；
+//   - remote_host：通过 CodeHost API 并发拉取项目与分支清单并刷新 workspace_repos。
 func (s *Service) SyncRepoSource(ctx context.Context, id string) (SyncRepoSourceResult, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -406,7 +417,7 @@ func (s *Service) fetchRemoteHostSourceRepos(ctx context.Context, src domain.Rep
 				targets = append(targets, hit)
 				continue
 			}
-			// Targeted project metadata lookup when global 500-item list didn't include sp.
+			// 若前 500 条全局项目列表中未包含用户显式勾选的项目，按末级仓名二次定向检索以补齐默认分支与 WebURL。
 			matched := false
 			if base := strings.TrimSpace(filepath.Base(sp)); base != "" {
 				if subProjs, serr := client.ListProjects(ctx, base, 50); serr == nil {
@@ -499,7 +510,7 @@ func (s *Service) fetchRemoteHostSourceRepos(ctx context.Context, src domain.Rep
 						applyBranchCommit(b)
 					}
 				}
-				// Never treat an arbitrary recently-updated feature branch as the repo default branch.
+				// 绝不将任意最近活跃的特性分支当作默认主分支；仅当上游未标记默认分支时才尝试回退匹配 main/master。
 				if wr.Branch == "" {
 					for _, want := range []string{"main", "master"} {
 						for _, b := range branches {
@@ -514,7 +525,7 @@ func (s *Service) fetchRemoteHostSourceRepos(ctx context.Context, src domain.Rep
 						}
 					}
 				}
-				// If the repo default branch wasn't in the top-N recent branches, look up its commit directly.
+				// 当分支列表按更新时间排序导致低频变动的默认主分支未落入前 N 条时，定向补查默认分支最新提交。
 				if wr.Branch != "" && wr.LastCommitSHA == "" {
 					if exactList, qerr := client.QueryBranches(ctx, proj.FullPath, components.BranchQueryOptions{
 						Search: wr.Branch,
@@ -607,6 +618,7 @@ func (s *Service) executeRemoteHostBranchAction(ctx context.Context, wr domain.W
 	return outMsg, wr, nil
 }
 
+// resolveCodeHostBranchPolicy 解析连接选项中的分支拉取上限（钳制到 [10, 1000]，默认 100）与排序方式。
 func resolveCodeHostBranchPolicy(conn domain.IntegrationConnection) (limit int, sortMode string) {
 	limit = 100
 	if raw := strings.TrimSpace(conn.Options["branch_limit"]); raw != "" {

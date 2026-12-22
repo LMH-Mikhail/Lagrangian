@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * FloatingToast — 全局右上角浮动消息提示条（Teleport 至 body）
+ *
+ * 契约边界：
+ * - Props：完全受控，接收 `error` / `notice` 文案、可选快捷动作按钮 `noticeActionLabel` 与自动消隐毫秒数（<=0 表示不自动消失）。
+ * - Emits：定时结束或用户手动关闭时通过 `clear-error` / `clear-notice` 通知父组件清理文案；点击动作按钮触发 `notice-action`。
+ */
 import { onBeforeUnmount, watch } from 'vue'
 
 const props = withDefaults(
@@ -44,6 +51,7 @@ function clearNoticeTimer() {
 watch(
   () => props.error,
   (val) => {
+    // 每次错误内容变化先重置旧定时器，防止前一条错误的倒计时提前把新错误关掉
     clearErrTimer()
     if (val && props.errorDuration > 0) {
       errTimer = setTimeout(() => {
@@ -60,6 +68,7 @@ watch(
   ([val, actionLabel]) => {
     clearNoticeTimer()
     if (val && props.noticeDuration > 0) {
+      // 携带交互动作按钮的通知至少保留 5000ms，留出用户阅读并点击跳转的操作窗口
       const dur = actionLabel ? Math.max(props.noticeDuration, 5000) : props.noticeDuration
       noticeTimer = setTimeout(() => {
         emit('clear-notice')

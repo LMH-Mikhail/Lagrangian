@@ -1,5 +1,7 @@
 //go:build unix
 
+// proc_unix.go 提供 Unix 平台的 Process Group 隔离、优雅终止与强杀兜底，
+// 以及进程组累计 CPU 耗时采样能力（供静默看门狗判断子进程是否仍在活跃运算）。
 package runner
 
 import (
@@ -11,13 +13,14 @@ import (
 	"time"
 )
 
+// configureProcessGroup 将子进程置于独立的 Process Group（Setpgid=true），
+// 使其派生的孙子进程（如 SSH、Node、Docker、编译链）统一归属同一 PGID，便于整体清理。
 func configureProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
-// terminateProcessGroup gracefully sends SIGTERM to the entire child process
-// group, waits up to grace for done to close, and falls back to SIGKILL so no
-// orphaned SSH/Node/Docker children survive timeouts, cancellations, or steers.
+// terminateProcessGroup 先向整个 Process Group（-pgid）发送 SIGTERM 给予优雅退出机会，
+// 若在 grace 宽限期内仍未结束则升级为 SIGKILL 强制清场，防止超时/取消/Steer 后残留孤儿进程。
 func terminateProcessGroup(cmd *exec.Cmd, done <-chan error, grace time.Duration) {
 	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
 		return
@@ -37,11 +40,8 @@ func terminateProcessGroup(cmd *exec.Cmd, done <-chan error, grace time.Duration
 	}
 }
 
-// processGroupCPUMillis sums the cumulative CPU time (in milliseconds) of all
-// live processes belonging to process group pgid. Used by the inactivity
-// watchdog to distinguish genuinely active long-streaming processes (such as a
-// CLI receiving a multi-minute non-delta LLM response) from truly hung/idle
-// processes.
+// processGroupCPUMillis 汇总指定 Process Group 内所有存活进程的累计 CPU 时间（毫秒）。
+// 静默看门狗利用该增量区分「正在生成长回复或执行密集计算的活跃进程」与「真正挂死无响应的进程」。
 func processGroupCPUMillis(pgid int) (int64, bool) {
 	if pgid <= 0 {
 		return 0, false
@@ -77,8 +77,8 @@ func parseProcessGroupCPUMillis(psOutput string, targetPGID int) (int64, bool) {
 	return total, found
 }
 
-// parsePSCPUTimeMillis parses POSIX/BSD ps TIME formats:
-// "MM:SS.cc", "MM:SS", "HH:MM:SS", "HH:MM:SS.cc", or "D-HH:MM:SS".
+// parsePSCPUTimeMillis 解析 POSIX/BSD `ps` 输出的 TIME 列格式：
+// 支持 "MM:SS.cc"、"MM:SS"、"HH:MM:SS"、"HH:MM:SS.cc" 以及 "D-HH:MM:SS"。
 func parsePSCPUTimeMillis(raw string) (int64, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {

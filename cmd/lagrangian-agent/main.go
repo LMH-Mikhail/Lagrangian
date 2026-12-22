@@ -1,8 +1,8 @@
-// Command lagrangian-agent is the lightweight, zero-CGO cross-platform
-// workstation sync agent (macOS / Linux / Windows). On first registration it
-// initializes the workstation's AgentSources from per-source CLI flags or YAML
-// config (falling back to defaults); on subsequent syncs it pulls and follows
-// the server's latest per-node config unless --override-sources is set.
+// Command lagrangian-agent 是零 CGO、跨平台（macOS / Linux / Windows）的轻量工作站代理入口。
+// 核心职责：
+// 1. 首次注册按 CLI 参数或 YAML 初始化节点对话采集源，后续默认拉取并遵循服务端权威配置（除非显式指定 --override-sources）；
+// 2. 守护模式下基于增量指纹周期推送 Codex/Antigravity 对话索引与工作区 Git 仓库/提交快照；
+// 3. 后台轮询认领 Web 端下发的 Safe Git 分支作业，以及（开启 --worker 时）认领并本地执行远端 AutoRun 任务。
 package main
 
 import (
@@ -228,8 +228,7 @@ func main() {
 
 	run := func(isFirst bool) error {
 		runCfg := cfg
-		// Only allow override-sources on the very first sync tick after launch;
-		// subsequent ticks always follow the server's latest config.
+		// 仅允许在启动后的首次同步中生效 --override-sources，后续守护轮询一律回归遵循服务端最新权威配置。
 		if !isFirst {
 			runCfg.OverrideSources = false
 		}
@@ -301,7 +300,7 @@ func main() {
 		return
 	}
 
-	// Lightweight background poller for web-dispatched Git branch operations
+	// 后台轻量轮询器：认领并按 Safe Git 原则执行 Web 端下发给本机的分支操作作业
 	go func() {
 		bt := time.NewTicker(repoJobTick)
 		defer bt.Stop()

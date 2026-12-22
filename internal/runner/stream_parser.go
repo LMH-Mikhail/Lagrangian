@@ -1,3 +1,6 @@
+// stream_parser.go 负责解析 Agent CLI 的结构化 JSONL 流式输出（兼容 Codex `--json` 与 Claude Code `stream-json`），
+// 实时提取工具调用、文件变更、推理过程、错误事件与原生 Session ID，并提供自动注入 JSON 流参数
+// 及构建原生会话续接参数（`codex exec resume` / `claude --resume`）的适配能力。
 package runner
 
 import (
@@ -11,19 +14,18 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
+// ParsedStreamEvent 表示从单行 JSONL 日志解码得到的标准化流式事件。
 type ParsedStreamEvent struct {
-	Kind      string
-	Title     string
-	Body      string
-	SessionID string
-	Meta      map[string]string
-	IsFinal   bool // true when Body represents an assistant-facing message/result
+	Kind      string            // 事件类型："session" | "command" | "file_change" | "thinking" | "message" | "error"
+	Title     string            // 面向监控面板的简短标题
+	Body      string            // 事件正文（已按需截断）
+	SessionID string            // 捕获到的原生 CLI 会话 ID（若有）
+	Meta      map[string]string // 结构化扩展元数据（如命令、退出码）
+	IsFinal   bool              // 为 true 表示 Body 属于面向用户的助手最终回复文本
 }
 
-// ParseStreamLine attempts to decode a single JSONL line emitted by Codex
-// (`codex exec --json`), Claude Code (`--output-format stream-json`), or
-// compatible CLIs. Returns (ev, true) for recognized JSON events and (_, false)
-// for plain text or noise lines.
+// ParseStreamLine 尝试将 Codex（`codex exec --json`）或 Claude Code（`--output-format stream-json`）
+// 输出的单行 JSONL 解码为标准事件；普通文本或噪声行返回 (_, false)。
 func ParseStreamLine(line string) (ParsedStreamEvent, bool) {
 	trimmed := strings.TrimSpace(line)
 	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
@@ -263,8 +265,9 @@ func ParseStreamLine(line string) (ParsedStreamEvent, bool) {
 	return ParsedStreamEvent{}, false
 }
 
-// StreamCollector consumes streaming stdout bytes, parses JSONL events in real
-// time, captures native CLI session IDs, and extracts clean assistant output.
+// StreamCollector 实时消费子进程 stdout 字节流，按行切分并解析 JSONL 事件，
+// 并发安全地维护原生 Session ID、最新实时摘要行（上限 120 行）与纯净助手文本，
+// 并对上报事件数设置 300 条上限以防高频输出撑爆事件存储。
 type StreamCollector struct {
 	mu           sync.Mutex
 	runID        string
@@ -280,6 +283,7 @@ type StreamCollector struct {
 	eventCounter int
 }
 
+// NewStreamCollector 创建绑定指定 RunID 与阶段名的流式输出收集器。
 func NewStreamCollector(runID, stage string, onSessionID func(string), onEvent func(domain.AutoRunEvent)) *StreamCollector {
 	return &StreamCollector{
 		runID:       runID,
@@ -289,6 +293,7 @@ func NewStreamCollector(runID, stage string, onSessionID func(string), onEvent f
 	}
 }
 
+// WriteChunk 写入任意分片字节流，仅对已完整到达换行符的行触发实时解析，未完整尾部留存缓冲。
 func (c *StreamCollector) WriteChunk(p []byte) {
 	c.mu.Lock()
 	c.lineBuf.Write(p)
@@ -309,6 +314,7 @@ func (c *StreamCollector) WriteChunk(p []byte) {
 	}
 }
 
+// Flush 在子进程退出后冲刷行缓冲中剩余的最后一行未换行内容。
 func (c *StreamCollector) Flush() {
 	c.mu.Lock()
 	rem := c.lineBuf.String()
@@ -372,33 +378,36 @@ func (c *StreamCollector) processLine(line string) {
 	}
 }
 
+// SessionID 返回首个捕获到的原生 CLI 会话 ID。
 func (c *StreamCollector) SessionID() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.sessionID
 }
 
+// SawJSON 返回本次执行是否解析到至少一条合法的结构化 JSONL 事件。
 func (c *StreamCollector) SawJSON() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.sawJSON
 }
 
+// FinalText 返回聚合后的纯净助手输出正文（不含命令/推理等过程噪声）。
 func (c *StreamCollector) FinalText() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return strings.TrimSpace(strings.Join(c.finalTexts, "\n\n"))
 }
 
+// LiveText 返回最近 120 行可读实时进展文本，用于执行中轮询展示。
 func (c *StreamCollector) LiveText() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return strings.TrimSpace(strings.Join(c.liveLines, "\n"))
 }
 
-// InjectJSONStreamFlag enables structured JSONL streaming for Codex CLI runs
-// automatically so existing templates gain live event streams and session IDs
-// without manual template edits.
+// InjectJSONStreamFlag 为 Codex CLI 自动注入 `--json` 参数（跳过已显式声明输出标志的模板），
+// 使存量模板无需手工修改即可获得结构化实时事件流与原生 Session ID。
 func InjectJSONStreamFlag(runner domain.AgentRunner, binName string, args []string) []string {
 	base := strings.ToLower(filepath.Base(strings.TrimSpace(binName)))
 	isCodex := runner.Driver == "codex_cli" || strings.HasPrefix(base, "codex")
@@ -421,8 +430,8 @@ func InjectJSONStreamFlag(runner domain.AgentRunner, binName string, args []stri
 	return out
 }
 
-// BuildNativeResumeArgs rewrites a CLI invocation to resume a previously
-// captured native session ID (Codex `exec resume <id>` or Claude `--resume <id>`).
+// BuildNativeResumeArgs 将原启动参数改写为原生会话续接参数（Codex `exec resume <id>` 或 Claude `--resume <id>`），
+// 同时保留模型、配置项及沙箱绕过标志，剔除与 resume 冲突的位置参数或 `-C` 标志（工作目录由 cmd.Dir 接管）。
 func BuildNativeResumeArgs(runner domain.AgentRunner, binName string, baseArgs []string, sessionID, prompt string) ([]string, bool) {
 	sid := strings.TrimSpace(sessionID)
 	if sid == "" {

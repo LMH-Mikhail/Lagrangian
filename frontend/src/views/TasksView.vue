@@ -1,4 +1,15 @@
 <script setup lang="ts">
+/**
+ * 任务台账与全景详情工作台视图（TasksView）。
+ *
+ * 核心机制与数据流契约：
+ * - 跨视图入口：`initialTaskId`、`initialDetailTab`/`initialDetailTabSeq`（支持从全局检索直达代码关联页）、`createTrigger`（响应顶栏快捷新建）；
+ * - 详情加载优化：维护上限 50 条的 LRU 内存缓存（`detailCache`），切换任务时采用 Stale-While-Revalidate 策略先即时呈现缓存再静默拉取最新数据，
+ *   配合 `AbortController` 与递增序号 `detailRequestSeq` 消除快速切换时的竞态覆盖；
+ * - 远端状态节流刷新：查看带外部链接/绑定仓库的任务时，按单任务 60s TTL（`AUTO_SYNC_TTL_MS`）后台静默刷新工单/MR/Wiki 状态；
+ *   若用户本会话手动解绑过 MR，则写入 `unlinkedMRInSession` 避免自动发现将其重新吸附回来；
+ * - 防抖与资源回收：列表搜索（250ms）与远端分支联想（220ms + 请求序号）均做防抖，并在 `onUnmounted` 中中止在途请求与清理定时器。
+ */
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { api, attachmentAccessURL, runFileAccessURL } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
@@ -73,6 +84,7 @@ async function loadVerifiedTemplates() {
   }
 }
 
+/** 从当前任务提取主非默认分支、全部关联仓名、首个未关闭真实工单与实时态势，组装模板预填上下文并交由 `App.vue` 跳转至 `RunnerView`。 */
 function launchTemplateForCurrentTask(tpl: WorkflowTemplate) {
   if (!detail.value) return
   showLaunchTplMenu.value = false
@@ -110,11 +122,13 @@ const selectedId = ref<string>(props.initialTaskId || '')
 const detail = ref<TaskDetail | null>(null)
 const detailLoading = ref(false)
 const detailRefreshing = ref(false)
+// 任务详情 LRU 缓存与竞态取消控制：快速切换任务列表项时中止旧请求，防止慢响应反向覆盖新选中任务
 const detailCache = new Map<string, TaskDetail>()
 const DETAIL_CACHE_MAX = 50
 let detailAbortController: AbortController | null = null
 let detailRequestSeq = 0
 
+/** 写入或刷新详情 LRU 缓存（通过先删后插维持 Map 插入顺序，超容时淘汰最早访问项）。 */
 function setCachedDetail(id: string, data: TaskDetail) {
   detailCache.delete(id)
   detailCache.set(id, data)
@@ -422,6 +436,7 @@ function toggleAllVisibleProgress() {
   }
 }
 
+/** 维护进展条目折叠态：切换到新任务时默认仅展开最新一条；同任务刷新若出现新增首条进展则自动展开以便即时阅读。 */
 function syncProgressExpandState(taskId: string, list: Array<{ id: string }>) {
   if (taskId !== lastProgressTaskId) {
     for (const k of Object.keys(expandedProgressIds)) {
@@ -656,6 +671,7 @@ function goBackProgressRunFilePreview() {
   }
 }
 
+/** 拦截进展 Markdown 中被 `renderSafeMarkdown` 中和的相对路径链接：若进展文本关联了 `run-xxx` 执行 ID，则弹出站内运行产物预览器。 */
 function onProgressMarkdownClick(ev: MouseEvent, p: ProgressEntry) {
   const target = ev.target as HTMLElement | null
   const linkEl = target?.closest('a[data-local-href]') as HTMLAnchorElement | null
@@ -685,6 +701,7 @@ const remoteCommits = ref<CodeHostRemoteCommit[]>([])
 const selectedRemoteSHAs = ref<string[]>([])
 const loadingRemoteCommits = ref(false)
 const syncingRemoteLinks = ref(false)
+// 远端链接后台同步节流表（单任务 60s 内不重复自动同步）与本会话手动解绑 MR 屏蔽集合
 const lastRemoteSyncAt = new Map<string, number>()
 const unlinkedMRInSession = new Set<string>()
 const AUTO_SYNC_TTL_MS = 60_000
@@ -733,6 +750,7 @@ watch(
   { immediate: true },
 )
 
+// 列表关键词检索防抖（250ms），降低连续输入时的查询抖动
 watch(searchQuery, () => {
   if (searchDebounceTimer) clearTimeout(searchDebounceTimer)
   searchDebounceTimer = setTimeout(() => {
@@ -895,6 +913,10 @@ async function loadTasks() {
   }
 }
 
+/**
+ * 加载指定任务详情（Stale-While-Revalidate + `AbortController` 竞态防覆盖）：
+ * 命中缓存时立即切换视图并在后台静默拉取最新数据；拉取成功后若满足 60s 节流条件，再异步触发一次无打扰远端状态同步。
+ */
 async function loadDetail(id: string) {
   if (!id) {
     detailAbortController?.abort()
@@ -912,7 +934,7 @@ async function loadDetail(id: string) {
   const seq = ++detailRequestSeq
   errorMsg.value = ''
 
-  // Stale-while-revalidate: render cached detail immediately on switch, then refresh silently.
+  // Stale-while-revalidate：切任务时优先回显缓存减少白屏等待，同时后台静默刷新
   const cached = detailCache.get(id)
   if (cached) {
     if (detail.value?.task.id !== id) {
@@ -936,7 +958,7 @@ async function loadDetail(id: string) {
     detail.value = fresh
     syncProgressExpandState(id, fresh.progress || [])
     showCandidates.value = false
-    // Background non-blocking refresh of bound issue states & branch MRs (60s throttle per task)
+    // 后台非阻塞刷新外部工单、MR 与 Wiki 版本状态（单任务 60s 节流；本会话手动解绑过 MR 时关闭自动发现）
     const hasRemoteTargets =
       (fresh.remote_links?.length || 0) > 0 || (fresh.repos?.length || 0) > 0
     const prevSync = lastRemoteSyncAt.get(id) || 0
@@ -1548,6 +1570,7 @@ async function openRemoteCommits() {
   }
 }
 
+/** 查询远端分支提交前先做仓库全路径补全与分支名精确/模糊匹配：多候选时提示点选，唯一命中时自动采用。 */
 async function queryRemoteCommits() {
   if (!remoteForm.connection_id || !remoteForm.project.trim() || !remoteForm.branch.trim()) {
     errorMsg.value = '请选择远端连接并填写仓库路径（如 owner/repo）与分支名。'

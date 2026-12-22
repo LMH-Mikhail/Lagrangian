@@ -1,4 +1,18 @@
 <script setup lang="ts">
+/**
+ * 星轨总览视图（OrbitView）：基于 HTML5 Canvas 2D + 3D 透视投影驱动的全局工程态势交互星图。
+ *
+ * 双渲染模式状态机：
+ * 1. 宇宙总览态（`activeSector === null`）：5 颗按实体体量缩放的星区主行星绕中心太阳公转，附带真实子项卫星群与引力丝线；
+ * 2. 星区下钻稳态星图（`activeSector !== null`）：通过 `orbitLayout.ts` 严格按每层硬容量分配多环轨道，
+ *    经 22 轮 AABB 标签碰撞松弛实现零重叠展示，超容节点自动收纳至左下角目录浮层；支持平移/缩放、悬停高亮关联星群、
+ *    以及右侧滑出检查器（支持直接修改项目默认主分支、任务归属产品线与节点轨道层级并持久化）。
+ *
+ * Props / Emits 契约：
+ * - `snapshot` / `config`：由 `App.vue` 下发最新拓扑快照与星轨配置；
+ * - `open-task` / `navigate`：点击检查器主动作按节点类型路由至对应业务视图或设置页；
+ * - `config-updated` / `refresh`：修改星轨层级、产品线或主分支后回传父级同步全局状态。
+ */
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   PhArrowLeft,
@@ -141,7 +155,7 @@ const PORTALS: PortalSpec[] = [
 const PRODUCT_PALETTE_LIGHT = ['#2563eb', '#7c3aed', '#0d9488', '#d97706', '#e11d48', '#0284c7', '#4f46e5', '#059669']
 const PRODUCT_PALETTE_DARK = ['#60a5fa', '#a78bfa', '#2dd4bf', '#fbbf24', '#f472b6', '#38bdf8', '#818cf8', '#34d399']
 
-// --- State ---
+// --- 视图核心交互状态：星区下钻、悬停焦点、目录检索浮层与公转动画开关 ---
 const activeSector = ref<SectorId | null>(null)
 const hoveredPortal = ref<SectorId | null>(null)
 const hoveredStarId = ref<string>('')
@@ -528,9 +542,9 @@ function portalVolume(id: SectorId): number {
   }
 }
 
+/** 依据星区实体总量计算总览态行星半径（20px..33px 平方根缩放），使高体量星区在视觉上更具引力权重。 */
 function portalRadius(id: SectorId): number {
   const n = portalVolume(id)
-  // Scale planet radius proportionally to real entity volume (20px..33px) so 29 repos feels visibly heavier than 4 issues!
   return Math.round(20 + Math.min(13, Math.sqrt(Math.max(1, n)) * 2.4))
 }
 
@@ -650,7 +664,7 @@ const sectorHeader = computed<{ eyebrow: string; title: string; hint: string }>(
 })
 
 // =========================================================================
-// STEADY-STATE FUNCTIONAL STAR MAP MODEL (Zero List Duplication, Zero Overlap!)
+// 星区下钻稳态星图数据模型：按 `activeSector` 将快照节点转换为多环星球与引力连线
 // =========================================================================
 interface MapStar {
   id: string
@@ -1265,6 +1279,7 @@ function stripPrefix(id: string, prefix: string): string {
   return rest
 }
 
+/** 将检查器中选中的任意星轨节点解析为目标业务视图路由及次级设置跳转入口。 */
 function resolveNodeDestination(node: OrbitNode | null): NodeDestination | null {
   if (!node) return null
   if (node.kind === 'task' && node.meta?.task_id) return { primaryLabel: '打开任务详情', tab: 'tasks' }
@@ -1411,6 +1426,7 @@ watch(
   { immediate: true },
 )
 
+/** 持久化当前节点的手工轨道层级绑定（`0` 恢复自动排布，`1..N` 固定至指定环，保存前校验目标环固定数不超硬容量）。 */
 async function saveOrbitNodeRing() {
   const node = selectedNode.value
   const sec = selectedNodeSector.value
@@ -1501,9 +1517,9 @@ async function saveOrbitProjectMainBranch(clearOverride = false) {
 }
 
 // =========================================================================
-// 3D CELESTIAL RENDERER:
-// 1) Universe Overview: Rich, substantial orbiting 5-planet system (with real satellite swarms & gravity tracks)
-// 2) Sector Drill-Down: Full-canvas Steady-State Functional Star Map (zero list duplication, 20-pass zero-overlap labels!)
+// Canvas 3D 天体渲染引擎：
+// 1) 宇宙总览态：3D 透视 5 星区公转星系 + 深度排序 + 卫星群
+// 2) 星区下钻态：稳态多环星图 + 22 轮 AABB 标签防重叠松弛 + 引力拓扑连线
 // =========================================================================
 interface Vec3 {
   x: number
@@ -1656,6 +1672,7 @@ function initDust() {
   }
 }
 
+/** 简易 3D 欧拉角（yaw/pitch）透视投影，将归一化球/盘面坐标映射至 Canvas 2D 屏幕坐标与深度值（用于画家算法排序）。 */
 function project3D(x: number, y: number, z: number, cx: number, cy: number, scale: number, pitch: number, yaw: number) {
   const ca = Math.cos(yaw)
   const sa = Math.sin(yaw)
@@ -1803,6 +1820,7 @@ function drawParticlePlanet(
   ctx.restore()
 }
 
+/** 根据视口可用区域（扣除右侧检查器抽屉与顶底安全区）及缩放系数计算各同心椭圆轨道半轴 `(rx, ry)`。 */
 function computeSteadyRingRadii(
   data: SteadyMapData,
   w: number,
@@ -1837,7 +1855,12 @@ function computeSteadyRingRadii(
   return { ringRadii, maxRing, availW, availH }
 }
 
-// 22-Pass Iterative AABB Label Collision Relaxation for Steady-State Star Map (Guaranteed Zero Overlap!)
+/**
+ * 稳态星图布局与 22 轮迭代式 AABB 碰撞松弛求解器：
+ * 1. 按极坐标将各环星球均匀分布到同心椭圆上（偶数环交错半步相位角以错开视线）；
+ * 2. 逐轮排斥「标签-标签」「标签-星球圆盘」「标签-中心恒星」并钳制在安全视口边界内，确保标签零重叠；
+ * 3. 若标签被推离星球超过阈值，标记 `leaderNeeded` 绘制细指引线维持归属清晰。
+ */
 function layoutSteadyStars(
   ctx: CanvasRenderingContext2D,
   data: SteadyMapData,
@@ -2416,6 +2439,7 @@ function drawFrame(dt: number) {
   ctx.restore()
 }
 
+/** 主渲染帧循环：将帧间隔 `dt` 钳制在 50ms 内防止切后台恢复后相位跳变，由 `onUnmounted` 取消 `requestAnimationFrame`。 */
 function stepLoop(ts: number) {
   if (!lastTs) lastTs = ts
   const dt = Math.min((ts - lastTs) / 1000, 0.05)
@@ -2529,6 +2553,7 @@ function onStageLeave() {
   hoveredStarId.value = ''
 }
 
+/** Esc 键逐级回退交互栈：目录检索浮层 -> 节点检查器抽屉 -> 产品线二级星系 -> 返回宇宙总览。 */
 function onKeyDown(ev: KeyboardEvent) {
   if (ev.key === 'Escape') {
     if (showCatalogOverlay.value) showCatalogOverlay.value = false

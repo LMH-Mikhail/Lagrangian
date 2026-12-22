@@ -1,4 +1,13 @@
 <script setup lang="ts">
+/**
+ * 工作报告模板、异步生成任务与历史快照审阅视图（ReportsView）。
+ *
+ * 架构职责边界：
+ * - 工作报告模板（`ReportConfig`）负责统计周期、多源证据采集、事实核验与唯一定时 Cron 计划；
+ * - 推送解耦：模板侧不再维护直推角色（提交时固定清空 `bot_role`），由机器人侧通过 `event_kind: 'report'` 订阅定时产出，
+ *   并在事实核验不通过时自动阻断投递，直到人工审阅微调或确认放行；
+ * - 轮询策略：有进行中生成任务时按 1.5s 高频轮询并驱动 1s 耗时读秒，空闲时降频至 10s，组件卸载时完整清理定时器。
+ */
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import DOMPurify from 'dompurify'
 import { marked } from 'marked'
@@ -61,6 +70,7 @@ function isoWeekday(d: Date): number {
   return wd === 0 ? 7 : wd
 }
 
+/** 按模板周期规则（日报 / 周报 / 滚动近 N 天 / 自然周期及星期区间）在本地时区推算统计起止日期，供表单实时预览与手动生成预填。 */
 function resolvePeriodPreview(periodType: string, rule?: ReportPeriodRule | null, refDate = new Date()): { start: string; end: string } {
   const ref = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate())
   const endStr = formatLocalDate(ref)
@@ -192,11 +202,13 @@ function dispatchToTarget(botId: string) {
   dispatchSelected()
 }
 
+// 双定时器：pollTimer 采用动态退避轮询后台生成任务，tickTimer 仅在存在运行中任务时刷新页面耗时读秒
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let tickTimer: ReturnType<typeof setInterval> | null = null
 
 const runningJobs = computed(() => reportJobs.value.filter((j) => j.status === 'running'))
 
+/** 可见任务条：始终展示运行中任务，以及本会话内曾跟踪过运行态且未被用户手动关闭的已结束任务。 */
 const visibleJobs = computed(() => {
   const out: ReportGenerationJob[] = []
   for (const j of reportJobs.value) {
@@ -294,6 +306,7 @@ const configForm = reactive({
   bot_role: '',
 })
 
+/** 筛选订阅了指定报告模板的启用中机器人路由（规则未限定 `report_config_id(s)` 时视为订阅全部模板）。 */
 function subscribedRoutesForConfig(configId: string): BotRoute[] {
   const id = (configId || '').trim()
   return botRoutes.value.filter((r) => {
@@ -359,6 +372,7 @@ interface ReportHeading {
   text: string
 }
 
+/** 净化并渲染当前选中快照的 Markdown 正文，同时为 h1~h3 注入锚点 ID 以驱动右侧大纲导航。 */
 const renderedReport = computed<{ html: string; headings: ReportHeading[] }>(() => {
   const md = selectedSnapshot.value?.rendered_md || ''
   if (!md) return { html: '', headings: [] }
@@ -434,6 +448,7 @@ onUnmounted(() => {
   }
 })
 
+/** 自适应轮询调度：存在运行中报告任务时 1.5s 轮询以实时展现阶段进度，空闲时降至 10s 探测 Cron/机器人触发的新任务。 */
 function scheduleNextPoll() {
   if (pollTimer) {
     clearTimeout(pollTimer)
@@ -443,6 +458,7 @@ function scheduleNextPoll() {
   pollTimer = setTimeout(pollReportJobs, interval)
 }
 
+/** 轮询后台生成任务并在检测到运行中任务刚完成（`completed` / `fallback`）时自动刷新快照列表并选中新产物。 */
 async function pollReportJobs() {
   try {
     const prevRunning = new Set(runningJobs.value.map((j) => j.id))
@@ -469,7 +485,7 @@ async function pollReportJobs() {
       emit('changed')
     }
   } catch {
-    // Non-fatal background polling failure
+    // 后台轮询瞬态失败不弹出错误，等待下一周期重试
   } finally {
     scheduleNextPoll()
   }
@@ -703,6 +719,7 @@ function applyUpdatedSnapshot(updated: ReportSnapshot) {
   }
 }
 
+/** 保存人工修订后的快照正文；当 `approveAndDispatch` 为 true 时同步解除事实核验阻断并投递到目标机器人。 */
 async function saveEditedSnapshot(approveAndDispatch = false) {
   if (!selectedSnapshot.value) return
   savingSnapshot.value = true

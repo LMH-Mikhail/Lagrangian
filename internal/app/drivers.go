@@ -1,7 +1,6 @@
-// Package app wires concrete L2 component drivers into the global component
-// registries. Entrypoint binaries (lagrangian-server, lagrangian-mcp) and
-// integration tests import this package for side effects so L1 internal/core
-// remains decoupled from concrete vendor adapters.
+// Package app 通过空导入（blank import）将所有具体 L2 外部组件驱动注册到全局组件注册表。
+// 入口二进制（lagrangian-server、lagrangian-mcp）及集成测试统一引入本包，
+// 以保持 L1 平台内核（internal/core）与各具体第三方厂商适配器完全解耦。
 package app
 
 import (

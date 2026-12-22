@@ -1,3 +1,8 @@
+// 本文件实现后台多回路自动关联引擎（Auto-Link）：围绕活跃任务自动回填 AutoRun 关联（Loop 1）、
+// 跨仓同名特性分支扩散（Loop 2）、按任务 AutoScope 分流外部工单（Loop 3）、按工单号发现远端分支（Loop 4）、
+// 采集特性分支独占提交（Loop 5）及同步外部编排执行记录（Loop 6）。
+// 关键不变量：所有自动发现均严格遵守「本人身份 Fail-Closed 校验」与「排除公共基线分支」安全红线，
+// 并结合防重入互斥锁与负缓存/终态冷却 TTL 控制远端 API 调用频次。
 package core
 
 import (
@@ -30,6 +35,8 @@ const (
 	terminalBranchCommitCooldownTTL = 6 * time.Hour
 )
 
+// isAutoLinkSettled 判断指定查询键是否处于冷却期（负缓存或终态静默窗口）内，
+// 避免定时周期对已确认无结果或已终态的分支/MR 重复发起远端 API 请求。
 func (s *Service) isAutoLinkSettled(key string, ttl time.Duration) bool {
 	s.autoLinkCacheMu.RLock()
 	t, ok := s.autoLinkSettledAt[key]
@@ -53,6 +60,7 @@ type cachedCodeHostUser struct {
 	loadedAt time.Time
 }
 
+// AutoLinkTaskResult 汇总单任务执行自动关联后的各维度新增与更新计数。
 type AutoLinkTaskResult struct {
 	TaskID                string   `json:"task_id"`
 	AutoRunIssuesLinked   int      `json:"auto_run_issues_linked"`
@@ -67,6 +75,7 @@ type AutoLinkTaskResult struct {
 	Warnings              []string `json:"warnings,omitempty"`
 }
 
+// AutoLinkCycleResult 汇总全量定时自动关联周期覆盖所有活跃任务的执行统计。
 type AutoLinkCycleResult struct {
 	TasksScanned          int      `json:"tasks_scanned"`
 	JiraIssuesTriaged     int      `json:"jira_issues_triaged"`
@@ -90,8 +99,8 @@ type autoEnqueueIssuePayload struct {
 	EnqueueSpec EnqueueAutoRunInput `json:"enqueue_spec"`
 }
 
-// isPlaceholderIssueKey identifies generic placeholder keys such as PROJ-000,
-// APP-000, TEAM-0 that must NEVER be used as task-linking keys.
+// isPlaceholderIssueKey 识别诸如 "PROJ-000"、"TEAM-0" 等占位工单号，
+// 防止将其误当作真实工单键触发跨仓分支发现或任务关联。
 func isPlaceholderIssueKey(key string) bool {
 	k := strings.ToUpper(strings.TrimSpace(key))
 	if k == "" {
@@ -100,9 +109,8 @@ func isPlaceholderIssueKey(key string) bool {
 	return placeholderIssueKeyRe.MatchString(k)
 }
 
-// isPublicOrBaseBranch filters out universal shared/base/release branches plus
-// any optional L3 user-configured wildcard patterns (e.g. "r-*", "*-master")
-// that must never be used for cross-repo branch spreading or MR auto-discovery.
+// isPublicOrBaseBranch 过滤通用主干/发布分支以及用户配置的自定义通配符规则（如 "r-*"），
+// 确保这些公共基线分支绝不会参与跨仓特性分支扩散或 MR 自动发现。
 func isPublicOrBaseBranch(branch, repoDefault string, extraPatterns ...string) bool {
 	b := strings.ToLower(strings.TrimSpace(branch))
 	if b == "" || b == "head" || b == "main" || b == "master" || b == "develop" || b == "dev" {
@@ -162,8 +170,8 @@ func matchBranchPattern(branchLower, rawPattern string) bool {
 	return true
 }
 
-// branchContainsIssueKey performs a boundary-safe case-insensitive match so
-// "PROJ-15" never falsely matches "fix/PROJ-153-something".
+// branchContainsIssueKey 对分支名或文本执行带字母数字边界保护的大小写无关匹配，
+// 防止短工单号（如 "PROJ-15"）误命中更长编号（如 "fix/PROJ-153-xxx"）。
 func branchContainsIssueKey(branch, issueKey string) bool {
 	b := strings.ToUpper(strings.TrimSpace(branch))
 	k := strings.ToUpper(strings.TrimSpace(issueKey))
@@ -339,10 +347,9 @@ func (s *Service) resolveCodeHostCurrentUser(ctx context.Context, conn domain.In
 	return user, user.Username != "" || user.Email != "" || user.Name != ""
 }
 
-// matchesCodeHostIdentity strictly verifies that at least one candidate author
-// identifier (username, display name, or email) matches the authenticated user
-// or the user's configured personal git.author_aliases.
-// Fails closed when the authenticated user cannot be resolved.
+// matchesCodeHostIdentity 严格校验候选作者标识（用户名、姓名或邮箱前缀）是否归属当前认证用户
+// 或用户配置的 git.author_aliases。当无法解析当前认证身份时遵循 Fail-Closed 原则直接返回 false，
+// 防止将团队其他成员的分支/MR/提交错误关联到本人任务。
 func matchesCodeHostIdentity(user components.CodeHostUser, connUsername string, authorAliases []string, candidates ...string) bool {
 	allowed := map[string]bool{}
 	add := func(v string) {
@@ -580,6 +587,9 @@ func remoteRepoProjectSlug(w domain.WorkspaceRepo) string {
 	return strings.TrimSpace(w.RelPath)
 }
 
+// AutoLinkTask 针对单个任务立即执行完整自动关联（手动触发模式，不跳过冷却 TTL）：
+// 包含 AutoRun 回填（Loop 1）、跨仓同名特性分支扩散（Loop 2）、按真实工单号发现远端分支（Loop 4）、
+// 远端工单/MR 状态刷新以及特性分支独占提交拉取（Loop 5），并在有变更时刷新进展草稿与确定性子任务。
 func (s *Service) AutoLinkTask(ctx context.Context, taskID string) (AutoLinkTaskResult, error) {
 	return s.autoLinkTask(ctx, taskID, false)
 }
@@ -666,7 +676,7 @@ func (s *Service) autoLinkTask(ctx context.Context, taskID string, periodic bool
 		return true
 	}
 
-	// Cache CodeHost clients per connection for this task run to reuse HTTP connections and avoid repeated secret lookups
+	// 在本次任务关联周期内按连接 ID 复用 CodeHost 客户端，避免并发协程重复读取凭据库与重建 HTTP 连接池。
 	var codeHostMu sync.Mutex
 	codeHostCache := map[string]components.CodeHost{}
 	getCodeHostClient := func(cCtx context.Context, conn domain.IntegrationConnection) (components.CodeHost, error) {
@@ -1094,7 +1104,8 @@ func (s *Service) syncTaskRemoteCommits(
 			}
 		}
 
-		// Priority A: Exact commits from self-authored MRs for this source branch (when supported by driver)
+		// 优先级 A：优先读取该源分支关联的本人 MR/PR 精确提交列表（驱动支持时最准确，无基线分支歧义）。
+		// 若该分支下所有本人 MR 均已进入 merged/closed 终态，则写入终态冷却键避免周期重复拉取。
 		allMRsTerminal := false
 		{
 			gCtx, gCancel := context.WithTimeout(ctx, 12*time.Second)
@@ -1138,7 +1149,7 @@ func (s *Service) syncTaskRemoteCommits(
 			s.markAutoLinkSettled(commitSettledKey)
 		}
 
-		// Priority B: Three-dot compare against closest base branch (handles unmerged / no-MR branches)
+		// 优先级 B：尚无 MR 的分支退化为三点 Compare API，按显式基线提示 -> 仓库默认分支 -> master/main 顺序寻找最近分叉点。
 		if len(commits) == 0 {
 			bases := make([]string, 0, 6)
 			seenBase := map[string]bool{}
@@ -1175,14 +1186,14 @@ func (s *Service) syncTaskRemoteCommits(
 				if cmpErr != nil || len(cmpCommits) == 0 {
 					continue
 				}
-				// Guard against comparing against an unrelated/ancient base branch
+				// 超过 50 条提交视为比对到了无关/过旧基线分支，直接丢弃以防误拉大量历史提交。
 				if len(cmpCommits) > 50 {
 					continue
 				}
 				if len(bestCompare) == 0 || len(cmpCommits) < len(bestCompare) {
 					bestCompare = cmpCommits
 				}
-				// A small diff (<= 10 commits) from a prioritized explicit base hint is already the exact fork point
+				// 对高优先级显式基线提示，差异 <= 10 条即可认定命中真实分叉点并提前终止探测。
 				if len(bestCompare) <= 10 {
 					break
 				}
@@ -1228,7 +1239,7 @@ func (s *Service) syncTaskRemoteCommits(
 		}
 	}
 
-	// Priority C: Backfill commits directly from linked MRs/PRs (covers merged MRs whose source branch was deleted upon merge).
+	// 优先级 C：直接从任务已关联的 MR/PR 反查提交，兜底覆盖「合并后源分支已被删除」的历史 MR。
 	if remoteLinks, lerr := store.ListRemoteLinks(ctx, task.ID); lerr == nil {
 		for _, rl := range remoteLinks {
 			if !isMergeRequestKind(rl.RemoteKind) {
@@ -1649,14 +1660,16 @@ func (s *Service) stageAutoTriageBotConfirmation(
 	return true, nil
 }
 
-// RunAutoLinkCycle executes all 4 automation loops across all active (non-done,
-// non-archived) tasks safely without overlapping runs.
+// RunAutoLinkCycle 以非重入方式对所有非完成、未归档的活跃任务执行完整后台自动关联周期
+// （Loop 3 工单分流 -> 并发 Loop 1/2/4/5 任务级同步 -> Loop 6 外部编排记录同步）。
+// 若上一个周期仍在运行，会直接返回空结果而不排队堆积。
 func (s *Service) RunAutoLinkCycle(ctx context.Context) (AutoLinkCycleResult, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
 		return AutoLinkCycleResult{}, err
 	}
 
+	// 非阻塞防重入：同一时刻仅允许一个全量自动关联周期运行，避免慢网络导致定时任务重叠雪崩。
 	s.autoLinkMu.Lock()
 	if s.autoLinkRunning {
 		s.autoLinkMu.Unlock()
@@ -1685,7 +1698,7 @@ func (s *Service) RunAutoLinkCycle(ctx context.Context) (AutoLinkCycleResult, er
 	startedAt := time.Now()
 	out := AutoLinkCycleResult{TasksScanned: len(activeTasks)}
 
-	// Loop 3 first so newly triaged issues are immediately picked up by Loop 4
+	// 先执行 Loop 3 工单分流，使新归组的外部工单能在本轮立即被后续 Loop 4 用于远端分支发现。
 	triaged, staged, enqueued, twarns := s.runJiraAutoTriage(ctx, activeTasks)
 	out.JiraIssuesTriaged = triaged
 	out.BotConfirmStaged = staged

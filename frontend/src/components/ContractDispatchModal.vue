@@ -1,4 +1,13 @@
 <script setup lang="ts">
+/**
+ * ContractDispatchModal — 工作流模板契约发起与下发弹窗
+ *
+ * 契约边界：
+ * - Props：`template`（为 null 时隐藏）、关联候选 `tasks` / `runners`，以及可选的 `launchContext`（从任务/外部线索一键带入的初始上下文）。
+ * - Emits：`close` 关闭弹窗；`dispatched` 下发成功后通知父级刷新队列并提示；`notice` / `error` 上报剪贴板等瞬态提示。
+ * - 核心能力：依据 `contract_spec.inputs` 动态生成强校验表单；支持单条与批量拆单（公共共享入参 + 逐条差异覆盖）；
+ *   支持外部编排平台、Lagrangian Runner（含 immediate / scheduled / window / cron 4 种调度模式）及纯预览直跑 3 种目标出口。
+ */
 import { computed, ref, watch } from 'vue'
 import { api } from '../api/client'
 import SchedulePicker from './SchedulePicker.vue'
@@ -59,6 +68,10 @@ function pad2(n: number): string {
   return n < 10 ? `0${n}` : `${n}`
 }
 
+/**
+ * 将 `<input type="datetime-local">` 产出的无时区字符串补齐本机时区偏移并转为 RFC3339，
+ * 防止服务端按 UTC 误解析导致计划执行时间整体偏移。
+ */
 function toRFC3339Local(raw: string): string {
   const s = raw.trim()
   if (!s) return ''
@@ -72,6 +85,7 @@ function toRFC3339Local(raw: string): string {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}:00${sign}${offH}:${offM}`
 }
 
+// 定时单次执行的默认时间优先落到当日 23:00（若已过 23 点则顺延至次日 01:00），贴合夜间空闲算力调度习惯
 function defaultScheduledAtLocal(): string {
   const now = new Date()
   const d = new Date(now)
@@ -90,6 +104,7 @@ watch(contractScheduleMode, (mode) => {
   }
 })
 
+// 统计已在公共区填写的非布尔字段：批量模式下这些字段在逐条卡片中折叠为「覆盖公共入参」，减少重复表单噪音
 const contractSharedFilledFields = computed(() => {
   const filled = new Set<string>()
   const tpl = props.template
@@ -103,6 +118,7 @@ const contractSharedFilledFields = computed(() => {
   return filled
 })
 
+// 为「每行快捷粘贴批量生成」自动选定主列：优先取尚未在公共区填写的必填 string 字段，其次回退到首个必填/普通 string 字段
 const contractBatchPrimaryField = computed(() => {
   const inputs = props.template?.contract_spec?.inputs || []
   return (
@@ -153,6 +169,7 @@ function applyBatchQuickPaste() {
     row[primary.name] = line
     return row
   })
+  // 若当前仅剩初始化时的唯一全空占位行，直接替换以避免留下多余空条
   const hasOnlyOneBlankRow =
     contractBatchRows.value.length === 1 &&
     Object.values(contractBatchRows.value[0]).every((v) => String(v || '').trim() === '')
@@ -185,6 +202,10 @@ const activeOrchWorkspace = computed(() => {
   )
 })
 
+/**
+ * 切换模板或带入新的 launchContext 时彻底重置表单草稿与下发反馈，避免上一个模板的入参和调度参数串扰。
+ * 入参回填优先级：模板自身默认值优先，仅当仍为空时再使用 launchContext.default_inputs 补位。
+ */
 async function initForTemplate(tpl: WorkflowTemplate, incoming?: TemplateLaunchContext | null) {
   contractRendered.value = null
   contractIssues.value = []
@@ -238,6 +259,7 @@ async function initForTemplate(tpl: WorkflowTemplate, incoming?: TemplateLaunchC
   const enabledRunners = props.runners.filter((r) => r.enabled)
   contractRunnerId.value = enabledRunners[0]?.id || ''
 
+  // 外部编排目标列表在弹窗生命周期内懒加载一次并缓存，避免每次切换模板重复拉取远端工作区
   if (contractOrchTargets.value.length === 0) {
     contractOrchLoading.value = true
     try {
@@ -250,7 +272,7 @@ async function initForTemplate(tpl: WorkflowTemplate, incoming?: TemplateLaunchC
         }
       }
     } catch {
-      // Ignore if no orchestrator configured
+      // 未配置外部编排平台时静默降级，允许手动填写或切换至本地 Runner
     } finally {
       contractOrchLoading.value = false
     }
@@ -267,6 +289,11 @@ watch(
   { immediate: true },
 )
 
+/**
+ * 按模板契约类型归一化入参对象：
+ * - `omitEmpty = false` 用于公共入参，保留空值供服务端执行必填校验；
+ * - `omitEmpty = true` 用于批量逐条明细，剔除未填键以防止空串在服务端合并时覆盖公共共享入参。
+ */
 function normalizeContractInputRecord(source: Record<string, any>, omitEmpty: boolean): Record<string, unknown> {
   const tpl = props.template
   const out: Record<string, unknown> = {}
@@ -316,6 +343,7 @@ async function previewContractRender() {
   contractResult.value = { msg: '' }
   try {
     const shared = buildNormalizedContractInputs()
+    // 批量拆单预览时合并第 1 条明细作为样本，便于在正式批量下发前核对渲染口径
     const previewInputs =
       contractBatchEnabled.value && contractBatchRows.value.length > 0
         ? { ...shared, ...normalizeContractInputRecord(contractBatchRows.value[0], true) }
@@ -324,6 +352,7 @@ async function previewContractRender() {
       target: contractDispatchTarget.value,
       inputs: previewInputs,
       title_override: contractTitleOverride.value.trim() || undefined,
+      // 允许对尚未 verified 的知识库模板先做预览排查，正式下发仍受后端核验门禁约束
       allow_unverified: tpl.verification_status !== 'verified',
     })
     contractRendered.value = res.rendered
@@ -391,6 +420,8 @@ async function submitContractDispatch() {
       }
       emit('dispatched', contractResult.value.msg)
     } else if (contractDispatchTarget.value === 'lagrangian_runner') {
+      // Runner 支持 4 种触发模式（immediate / scheduled / window / cron），按模式精确透传专属参数避免互斥字段污染：
+      // cron 模式落盘为周期定时编排（不传 batch_mode），其余模式直接拆单入队执行队列
       const mode = contractScheduleMode.value
       const res = await api.createAutoRunFromTemplate(tpl.id, {
         inputs,

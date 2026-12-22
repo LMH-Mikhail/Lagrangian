@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * TaskConfigModal — 任务基础元信息与外部工单自动归集规则配置弹窗
+ *
+ * 契约边界：
+ * - Props：`open` 显隐、`task` 目标任务对象、`workspaceRepos` 工作区仓库目录（用于规范化 `仓库@分支` 匹配）。
+ * - Emits：`close` 关闭弹窗；`saved` 保存成功后通知父级刷新任务详情；`error` 上报保存异常。
+ */
 import { reactive, ref, watch } from 'vue'
 import { api } from '../api/client'
 import type {
@@ -56,6 +63,11 @@ function formatScopeRepos(repos?: RunRepoTarget[]): string {
     .join('\n')
 }
 
+/**
+ * 解析每行 `仓库名@基线分支` 配置：
+ * - 使用 `lastIndexOf('@')` 兼容路径中本身包含 `@` 符号的情况；
+ * - 优先与已扫描的 `workspaceRepos` 做大小写不敏感匹配以补全规范 `repo_name` / `rel_path`，未命中则原样保留。
+ */
 function parseScopeRepos(raw: string): RunRepoTarget[] {
   const out: RunRepoTarget[] = []
   for (const line of raw.split('\n')) {
@@ -83,6 +95,7 @@ function parseScopeRepos(raw: string): RunRepoTarget[] {
   return out
 }
 
+// 工作流模板与执行器候选列表在弹窗首次打开时懒加载并缓存，拉取失败不阻塞任务基础元信息保存
 async function ensureScopeMetaOptions() {
   try {
     const [tplRes, runRes] = await Promise.all([

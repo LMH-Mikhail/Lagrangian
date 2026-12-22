@@ -1,3 +1,5 @@
+// 文件职责：实现运行时组件注册表（Registry），统一管理已激活的 L2 Component 实例与
+// 来自 config.yaml 的声明式配置槽位，并输出合并后的健康检查快照供设置页与星轨视图展示。
 package components
 
 import (
@@ -10,8 +12,8 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/config"
 )
 
-// Registry holds all active component instances and exposes a unified snapshot
-// for health checks, settings inspection, and the Lagrangian Orbit view.
+// Registry 维护已注册的运行态组件实例（components）与配置声明槽位（slots）。
+// Snapshot 合并两类来源：同 ID 时以运行态实例的实时 Health() 结果覆盖声明式占位状态。
 type Registry struct {
 	mu         sync.RWMutex
 	components map[string]Component
@@ -37,8 +39,9 @@ func (r *Registry) Get(id string) (Component, bool) {
 	return c, ok
 }
 
-// SyncFromConfig builds declarative component slot statuses from config.yaml so
-// configured or planned extension points are always visible and auditable.
+// SyncFromConfig 根据 config.yaml 构建声明式组件槽位状态，
+// 保证未配置、已停用或待激活（HealthPlanned）的扩展点在健康视图中始终可见且可审计。
+// 对于未配置远端 CodeHost 的场景，默认呈现本地 Git（local_git）就绪槽位。
 func (r *Registry) SyncFromConfig(cfg config.Config) {
 	now := time.Now().UTC()
 	var list []Status
@@ -156,7 +159,8 @@ func (r *Registry) SyncFromConfig(cfg config.Config) {
 	r.mu.Unlock()
 }
 
-// Snapshot returns live health for registered components plus declarative slot states.
+// Snapshot 聚合声明式槽位与运行态组件的实时健康状态，按 Kind 与 ID 稳定排序返回。
+// 注意：先在读锁内拷贝引用再释放锁去调用各组件的 Health(ctx)，避免外部网络探测阻塞注册表读写锁。
 func (r *Registry) Snapshot(ctx context.Context) []Status {
 	r.mu.RLock()
 	registered := make([]Component, 0, len(r.components))

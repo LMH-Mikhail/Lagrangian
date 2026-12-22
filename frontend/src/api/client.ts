@@ -1,3 +1,12 @@
+/**
+ * 前端统一 HTTP API 客户端。
+ *
+ * 核心机制：
+ * - 鉴权注入：所有 `request()` 调用自动从 `LocalStorage` 读取 API Token 并附加 `Authorization: Bearer <token>`；
+ * - 文件直链鉴权：浏览器 `<img src>` / `<a href>` / 下载无法自定义请求头，通过 `attachmentAccessURL` 系列辅助函数将 Token 拼接到查询参数；
+ * - 401 与错误解包：非 2xx 响应统一封装为 `APIError`（保留 HTTP status、错误码及可选模板校验 `issues`），由 `App.vue` 在首屏捕获 401 切入令牌登录页；
+ * - FormData 上传：当请求体为 `FormData` 时刻意不手动设置 `Content-Type`，由浏览器自动生成包含 `boundary` 的 `multipart/form-data`。
+ */
 import type {
   AgentRunner,
   AgentThread,
@@ -84,6 +93,7 @@ import type {
 
 const TOKEN_STORAGE_KEY = 'lagrangian_api_token'
 
+/** 标准化后端 API 异常，透传 HTTP 状态码与业务错误码供视图层按状态分支处理（如 401 鉴权失败）。 */
 export class APIError extends Error {
   constructor(
     public status: number,
@@ -94,10 +104,12 @@ export class APIError extends Error {
   }
 }
 
+/** 读取保存在 `LocalStorage` 中的访问令牌。 */
 export function getSavedToken(): string {
   return localStorage.getItem(TOKEN_STORAGE_KEY) || ''
 }
 
+/** 持久化访问令牌；传入空串时清除本地存储实现登出。 */
 export function saveToken(token: string): void {
   if (token.trim()) {
     localStorage.setItem(TOKEN_STORAGE_KEY, token.trim())
@@ -106,6 +118,10 @@ export function saveToken(token: string): void {
   }
 }
 
+/**
+ * 为附件/文件直链（`<img>`、`<iframe>`、新标签下载）附加查询参数 `token` 与可选 `download=1`，
+ * 解决浏览器原生资源加载无法携带 `Authorization` 请求头的问题。
+ */
 export function attachmentAccessURL(downloadURL: string, forceDownload = false): string {
   const params: string[] = []
   const token = getSavedToken()
@@ -120,11 +136,13 @@ export function attachmentAccessURL(downloadURL: string, forceDownload = false):
   return `${downloadURL}${sep}${params.join('&')}`
 }
 
+/** 构造自主执行产物文件的预览或下载直链（自动注入鉴权参数）。 */
 export function runFileAccessURL(runId: string, rawPath: string, forceDownload = false): string {
   const base = `/api/v1/runner/runs/${encodeURIComponent(runId)}/file?path=${encodeURIComponent(rawPath)}`
   return attachmentAccessURL(base, forceDownload)
 }
 
+/** 构造代码仓库浏览单文件的直链（用于图片预览或原文件下载，自动注入鉴权参数）。 */
 export function repoFileAccessURL(
   repoId: string,
   ref: string,
@@ -139,6 +157,12 @@ export function repoFileAccessURL(
   return attachmentAccessURL(base, forceDownload)
 }
 
+/**
+ * 底层统一请求封装：
+ * 1. 自动注入 `Bearer Token` 与 JSON `Content-Type`（跳过 `FormData` 上传以保留 multipart boundary）；
+ * 2. 透传 `init.signal` 以支持 `AbortController` 竞态取消（如快速切换任务详情）；
+ * 3. 非 2xx 响应解析后端 `{ error: { code, message }, issues }` 并抛出 `APIError`。
+ */
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers)
   const token = getSavedToken()
@@ -173,6 +197,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
+  // --- 系统配置、组件健康态、星轨快照与全局检索 ---
   getConfig: () => request<AppConfig>('/api/v1/config'),
   updateConfig: (cfg: AppConfig) =>
     request<AppConfig>('/api/v1/config', {
@@ -214,6 +239,7 @@ export const api = {
     return request<GlobalSearchResult>(`/api/v1/search?${qs.toString()}`)
   },
 
+  // --- 任务台账、子任务、实时态势、进展与附件上传 ---
   listTasks: (params?: { status?: string; q?: string; include_archived?: boolean }) => {
     const qs = new URLSearchParams()
     if (params?.status) qs.set('status', params.status)
@@ -315,6 +341,7 @@ export const api = {
       method: 'DELETE',
     }),
 
+  /** 以 `multipart/form-data` 上传任务或进展附件。 */
   uploadAttachment: (taskId: string, file: File, progressId?: string) => {
     const fd = new FormData()
     fd.append('file', file)
@@ -329,6 +356,7 @@ export const api = {
       method: 'DELETE',
     }),
 
+  // --- 任务关联仓库、本地提交候选与 Rebase 归并 ---
   bindRepo: (
     taskId: string,
     body: {
@@ -369,7 +397,7 @@ export const api = {
       method: 'POST',
     }),
 
-  // --- Phase 2: External Integrations (GitLab / Jira) ---
+  // --- 外部系统连接（GitLab / GitHub / Jira）与远端关联 ---
   listConnections: (kind?: string) => {
     const suffix = kind ? `?kind=${encodeURIComponent(kind)}` : ''
     return request<{ connections: IntegrationConnection[] }>(
@@ -485,7 +513,7 @@ export const api = {
     return request<IssueDetail>(`/api/v1/integrations/issues/detail?${qs.toString()}`)
   },
 
-  // --- External Wiki (Confluence) ---
+  // --- 外部 Wiki（Confluence）在线检索与读写 ---
   listWikiSpaces: (connectionId?: string, limit = 200) => {
     const qs = new URLSearchParams({ limit: String(limit) })
     if (connectionId) qs.set('connection_id', connectionId)
@@ -595,7 +623,7 @@ export const api = {
       body: '{}',
     }),
 
-  // --- Phase 2: Generic Multi-Knowledge-Base & FTS5 Search ---
+  // --- 多源知识库管理、文档读写、图谱与 FTS5 全文检索 ---
   listKnowledgeBases: () =>
     request<{ knowledge_bases: KnowledgeBase[] }>('/api/v1/knowledge/bases'),
   createKnowledgeBase: (body: {
@@ -637,7 +665,7 @@ export const api = {
     return request<{ hits: KnowledgeSearchHit[] }>(`/api/v1/knowledge/search?${qs.toString()}`)
   },
 
-  // --- Phase 3: Workstations, Agent Conversation Sync & Universal MCP Gateway ---
+  // --- 工作站节点、Agent 对话同步与通用 MCP 网关 ---
   listWorkstations: () =>
     request<{ workstations: WorkstationSummary[] }>('/api/v1/workstations'),
   createWorkstation: (body: { id?: string; name?: string; mode: 'local_direct' | 'remote_push' }) =>
@@ -775,7 +803,7 @@ export const api = {
       method: 'DELETE',
     }),
 
-  // --- Phase 4: Multi-LLM Router, Report Engine, Multi-Bot & Outbox ---
+  // --- 多模型路由（LLM）、工作报告引擎、聊天机器人与 Outbox 投递 ---
   listLLMProfiles: () => request<{ profiles: LLMProfile[] }>('/api/v1/llm/profiles'),
   createLLMProfile: (body: {
     name: string
@@ -1006,7 +1034,7 @@ export const api = {
       method: 'DELETE',
     }),
 
-  // --- Phase 4.5: 7x24 Autonomous Task Runner & Customizable Workflow Templates ---
+  // --- 自主执行引擎（AutoRun）、工作流模板（DAG/契约）、定时任务与外部编排器 ---
   listWorkflowTemplates: () =>
     request<{ templates: WorkflowTemplate[] }>('/api/v1/runner/templates'),
   createWorkflowTemplate: (body: Record<string, unknown>) =>
@@ -1301,7 +1329,7 @@ export const api = {
       body: JSON.stringify({ task_id: taskId }),
     }),
 
-  // --- Workspace Git Repository Catalog & Branch Management ---
+  // --- 工作区代码仓库目录、分支安全操作作业与代码浏览 ---
   listRepoSources: () => request<{ sources: RepoSource[] }>('/api/v1/repos/sources'),
   createRepoSource: (body: {
     name: string

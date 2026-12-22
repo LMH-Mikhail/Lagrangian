@@ -1,3 +1,11 @@
+// 文件职责：基于知识库已索引文档构建文档间引用关系图谱（KnowledgeGraph）。
+//
+// 链接提取与解析约定：
+//   - 解析前先剥离围栏代码块（```）与行内代码（`...`），避免示例代码中的方括号/链接语法产生误报边；
+//   - 同时支持 Obsidian 风格 [[WikiLink]]（含别名 [[target|alias]] / [[target\|alias]] 与锚点 #section）
+//     及相对路径 Markdown 链接（忽略 http/https/mailto/纯锚点外部链接）；
+//   - 目标文档解析按“全路径精确匹配 -> 去扩展名匹配 -> 相对当前文档目录解析 -> 文件名 stem 最短路径匹配
+//     （同顶层分组优先）”四级回退，兼容 Obsidian 最短路径 WikiLink 语义。
 package knowledge
 
 import (
@@ -17,8 +25,8 @@ var (
 	inlineCode = regexp.MustCompile("`[^`\r\n]+`")
 )
 
-// BuildGraph extracts Obsidian-style [[wikilinks]] and relative Markdown links
-// across all documents in a knowledge base and builds a per-KB relationship graph.
+// BuildGraph 扫描单个知识库内全部文档，提取内部引用关系并生成节点入度/出度及顶层目录分组信息，
+// 供前端知识图谱视图渲染。自引用与重复有向边会自动去重。
 func BuildGraph(kb domain.KnowledgeBase, docs []storage.IndexedDoc) domain.KnowledgeGraph {
 	// Lookup indexes for Obsidian-compatible link resolution
 	exactPath := make(map[string]string, len(docs))
@@ -43,7 +51,7 @@ func BuildGraph(kb domain.KnowledgeBase, docs []storage.IndexedDoc) domain.Knowl
 		if t == "" {
 			return ""
 		}
-		// Strip escaped or plain alias: [[target|alias]] or [[target\|alias]]
+		// 剥离 Obsidian 别名（支持表格内转义写法 \| 与普通 |）以及标题/块级锚点 #section。
 		if idx := strings.Index(t, `\|`); idx >= 0 {
 			t = t[:idx]
 		} else if idx := strings.Index(t, "|"); idx >= 0 {
@@ -69,7 +77,7 @@ func BuildGraph(kb domain.KnowledgeBase, docs []storage.IndexedDoc) domain.Knowl
 			return hit
 		}
 
-		// Try resolving relative to source document's folder
+		// 尝试相对于当前源文档所在目录解析相对路径（如 ../arch/design.md）。
 		srcDir := path.Dir(sourceRel)
 		if srcDir != "." && srcDir != "" {
 			joined := path.Clean(srcDir + "/" + t)
@@ -81,7 +89,7 @@ func BuildGraph(kb domain.KnowledgeBase, docs []storage.IndexedDoc) domain.Knowl
 			}
 		}
 
-		// Stem match (Obsidian shortest-path wikilink semantics)
+		// 兜底按文件名 stem 匹配（兼容 Obsidian 最短路径 WikiLink）；同名冲突时优先同顶层分组，其次选最短路径。
 		stem := strings.ToLower(stripDocExt(path.Base(t)))
 		if candidates := byStem[stem]; len(candidates) > 0 {
 			if len(candidates) == 1 {
@@ -188,6 +196,7 @@ func extractLinks(body string) []string {
 	return out
 }
 
+// stripCodeBlocks 剔除围栏代码块与行内代码段，防止代码样例中的 [[...]] 或 [a](b) 被误识别为文档引用边。
 func stripCodeBlocks(s string) string {
 	lines := strings.Split(s, "\n")
 	inFence := false

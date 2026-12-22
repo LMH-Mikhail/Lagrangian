@@ -1,3 +1,7 @@
+// 文件职责：实现机器人的通用多轮对话引擎（动态 Tool Calling 装配、并发只读工具调度、流式进度心跳与可选外部 Runner 桥接）。
+// 关键不变量：工具目录严格按当前已启用组件、机器人写策略（tool_policy）与隐藏开关（enable_auto_pickup）动态装配；
+// 同一批次仅当全部工具均为只读无副作用时才并发执行，写操作严格串行保序。
+
 package core
 
 import (
@@ -25,6 +29,8 @@ type botProgressStep struct {
 	Done  bool
 }
 
+// botProgressTracker 将多轮思考与工具调用状态渲染为渠道无关的流式进度文本，
+// 并启动 8 秒心跳定时刷新已耗时，避免长耗时工具链执行期间用户端界面长时间无反馈。
 type botProgressTracker struct {
 	ctx         context.Context
 	active      bool
@@ -189,10 +195,8 @@ func isProactiveBotPushMessage(m domain.BotChatMessage) bool {
 	return m.Role == "assistant" && strings.HasPrefix(strings.TrimSpace(m.Content), "[主动推送·")
 }
 
-// filterBotConversationHistory isolates real user/assistant dialogue from
-// periodic proactive pushes: at most the single latest proactive push is kept
-// (truncated to 900 runes) so repeated scheduled inspections never bloat the
-// prompt or evict genuine multi-turn conversation context.
+// filterBotConversationHistory 隔离真实问答对话与周期性主动推送：
+// 最多保留最新 1 条主动推送（截断至 900 字符）以便承接追问，防止高频定时巡检撑爆提示词或挤出真实多轮上下文。
 func filterBotConversationHistory(history []domain.BotChatMessage, maxMessages int) []components.ChatMessage {
 	if maxMessages <= 0 || maxMessages > 12 {
 		maxMessages = 12
@@ -253,6 +257,8 @@ func capBotToolOutput(out string, maxRunes int) string {
 	return fmt.Sprintf("%s\n...[工具返回已截断，原长 %d 字符]", string(runes[:maxRunes]), len(runes))
 }
 
+// shouldFallbackToPlainLLM 仅在路由未绑定模型或上游明确不支持原生 Tool Calling 时允许降级至纯文本问答；
+// 瞬时 503/超时等故障不触发降级，避免对已异常的同一上游重复重试放大延迟。
 func shouldFallbackToPlainLLM(err error) bool {
 	if err == nil {
 		return false
@@ -277,6 +283,8 @@ func shouldFallbackToPlainLLM(err error) bool {
 	return false
 }
 
+// isBotToolBatchParallelSafe 检查模型单轮返回的多个 ToolCall 是否全部属于只读查询白名单；
+// 只要包含任一写操作或状态变更工具即退回串行执行，防止并发写入产生状态竞态。
 func isBotToolBatchParallelSafe(calls []components.ToolCall) bool {
 	readOnlyTools := map[string]bool{
 		"get_orbit_snapshot":     true,
@@ -376,11 +384,10 @@ func formatBotToolProgressLabel(toolName, rawArgs string) string {
 	return label
 }
 
-// canBotWriteTools evaluates the per-bot tool write policy.
-// Policies:
-//   - "read_only": never expose write tools to natural-language Tool Calling
-//   - "read_write": always expose write tools
-//   - "role_based" (default): expose write tools when the bot carries "task_entry" or "all"
+// canBotWriteTools 根据机器人实例的 tool_policy 判定是否开放写工具：
+//   - "read_only"：始终禁止自然语言 Tool Calling 暴露任何写工具；
+//   - "read_write"：始终允许；
+//   - "role_based"（默认）：仅当机器人携带 "task_entry" 或 "all" 职责时开放写工具。
 func canBotWriteTools(b domain.BotInstance) bool {
 	policy := strings.ToLower(strings.TrimSpace(b.Options["tool_policy"]))
 	switch policy {
@@ -402,10 +409,9 @@ func botMemoryLimit(b domain.BotInstance) int {
 	return 24 // default 12 user+assistant turns
 }
 
-// runBotConversation runs the generic, workflow-agnostic conversational engine
-// for a bot instance:
-//   - Mode "external_runner": delegates to a configured AgentRunner CLI (e.g., Codex / Claude Code / MCP client)
-//   - Mode "builtin_tools" (default): dynamic OpenAI/Ollama Tool Calling over currently enabled components + multi-turn memory
+// runBotConversation 执行工作流无关的通用机器人对话主循环：
+//   - "external_runner" 模式：桥接至外部 AgentRunner CLI，失败时自动降级回内置工具链；
+//   - "builtin_tools" 模式（默认）：按已启用组件动态构建工具集与系统提示词，最多执行 8 轮 Tool Calling 迭代。
 func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, sender, userText string) (string, string, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -490,9 +496,8 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 		tracker.BeginRound(round + 1)
 		resp, _, err := s.ChatWithToolsLLM(convCtx, "bot", "", messages, tools, opts)
 		if err != nil {
-			// Only fall back to single-shot GenerateWithLLM when the route has no
-			// model configured or the model explicitly does not support tools.
-			// Do NOT re-run the same upstream model on transient 503/timeout/CLI errors.
+			// 仅当首轮发现未配置模型或模型明确不支持原生 Tool Calling 时降级为单次文本问答；
+			// 瞬时超时/503/CLI 错误直接向上透出，避免对同一故障上游重复发起无效请求。
 			if round == 0 && shouldFallbackToPlainLLM(err) {
 				log.Printf("[bot_agent] bot=%s ChatWithTools unsupported (%v), falling back to GenerateWithLLM", b.ID, err)
 				break
@@ -624,6 +629,9 @@ func (s *Service) runBotExternalRunner(ctx context.Context, b domain.BotInstance
 	return cliProv.Generate(ctx, bld.String(), components.GenerateOptions{})
 }
 
+// buildBotSystemPrompt 动态拼装机器人系统提示词：
+// 注入当前已启用能力边界、两阶段确认与防密钥泄露护栏，以及待决策/待确认/外部编排待反馈上下文，
+// 最后追加用户在 L3 配置的个性化 system_prompt 偏好。
 func buildBotSystemPrompt(b domain.BotInstance, hasIssueTracker, hasCodeHost, hasKB, hasOrchestrator, allowWrite, allowDecisionReply, enableAutoPickup bool, openDecisions []domain.AutoRunDecision, pendingActions []domain.BotPendingAction, pendingExternalRuns []domain.ExternalRun) string {
 	var parts []string
 	parts = append(parts,
@@ -698,6 +706,7 @@ func buildBotSystemPrompt(b domain.BotInstance, hasIssueTracker, hasCodeHost, ha
 	return strings.Join(parts, "\n")
 }
 
+// buildDynamicBotTools 按当前启用的外部连接、知识库、写策略及隐藏开关动态聚合全部模块的工具 Schema。
 func buildDynamicBotTools(b domain.BotInstance, hasIssueTracker, hasCodeHost, hasKB, hasOrchestrator, allowWrite, allowDecisionReply, enableAutoPickup bool) []components.ToolDefinition {
 	tools := []components.ToolDefinition{
 		{
@@ -1187,9 +1196,8 @@ func (s *Service) executeBotTool(ctx context.Context, b domain.BotInstance, send
 				for _, mr := range mrs {
 					appendMR(conn.Name, conn.ID, mr)
 				}
-				// GitLab server-side `search` does not match branch names and can miss
-				// CJK bracketed tokens like 【PROJ-000】; fall back to fetching the unfiltered
-				// list for this scope and matching title/branch locally.
+				// GitLab 服务端 search 参数不匹配分支名且可能漏检中文括注关键词；
+				// 当服务端搜索无结果时，拉取同 scope 无关键词列表并在本地对标题与源/目标分支做兜底匹配。
 				if keyword != "" && len(mrs) == 0 {
 					fbCtx, fbCancel := context.WithTimeout(ctx, 12*time.Second)
 					fbMRs, fbErr := s.CodeHostMergeRequests(fbCtx, conn.ID, project, sc, state, "")

@@ -1,4 +1,12 @@
 <script setup lang="ts">
+/**
+ * 多源知识库阅读、编辑、双链关系图谱与外部 Wiki 在线协作视图（KnowledgeView）。
+ *
+ * 核心业务流与交互约束：
+ * - `initialKbId`：支持星轨与全局检索跨视图定位并自动选中指定知识库；
+ * - 统一承载三类知识库（`local_dir` / `remote_git` / `wiki`）：前两类在非只读时支持站内编辑与分屏预览，Wiki 源通过独立弹窗支持 Markdown 或原始 Storage 宏编辑（乐观锁 `expected_version`）；
+ * - 集成本地 FTS5 全文检索、目录树自然排序、TOC 滚动高亮锁、WikiLink 站内跳转与 Mermaid 异步渲染/全屏缩放 Lightbox。
+ */
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { api } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
@@ -90,7 +98,7 @@ const saving = ref(false)
 const errMsg = ref('')
 const noticeMsg = ref('')
 
-// Mermaid Fullscreen Lightbox (zoom + pan)
+// Mermaid 全屏 Lightbox 状态：克隆已渲染 SVG 并支持滚轮缩放与 Pointer Capture 拖拽平移
 const mermaidLightboxOpen = ref(false)
 const mermaidLightboxSvg = ref('')
 const mermaidZoom = ref(1)
@@ -104,6 +112,7 @@ let mermaidDragStartY = 0
 let mermaidDragOriginX = 0
 let mermaidDragOriginY = 0
 
+/** 打开 Mermaid 全屏预览：按视口比例计算自适应缩放比，并将超长图表的初始纵坐标对齐到顶部区域便于阅读。 */
 function openMermaidLightbox(diagramEl: HTMLElement) {
   const svgEl = diagramEl.querySelector('svg')
   if (!svgEl) return
@@ -264,6 +273,7 @@ watch(
   { immediate: true },
 )
 
+// 通过递增序号 `mermaidRenderSeq` 防止快速切换文档/分屏/主题时旧的异步 Mermaid 渲染结果污染当前 DOM
 let mermaidRenderSeq = 0
 
 watch(
@@ -445,6 +455,10 @@ function openNewDocInDir(dirPath?: string) {
   showNewDoc.value = true
 }
 
+/**
+ * 根据预览容器滚动位置同步右侧 TOC 高亮项：
+ * 点击目录项触发平滑滚动期间会写入 `tocScrollLockUntil`（450ms 锁窗），防止滚动动画中途触发的 scroll 事件导致高亮跳回。
+ */
 function updateActiveTocHeading() {
   if (Date.now() < tocScrollLockUntil) return
   const container = previewPaneRef.value
@@ -489,6 +503,12 @@ function scrollToHeadingText(headingText: string) {
   }
 }
 
+/**
+ * Markdown 预览区统一事件委托：
+ * 1. 点击 `.mermaid-diagram` 打开全屏缩放 Lightbox；
+ * 2. 点击 `[[wikilink]]`（`data-wiki-target`）执行库内跨文档跳转与标题锚点滚动；
+ * 3. 拦截相对路径 Markdown 链接并复用 `resolveWikiTarget` 解析，避免浏览器跳离 SPA。
+ */
 async function onMarkdownClick(ev: MouseEvent) {
   const mermaidEl = (ev.target as HTMLElement | null)?.closest('.mermaid-diagram') as HTMLElement | null
   if (mermaidEl) {
@@ -558,7 +578,7 @@ onMounted(() => {
   void loadWikiConnections()
 })
 
-// --- External Wiki Online Search, Read, Create & Update ---
+// --- 外部 Wiki（Confluence）在线检索、直链打开、新建与版本受控更新 ---
 const wikiConnections = ref<IntegrationConnection[]>([])
 const searchMode = ref<'local' | 'wiki'>('local')
 const selectedWikiConnId = ref('')
@@ -602,6 +622,7 @@ async function loadWikiConnections() {
   }
 }
 
+/** 在线检索外部 Wiki：若输入为完整 HTTP URL 或纯数字 Page ID，则跳过列表搜索直接打开页面详情弹窗。 */
 async function runWikiSearchOrOpen() {
   const q = searchQuery.value.trim()
   if (!q) {
@@ -610,7 +631,7 @@ async function runWikiSearchOrOpen() {
     return
   }
   const connId = selectedWikiConnId.value || wikiConnections.value[0]?.id || ''
-  // Direct open if user pasted a URL or numeric page ID
+  // 识别粘贴的页面 URL 或纯数字 Page ID，直接进入单页阅读弹窗
   if (/^https?:\/\//i.test(q) || /^\d+$/.test(q)) {
     await openWikiPageModal(q, connId, 'read')
     return
@@ -633,6 +654,7 @@ async function runWikiSearchOrOpen() {
   }
 }
 
+/** 加载指定 Wiki 页面详情：若页面包含复杂宏则默认切入 `storage` 格式编辑，防止直接覆盖丢失宏结构。 */
 async function openWikiPageModal(pageIdOrUrl: string, connId?: string, initialMode: 'read' | 'edit' = 'read') {
   const cid = connId || selectedWikiConnId.value || wikiConnections.value[0]?.id || ''
   wikiModalOpen.value = true
@@ -788,6 +810,7 @@ async function loadGraph(kbId: string) {
   }
 }
 
+/** 为知识库挑选默认首开文档：优先根目录 README -> 最浅层子目录 README -> 列表首篇。 */
 function pickDefaultDoc(list: KnowledgeDoc[]): KnowledgeDoc | null {
   if (list.length === 0) return null
   const isReadmeName = (name: string) => /^readme(\.(md|markdown|txt))?$/i.test(name)

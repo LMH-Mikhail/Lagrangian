@@ -1,3 +1,8 @@
+// scope_guard.go 实现执行引擎的核心安全守卫原语：
+// 1. 受保护分支红线检测（IsProtectedBranch），拦截对主干与发布分支的自主修改或推送；
+// 2. 只读零改动检查（readonly 模式比对执行前后 git status，发现未授权写入立即失败）；
+// 3. 路径白名单（AllowedPaths）与黑名单（ForbiddenPaths）规则匹配及变更文件数/行数上限校验；
+// 4. 隔离 Worktree 安全清理与运行时间窗口（支持跨午夜区间）校验。
 package runner
 
 import (
@@ -14,7 +19,8 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
-// RemoveWorktree safely removes an isolated git worktree directory and prunes metadata.
+// RemoveWorktree 强制移除隔离的 Git Worktree 目录并执行 `git worktree prune` 清理元数据，
+// 若目录残留则进一步使用 os.RemoveAll 兜底删除。
 func RemoveWorktree(ctx context.Context, repoPath, worktreePath string) error {
 	wt := strings.TrimSpace(worktreePath)
 	if wt == "" {
@@ -30,8 +36,8 @@ func RemoveWorktree(ctx context.Context, repoPath, worktreePath string) error {
 	return nil
 }
 
-// IsWithinTimeWindow checks whether now falls inside "HH:MM-HH:MM" (supports
-// cross-midnight windows like "23:00-07:00"). Empty window always returns true.
+// IsWithinTimeWindow 判断时刻 now 是否处于 "HH:MM-HH:MM" 允许执行窗口内（支持跨午夜如 "23:00-07:00"）。
+// 窗口为空或格式非法时默认放行（返回 true）。
 func IsWithinTimeWindow(window string, now time.Time) bool {
 	w := strings.TrimSpace(window)
 	if w == "" {
@@ -67,6 +73,8 @@ func parseHHMM(s string) (int, bool) {
 	return h*60 + m, true
 }
 
+// IsProtectedBranch 判断目标分支名是否命中受保护分支红线（main/master/develop/prod/production
+// 以及 release/*、hotfix/* 前缀）；命中时引擎严禁在该分支上自主检出修改、提交或推送。
 func IsProtectedBranch(branch string) bool {
 	b := strings.ToLower(strings.TrimSpace(branch))
 	if b == "main" || b == "master" || b == "develop" || b == "prod" || b == "production" {
@@ -75,6 +83,10 @@ func IsProtectedBranch(branch string) bool {
 	return strings.HasPrefix(b, "release/") || strings.HasPrefix(b, "hotfix/")
 }
 
+// evaluateScopeGuard 对单个工作目录执行范围守卫检查：
+// - readonly 模式：严格要求 `git status --porcelain` 与执行前基线完全一致（零文件改动）；
+// - worktree 模式：统计已追踪 Diff 行数及未追踪新文件行数，依次校验禁止路径黑名单、
+//   允许路径白名单（非空时生效）以及最大改动文件数/行数阈值，任一越界即阻断交付。
 func evaluateScopeGuard(ctx context.Context, workDir string, c domain.RunContract, baselineStatus string) (ok bool, summary string, diffFiles, diffLines int, diffBody string) {
 	if strings.TrimSpace(workDir) == "" {
 		if c.WorkspaceMode == "readonly" {
@@ -155,6 +167,8 @@ func evaluateScopeGuard(ctx context.Context, workDir string, c domain.RunContrac
 	return true, fmt.Sprintf("范围守卫通过（改动 %d 文件 / %d 行）", diffFiles, diffLines), diffFiles, diffLines, diffBody
 }
 
+// matchPathRule 统一使用 POSIX 斜杠规范化后匹配路径规则，依次支持 `dir/**` 递归前缀、
+// 完整路径 glob、文件名 glob 及普通前缀匹配。
 func matchPathRule(filePath, pattern string) bool {
 	fp := filepath.ToSlash(strings.TrimSpace(filePath))
 	pat := filepath.ToSlash(strings.TrimSpace(pattern))

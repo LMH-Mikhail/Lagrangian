@@ -1,3 +1,13 @@
+// 文件职责：为 cli_command 驱动实现常驻双向 NDJSON（stream-json）子进程预热池与会话绑定，
+// 消除每次模型调用或 Tool Calling 多轮迭代反复冷启动外部 CLI 进程带来的高延迟。
+//
+// 核心机制：
+//   - 模板探测：识别同时包含 --input-format stream-json 与 --output-format stream-json 的命令模板，
+//     剥离一次性 {{prompt}} 参数后以常驻 stdin/stdout NDJSON 模式拉起子进程；
+//   - 预热池（cliStreamPool）：按 profileID + 命令签名维护待命 worker（最长存活 20 分钟），
+//     每次 Checkout 借出后异步补充下一枚热备进程，配置变更时通过 InvalidateProfile 销毁旧签名进程；
+//   - 会话绑定（WithCLISession）：在同一多轮 Tool Calling 对话中复用同一个活着的 streamWorker，
+//     第 2 轮起仅发送增量工具结果（buildCLIToolDeltaPrompt），避免重复重放整段历史上下文与系统指令。
 package llm
 
 import (
@@ -41,9 +51,8 @@ func (b *lockedBuffer) String() string {
 	return strings.TrimSpace(b.buf.String())
 }
 
-// isStreamJSONCLITemplate detects whether a cli_command template configures
-// persistent bidirectional NDJSON stdio mode (--input-format stream-json +
-// --output-format stream-json).
+// isStreamJSONCLITemplate 检测 cli_command 模板是否同时声明了双向 NDJSON 流式协议参数
+// （--input-format stream-json 与 --output-format stream-json），决定走常驻进程池还是一次性 exec。
 func isStreamJSONCLITemplate(tpl string) bool {
 	fields := splitCommandArgs(strings.TrimSpace(tpl))
 	if len(fields) == 0 {
@@ -75,9 +84,9 @@ func isStreamJSONCLITemplate(tpl string) bool {
 	return hasInput && hasOutput
 }
 
-// resolveStreamJSONCommand expands {{model}} and strips any one-shot prompt
-// flags (-p/--print/--prompt with {{prompt}}) so the binary runs as a
-// persistent stdin/stdout NDJSON session.
+// resolveStreamJSONCommand 展开模板中的 {{model}} 占位符，并剔除一次性提示词参数
+// （如 -p/--print/--prompt {{prompt}}），使 CLI 以常驻 NDJSON 读写循环方式运行，
+// 同时生成用于进程池匹配与配置变更失效判定的命令签名 sig。
 func resolveStreamJSONCommand(tpl, model string) (bin string, args []string, sig string, err error) {
 	fields := splitCommandArgs(strings.TrimSpace(tpl))
 	if len(fields) == 0 {
@@ -162,6 +171,8 @@ func (w *streamWorker) dead() bool {
 	}
 }
 
+// Close 优雅关闭常驻 CLI 子进程：先关闭 stdin 触发其自行退出，250ms 未退出则强制 Kill，
+// 并使用 sync.Once 保证并发调用幂等。
 func (w *streamWorker) Close() {
 	w.closeOnce.Do(func() {
 		w.closed = true
@@ -210,6 +221,9 @@ type streamTurnResult struct {
 	err  error
 }
 
+// Turn 通过单条互斥锁串行执行一轮 NDJSON 请求/响应：向 stdin 写入 event="user" JSON 行，
+// 持续读取 stdout 跳过非 JSON 或中间事件行，直至收到 event/type=="result" 终态帧或发生超时/退出。
+// 任意通信错误或超时都会主动关闭该 worker，防止半消费状态污染后续请求。
 func (w *streamWorker) Turn(ctx context.Context, prompt string, timeout time.Duration) (string, error) {
 	w.turnMu.Lock()
 	defer w.turnMu.Unlock()
@@ -327,6 +341,8 @@ func (p *cliStreamPool) poolKey(profileID, cmdSig string) string {
 	return strings.TrimSpace(profileID) + "\x00" + cmdSig
 }
 
+// Checkout 优先从预热池借出未过期且存活的常驻 worker；未命中则同步拉起新进程，
+// 随后异步触发 ensureStandby 补齐下一次请求的热备 worker。
 func (p *cliStreamPool) Checkout(profileID, bin string, args []string, cmdSig string) (*streamWorker, bool, error) {
 	key := p.poolKey(profileID, cmdSig)
 	p.mu.Lock()
@@ -374,7 +390,7 @@ func (p *cliStreamPool) ensureStandby(profileID, bin string, args []string, cmdS
 		p.mu.Unlock()
 		return
 	}
-	// Close any stale standby for the same profileID under an old command signature.
+	// 清理同一 profileID 下命令签名已变更（例如模型名或模板更新）的陈旧预热进程。
 	prefix := strings.TrimSpace(profileID) + "\x00"
 	for k, old := range p.standby {
 		if strings.HasPrefix(k, prefix) && k != key {
@@ -476,10 +492,8 @@ type cliSessionState struct {
 	sentMsgs int
 }
 
-// WithCLISession attaches a conversation-scoped persistent CLI worker slot to
-// ctx so multi-round Tool Calling reuses the same live stream-json process and
-// sends only incremental tool results on rounds 2+. Call the returned cleanup
-// function when the conversation finishes to close the session worker.
+// WithCLISession 在 ctx 中挂载会话级常驻 CLI 槽位，使同一对话的多轮 Tool Calling
+// 复用同一个 stream-json 进程并在第 2 轮起仅增量投递工具结果；调用方必须 defer cleanup() 释放子进程。
 func WithCLISession(parent context.Context) (context.Context, func()) {
 	st := &cliSessionState{}
 	ctx := context.WithValue(parent, cliSessionCtxKey{}, st)
@@ -505,9 +519,8 @@ func getCLISession(ctx context.Context) *cliSessionState {
 	return st
 }
 
-// buildCLIToolDeltaPrompt formats only the new messages added since the
-// previous round (assistant tool_calls + tool results) for incremental turns
-// inside an already-warm persistent CLI session.
+// buildCLIToolDeltaPrompt 仅序列化上一轮之后新增的工具返回与用户消息，
+// 配合会话级常驻 CLI 进程实现增量多轮 Tool Calling，显著降低首字延迟与重复 token 开销。
 func buildCLIToolDeltaPrompt(delta []components.ChatMessage) string {
 	var b strings.Builder
 	b.WriteString("# 本轮工具执行结果\n")

@@ -1,3 +1,5 @@
+// task_live_state.go 实现任务实时态快照（TaskLiveSnapshot）、结构化子任务（TaskSubtask）
+// 以及 Agent 会话自动分诊（Auto-Triage）状态锁的持久化操作。
 package storage
 
 import (
@@ -115,6 +117,7 @@ func scanTaskSubtask(row rowScanner) (domain.TaskSubtask, error) {
 	return st, nil
 }
 
+// ListTaskSubtasks 通过 WAL 只读池返回任务的全部子任务，按阻塞 > 进行中 > 待办 > 已完成的优先级排序。
 func (s *Store) ListTaskSubtasks(ctx context.Context, taskID string, includeDeleted bool) ([]domain.TaskSubtask, error) {
 	query := `
 		SELECT id, task_id, dedup_key, title, category, status, detail, source, source_ref,
@@ -152,6 +155,7 @@ func (s *Store) ListTaskSubtasks(ctx context.Context, taskID string, includeDele
 	return out, rows.Err()
 }
 
+// GetTaskSubtask 查询任务下的单条子任务；未命中返回 ErrNotFound。
 func (s *Store) GetTaskSubtask(ctx context.Context, taskID, subtaskID string) (domain.TaskSubtask, error) {
 	row := s.reader().QueryRowContext(ctx, `
 		SELECT id, task_id, dedup_key, title, category, status, detail, source, source_ref,
@@ -166,6 +170,7 @@ func (s *Store) GetTaskSubtask(ctx context.Context, taskID, subtaskID string) (d
 	return st, err
 }
 
+// CreateTaskSubtask 创建子任务并补全默认分类/状态/来源，状态为 done 时自动记录完成时间。
 func (s *Store) CreateTaskSubtask(ctx context.Context, st domain.TaskSubtask) (domain.TaskSubtask, error) {
 	now := time.Now().UTC()
 	if strings.TrimSpace(st.ID) == "" {
@@ -212,6 +217,7 @@ func (s *Store) CreateTaskSubtask(ctx context.Context, st domain.TaskSubtask) (d
 	return st, nil
 }
 
+// UpdateTaskSubtask 更新子任务字段，并根据状态是否切换至 done 自动维护 completed_at；未命中返回 ErrNotFound。
 func (s *Store) UpdateTaskSubtask(ctx context.Context, st domain.TaskSubtask) (domain.TaskSubtask, error) {
 	now := time.Now().UTC()
 	st.UpdatedAt = now
@@ -246,9 +252,9 @@ func (s *Store) UpdateTaskSubtask(ctx context.Context, st domain.TaskSubtask) (d
 	return st, nil
 }
 
-// DeleteTaskSubtask soft-deletes and locks auto-generated subtasks so automatic
-// triage never recreates an item the user explicitly removed; pure manual items
-// without a dedup_key are hard-deleted.
+// DeleteTaskSubtask 删除指定子任务。
+// 边界契约：对自动生成或带 dedup_key 的子任务执行软删除并置 manual_locked=1，
+// 防止后续自动分诊重新复活用户已移除的条目；纯手动子任务则直接硬删除。
 func (s *Store) DeleteTaskSubtask(ctx context.Context, taskID, subtaskID string) error {
 	existing, err := s.GetTaskSubtask(ctx, taskID, subtaskID)
 	if err != nil {
@@ -272,8 +278,12 @@ func (s *Store) DeleteTaskSubtask(ctx context.Context, taskID, subtaskID string)
 	return nil
 }
 
-// UpsertAutoTaskSubtask inserts or updates an automatic subtask keyed by (task_id, dedup_key).
-// When an existing row is marked manual_locked or deleted, it is preserved untouched.
+// UpsertAutoTaskSubtask 按 (task_id, dedup_key) 幂等写入或更新自动推导子任务。
+//
+// 冲突优先级契约：
+//   - 若既有记录已被人工锁定（manual_locked）或软删除（deleted），原样保留并返回 locked=true；
+//   - 确定性规则来源（auto_rule）优先级高于模型推导（auto_ai）：auto_ai 仅允许在 detail 为空时补充详情，不得降级覆盖标题或状态；
+//   - 业务字段无变化时跳过 UPDATE，减少无意义写盘。
 func (s *Store) UpsertAutoTaskSubtask(ctx context.Context, st domain.TaskSubtask) (domain.TaskSubtask, bool, error) {
 	dedupKey := strings.TrimSpace(st.DedupKey)
 	if dedupKey == "" {
@@ -334,9 +344,8 @@ func (s *Store) UpsertAutoTaskSubtask(ctx context.Context, st domain.TaskSubtask
 	return created, false, cerr
 }
 
-// PruneOrphanedAutoRuleSubtasksByPrefix removes non-locked auto_rule subtasks
-// under a task matching prefix (e.g. "extrun:") whose dedup_key is no longer in
-// keepKeys (for example after an external run is unlinked or moved to another task).
+// PruneOrphanedAutoRuleSubtasksByPrefix 清理指定任务下匹配 dedup_key 前缀（如 "extrun:"）
+// 且未锁定、不再存在于 keepKeys 集合中的孤儿 auto_rule 子任务。
 func (s *Store) PruneOrphanedAutoRuleSubtasksByPrefix(ctx context.Context, taskID, prefix string, keepKeys map[string]bool) (int, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, dedup_key FROM task_subtasks
@@ -364,6 +373,8 @@ func (s *Store) PruneOrphanedAutoRuleSubtasksByPrefix(ctx context.Context, taskI
 	return removed, nil
 }
 
+// SaveTaskLiveSnapshot 持久化任务实时态快照、证据指纹及推导出的下一步行动/阻塞项；
+// 当 updateStatus 为 true 且 newStatus 非空时，同步流转任务状态并维护 completed_at。
 func (s *Store) SaveTaskLiveSnapshot(
 	ctx context.Context,
 	taskID string,
@@ -412,6 +423,7 @@ func (s *Store) SaveTaskLiveSnapshot(
 	return err
 }
 
+// GetTaskLiveSnapshotMeta 读取任务快照的证据指纹、最近更新时间及人工状态锁时间，用于幂等判定是否需要重算。
 func (s *Store) GetTaskLiveSnapshotMeta(ctx context.Context, taskID string) (fingerprint, updatedAt, statusLockedAt string, err error) {
 	err = s.db.QueryRowContext(ctx, `
 		SELECT live_snapshot_fingerprint, live_snapshot_updated_at, status_locked_at
@@ -423,6 +435,7 @@ func (s *Store) GetTaskLiveSnapshotMeta(ctx context.Context, taskID string) (fin
 	return fingerprint, updatedAt, statusLockedAt, err
 }
 
+// UpdateAgentThreadTriage 更新 Agent 会话的分诊状态与指纹；lock 非 nil 时同步设置人工分诊锁。
 func (s *Store) UpdateAgentThreadTriage(ctx context.Context, threadID, state, fingerprint string, lock *bool) error {
 	state = strings.TrimSpace(state)
 	if state == "" {
@@ -444,6 +457,7 @@ func (s *Store) UpdateAgentThreadTriage(ctx context.Context, threadID, state, fi
 	return err
 }
 
+// SetAgentThreadTriageLocked 显式锁定或解锁 Agent 会话的自动分诊标记，可选同步更新分诊状态。
 func (s *Store) SetAgentThreadTriageLocked(ctx context.Context, threadID string, locked bool, state string) error {
 	if strings.TrimSpace(state) != "" {
 		_, err := s.db.ExecContext(ctx, `
@@ -457,8 +471,7 @@ func (s *Store) SetAgentThreadTriageLocked(ctx context.Context, threadID string,
 	return err
 }
 
-// ListThreadsForAutoTriage returns non-ignored, non-locked recent threads whose
-// activity fingerprint differs from their last triage_fingerprint (or pending).
+// ListThreadsForAutoTriage 查询近期未忽略且未锁定的 Agent 会话，供自动分诊任务比对指纹并按需触发归类。
 func (s *Store) ListThreadsForAutoTriage(ctx context.Context, since time.Time, limit int) ([]domain.AgentThread, error) {
 	if limit <= 0 {
 		limit = 30

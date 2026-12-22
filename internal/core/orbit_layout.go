@@ -1,3 +1,6 @@
+// 本文件实现星轨视图各扇区的严格硬容量排布算法，与前端 frontend/src/utils/orbitLayout.ts
+// 保持 1:1 确定性一致，确保服务端接口与画布渲染看到的在轨/溢出节点完全对齐。
+// 关键不变量：手动定环节点优先占用目标环配额，超额时自动退回未定环池参与顺延分配，绝不突破单环硬上限。
 package core
 
 import (
@@ -10,19 +13,18 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
-// OrbitSectorNodeLayout describes a single node's computed ring assignment under
-// strict hard-capacity orbit layout rules (matching frontend/src/utils/orbitLayout.ts).
+// OrbitSectorNodeLayout 描述单个节点在严格硬容量星轨排布规则下的最终环位分配结果。
 type OrbitSectorNodeLayout struct {
 	ID       string `json:"id"`
 	Label    string `json:"label"`
 	Subtitle string `json:"subtitle,omitempty"`
 	Status   string `json:"status,omitempty"`
 	JoinedAt string `json:"joined_at,omitempty"`
-	Ring     int    `json:"ring"`   // 1..ring_count = on-orbit ring; 0 = overflow (未上轨)
-	Manual   bool   `json:"manual"` // true when explicitly pinned via node_rings
+	Ring     int    `json:"ring"`   // 1..ring_count 表示在轨环号；0 表示溢出（未上轨）
+	Manual   bool   `json:"manual"` // true 表示由配置 node_rings 显式手动定环
 }
 
-// OrbitSectorLayout represents the complete computed ring distribution for one orbit sector.
+// OrbitSectorLayout 表示单个星轨扇区完整的分层排布与溢出统计结果。
 type OrbitSectorLayout struct {
 	Sector         string                          `json:"sector"`
 	RingCount      int                             `json:"ring_count"`
@@ -157,6 +159,7 @@ func extractSectorLayoutItems(snap domain.OrbitSnapshot, sector, sortOrder strin
 				add(n.Meta["product_line"], n)
 			}
 		}
+	// 仅统计已在 Ring 1 出现过的产品线下的 Ring 2/3 节点，避免孤立工单/仓库凭空造出无任务产品线分组。
 		for _, n := range snap.Nodes {
 			if n.Ring == 2 || n.Ring == 3 {
 				for _, pl := range strings.Split(n.Meta["product_lines"], ",") {
@@ -189,8 +192,9 @@ func extractSectorLayoutItems(snap domain.OrbitSnapshot, sector, sortOrder strin
 	}
 }
 
-// ComputeOrbitSectorLayout computes strict hard-capacity ring placement for a
-// single orbit sector, matching frontend/src/utils/orbitLayout.ts 1-to-1.
+// ComputeOrbitSectorLayout 按配置对单个扇区执行硬容量分层排布：
+// 1. 先按时间序放置手动定环（pinned）节点；若目标环已达容量上限，则降级回自动分配池；
+// 2. 再按时间序（无时间戳者靠后，同时间按 Label 字典序稳定破平）依次填满 1..ringCount 环，剩余进入 Overflow。
 func ComputeOrbitSectorLayout(snap domain.OrbitSnapshot, orbitCfg config.OrbitConfig, sector string) OrbitSectorLayout {
 	sc, ok := orbitCfg.Sectors[sector]
 	if !ok {
@@ -221,6 +225,7 @@ func ComputeOrbitSectorLayout(snap domain.OrbitSnapshot, orbitCfg config.OrbitCo
 
 	items := extractSectorLayoutItems(snap, sector, sortOrder)
 
+	// 无有效入轨时间的节点一律排在有时间节点之后，同时间戳按 Label 升序保证跨次渲染顺序稳定。
 	lessByTime := func(a, b OrbitSectorNodeLayout) bool {
 		ta := parseOrbitJoinTime(a.JoinedAt)
 		tb := parseOrbitJoinTime(b.JoinedAt)
@@ -275,6 +280,7 @@ func ComputeOrbitSectorLayout(snap domain.OrbitSnapshot, orbitCfg config.OrbitCo
 			rings[pc.targetRing] = append(rings[pc.targetRing], it)
 			usedCount[pc.targetRing]++
 		} else {
+			// 目标环已满时退回未定环队列参与顺延分配，严格守住单环容量硬上限。
 			unpinned = append(unpinned, pc.item)
 		}
 	}
@@ -316,8 +322,8 @@ func ComputeOrbitSectorLayout(snap domain.OrbitSnapshot, orbitCfg config.OrbitCo
 	}
 }
 
-// OrbitSectorLayouts computes strict hard-cap orbit layouts for the requested
-// sector ("tasks"|"products"|"components"|"repos"|"issues") or all 5 sectors when empty/"all".
+// OrbitSectorLayouts 先获取最新星轨快照，再计算指定扇区（"tasks"|"products"|"components"|"repos"|"issues"）
+// 的硬容量排布结果；当 sector 为空、"all" 或非合法扇区键时返回全部 5 个扇区布局。
 func (s *Service) OrbitSectorLayouts(ctx context.Context, sector string) (domain.OrbitSnapshot, map[string]OrbitSectorLayout, error) {
 	snap, err := s.OrbitSnapshot(ctx)
 	if err != nil {

@@ -1,4 +1,12 @@
 <script setup lang="ts">
+/**
+ * 外部工单跟踪视图（IntegrationsView）：查询已接入工单系统（如 Jira）的远端工单、维护本地跟进状态并支持批量送入自动执行。
+ *
+ * 设计与契约：
+ * - `initialConnectionId` / `initialIssueKey`：支持从星轨节点或 URL 参数直达指定连接并自动触发该工单号检索（自动取消“仅指派给我”限制）；
+ * - 本地跟进状态（`active / paused / pending_retest / verified`）与备注仅落本地 SQLite，绝不反向修改远端工单；
+ * - `launch-batch-runner`：将勾选工单打包为 `RunIssueRef[]` 交由 `App.vue` 中转至 `RunnerView` 批量拆分入队。
+ */
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api/client'
 import FloatingToast from '../components/FloatingToast.vue'
@@ -26,7 +34,7 @@ const loading = ref(false)
 const errMsg = ref('')
 const noticeMsg = ref('')
 
-// Jira state
+// 工单查询筛选态与每条工单对应的本地跟进草稿/目标任务选择映射
 const selectedJiraId = ref('')
 const jiraFilter = reactive({
   project: '',
@@ -69,6 +77,7 @@ function toggleSelectAllVisible() {
   }
 }
 
+/** 将已勾选的工单组装为标准 `RunIssueRef[]` 并通过父级中转到自动执行视图批量入队。 */
 function launchBatchAutoRun() {
   const byKey = new Map(jiraIssues.value.map((x) => [x.key, x]))
   const refs: RunIssueRef[] = []
@@ -106,6 +115,7 @@ const localStateMeta: Record<string, { label: string; color: string }> = {
   verified: { label: '已验收', color: 'var(--accent-emerald)' },
 }
 
+// 监听跨视图路由焦点变化：若携带具体工单号则放开“仅指派给我”过滤并立即拉取，避免漏检他人名下工单
 watch(
   () => [props.initialConnectionId, props.initialIssueKey],
   async ([connId, issueKey]) => {
@@ -148,6 +158,7 @@ async function loadInit() {
   }
 }
 
+/** 查询远端工单列表，同时清理已不在结果集中的勾选状态，并为每条工单初始化本地跟进草稿与默认关联任务。 */
 async function queryJira() {
   if (!selectedJiraId.value) return
   loading.value = true
@@ -180,6 +191,7 @@ async function queryJira() {
   }
 }
 
+/** 保存单条工单的本地跟进状态与搁置/复测备注（仅本地留存，不回写远端系统）。 */
 async function saveFollowup(issue: TrackedIssueWithFollowup) {
   if (!selectedJiraId.value) return
   const draft = followupDrafts[issue.key] || { state: issue.local_state, reason: issue.reason }

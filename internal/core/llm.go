@@ -1,3 +1,7 @@
+// 文件职责：管理 LLM 模型配置（Profile）、场景路由（Route）与主备 Failover 调度。
+// 关键不变量：凭据密文仅通过 secretStore 加密持久化；调用失败的 Profile 进入进程内 Cooldown 退避，
+// 优先调度健康候选模型并在全员降级时仍保留冷却节点作为末位兜底。
+
 package core
 
 import (
@@ -14,8 +18,10 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/platform/secrets"
 )
 
+// DefaultLLMScenarios 定义平台内置的四个标准模型路由场景。
 var DefaultLLMScenarios = []string{"report", "bot", "digest", "knowledge_qa"}
 
+// llmFailureCooldown 为模型调用失败后的默认冷却窗口，避免故障节点持续拖慢主链路响应。
 const llmFailureCooldown = 5 * time.Minute
 
 func (s *Service) isLLMProfileCoolingDown(profileID string, now time.Time) bool {
@@ -49,9 +55,9 @@ func (s *Service) clearLLMProfileCooldown(profileID string) {
 	s.llmCooldownMu.Unlock()
 }
 
-// orderLLMCandidates prioritizes healthy profiles ahead of recently failed ones
-// in cooldown, while retaining cooling profiles at the tail as a last-resort
-// fallback so requests still attempt recovery if all profiles are degraded.
+// orderLLMCandidates 将健康候选排在处于 Cooldown 的近期失败模型之前；
+// 冷却节点仍保留在队列尾部作为兜底，确保所有模型均降级时依然具备恢复探测能力。
+// 当调用方显式指定 explicitProfileID 时保持原始顺序，尊重手动覆盖意图。
 func (s *Service) orderLLMCandidates(candidates []string, explicitProfileID string) []string {
 	if len(candidates) <= 1 || strings.TrimSpace(explicitProfileID) != "" {
 		return candidates
@@ -72,6 +78,8 @@ func (s *Service) orderLLMCandidates(candidates []string, explicitProfileID stri
 	return append(healthy, cooling...)
 }
 
+// LLMProfileInput 表示创建或更新 LLM 模型配置的入参载荷。
+// Secret 字段仅用于写入加密凭据存储，不会明文落入配置表或随查询返回。
 type LLMProfileInput struct {
 	Name            string            `json:"name"`
 	Driver          string            `json:"driver"` // "openai_compat" | "ollama" | "cli_command"
@@ -87,6 +95,7 @@ type LLMProfileInput struct {
 	Options         map[string]string `json:"options"`
 }
 
+// ListLLMProfiles 返回全部已保存的 LLM 模型配置列表（不含明文密钥）。
 func (s *Service) ListLLMProfiles(ctx context.Context) ([]domain.LLMProfile, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -95,6 +104,8 @@ func (s *Service) ListLLMProfiles(ctx context.Context) ([]domain.LLMProfile, err
 	return store.ListLLMProfiles(ctx)
 }
 
+// CreateLLMProfile 校验驱动类型与必填参数，将密钥写入加密 secretStore 后持久化配置；
+// 创建成功后立即预热 CLI 流式工作进程以消除首次对话冷启动延迟。
 func (s *Service) CreateLLMProfile(ctx context.Context, in LLMProfileInput) (domain.LLMProfile, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -170,6 +181,8 @@ func (s *Service) CreateLLMProfile(ctx context.Context, in LLMProfileInput) (dom
 	return created, err
 }
 
+// UpdateLLMProfile 按局部补丁语义更新已有模型配置与凭据。
+// 更新后会主动清除该 Profile 的 Cooldown 并失效旧 CLI 流式会话，使新参数立即生效。
 func (s *Service) UpdateLLMProfile(ctx context.Context, id string, in LLMProfileInput) (domain.LLMProfile, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -230,6 +243,7 @@ func (s *Service) UpdateLLMProfile(ctx context.Context, id string, in LLMProfile
 	return updated, err
 }
 
+// DeleteLLMProfile 删除指定模型配置，并同步清理内存 Cooldown、CLI 进程池及对应加密凭据。
 func (s *Service) DeleteLLMProfile(ctx context.Context, id string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -250,9 +264,8 @@ func (s *Service) DeleteLLMProfile(ctx context.Context, id string) error {
 	return nil
 }
 
-// WarmCLIProfiles pre-warms standby workers for any enabled stream-json
-// cli_command LLM profiles so the first conversational request avoids cold-start
-// authentication and connection overhead.
+// WarmCLIProfiles 在服务启动时预热已启用的 stream-json cli_command 模型配置，
+// 提前完成认证与进程初始化，减少首次机器人对话的冷启动等待。
 func (s *Service) WarmCLIProfiles(ctx context.Context) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -267,6 +280,8 @@ func (s *Service) WarmCLIProfiles(ctx context.Context) {
 	}
 }
 
+// TestLLMProfile 对指定模型执行单次连通性探测，并回写 LastTestedAt/LastError 与 Cooldown 状态。
+// 探测失败作为业务结果（OK=false）返回而非协议错误，便于前端展示具体诊断信息。
 func (s *Service) TestLLMProfile(ctx context.Context, id, prompt string) (domain.LLMTestResult, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -312,6 +327,7 @@ func (s *Service) TestLLMProfile(ctx context.Context, id, prompt string) (domain
 	return domain.LLMTestResult{OK: true, Model: p.Model, LatencyMS: elapsed, Preview: preview}, nil
 }
 
+// ListLLMRoutes 返回全部内置场景的路由映射；未配置持久化的场景以空绑定占位补齐。
 func (s *Service) ListLLMRoutes(ctx context.Context) ([]domain.LLMRoute, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -336,6 +352,7 @@ func (s *Service) ListLLMRoutes(ctx context.Context) ([]domain.LLMRoute, error) 
 	return out, nil
 }
 
+// UpdateLLMRoutes 校验场景合法性并批量更新各场景的主模型与备用模型绑定。
 func (s *Service) UpdateLLMRoutes(ctx context.Context, routes []domain.LLMRoute) ([]domain.LLMRoute, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -360,14 +377,15 @@ func (s *Service) UpdateLLMRoutes(ctx context.Context, routes []domain.LLMRoute)
 	return s.ListLLMRoutes(ctx)
 }
 
-// GenerateWithLLM resolves the effective LLMProfile (explicit -> scenario primary ->
-// scenario fallback) and invokes it. Returns (output, usedProfile, err).
+// GenerateWithLLM 按「显式指定 -> 场景主模型 -> 场景备用模型」顺序解析候选并执行文本生成，
+// 结合 Cooldown 实现主备自动 Failover，返回生成文本与实际命中的模型配置。
 func (s *Service) GenerateWithLLM(ctx context.Context, scenario, explicitProfileID, prompt string, opts components.GenerateOptions) (string, domain.LLMProfile, error) {
 	return s.GenerateWithLLMObserved(ctx, scenario, explicitProfileID, prompt, opts, nil)
 }
 
-// GenerateWithLLMObserved behaves like GenerateWithLLM and emits attempt lifecycle
-// callbacks ("trying", "succeeded", "failed") for real-time progress reporting.
+// GenerateWithLLMObserved 在 GenerateWithLLM 的 Failover 链路基础上，通过 onAttempt 回调
+// 实时上报每次尝试的生命周期事件（"trying" / "succeeded" / "failed"），供长耗时任务展示进度。
+// 若上下文已被主动取消（ctx.Err() != nil），立即终止重试且不误将当前模型标记为故障冷却。
 func (s *Service) GenerateWithLLMObserved(
 	ctx context.Context,
 	scenario, explicitProfileID, prompt string,
@@ -454,8 +472,8 @@ func (s *Service) GenerateWithLLMObserved(
 	return "", domain.LLMProfile{}, lastErr
 }
 
-// ChatWithToolsLLM invokes a multi-turn tool-calling capable LLM provider along
-// the configured scenario route (explicit -> primary -> fallback).
+// ChatWithToolsLLM 按场景主备路由与 Cooldown 顺序调用支持原生 Tool Calling 的模型驱动。
+// 不实现 ToolCallingLLMProvider 的驱动会被跳过并继续尝试后续备选模型，避免单点能力不足阻断对话。
 func (s *Service) ChatWithToolsLLM(
 	ctx context.Context,
 	scenario, explicitProfileID string,
@@ -536,6 +554,7 @@ func (s *Service) ChatWithToolsLLM(
 	return components.ChatResponse{}, domain.LLMProfile{}, lastErr
 }
 
+// buildLLMProvider 按需从加密 secretStore 解析凭据并实例化对应 L2 驱动，确保密钥不常驻配置结构。
 func (s *Service) buildLLMProvider(p domain.LLMProfile) (components.LLMProvider, error) {
 	sec := ""
 	if p.SecretRef != "" && s.secretStore != nil {

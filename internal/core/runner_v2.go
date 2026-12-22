@@ -1,3 +1,7 @@
+// 文件职责：承载自主执行引擎 V2 的运行中插话（Steer）、断点续跑（Resume）、重启自恢复、任务链依赖及 Cron 定时编排。
+// 关键不变量：断点续跑保留既有 Worktree 与已通过阶段，仅在切换不同 Runner 时重置 CLISessionID；
+// Cron 调度通过进程内分钟级去重键（slotKey）与 overlap_policy 防止同一周期重复触发或并发重叠。
+
 package core
 
 import (
@@ -12,11 +16,13 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+// ResumeAutoRunInput 表示手动断点续跑时的可选覆盖参数（支持切换执行器或注入补充纠偏指令）。
 type ResumeAutoRunInput struct {
 	RunnerID string `json:"runner_id,omitempty"`
 	Guidance string `json:"guidance,omitempty"`
 }
 
+// AutoRunScheduleInput 表示创建或更新 Cron 周期性自动执行编排的配置入参。
 type AutoRunScheduleInput struct {
 	Name           string             `json:"name"`
 	CronExpr       string             `json:"cron_expr"`
@@ -31,6 +37,7 @@ type AutoRunScheduleInput struct {
 	Enabled        *bool              `json:"enabled"`
 }
 
+// registerRunSteerChan 为运行中的本机任务注册带缓冲的实时插话通道，避免写方阻塞。
 func (s *Service) registerRunSteerChan(runID string) chan domain.AutoRunSteer {
 	ch := make(chan domain.AutoRunSteer, 8)
 	s.mu.Lock()
@@ -63,7 +70,7 @@ func (s *Service) notifyRunSteer(runID string, st domain.AutoRunSteer) bool {
 	}
 }
 
-// ListAutoRunEvents returns structured execution timeline events for a run.
+// ListAutoRunEvents 返回指定自主执行任务的结构化时间线事件列表（含插话、重试、Failover 与系统状态变更）。
 func (s *Service) ListAutoRunEvents(ctx context.Context, runID string, limit int) ([]domain.AutoRunEvent, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -72,11 +79,10 @@ func (s *Service) ListAutoRunEvents(ctx context.Context, runID string, limit int
 	return store.ListAutoRunEvents(ctx, strings.TrimSpace(runID), limit)
 }
 
-// SteerAutoRun sends a live follow-up / course-correction instruction to a run.
-//   - If running: persists steer and immediately signals the active turn to
-//     gracefully interrupt and resume on the same session & worktree.
-//   - If waiting_input: answers the open pending decision with the message.
-//   - If failed/canceled: resumes the run from its checkpoint with the message.
+// SteerAutoRun 向指定自主执行任务发送实时插话或纠偏指令，按当前状态自动分流：
+//   - running：持久化 Steer 记录并经通道通知当前回合优雅中断，在同一会话与 Worktree 上立即续跑；
+//   - waiting_input：直接作为挂起决策的答复提交并唤醒工作流；
+//   - failed / canceled：携带该指令触发断点续跑。
 func (s *Service) SteerAutoRun(ctx context.Context, runID, message string) (domain.AutoRunSteer, domain.AutoRunDetail, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -144,9 +150,8 @@ func (s *Service) SteerAutoRun(ctx context.Context, runID, message string) (doma
 	return st, refreshed, nil
 }
 
-// ResumeAutoRun resumes a failed or canceled AutoRun from its last incomplete
-// stage while preserving its existing git worktree, branch, and passed stages.
-// Optionally switches to a different runner and/or injects user guidance.
+// ResumeAutoRun 将已失败或已取消的 AutoRun 重新入队，从首个未完成阶段断点续跑，
+// 同时保留既有 Git Worktree、分支改动与已通过步骤；若切换了 Runner，必须清空原 CLISessionID 以免跨驱动会话不兼容。
 func (s *Service) ResumeAutoRun(ctx context.Context, runID string, in ResumeAutoRunInput) (domain.AutoRunDetail, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -188,8 +193,9 @@ func (s *Service) ResumeAutoRun(ctx context.Context, runID string, in ResumeAuto
 		if switchedRunner {
 			r.RunnerID = newRunnerID
 			r.ActiveRunnerID = newRunnerID
-			r.CLISessionID = "" // different CLI runner cannot share native session ID
+			r.CLISessionID = "" // 不同 CLI 执行器的原生会话 ID 互不兼容，切换后必须开启新会话
 		}
+		// 断点续跑显式由用户触发，若原重试预算已耗尽需顺延 1 次额度，确保调度器与执行循环允许再次运行。
 		if r.MaxAttempts <= r.AttemptCount {
 			r.MaxAttempts = r.AttemptCount + 1
 		}
@@ -222,8 +228,8 @@ func (s *Service) ResumeAutoRun(ctx context.Context, runID string, in ResumeAuto
 	return store.GetAutoRunDetail(ctx, runID)
 }
 
-// buildRunnerCandidateChain resolves [primary, ...enabled unique fallbacks]
-// for local failover when quota/auth failures occur.
+// buildRunnerCandidateChain 构建主执行器及其已启用、同执行模式的去重备用链，
+// 供额度耗尽或认证失败时自动 Failover。
 func (s *Service) buildRunnerCandidateChain(ctx context.Context, store *storage.Store, primary domain.AgentRunner) []domain.AgentRunner {
 	chain := []domain.AgentRunner{primary}
 	seen := map[string]bool{primary.ID: true}
@@ -242,9 +248,8 @@ func (s *Service) buildRunnerCandidateChain(ctx context.Context, store *storage.
 	return chain
 }
 
-// loadRunResumeCheckpoint inspects both answered decisions and existing stage
-// records so both waiting_input resumes AND failed-step retries/resumes skip
-// already-passed steps cleanly and carry forward prior progress summaries.
+// loadRunResumeCheckpoint 综合已答复的挂起决策、已完成阶段记录与待消费的实时 Steer 指令，
+// 计算断点续跑的起始序号并拼装前序上下文摘要，保证恢复后跳过已通过步骤且立即响应最新插话。
 func (s *Service) loadRunResumeCheckpoint(ctx context.Context, store *storage.Store, runID string) (int, string, []domain.AutoRunDecision) {
 	resumeSeq, resumeTranscript, resolvedDecisions := s.loadRunResumeState(ctx, runID)
 
@@ -289,9 +294,8 @@ func (s *Service) loadRunResumeCheckpoint(ctx context.Context, store *storage.St
 	return resumeSeq, resumeTranscript, resolvedDecisions
 }
 
-// RecoverInterruptedAutoRuns scans local_runner runs left in running/claimed
-// state on server startup (whose child process died with the previous server)
-// and safely re-queues them for checkpoint resume or marks them recoverable.
+// RecoverInterruptedAutoRuns 在服务启动时扫描因上次进程退出遗留在 running/claimed 状态的本机任务：
+// 立即释放其可能残留的环境锁，未耗尽重试次数者自动重新入队断点续跑，已耗尽者置为可手动续跑的 failed 态。
 func (s *Service) RecoverInterruptedAutoRuns(ctx context.Context) int {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -350,7 +354,8 @@ func (s *Service) RecoverInterruptedAutoRuns(ctx context.Context) int {
 	return recovered
 }
 
-// handleDependentRunsOnFinish updates any queued runs that depend on finishedRun.
+// handleDependentRunsOnFinish 在上游任务到达终态后，同步更新所属定时编排的最近状态，
+// 并按 TriggerOn 契约（succeeded 含 needs_review；completed 排除 canceled）放行或自动取消下游依赖任务。
 func (s *Service) handleDependentRunsOnFinish(ctx context.Context, store *storage.Store, finishedRun domain.AutoRun) {
 	if strings.TrimSpace(finishedRun.ScheduleID) != "" {
 		_, _ = store.UpdateAutoRunSchedule(ctx, finishedRun.ScheduleID, func(sc *domain.AutoRunSchedule) error {
@@ -427,6 +432,7 @@ func isParentDependencySatisfied(ctx context.Context, store *storage.Store, r do
 
 // --- Recurring Cron Schedules (Autopilot) ---
 
+// ListAutoRunSchedules 返回全部已配置的周期性 Cron 自动执行编排列表。
 func (s *Service) ListAutoRunSchedules(ctx context.Context) ([]domain.AutoRunSchedule, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -435,6 +441,7 @@ func (s *Service) ListAutoRunSchedules(ctx context.Context) ([]domain.AutoRunSch
 	return store.ListAutoRunSchedules(ctx)
 }
 
+// CreateAutoRunSchedule 校验标准 5 段 Cron 表达式与关联任务，创建周期性自动执行编排（默认防重叠 skip_if_running）。
 func (s *Service) CreateAutoRunSchedule(ctx context.Context, in AutoRunScheduleInput) (domain.AutoRunSchedule, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -474,6 +481,7 @@ func (s *Service) CreateAutoRunSchedule(ctx context.Context, in AutoRunScheduleI
 	})
 }
 
+// UpdateAutoRunSchedule 按局部更新语义修改指定周期性自动执行编排配置。
 func (s *Service) UpdateAutoRunSchedule(ctx context.Context, id string, in AutoRunScheduleInput) (domain.AutoRunSchedule, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -523,6 +531,7 @@ func (s *Service) UpdateAutoRunSchedule(ctx context.Context, id string, in AutoR
 	})
 }
 
+// DeleteAutoRunSchedule 删除指定的周期性自动执行编排（不影响已生成的历史运行记录）。
 func (s *Service) DeleteAutoRunSchedule(ctx context.Context, id string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -531,6 +540,8 @@ func (s *Service) DeleteAutoRunSchedule(ctx context.Context, id string) error {
 	return store.DeleteAutoRunSchedule(ctx, strings.TrimSpace(id))
 }
 
+// TriggerAutoRunSchedule 根据定时编排模板创建并入队一次新的 AutoRun；
+// 当来源为 cron 且 OverlapPolicy 非 allow 时，若该编排仍有活跃运行实例则跳过本次触发以防止任务堆积。
 func (s *Service) TriggerAutoRunSchedule(ctx context.Context, scheduleID, triggerSource string) (domain.AutoRunDetail, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -583,6 +594,8 @@ func (s *Service) TriggerAutoRunSchedule(ctx context.Context, scheduleID, trigge
 	return detail, nil
 }
 
+// EvaluateAutoRunSchedules 在后台 Cron Tick 中评估所有启用的自动执行编排，
+// 借助 "cron-autorun:<scheduleID>:<slotKey>" 去重键确保同一分钟窗口内至多触发一次。
 func (s *Service) EvaluateAutoRunSchedules(ctx context.Context, now time.Time, slotKey string) {
 	store, cfg, err := s.requireStore()
 	if err != nil || !cfg.Components.Runner.Enabled {

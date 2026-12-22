@@ -1,3 +1,7 @@
+// 文件职责：装配并执行机器人对话中的任务更新/删除、进展删除、仓库绑定、提交核对与外部工单/MR 关联工具。
+// 关键不变量：写操作受 allowWrite 门控；不可逆删除操作（delete_task / delete_task_progress）必须生成预览并走 C# 两阶段确认，
+// 关联实体命中多条时返回消歧候选，不静默操作首个结果。
+
 package core
 
 import (
@@ -10,6 +14,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+// buildBotTaskAndIssueTools 按外部工单/代码托管连接启用状态与写权限动态装配任务及工单工具定义。
 func buildBotTaskAndIssueTools(hasIssueTracker, hasCodeHost, allowWrite bool) []components.ToolDefinition {
 	tools := make([]components.ToolDefinition, 0, 10)
 
@@ -169,6 +174,7 @@ func buildBotTaskAndIssueTools(hasIssueTracker, hasCodeHost, allowWrite bool) []
 	return tools
 }
 
+// executeBotTaskAndIssueTool 分发执行任务属性维护、提交关联、外部工单详情与远端链接同步工具。
 func (s *Service) executeBotTaskAndIssueTool(
 	ctx context.Context,
 	store *storage.Store,
@@ -458,6 +464,7 @@ func (s *Service) executeBotTaskAndIssueTool(
 			return taskCandidatesJSON(args.str("task_id"), cands), true
 		}
 		action := strings.ToLower(args.str("action"))
+		// task_commits 中仅 candidates 属于只读扫描，其余 bind/unbind/reconcile 均需写权限校验。
 		if action != "candidates" && !allowWrite {
 			return toolErrJSON(fmt.Errorf("当前机器人未开启写入权限")), true
 		}

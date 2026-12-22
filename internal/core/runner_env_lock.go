@@ -1,3 +1,7 @@
+// 文件职责：实现自主执行步骤级共享环境互斥锁（EnvLock）的 FIFO 排队、可重入获取与异常释放机制。
+// 关键不变量：锁归属状态持久化在 SQLite（支持跨重启检测与清理），等待队列维护在进程内按 FIFO 唤醒，
+// 同一 runID 在断点续跑或决策恢复时允许重入已持有的环境锁。
+
 package core
 
 import (
@@ -11,6 +15,8 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+// envLockWaiterEntry 表示正在等待某个环境锁的单个运行排队节点。
+// notify 使用容量为 1 的缓冲通道，保证锁释放时的非阻塞唤醒信号不会丢失。
 type envLockWaiterEntry struct {
 	runID     string
 	stage     string
@@ -18,6 +24,7 @@ type envLockWaiterEntry struct {
 	notify    chan struct{}
 }
 
+// envLockCoordinator 维护按 envKey 分组的进程内 FIFO 等待队列，防止多任务抢锁时出现饥饿。
 type envLockCoordinator struct {
 	mu      sync.Mutex
 	waiters map[string][]*envLockWaiterEntry
@@ -45,6 +52,8 @@ func (c *envLockCoordinator) signalHeadLocked(key string) {
 	}
 }
 
+// removeWaiterLocked 将指定等待节点移出队列；若移除的是队首，必须接力唤醒新的队首，
+// 防止因队首取消/报错导致后续排队任务永久阻塞。
 func (c *envLockCoordinator) removeWaiterLocked(key string, entry *envLockWaiterEntry) {
 	q := c.waiters[key]
 	if len(q) == 0 {
@@ -67,10 +76,11 @@ func (c *envLockCoordinator) removeWaiterLocked(key string, entry *envLockWaiter
 	}
 }
 
-// AcquireEnvLock acquires an exclusive step-level lock for envKey in FIFO order.
-// Re-entering with the same runID succeeds immediately (e.g. after waiting_input resume).
-// Waiting respects ctx cancellation and returns total waited duration so callers can
-// exclude wait time from step execution timeout budgets.
+// AcquireEnvLock 按 FIFO 顺序为指定 envKey 获取步骤级独占环境锁。
+// 契约要点：
+//   - 同一 runID 重复申请时允许重入并立即成功（适配 waiting_input 恢复或同运行多步复用）；
+//   - 等待过程响应 ctx 取消，并通过 2s 兜底轮询感知外部强制释放或陈旧锁清理；
+//   - 返回累计等待耗时，供调用方从步骤执行超时预算中扣除排队时间。
 func (s *Service) AcquireEnvLock(
 	ctx context.Context,
 	envKey, runID, stage string,
@@ -168,6 +178,7 @@ func (s *Service) AcquireEnvLock(
 	}
 }
 
+// ReleaseEnvLock 释放指定 runID 持有的单个环境锁，并在实际释放后唤醒该锁的下一个 FIFO 队首等待者。
 func (s *Service) ReleaseEnvLock(ctx context.Context, envKey, runID string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -190,6 +201,7 @@ func (s *Service) ReleaseEnvLock(ctx context.Context, envKey, runID string) erro
 	return nil
 }
 
+// ReleaseEnvLocksByRun 在运行终结、取消或重启恢复时一次性释放该 runID 名下全部环境锁并唤醒队列。
 func (s *Service) ReleaseEnvLocksByRun(ctx context.Context, runID string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -210,6 +222,7 @@ func (s *Service) ReleaseEnvLocksByRun(ctx context.Context, runID string) error 
 	return nil
 }
 
+// ForceReleaseEnvLock 供运维人工强制解除卡死的环境锁（不校验持有者 runID），并立即唤醒后续等待者。
 func (s *Service) ForceReleaseEnvLock(ctx context.Context, envKey string) (bool, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -230,6 +243,7 @@ func (s *Service) ForceReleaseEnvLock(ctx context.Context, envKey string) (bool,
 	return released, nil
 }
 
+// ListEnvLocks 查询当前全部持久化环境锁，并合并进程内 FIFO 等待队列快照供可观测性展示。
 func (s *Service) ListEnvLocks(ctx context.Context) ([]domain.EnvLockRecord, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -258,6 +272,8 @@ func (s *Service) ListEnvLocks(ctx context.Context) ([]domain.EnvLockRecord, err
 	return locks, nil
 }
 
+// CleanupStaleEnvLocks 清理持有者已不在运行态的孤立环境锁（通常在服务启动时调用），
+// 并广播唤醒所有活跃等待队列以解除潜在死等。
 func (s *Service) CleanupStaleEnvLocks(ctx context.Context) int {
 	store, _, err := s.requireStore()
 	if err != nil {

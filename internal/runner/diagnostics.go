@@ -1,3 +1,6 @@
+// diagnostics.go 提供 L2 AgentRunner 驱动的健康检查、运行前预检（Preflight）与一键修复能力。
+// 覆盖 Codex CLI 沙箱网络策略诊断以及本地无头 Playwright MCP 浏览器自动化环境配置，
+// 属于通用驱动适配原语，不包含任何个人或组织特化规则。
 package runner
 
 import (
@@ -13,14 +16,14 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
+// 预置的 Codex CLI 沙箱命令模板，按权限由窄到宽分为仅工作区、工作区+出站网络、完全宿主机访问三档。
 const (
 	CodexCmdWorkspaceOnly = `codex exec --sandbox workspace-write -c approval_policy=never -C {worktree} "{prompt}"`
 	CodexCmdWorkspaceNet  = `codex exec --sandbox workspace-write -c approval_policy=never -c sandbox_workspace_write.network_access=true -C {worktree} "{prompt}"`
 	CodexCmdFullAccess    = `codex exec --sandbox danger-full-access -c approval_policy=never -C {worktree} "{prompt}"`
 )
 
-// DriverCheckItem represents a single diagnostic or preflight check produced by
-// an L2 AgentRunner driver adapter.
+// DriverCheckItem 表示 L2 AgentRunner 驱动适配器产出的单条健康诊断或运行前预检项。
 type DriverCheckItem struct {
 	ID        string `json:"id"`
 	Label     string `json:"label"`
@@ -30,7 +33,7 @@ type DriverCheckItem struct {
 	FixLabel  string `json:"fix_label,omitempty"`
 }
 
-// FirstCommandToken extracts the executable token from a runner command template.
+// FirstCommandToken 提取执行器命令模板的首个可执行文件 Token（自动去除首尾引号）。
 func FirstCommandToken(tpl string) string {
 	s := strings.TrimSpace(tpl)
 	if s == "" {
@@ -43,7 +46,7 @@ func FirstCommandToken(tpl string) string {
 	return strings.Trim(fields[0], `"'`)
 }
 
-// DefaultCLIBinary returns the default binary name for known L2 CLI runner drivers.
+// DefaultCLIBinary 返回已知 L2 CLI 驱动对应的默认二进制命令名。
 func DefaultCLIBinary(driver string) string {
 	switch strings.ToLower(strings.TrimSpace(driver)) {
 	case "codex_cli":
@@ -111,8 +114,7 @@ func inspectLocalHeadlessPlaywright() (hasBrowser bool, hasMCPBin bool, configur
 	return hasBrowser, hasMCPBin, configuredInCodex, browserName
 }
 
-// CheckDriverHealth runs driver-specific sandbox and headless browser checks
-// for a registered AgentRunner.
+// CheckDriverHealth 对已注册的 AgentRunner 执行驱动级沙箱策略与无头浏览器就绪度检查。
 func CheckDriverHealth(ag domain.AgentRunner) []DriverCheckItem {
 	if !isCodexRunner(ag) {
 		return nil
@@ -184,8 +186,7 @@ func CheckDriverHealth(ag domain.AgentRunner) []DriverCheckItem {
 	return out
 }
 
-// PreflightDriverBrowser checks driver-specific headless browser prerequisites
-// when a workflow run intent involves browser automation or screenshots.
+// PreflightDriverBrowser 在工作流意图涉及页面操作或截图时，检查本地驱动的无头浏览器与权限前置条件。
 func PreflightDriverBrowser(ag domain.AgentRunner) []DriverCheckItem {
 	if ag.ExecutionMode != "local_runner" || !isCodexRunner(ag) {
 		return nil
@@ -222,8 +223,8 @@ func PreflightDriverBrowser(ag domain.AgentRunner) []DriverCheckItem {
 	return out
 }
 
-// ApplyDriverFix executes a driver-specific remediation action.
-// If newCommandTemplate is non-empty, the caller should persist it on the runner.
+// ApplyDriverFix 执行驱动诊断项对应的一键修复动作（切换沙箱权限模板或安装无头 Playwright MCP）。
+// 当返回的 newCommandTemplate 非空时，调用方需将其持久化回 AgentRunner 配置。
 func ApplyDriverFix(ctx context.Context, ag domain.AgentRunner, action string) (newCommandTemplate string, handled bool, err error) {
 	switch strings.TrimSpace(action) {
 	case "enable_network":

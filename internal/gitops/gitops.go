@@ -1,7 +1,10 @@
-// Package gitops implements pure-Go Git workspace repository discovery,
-// status inspection, branch validation, and safe preview/execute branch operations.
-// It is shared between lagrangian-server (local execution) and lagrangian-agent
-// (remote workstation sync and queued branch job execution).
+// Package gitops 实现纯 Go 封装的 Git 工作区仓库发现、状态巡检、分支名安全校验
+// 以及 Safe Git 预览/执行分支操作，由 lagrangian-server（本地执行）与 lagrangian-agent（远端工作站）共用。
+// Safe Git 核心安全原则：
+// 1. 严禁强制推送（force push）与破坏性 reset/clean，所有推送均使用普通 `push -u`；
+// 2. 切换或新建分支前强制检查工作区干净（ensureCleanWorktree），存在未提交改动立即中止，绝不覆盖用户本地修改；
+// 3. 严格校验分支与引用名（ValidateRefName），防止 `-` 前缀参数注入及非法 Git 引用序列；
+// 4. 所有 Git 子进程注入 `GIT_TERMINAL_PROMPT=0` 并附超时控制，杜绝守护进程因等待交互式密码而卡死。
 package gitops
 
 import (
@@ -22,7 +25,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
-// DefaultExcludes are skipped when scanning workspace directories for Git repositories.
+// DefaultExcludes 定义扫描工作区 Git 仓库时默认跳过的高噪/构建产物目录。
 var DefaultExcludes = []string{
 	".git",
 	"node_modules",
@@ -37,6 +40,7 @@ var DefaultExcludes = []string{
 	"__pycache__",
 }
 
+// DiscoveredRepo 表示扫描目录树发现的单个 Git 仓库定位信息（已做符号链接归一化去重）。
 type DiscoveredRepo struct {
 	RootPath string
 	RepoPath string
@@ -60,8 +64,8 @@ func expandHome(p string) string {
 	return p
 }
 
-// DiscoverRepositories walks the given workspace roots up to maxDepth and returns
-// all discovered Git repositories (supporting both normal .git directories and worktree .git files).
+// DiscoverRepositories 在给定根目录集合下按最大递归深度（收敛至 1..10）发现全部 Git 仓库，
+// 同时兼容常规 `.git` 目录与 Git Worktree 的 `.git` 指针文件，并跳过隐藏目录及排除列表。
 func DiscoverRepositories(roots []string, maxDepth int, exclude []string) []DiscoveredRepo {
 	if maxDepth <= 0 {
 		maxDepth = 5
@@ -161,7 +165,7 @@ func pathDepth(p string) int {
 	return strings.Count(p, string(os.PathSeparator))
 }
 
-// ScanWorkspace inspects all repositories discovered under roots concurrently.
+// ScanWorkspace 发现并并发（并发上限 8）巡检 roots 下的全部 Git 仓库状态快照。
 func ScanWorkspace(ctx context.Context, workstationID string, roots []string, maxDepth int, exclude []string) []domain.WorkspaceRepo {
 	discovered := DiscoverRepositories(roots, maxDepth, exclude)
 	if len(discovered) == 0 {
@@ -187,6 +191,7 @@ func ScanWorkspace(ctx context.Context, workstationID string, roots []string, ma
 	return results
 }
 
+// runGit 在 repoPath 上执行单条非交互式 Git 命令（禁用终端凭据提示并强制超时保护）。
 func runGit(ctx context.Context, repoPath string, timeout time.Duration, args ...string) (string, string, error) {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
@@ -203,8 +208,8 @@ func runGit(ctx context.Context, repoPath string, timeout time.Duration, args ..
 	return strings.TrimRight(stdout.String(), "\r\n"), strings.TrimSpace(stderr.String()), err
 }
 
-// InspectRepository reads the current Git branch, working tree status, ahead/behind,
-// latest commit metadata, remote URL, and local/remote branch lists for one repository.
+// InspectRepository 读取单个仓库的当前分支（兼容未提交的 unborn HEAD 与 detached HEAD）、
+// 脏文件计数、上游领先/落后提交数、最新提交元信息、origin 地址及本地/远端分支列表。
 func InspectRepository(ctx context.Context, workstationID, repoPath, relPath string) domain.WorkspaceRepo {
 	now := time.Now().UTC()
 	name := filepath.Base(strings.TrimSpace(repoPath))
@@ -316,7 +321,7 @@ func InspectRepository(ctx context.Context, workstationID, repoPath, relPath str
 	return repo
 }
 
-// ValidateRefName checks a Git branch or ref name for safety against option injection and illegal characters.
+// ValidateRefName 校验 Git 分支/引用名合法性，拦截前导 `-` 引发的 CLI 选项注入及非法 Git 引用字符。
 func ValidateRefName(name string) error {
 	n := strings.TrimSpace(name)
 	if n == "" {
@@ -336,7 +341,8 @@ func ValidateRefName(name string) error {
 	return nil
 }
 
-// PlanBranchAction builds deterministic preview command lines and description for a branch job.
+// PlanBranchAction 根据操作类型生成确定性的 Safe Git 预览命令清单与可读说明，
+// 供用户二次确认后再真正落盘执行（不含任何强推或破坏性命令）。
 func PlanBranchAction(op, repoPath, repoName string, params domain.BranchActionParams, localBranches []string) (commands []string, description string, err error) {
 	op = strings.TrimSpace(op)
 	localSet := map[string]bool{}
@@ -424,6 +430,7 @@ func PlanBranchAction(op, repoPath, repoName string, params domain.BranchActionP
 	}
 }
 
+// ensureCleanWorktree 是 Safe Git 切分支前的前置红线检查：若工作区存在未提交改动则直接中止，防止丢失修改。
 func ensureCleanWorktree(ctx context.Context, repoPath string) error {
 	porcelain, stderr, err := runGit(ctx, repoPath, 10*time.Second, "status", "--porcelain=v1")
 	if err != nil {
@@ -438,8 +445,8 @@ func ensureCleanWorktree(ctx context.Context, repoPath string) error {
 	return nil
 }
 
-// ExecuteBranchJob runs a confirmed BranchActionJob directly against local Git repositories
-// and returns combined command output plus refreshed WorkspaceRepo snapshots.
+// ExecuteBranchJob 在本地 Git 仓库执行已确认的 Safe Git 分支作业（fetch / 切分支 / 建分支 / 批量切齐任务仓库），
+// 每次切分支前强制校验工作区干净，且推送仅采用普通 `push -u`（严禁强推），返回合并日志与刷新后的仓库快照。
 func ExecuteBranchJob(ctx context.Context, job domain.BranchActionJob) (string, []domain.WorkspaceRepo, error) {
 	var logs []string
 	var updated []domain.WorkspaceRepo

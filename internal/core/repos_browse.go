@@ -1,3 +1,7 @@
+// 本文件实现代码仓库只读目录树浏览与文件内容读取，透明适配本地 Worktree 文件系统、
+// Git 历史对象只读查询（git ls-tree / git show）与远端 CodeHost API 三种来源。
+// 关键不变量：所有路径与 Git Ref 入参均须经过防路径穿越、禁访 .git 与防参数注入校验，
+// 文件读取强制受 maxBytes 上限截断且绝不修改目标仓库工作区状态。
 package core
 
 import (
@@ -17,6 +21,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+// RepoTreeEntry 描述代码仓库单个目录或文件节点的基本信息。
 type RepoTreeEntry struct {
 	Name string `json:"name"`
 	Path string `json:"path"`
@@ -24,6 +29,7 @@ type RepoTreeEntry struct {
 	Size int64  `json:"size,omitempty"`
 }
 
+// RepoTreeResult 封装仓库指定引用与相对目录路径下的已排序目录树条目列表。
 type RepoTreeResult struct {
 	RepoID     string          `json:"repo_id"`
 	RepoName   string          `json:"repo_name"`
@@ -33,6 +39,8 @@ type RepoTreeResult struct {
 	Entries    []RepoTreeEntry `json:"entries"`
 }
 
+// RepoFileResult 封装仓库单个只读文件的内容、MIME 类型、二进制/图片标记与截断状态；
+// 图片或二进制文件仅填充 RawBytes，文本文件额外填充 Content 与 TotalLines。
 type RepoFileResult struct {
 	RepoID     string `json:"repo_id"`
 	RepoName   string `json:"repo_name"`
@@ -49,6 +57,7 @@ type RepoFileResult struct {
 	SizeBytes  int    `json:"size_bytes"`
 }
 
+// cleanBrowseRelPath 规范化仓库内相对路径并强制阻断 NUL 字节、绝对路径、.. 路径穿越及 .git 内部目录访问。
 func cleanBrowseRelPath(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" || s == "." || s == "/" {
@@ -76,6 +85,7 @@ func cleanBrowseRelPath(raw string) (string, error) {
 	return cleaned, nil
 }
 
+// sanitizeGitRefArg 过滤非法字符并禁止以 "-" 开头，防止向 `git ls-tree` / `git show` 注入命令行选项。
 func sanitizeGitRefArg(ref string) (string, error) {
 	r := strings.TrimSpace(ref)
 	if r == "" {
@@ -121,6 +131,10 @@ func parseRemoteProjectSlug(rawURL string) string {
 	return ""
 }
 
+// resolveRepoForBrowse 按优先级解析仓库的只读浏览后端：
+// 1. remote_host 仓库直接走其绑定 CodeHost API；
+// 2. 本地磁盘目录存在时走服务端本地读取；
+// 3. 远端工作站仓库磁盘不在本机时，依次回退匹配其关联连接、RemoteURL 同主机连接或同名 remote_host 副本。
 func (s *Service) resolveRepoForBrowse(ctx context.Context, store *storage.Store, repoID string) (domain.WorkspaceRepo, *domain.IntegrationConnection, string, bool, error) {
 	id := strings.TrimSpace(repoID)
 	if id == "" {
@@ -205,6 +219,8 @@ func (s *Service) resolveRepoForBrowse(ctx context.Context, store *storage.Store
 	return wr, nil, "", false, fmt.Errorf("%w: 该仓库位于远端工作站且未关联可用的代码托管连接，服务端无法直接读取其目录", ErrValidation)
 }
 
+// ListRepoTree 只读列出仓库在指定分支/引用与相对目录下的条目（目录在前、名称升序）。
+// 本地仓库浏览当前检出分支时直读磁盘以反映未提交文件；浏览其他分支时调用 `git ls-tree` 避免切换 Worktree。
 func (s *Service) ListRepoTree(ctx context.Context, repoID, ref, dirPath string) (RepoTreeResult, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -226,6 +242,7 @@ func (s *Service) ListRepoTree(ctx context.Context, repoID, ref, dirPath string)
 
 	var entries []RepoTreeEntry
 	if useLocal {
+		// 仅当未指定 ref 或 ref 恰好为当前检出分支时直读 Worktree 文件系统；其余引用走 git ls-tree 保持只读零切换。
 		useWorktreeFS := safeRef == "" || (wr.Branch != "" && safeRef == wr.Branch)
 		if useWorktreeFS {
 			targetDir := wr.RepoPath
@@ -328,6 +345,8 @@ func (s *Service) ListRepoTree(ctx context.Context, repoID, ref, dirPath string)
 	}, nil
 }
 
+// ReadRepoFile 只读读取仓库指定分支/引用下的单个文件（默认上限 256 KiB，超出自动截断），
+// 自动判定图片与二进制类型，并对本地 Worktree 读取执行安全根目录边界校验。
 func (s *Service) ReadRepoFile(ctx context.Context, repoID, ref, filePath string, maxBytes int64) (RepoFileResult, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -356,6 +375,7 @@ func (s *Service) ReadRepoFile(ctx context.Context, repoID, ref, filePath string
 	var buf []byte
 	var truncated bool
 	if useLocal {
+		// 与 ListRepoTree 一致：当前检出分支直读磁盘（经 resolveWithinSafeRoot 防符号链接越界），其余引用走 git show。
 		useWorktreeFS := safeRef == "" || (wr.Branch != "" && safeRef == wr.Branch)
 		if useWorktreeFS {
 			absFile, _, ok := resolveWithinSafeRoot(wr.RepoPath, cleanFile)

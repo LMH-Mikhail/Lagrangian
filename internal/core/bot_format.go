@@ -1,3 +1,6 @@
+// 文件职责：将自主执行结果、单条待决策提问与静默时段决策汇总渲染为适配即时通讯渠道的 Markdown 卡片。
+// 关键不变量：所有外发正文在缺失可见标题时自动补齐三级标题，并对超长错误/审校文本做按 rune 截断防超限。
+
 package core
 
 import (
@@ -46,8 +49,8 @@ func runTemplateDisplayName(run domain.AutoRun) string {
 	return "任务专属流程"
 }
 
-// formatAutoRunNotificationMD builds a structured, WeCom-friendly Markdown card
-// for autonomous run completion / review / circuit-break notifications.
+// formatAutoRunNotificationMD 将自主执行终态（通过 / 待复核 / 熔断）渲染为结构化 Markdown 通知卡片，
+// 按单仓/多仓/多分支结构汇总代码产出，并过滤无实际意义的默认审校占位提示。
 func formatAutoRunNotificationMD(run domain.AutoRun, fin time.Time) (string, string) {
 	icon := "✅"
 	heading := "自动执行完成"
@@ -164,8 +167,7 @@ func formatAutoRunNotificationMD(run domain.AutoRun, fin time.Time) (string, str
 	return notifyTitle, strings.TrimSpace(b.String())
 }
 
-// formatSingleDecisionMD builds a structured WeCom Markdown card for a single
-// human-in-the-loop workflow decision request.
+// formatSingleDecisionMD 将单条挂起工作流的人工决策请求渲染为 Markdown 卡片，附带短编号回复指引。
 func formatSingleDecisionMD(run domain.AutoRun, dec domain.AutoRunDecision) (string, string) {
 	title := runDisplayTitle(run)
 	notifyTitle := fmt.Sprintf("🔔 待人工决策 [%s] · %s", dec.ShortCode, title)
@@ -193,8 +195,7 @@ func formatSingleDecisionMD(run domain.AutoRun, dec domain.AutoRunDecision) (str
 	return notifyTitle, strings.TrimSpace(b.String())
 }
 
-// formatDeferredDecisionDigestMD builds a consolidated WeCom Markdown card for
-// decisions deferred during quiet hours.
+// formatDeferredDecisionDigestMD 将夜间静默时段内留存的多条挂起决策合并渲染为一条汇总通知卡片。
 func formatDeferredDecisionDigestMD(deferred []domain.AutoRunDecision) (string, string) {
 	notifyTitle := fmt.Sprintf("🔔 待决策问题汇总（共 %d 项）", len(deferred))
 
@@ -220,8 +221,8 @@ func formatDeferredDecisionDigestMD(deferred []domain.AutoRunDecision) (string, 
 	return notifyTitle, strings.TrimSpace(b.String())
 }
 
-// ensureBotMessageHeader guarantees no outbound Markdown message is ever sent
-// without a visible heading when a title is available.
+// ensureBotMessageHeader 保证所有外发机器人 Markdown 消息在存在 title 时均带有显式顶部标题，
+// 避免部分渠道渲染纯列表或正文时丢失上下文主题。
 func ensureBotMessageHeader(title, contentMD string) string {
 	trimmed := strings.TrimSpace(contentMD)
 	t := strings.TrimSpace(title)

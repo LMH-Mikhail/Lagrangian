@@ -1,3 +1,7 @@
+// 文件职责：安全解析自主执行产出物与截图文件路径，并在 Worktree 清理前归档持久化产物。
+// 关键不变量：所有路径访问均经过词法边界与 Symlink 解析双重校验，严格限制在当前运行的 Worktree 或归档目录内，
+// 防止路径穿越读取宿主机任意文件。
+
 package core
 
 import (
@@ -16,6 +20,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+// ResolvedRunFile 表示经安全沙箱校验后的运行产出文件或目录解析结果。
 type ResolvedRunFile struct {
 	AbsPath  string
 	RelPath  string
@@ -95,6 +100,8 @@ func resolveWithinSafeRoot(rootDir, candidate string) (absFile string, relPath s
 	return abs, rel, true
 }
 
+// resolveWithinSafeRootEx 在 rootDir 沙箱内校验并解析候选路径：
+// 先校验词法相对路径，再对 root 与目标同时执行 EvalSymlinks 二次校验，防止软链接逃逸越界读取。
 func resolveWithinSafeRootEx(rootDir, candidate string) (absPath string, relPath string, isDir bool, ok bool) {
 	rootDir = strings.TrimSpace(rootDir)
 	if rootDir == "" {
@@ -120,7 +127,7 @@ func resolveWithinSafeRootEx(rootDir, candidate string) (absPath string, relPath
 		target = filepath.Join(rootAbs, filepath.Clean(candidate))
 	}
 
-	// Ensure candidate is lexically within rootAbs or rootReal before resolving symlinks
+	// 先在解析 Symlink 之前做词法边界校验，快速拦截含 ".." 的越界路径。
 	rel, err := filepath.Rel(rootAbs, target)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		rel2, err2 := filepath.Rel(rootReal, target)
@@ -149,9 +156,8 @@ func (s *Service) runArchiveDir(dataDir, runID string) string {
 	return filepath.Join(dataDir, "run-artifacts", strings.TrimSpace(runID))
 }
 
-// ResolveAutoRunFile safely resolves a file referenced in an AutoRun's report/output
-// strictly within that run's Worktree directory, its repo worktrees, or its persistent
-// run-artifacts archive directory (preserving screenshot viewing after worktree cleanup).
+// ResolveAutoRunFile 安全解析自主执行报告或日志中引用的文件路径（支持去除 #L 行号锚点）。
+// 优先在当前运行的活跃 Worktree 根目录下查找，若现场已清理则回退至 data/run-artifacts/<run_id>/ 持久化归档目录。
 func (s *Service) ResolveAutoRunFile(ctx context.Context, runID, rawPath string) (ResolvedRunFile, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -255,9 +261,8 @@ func (s *Service) ResolveAutoRunFile(ctx context.Context, runID, rawPath string)
 	return ResolvedRunFile{}, fmt.Errorf("%w: 文件不存在或超出当前运行工作区范围", storage.ErrNotFound)
 }
 
-// archiveRunArtifacts copies screenshots/artifacts from a run's worktree into
-// data/run-artifacts/<run_id>/ so visual verification images remain viewable
-// even after CleanupRunWorktree removes the temporary worktree.
+// archiveRunArtifacts 将运行产生的 artifacts/ 目录文件及报告引用的截图拷贝至持久化归档目录，
+// 确保 CleanupRunWorktree 删除临时 Worktree 后仍可回看验收截图与产物（受单文件 20MiB 与总数 50 个上限保护）。
 func (s *Service) archiveRunArtifacts(dataDir string, run domain.AutoRun) {
 	if strings.TrimSpace(dataDir) == "" || strings.TrimSpace(run.ID) == "" || strings.TrimSpace(run.WorktreePath) == "" {
 		return

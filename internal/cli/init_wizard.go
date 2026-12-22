@@ -1,6 +1,5 @@
-// Package cli implements the interactive terminal setup wizard for Lagrangian.
-// Running configuration inside the terminal avoids exposing an unauthenticated
-// web setup page on Linux/remote servers and works cleanly over SSH.
+// Package cli 实现 Lagrangian 的终端交互式初始化向导与访问令牌管理命令。
+// 将首次配置收敛在本地终端（TTY）完成，避免在公网/Linux 服务器暴露未鉴权的 Web 初始化页面，并天然适配 SSH 运维场景。
 package cli
 
 import (
@@ -17,11 +16,11 @@ import (
 	"github.com/mattn/go-isatty"
 )
 
+// ErrCanceled 表示用户在确认预览阶段主动取消初始化向导。
 var ErrCanceled = errors.New("setup canceled by user")
 
-// IsInteractive reports whether f is attached to a real terminal (TTY).
-// Note: /dev/null is also a character device on Unix, so os.ModeCharDevice alone
-// is insufficient; isatty accurately detects interactive terminals across OSes.
+// IsInteractive 判断文件句柄 f 是否挂载在真实交互终端（TTY）上。
+// Unix 下 /dev/null 同样属于字符设备，不能仅靠 os.ModeCharDevice 判定，需借助 isatty 精确检测。
 func IsInteractive(f *os.File) bool {
 	if f == nil {
 		return false
@@ -29,8 +28,8 @@ func IsInteractive(f *os.File) bool {
 	return isatty.IsTerminal(f.Fd()) || isatty.IsCygwinTerminal(f.Fd())
 }
 
-// RunInitWizard guides the user step by step in the terminal to create or
-// overwrite config.yaml and store credentials safely in the platform secret store.
+// RunInitWizard 引导用户在终端分 4 步完成部署模式、监听端口、数据目录与 Bearer Token 鉴权配置；
+// 配置文件已存在且未传 force 时拒绝覆盖；生成的凭据直接写入平台加密凭据库，零明文落盘。
 func RunInitWizard(svc *core.Service, in io.Reader, out io.Writer, force bool) (core.SetupInitResult, error) {
 	status := svc.SetupStatus()
 	if status.Initialized && !force {
@@ -134,7 +133,7 @@ func RunInitWizard(svc *core.Service, in io.Reader, out io.Writer, force bool) (
 	return res, nil
 }
 
-// PromptStartNow asks whether to launch the server immediately after first-run init.
+// PromptStartNow 在首次初始化完成后询问用户是否立即启动服务（默认回车为是）。
 func PromptStartNow(in io.Reader, out io.Writer) bool {
 	reader := bufio.NewReader(in)
 	ok, err := promptYesNo(reader, out, "是否立即启动 Lagrangian 服务", true)

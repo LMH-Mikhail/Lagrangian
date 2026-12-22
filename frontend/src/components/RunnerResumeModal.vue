@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * RunnerResumeModal — 自动执行断点续跑配置弹窗
+ *
+ * 契约边界：
+ * - Props：`open` 显隐、`detail` 中断执行详情（含阶段快照与失败分类）、`runners` 候选执行器列表、`busy` 提交态。
+ * - Emits：`close` 关闭弹窗；`submit` 携带 `run_id`、选定 `runner_id` 与可选补充排障提示交由父级触发续跑接口。
+ */
 import { computed, ref, watch } from 'vue'
 import type { AgentRunner, AutoRunDetail } from '../types/models'
 
@@ -23,6 +30,7 @@ const passedStages = computed(() =>
   (props.detail?.stages || []).filter((st) => st.status === 'passed' || st.status === 'skipped'),
 )
 
+// 定位首个未通过且未跳过的步骤作为续跑起点，与后端保留已完成阶段并从断点恢复的语义对齐
 const resumeStage = computed(() => {
   const stages = props.detail?.stages || []
   const firstIncomplete = stages.find((st) => st.status !== 'passed' && st.status !== 'skipped')
@@ -87,9 +95,11 @@ watch(
     const run = props.detail.run
     const currentId = run.active_runner_id || run.runner_id || ''
     if (failureInfo.value?.suggestSwitch) {
+      // 配额耗尽或登录失效时自动推荐备用执行器，且限定相同 execution_mode 以确保仍可访问原隔离 Worktree
       const alt = enabledRunners.value.find((r) => r.id !== currentId && r.execution_mode === run.execution_mode)
       runnerId.value = alt?.id || currentId || enabledRunners.value[0]?.id || ''
     } else {
+      // 瞬态异常或超时优先保留原执行器，最大化复用既有 CLI 会话上下文
       runnerId.value = currentId || enabledRunners.value[0]?.id || ''
     }
     guidance.value = ''

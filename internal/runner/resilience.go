@@ -1,3 +1,6 @@
+// resilience.go 实现执行异常分类、故障切换（Failover）判定与指数退避重试策略。
+// 将底层 CLI 报错与日志映射为确定性的错误类别，供调度器自动决定：
+// 切换备用 Runner（配额/凭据失效）或原地退避重试（网络抖动/静默卡死/进程中断）。
 package runner
 
 import (
@@ -6,23 +9,25 @@ import (
 	"time"
 )
 
+// 确定性执行失败类别常量，用于调度容错策略分流与前端状态徽章展示。
 const (
-	FailureQuotaExhausted    = "quota_exhausted"
-	FailureAuthExpired       = "auth_expired"
-	FailureInactivityTimeout = "inactivity_timeout"
-	FailureStepTimeout       = "step_timeout"
-	FailureNetworkError      = "network_error"
-	FailureInterrupted       = "interrupted"
-	FailureExecutionError    = "execution_error"
+	FailureQuotaExhausted    = "quota_exhausted"    // 上游模型配额耗尽或 429 限流
+	FailureAuthExpired       = "auth_expired"       // OAuth/API Key 凭据过期或未登录
+	FailureInactivityTimeout = "inactivity_timeout" // 静默看门狗判定子进程卡死超时
+	FailureStepTimeout       = "step_timeout"       // 单步或总执行预算超时
+	FailureNetworkError      = "network_error"      // 网络断连、上游 5xx 或网关超时
+	FailureInterrupted       = "interrupted"        // 服务端重启或外部信号中断，可断点恢复
+	FailureExecutionError    = "execution_error"    // 其余业务/命令类一般执行失败
 )
 
+// 哨兵错误：分别标识静默看门狗触发终止，以及用户主动下发 Steer 介入指令。
 var (
 	ErrInactivityTimeout = errors.New("inactivity_timeout")
 	ErrSteerRequested    = errors.New("steer_requested")
 )
 
-// ClassifyExecutionError maps raw CLI errors and captured output into a
-// deterministic failure category used for auto-failover, retry, and UI badges.
+// ClassifyExecutionError 根据原始报错信息与捕获输出做确定性故障分类，
+// 供自动切换备用 Runner、瞬态重试与前端诊断展示使用。
 func ClassifyExecutionError(errMsg, output string) string {
 	combined := strings.ToLower(strings.TrimSpace(errMsg + "\n" + output))
 	if combined == "" {
@@ -75,10 +80,12 @@ func ClassifyExecutionError(errMsg, output string) string {
 	return FailureExecutionError
 }
 
+// ShouldFailoverRunner 判断该失败类别是否应触发 Runner 级故障切换（仅限配额耗尽或凭据失效）。
 func ShouldFailoverRunner(category string) bool {
 	return category == FailureQuotaExhausted || category == FailureAuthExpired
 }
 
+// ShouldAutoRetry 判断该失败类别是否属于可原地自动重试的瞬态/可恢复异常。
 func ShouldAutoRetry(category string) bool {
 	switch category {
 	case FailureInactivityTimeout, FailureNetworkError, FailureStepTimeout, FailureInterrupted:
@@ -88,8 +95,7 @@ func ShouldAutoRetry(category string) bool {
 	}
 }
 
-// RetryBackoffDuration returns a bounded exponential backoff delay before
-// automatically retrying a transient execution failure.
+// RetryBackoffDuration 返回受上限约束的指数退避等待时长，防止瞬态网络或上游波动触发风暴重试。
 func RetryBackoffDuration(category string, attemptCount int) time.Duration {
 	if attemptCount < 1 {
 		attemptCount = 1
@@ -114,6 +120,7 @@ func RetryBackoffDuration(category string, attemptCount int) time.Duration {
 	}
 }
 
+// FailureCategoryLabel 返回失败类别对应的简明中文展示标签。
 func FailureCategoryLabel(cat string) string {
 	switch strings.TrimSpace(cat) {
 	case FailureQuotaExhausted:

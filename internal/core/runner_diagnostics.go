@@ -1,3 +1,6 @@
+// 文件职责：提供 AgentRunner 健康诊断、一键修复与自主执行提交前只读预检（Preflight）能力。
+// 关键不变量：健康检查与预检严格只读，不产生仓库或进程副作用；驱动专属检查与修复全部下沉至 L2 runner 适配层。
+
 package core
 
 import (
@@ -14,14 +17,17 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+// 透传 L2 runner 层的标准 Codex 命令模板常量，供上层配置与诊断统一引用。
 const (
 	CodexCmdWorkspaceOnly = runner.CodexCmdWorkspaceOnly
 	CodexCmdWorkspaceNet  = runner.CodexCmdWorkspaceNet
 	CodexCmdFullAccess    = runner.CodexCmdFullAccess
 )
 
+// RunnerCheckItem 为单条诊断或预检检查项（直接复用 L2 runner.DriverCheckItem 结构）。
 type RunnerCheckItem = runner.DriverCheckItem
 
+// RunnerHealthCheckResult 汇总单个 AgentRunner 的整体健康状态与分项检查明细。
 type RunnerHealthCheckResult struct {
 	RunnerID   string            `json:"runner_id"`
 	RunnerName string            `json:"runner_name"`
@@ -30,6 +36,7 @@ type RunnerHealthCheckResult struct {
 	Checks     []RunnerCheckItem `json:"checks"`
 }
 
+// RunPreflightInput 为提交自主执行前预检所需的运行意图与目标仓库上下文。
 type RunPreflightInput struct {
 	RunnerID      string                 `json:"runner_id"`
 	WorkspaceMode string                 `json:"workspace_mode"`
@@ -40,15 +47,15 @@ type RunPreflightInput struct {
 	Steps         []domain.WorkflowStep  `json:"steps"`
 }
 
+// RunPreflightResult 汇总自主执行提交前的只读预检结论，仅当无 error 级检查项时 Ready 为 true。
 type RunPreflightResult struct {
 	Ready    bool              `json:"ready"`
 	RunnerID string            `json:"runner_id,omitempty"`
 	Items    []RunnerCheckItem `json:"items"`
 }
 
-// CheckAgentRunnerHealth diagnoses a registered AgentRunner's CLI availability,
-// driver-specific runtime checks, remote node heartbeat, and (when probeModel=true)
-// live model/auth connectivity.
+// CheckAgentRunnerHealth 诊断指定 AgentRunner 的可执行环境、驱动专属依赖及远端工作节点心跳状态。
+// 当 probeModel=true 且为 local_runner 模式时，额外执行一次真实 CLI 探活以验证模型与账号登录态。
 func (s *Service) CheckAgentRunnerHealth(ctx context.Context, runnerID string, probeModel bool) (RunnerHealthCheckResult, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -182,8 +189,8 @@ func (s *Service) CheckAgentRunnerHealth(ctx context.Context, runnerID string, p
 	return res, nil
 }
 
-// FixAgentRunnerIssue executes an explicit user-confirmed one-click remediation
-// for a runner configuration or local headless browser dependency.
+// FixAgentRunnerIssue 执行用户显式触发的一键修复动作（由 L2 runner 驱动完成具体修复），
+// 必要时更新命令模板并自动复测健康状态返回最新诊断结果。
 func (s *Service) FixAgentRunnerIssue(ctx context.Context, runnerID, action string) (domain.AgentRunner, RunnerHealthCheckResult, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -222,8 +229,8 @@ func (s *Service) FixAgentRunnerIssue(ctx context.Context, runnerID, action stri
 	return ag, checkRes, nil
 }
 
-// PreflightAutoRun runs a fast, read-only pre-submission validation checking
-// runner availability, repository reachability/mirroring, and browser/bot hints.
+// PreflightAutoRun 执行提交前的快速只读预检，依次核查执行器可用性、目标仓库可达性/镜像就绪度，
+// 以及流程意图所需的无头浏览器与内置机器人通知提示。
 func (s *Service) PreflightAutoRun(ctx context.Context, in RunPreflightInput) (RunPreflightResult, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -270,7 +277,7 @@ func (s *Service) PreflightAutoRun(ctx context.Context, in RunPreflightInput) (R
 		if herr == nil {
 			for _, c := range hc.Checks {
 				if c.Status == "error" || c.Status == "warn" {
-					// Skip browser warning here; we evaluate browser need against actual flow intent below
+					// 此处跳过通用的无头浏览器告警，留待下文结合实际流程意图判断是否真的需要浏览器能力，减少误报。
 					if c.ID == "headless_browser" {
 						continue
 					}

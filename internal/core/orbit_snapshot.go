@@ -1,3 +1,7 @@
+// 本文件负责构建星轨视图（Orbit Visualization）四环全景快照，按任务（Ring 1）、
+// 外部跟踪工单（Ring 2）、代码仓库项目（Ring 3）与工作节点/组件（Ring 4）聚合节点与边。
+// 关键不变量：外部工单查询采用短 TTL 缓存与过期兜底（Stale Fallback）防上游阻塞，
+// 仓库跨来源合并时优先采信 remote_host 默认分支与人工 project_settings 覆盖值。
 package core
 
 import (
@@ -26,6 +30,8 @@ type orbitTrackedIssue struct {
 
 // --- Orbit Visualization Snapshot ---
 
+// OrbitSnapshot 汇总当前活跃任务、跟踪工单、代码仓库、工作节点与组件状态，
+// 生成星轨全景渲染所需的四环节点、拓扑关联边、产品线传播标签及全局统计指标。
 func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -130,8 +136,8 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		})
 	}
 
-	// Ring 2: Active tracked external issues (aligned with "工单跟踪": assigned to me, non-done, local_state=active)
-	// Falls back to non-terminal remote_links only when no issue_tracker connection is enabled or reachable.
+	// Ring 2：活跃外部跟踪工单（口径对齐「工单跟踪」：指派给我、非完成态、本地跟进态为 active）。
+	// 仅在未启用任何 issue_tracker 连接或所有上游均不可达且无可用缓存时，降级展示本地非终态 remote_links。
 	type issueAgg struct {
 		nodeID        string
 		key           string
@@ -282,7 +288,8 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		})
 	}
 
-	// Ring 3: All Projects (unified from workspace_repos catalog + task repo_bindings, default main branch)
+	// Ring 3：全量项目节点（合并 workspace_repos 目录与任务 repo_bindings，并推导默认主分支）。
+	// shortOwner 记录短仓名到规范键的映射；若跨组织/命名空间出现同名仓库，则置为空串标记歧义，禁止短名误合并。
 	type projectAgg struct {
 		nodeID              string
 		canonKey            string
@@ -354,7 +361,7 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 				}
 			}
 		}
-		// Fallback: match unambiguous short name only when the existing project shares the same remote path or lacks a conflicting namespace
+		// 兜底短名匹配：仅当短仓名在全局无跨命名空间冲突（shortOwner 非空）时才合并，防止不同组织同名仓串扰。
 		shortLookup := shortRepoName(strings.ToLower(n))
 		if mirrorShort != "" {
 			shortLookup = strings.ToLower(mirrorShort)
@@ -483,7 +490,7 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 	sort.Strings(projectOrder)
 	for _, canon := range projectOrder {
 		p := projectMap[canon]
-		// Manual project-level main branch always takes highest priority
+		// 人工在 project_settings 中锁定的项目主分支优先级最高，覆盖远端与自动推导结果。
 		if ps, ok := projectSettings[canon]; ok && strings.TrimSpace(ps.DefaultBranch) != "" {
 			p.defaultBranch = strings.TrimSpace(ps.DefaultBranch)
 			p.defaultBranchSource = "manual"
@@ -598,7 +605,7 @@ func (s *Service) OrbitSnapshot(ctx context.Context) (domain.OrbitSnapshot, erro
 		})
 	}
 
-	// Propagate product-line membership from Ring 1 tasks onto Ring 2 issues & Ring 3 projects
+	// 将 Ring 1 任务的产品线归属沿关联边传播到 Ring 2 工单与 Ring 3 仓库，便于前端按产品线联动高亮。
 	nodeProductLines := map[string]map[string]bool{}
 	addNodePL := func(nodeID, pl string) {
 		if nodeID == "" || pl == "" {
@@ -728,6 +735,9 @@ func (s *Service) invalidateOrbitIssuesCache() {
 	s.mu.Unlock()
 }
 
+// loadOrbitActiveTrackedIssues 拉取星轨 Ring 2 所需的活跃跟踪工单。
+// 采用 15s 内存缓存避免高频刷新打爆上游工单系统；网络查询在释放 s.mu 读锁后执行，
+// 若全部上游查询失败且存在旧缓存，则降级返回过期缓存以保持视图连续性。
 func (s *Service) loadOrbitActiveTrackedIssues(ctx context.Context, store *storage.Store) ([]orbitTrackedIssue, bool, bool) {
 	conns, err := store.ListConnections(ctx, "issue_tracker")
 	if err != nil {
@@ -794,15 +804,15 @@ func (s *Service) loadOrbitActiveTrackedIssues(ctx context.Context, store *stora
 		s.mu.Unlock()
 		return out, true, true
 	}
+	// 全部上游请求失败时若存在历史缓存则降级返回过期数据，避免上游瞬断导致星轨工单环闪烁清空。
 	if hasStale {
 		return stale, true, true
 	}
 	return nil, true, false
 }
 
-// isTerminalIssueState evaluates issue completion using the protocol-neutral
-// state_category normalized by L2 issue tracker adapters ("done" / "in_progress" / "todo"),
-// falling back only to universal English protocol tokens for legacy rows.
+// isTerminalIssueState 优先依据 L2 工单适配器归一化的协议中性分类（done / in_progress / todo）
+// 判断工单是否终态，仅对历史缺省字段回退到通用英文状态名。
 func isTerminalIssueState(state, stateCategory string) bool {
 	switch strings.ToLower(strings.TrimSpace(stateCategory)) {
 	case "done":
@@ -818,8 +828,7 @@ func isTerminalIssueState(state, stateCategory string) bool {
 	}
 }
 
-// extractGitRemoteRepoPath normalizes HTTPS / SSH / SCP-style Git URLs into
-// lowercase "owner/repo" (or "group/subgroup/repo") paths without ".git".
+// extractGitRemoteRepoPath 将 HTTPS / SSH / SCP 风格的 Git 远端地址归一化为小写 "group/repo" 路径（去除 .git 后缀）。
 func extractGitRemoteRepoPath(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -860,9 +869,8 @@ func shortRepoName(pathOrName string) string {
 	return strings.ToLower(strings.TrimSpace(s))
 }
 
-// normalizeMirrorRepoIdentity recovers the original "group/repo" slug and short
-// repository name from managed repo-mirrors directory names where "/" was
-// encoded as "__" (e.g. ".../repo-mirrors/org__service" -> "org/service", "service").
+// normalizeMirrorRepoIdentity 从托管 repo-mirrors 目录名中还原原始 "group/repo" 路径与短仓名
+// （镜像目录会将路径分隔符 "/" 编码为 "__"，例如 ".../repo-mirrors/org__service" -> "org/service", "service"）。
 func normalizeMirrorRepoIdentity(name, repoPath string) (slug string, shortName string) {
 	raw := strings.TrimSpace(name)
 	if raw == "" && strings.TrimSpace(repoPath) != "" {

@@ -1,11 +1,9 @@
-// Command lagrangian-mcp exposes Lagrangian as a standard stdio MCP server for
-// local AI clients (Codex, Antigravity, Cursor, Claude Desktop, IDEs).
-//
-// Modes:
-//  1. Remote bridge (--server http://host:19000 --token <token>): forwards stdio
-//     JSON-RPC requests to a remote lagrangian-server /mcp endpoint.
-//  2. Local direct (--home /path/to/home or default): opens local Lagrangian
-//     SQLite & config directly over stdio.
+// Command lagrangian-mcp 将 Lagrangian 暴露为标准 stdio MCP Server，供本地 AI 客户端
+// （Codex、Antigravity、Cursor、Claude Desktop 及各类 IDE）无缝接入。
+// 支持两种运行模式：
+//  1. 远端桥接模式（指定 --server / LAGRANGIAN_SERVER）：将 stdio JSON-RPC 请求转发至远端 lagrangian-server 的 /mcp 端点；
+//  2. 本机直连模式（未指定 --server）：直接打开本机配置、加密凭据库与 SQLite 提供离线 stdio MCP 服务。
+// 注意：所有运行日志强制输出至 os.Stderr，严禁污染承载 JSON-RPC 协议帧的 os.Stdout。
 package main
 
 import (

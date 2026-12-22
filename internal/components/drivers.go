@@ -1,3 +1,6 @@
+// 文件职责：提供 L2 外部适配器驱动的全局静态注册表与工厂契约（CodeHost / IssueTracker /
+// AgentOrchestrator / WikiProvider），使 L1 内核可按驱动名动态校验认证方式、归一化 BaseURL
+// 并实例化客户端，而无需在内核中硬编码各厂商分支。
 package components
 
 import (
@@ -9,8 +12,9 @@ import (
 	"sync"
 )
 
-// DriverConfig carries normalized, decrypted runtime parameters to construct an
-// L2 CodeHost or IssueTracker client without leaking L1 domain/storage types.
+// DriverConfig 承载经 L1 解密与归一化后的运行时连接参数，用于构造 L2 客户端。
+// 该结构刻意独立于 L1 domain/storage 模型，防止 L2 适配器反向依赖存储层细节；
+// Secret 仅在内存中传递，严禁被驱动写入日志或磁盘。
 type DriverConfig struct {
 	ID       string
 	Name     string
@@ -21,8 +25,8 @@ type DriverConfig struct {
 	Options  map[string]string
 }
 
-// OAuthSessionPayload is the driver-neutral serialized OAuth2 session stored in
-// secret storage for code hosts that support password-grant OAuth token refresh.
+// OAuthSessionPayload 是驱动中性的 OAuth2 会话序列化载荷，
+// 供支持密码授权与 refresh_token 刷新的 CodeHost 适配器加密落入平台 secret 存储。
 type OAuthSessionPayload struct {
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token"`
@@ -46,6 +50,10 @@ func (p OAuthSessionPayload) MarshalString() (string, error) {
 	return string(b), nil
 }
 
+// CodeHostDriverSpec 描述一个可注册的 CodeHost 驱动元信息与构造函数。
+// 各具体驱动（如 gitlab、github）在 init() 中调用 RegisterCodeHostDriver 完成自注册，
+// 上层按驱动名查找即可获取支持的认证方式、Git HTTP Token 用户名（如 oauth2 / x-access-token）
+// 以及可选的 OAuth 换取/刷新钩子。
 type CodeHostDriverSpec struct {
 	Driver                string
 	SupportedAuthTypes    []string
@@ -68,6 +76,7 @@ func (s CodeHostDriverSpec) SupportsAuthType(authType string) bool {
 	return false
 }
 
+// IssueTrackerDriverSpec 描述外部工单系统驱动的注册元信息与客户端工厂。
 type IssueTrackerDriverSpec struct {
 	Driver             string
 	SupportedAuthTypes []string
@@ -86,6 +95,7 @@ func (s IssueTrackerDriverSpec) SupportsAuthType(authType string) bool {
 	return false
 }
 
+// OrchestratorDriverSpec 描述外部 Agent 编排平台驱动的注册元信息与客户端工厂。
 type OrchestratorDriverSpec struct {
 	Driver             string
 	SupportedAuthTypes []string
@@ -104,6 +114,7 @@ func (s OrchestratorDriverSpec) SupportsAuthType(authType string) bool {
 	return false
 }
 
+// WikiDriverSpec 描述外部 Wiki 平台驱动的注册元信息与客户端工厂。
 type WikiDriverSpec struct {
 	Driver             string
 	SupportedAuthTypes []string
@@ -122,6 +133,7 @@ func (s WikiDriverSpec) SupportsAuthType(authType string) bool {
 	return false
 }
 
+// 全局驱动注册表，使用读写锁保护：启动阶段由各驱动包 init() 写入，运行期主要为并发只读查询。
 var (
 	driversMu           sync.RWMutex
 	codeHostDrivers     = map[string]CodeHostDriverSpec{}
@@ -246,6 +258,8 @@ func SupportedWikiDrivers() []string {
 	return out
 }
 
+// ValidateDriverAuth 在保存或测试连接配置前执行统一门禁校验：
+// 确认连接类型、驱动标识已注册且所选 authType 属于该驱动声明的白名单。
 func ValidateDriverAuth(kind, driver, authType string) error {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
 	case "code_host":

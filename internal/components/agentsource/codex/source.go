@@ -1,5 +1,11 @@
-// Package codex implements the components.AgentSource adapter for OpenAI Codex
-// local rollout transcripts and history files across macOS, Linux, and Windows.
+// Package codex 实现面向 OpenAI Codex 本地 rollout 日志与历史文件的 L2 components.AgentSource 适配器。
+//
+// 核心解析与过滤策略：
+//   - 递归扫描 <baseDir>/sessions 下的 rollout JSONL 文件，按 session_id 合并跨分片（最多 4 段/240 条消息），
+//     并在无 rollout 文件时回退解析 history.jsonl；
+//   - 通过只读 state_*.sqlite（threads.source / thread_source）与 session_meta.source 双重识别并跳过 subagent / guardian_review 噪声线程；
+//   - 过滤 Codex 注入的系统引导前缀（AGENTS.md、<environment_context>、<INSTRUCTIONS> 等）及 phase=commentary 过程性旁白，
+//     同时对连续重复的 event_msg + response_item 去重，仅保留真实的用户诉求与最终响应。
 package codex
 
 import (
@@ -122,8 +128,8 @@ func (s *Source) ListThreads(ctx context.Context) ([]components.AgentThreadMeta,
 	return out, nil
 }
 
-// ScanThreads walks Codex rollout JSONL files under <baseDir>/sessions (or baseDir directly)
-// and returns privacy-redacted thread metadata plus structured evidence items.
+// ScanThreads 遍历 <baseDir>/sessions（若不存在则直接扫描 baseDir）下的 Codex rollout JSONL 文件，
+// 按文件修改时间倒序扫描、合并同一会话的多个滚动分片，并输出可选脱敏后的会话元数据与结构化证据。
 func ScanThreads(ctx context.Context, opts agentsource.ScanOptions) ([]domain.PushedAgentThread, error) {
 	baseDir := agentsource.ExpandPath(opts.BaseDir)
 	if baseDir == "" {
@@ -229,7 +235,7 @@ func ScanThreads(ctx context.Context, opts agentsource.ScanOptions) ([]domain.Pu
 		}
 	}
 
-	// Fallback: if no session rollout files exist, try parsing history.jsonl
+	// 回退策略：若 sessions 下未找到任何 rollout 文件，尝试从扁平的 history.jsonl 恢复历史会话。
 	if len(threads) == 0 {
 		historyPath := filepath.Join(baseDir, "history.jsonl")
 		if _, err := os.Stat(historyPath); err == nil {
@@ -272,7 +278,7 @@ func parseRolloutFile(path string, fallbackMod time.Time, redact bool, metaIndex
 		if redact {
 			text = agentsource.Redact(text)
 		}
-		// Deduplicate back-to-back event_msg + response_item with identical role & text.
+		// 去重：Codex 同一轮常连续写出内容一致的 event_msg 与 response_item，合并相邻重复项并补挂待归属工具摘要。
 		if n := len(messages); n > 0 && messages[n-1].Role == role && messages[n-1].Content == text {
 			if role == "assistant" && len(pendingTools) > 0 && messages[n-1].ToolSummary == "" {
 				messages[n-1].ToolSummary = strings.Join(dedupTools(pendingTools), ", ")
@@ -421,7 +427,7 @@ func parseRolloutFile(path string, fallbackMod time.Time, redact bool, metaIndex
 				}
 			}
 		default:
-			// Generic simplified JSONL format support
+			// 兼容简化版通用 JSONL 格式（顶层直接含 role/content/cwd/session_id 字段）。
 			if cwd := strVal(rec["cwd"]); cwd != "" && workspace == "" {
 				workspace = cwd
 			}
@@ -690,9 +696,10 @@ func isCodexSubagentColumns(source, threadSource string) bool {
 	return strings.HasPrefix(src, `{"subagent"`) || src == "subagent" || src == "guardian_review"
 }
 
-// loadCodexMetaIndex builds a map of session_id -> metadata (title + subagent flag) by reading:
-//  1. state_*.sqlite (threads.title, source, thread_source) as baseline
-//  2. session_index.jsonl (thread_name) overriding with user's latest rename
+// loadCodexMetaIndex 构建 session_id -> 元数据（标题与子 Agent 标记）的索引映射：
+//  1. 选取字典序最新的 state_*.sqlite，以只读模式（mode=ro + query_only）读取 threads 表作为基线，
+//     兼容旧版不含 source/thread_source 列的表结构；
+//  2. 按追加顺序读取 session_index.jsonl（后写入行覆盖前值），确保用户的最新重命名标题优先。
 func loadCodexMetaIndex(baseDir string) map[string]codexThreadMeta {
 	meta := map[string]codexThreadMeta{}
 
@@ -772,6 +779,8 @@ func loadCodexMetaIndex(baseDir string) map[string]codexThreadMeta {
 	return meta
 }
 
+// isCodexSystemPreamble 识别 Codex 自动注入为 user 角色消息的系统引导/环境上下文块，
+// 防止这些模板化噪声被误提取为会话标题、用户诉求或对话消息。
 func isCodexSystemPreamble(text string) bool {
 	trimmed := strings.TrimSpace(text)
 	for _, prefix := range []string{
@@ -802,6 +811,8 @@ func extractRolloutThreadID(path string) string {
 	return ""
 }
 
+// mergeOlderCodexSegment 将同一 session_id 较早分片的消息按时间正序前置拼接到最新分片前，
+// 并在超过 maxMessages 上限时截留尾部最新消息，同时补齐缺失的工作区/标题/摘要与证据条目。
 func mergeOlderCodexSegment(dst *domain.PushedAgentThread, older domain.PushedAgentThread, maxMessages int) {
 	if !older.StartedAt.IsZero() && (dst.StartedAt.IsZero() || older.StartedAt.Before(dst.StartedAt)) {
 		dst.StartedAt = older.StartedAt

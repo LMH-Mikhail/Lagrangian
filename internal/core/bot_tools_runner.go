@@ -1,3 +1,7 @@
+// 文件职责：装配并执行机器人对话中的自主执行（AutoRunner）查询、提交、编辑、预检与运维 Tool Calling 工具。
+// 关键不变量：入队/变更类写操作受 allowWrite 及 task_entry 角色双重门控；取消运行/批次与清理 Worktree 必须走 C# 二次确认；
+// 自动接单规则相关子动作受隐藏特性开关 enable_auto_pickup 严格隔离，未开启时不暴露工具定义。
+
 package core
 
 import (
@@ -11,6 +15,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+// buildBotRunnerTools 按机器人角色、写权限与隐藏开关 enableAutoPickup 动态装配自主执行相关工具定义。
 func buildBotRunnerTools(b domain.BotInstance, allowWrite, enableAutoPickup bool) []components.ToolDefinition {
 	diagActions := []string{"preflight", "check_runner", "fix_runner"}
 	diagDesc := "自主执行诊断与运维：执行前预检（preflight）、Runner 健康检查（check_runner）、自动修复 Runner（fix_runner）。"
@@ -169,6 +174,7 @@ func buildBotRunnerTools(b domain.BotInstance, allowWrite, enableAutoPickup bool
 	return tools
 }
 
+// executeBotRunnerTool 分发执行自主执行队列、详情查询、健康诊断与生命周期管理工具。
 func (s *Service) executeBotRunnerTool(
 	ctx context.Context,
 	store *storage.Store,
@@ -405,6 +411,7 @@ func (s *Service) executeBotRunnerTool(
 		}
 
 	case "enqueue_auto_run":
+		// 提交自主执行需要同时满足写权限与 task_entry/all 职责，防止只读或巡检机器人触发代码改动任务。
 		if !allowWrite || !botHasAnyRole(b, "task_entry", "all") {
 			return toolErrJSON(fmt.Errorf("当前机器人未开启写入或 task_entry 权限，无法提交自主执行")), true
 		}

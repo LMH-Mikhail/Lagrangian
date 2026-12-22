@@ -1,3 +1,5 @@
+// agents_mcp.go 注册工作站节点、Agent 会话采集源、AI 会话索引与任务关联，
+// 以及通用 MCP 网关（含独立客户端 Token 鉴权中间件）相关的 HTTP 路由与处理器。
 package httpapi
 
 import (
@@ -11,6 +13,9 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/transport/mcp"
 )
 
+// registerAgentMCPRoutes 按权限边界分组注册工作站/Agent 管理接口与 MCP 网关端点：
+//   - 管理面（/api/v1/workstations/*、/api/v1/agents/*、/api/v1/mcp/tools|clients）：走主令牌 s.auth；
+//   - 协议面（/mcp、/api/v1/mcp 的 GET/POST）：走独立客户端令牌中间件 s.mcpAuth，实现主 Token 与 MCP 外部调用凭据隔离。
 func (s *Server) registerAgentMCPRoutes() {
 	// Workstations management, per-node sources & sync
 	s.mux.HandleFunc("POST /api/v1/workstations", s.auth(s.handleCreateWorkstation))
@@ -48,6 +53,9 @@ func (s *Server) registerAgentMCPRoutes() {
 	s.mux.HandleFunc("GET /api/v1/mcp", s.mcpAuth(s.mcpGateway.ServeHTTP))
 }
 
+// mcpAuth 是 MCP 网关专用鉴权中间件，将外部 AI 客户端凭据与平台主 Bearer Token 隔离：
+//   - 调用 AuthenticateMCPToken 校验独立 MCP 客户端 Token（禁用或未知令牌直接返回 401）；
+//   - 将该客户端经与全局开关取交集后的最终写权限（AllowWrite）写入 ctx，交由 mcp.Gateway 执行工具级写门控。
 func (s *Server) mcpAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !s.svc.IsInitialized() {
@@ -78,6 +86,7 @@ func (s *Server) handleCreateWorkstation(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusCreated, ws)
 }
 
+// handleWorkstationSync 接收远端工作站代理上报的批量会话与仓库快照；单次载荷上限放宽至 32 MiB。
 func (s *Server) handleWorkstationSync(w http.ResponseWriter, r *http.Request) {
 	var payload domain.WorkstationSyncPayload
 	if err := decodeJSONLimit(r, &payload, 32<<20); err != nil {

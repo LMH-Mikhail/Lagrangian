@@ -1,4 +1,12 @@
 <script setup lang="ts">
+/**
+ * RunnerSchedulesTab — 自动执行周期定时编排（Autopilot）管理页签
+ *
+ * 契约边界：
+ * - Props：接收已持久化的定时编排 `schedules` 及新建/编辑所需的关联候选列表（`tasks` / `templates` / `runners`）。
+ * - Emits：`updated` 回传最新编排列表；`notice` / `error` 上报反馈；`jump-run` / `triggered` 通知父级切换并定位到对应执行记录。
+ * - Expose：通过 `defineExpose({ openCreateSchedule })` 供父级顶栏快捷按钮直接拉起创建弹窗。
+ */
 import { ref } from 'vue'
 import { api } from '../api/client'
 import { askConfirm } from '../utils/confirm'
@@ -91,6 +99,7 @@ async function saveSchedule() {
       overlap_policy: scheduleForm.value.overlap_policy,
       enabled: scheduleForm.value.enabled,
       contract: {
+        // 目标留空时按编排名称自动生成兜底契约标题，确保定时触发生成的执行记录可辨识
         goal: scheduleForm.value.goal.trim() || `[定时] ${scheduleForm.value.name.trim()}`,
         description: scheduleForm.value.description.trim(),
         target_env: scheduleForm.value.target_env.trim(),
@@ -128,6 +137,7 @@ async function triggerScheduleNow(sc: AutoRunSchedule) {
   try {
     const det = await api.triggerAutoRunSchedule(sc.id)
     emit('notice', `已触发定时编排「${sc.name}」，生成执行记录 ${det.run.id}。`)
+    // 先刷新编排列表以同步 last_triggered_at / last_run_id，再通知父级跳转到新生成的执行详情
     const res = await api.listAutoRunSchedules()
     emit('updated', res.schedules || [])
     emit('triggered', det.run.id)

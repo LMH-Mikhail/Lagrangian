@@ -1,3 +1,7 @@
+// 本文件实现外部 Wiki（wiki_provider，如 Confluence）的空间/页面检索、读写代理以及本地只读
+// Markdown 镜像知识库同步。
+// 关键不变量：经由本服务创建或更新 Wiki 页面后会立即增量刷新匹配的本地镜像与 FTS5 索引；
+// 全量同步会裁剪远端已删除或迁移的过期 .md 文件，保持本地镜像与远端一致。
 package core
 
 import (
@@ -74,6 +78,7 @@ func (s *Service) resolveWikiProvider(ctx context.Context, connectionID string) 
 	return conn, wp, nil
 }
 
+// ListWikiSpaces 列出指定（或首个已启用）Wiki 连接下的可用空间列表。
 func (s *Service) ListWikiSpaces(ctx context.Context, connectionID string, limit int) ([]components.WikiSpace, error) {
 	_, wp, err := s.resolveWikiProvider(ctx, connectionID)
 	if err != nil {
@@ -82,6 +87,7 @@ func (s *Service) ListWikiSpaces(ctx context.Context, connectionID string, limit
 	return wp.ListSpaces(ctx, limit)
 }
 
+// SearchWikiPages 在指定 Wiki 连接（可选限定 spaceKey）中检索页面摘要。
 func (s *Service) SearchWikiPages(ctx context.Context, connectionID, query, spaceKey string, limit int) ([]components.WikiPageSummary, error) {
 	_, wp, err := s.resolveWikiProvider(ctx, connectionID)
 	if err != nil {
@@ -90,6 +96,7 @@ func (s *Service) SearchWikiPages(ctx context.Context, connectionID, query, spac
 	return wp.SearchPages(ctx, query, spaceKey, limit)
 }
 
+// GetWikiPage 按页面 ID 或完整页面 URL 拉取 Wiki 页面的 Markdown 正文与元信息。
 func (s *Service) GetWikiPage(ctx context.Context, connectionID, pageIDOrURL string) (components.WikiPage, error) {
 	_, wp, err := s.resolveWikiProvider(ctx, connectionID)
 	if err != nil {
@@ -98,6 +105,7 @@ func (s *Service) GetWikiPage(ctx context.Context, connectionID, pageIDOrURL str
 	return wp.GetPage(ctx, pageIDOrURL)
 }
 
+// CreateWikiPage 在远端 Wiki 创建新页面，并在成功后增量同步匹配的本地 Wiki 镜像知识库。
 func (s *Service) CreateWikiPage(ctx context.Context, connectionID string, in components.WikiCreatePageInput) (components.WikiPage, error) {
 	conn, wp, err := s.resolveWikiProvider(ctx, connectionID)
 	if err != nil {
@@ -111,6 +119,8 @@ func (s *Service) CreateWikiPage(ctx context.Context, connectionID string, in co
 	return created, nil
 }
 
+// UpdateWikiPage 更新远端 Wiki 页面（底层驱动负责版本号乐观锁与复杂宏保护），
+// 并在成功后增量刷新匹配的本地镜像知识库与 FTS5 索引。
 func (s *Service) UpdateWikiPage(ctx context.Context, connectionID string, in components.WikiUpdatePageInput) (components.WikiPage, error) {
 	conn, wp, err := s.resolveWikiProvider(ctx, connectionID)
 	if err != nil {
@@ -124,11 +134,10 @@ func (s *Service) UpdateWikiPage(ctx context.Context, connectionID string, in co
 	return updated, nil
 }
 
-// parseWikiKBSpec parses KnowledgeBase.Branch for source_type="wiki".
-// Supported formats:
+// parseWikiKBSpec 解析 wiki 类型知识库在 Branch 字段中编码的同步范围：
 //   - "SPACE"            -> spaceKey="SPACE", rootPageID=""
 //   - "SPACE:123456"     -> spaceKey="SPACE", rootPageID="123456"
-//   - ":123456" / "1234" -> rootPageID="123456" (subtree without explicit space)
+//   - ":123456" / "1234" -> rootPageID="123456"（仅按根页面子树同步）
 func parseWikiKBSpec(spec string) (spaceKey, rootPageID string) {
 	raw := strings.TrimSpace(spec)
 	if raw == "" {
@@ -150,8 +159,7 @@ func parseWikiKBSpec(spec string) (spaceKey, rootPageID string) {
 	return raw, ""
 }
 
-// extractWikiPageRef extracts the numeric page ID from a RemoteKey like
-// "SPACE#12345" or falls back to WebURL / raw RemoteKey.
+// extractWikiPageRef 从形如 "SPACE#12345" 的 RemoteKey 提取页面 ID，缺失时回退至 WebURL 或原始键。
 func extractWikiPageRef(remoteKey, webURL string) string {
 	rk := strings.TrimSpace(remoteKey)
 	if idx := strings.LastIndexByte(rk, '#'); idx >= 0 && idx+1 < len(rk) {
@@ -181,7 +189,7 @@ func (s *Service) syncWikiKnowledgeBase(ctx context.Context, kb domain.Knowledge
 		return "", fmt.Errorf("创建 Wiki 镜像目录失败: %w", err)
 	}
 
-	// Build deterministic relative paths and keep track of active files so deleted/moved remote pages are pruned.
+	// 确定性生成页面相对路径并记录本轮写入集合，同步完成后删除不在集合中的旧 .md，确保远端删除/移动的页面不留残影。
 	usedPaths := map[string]bool{}
 	writtenPaths := map[string]bool{}
 	for _, p := range pages {
@@ -219,9 +227,8 @@ func (s *Service) syncWikiKnowledgeBase(ctx context.Context, kb domain.Knowledge
 	return fmt.Sprintf("%d pages", len(pages)), nil
 }
 
-// refreshMatchingWikiKBMirrors incrementally writes an updated/created Wiki page
-// into any local wiki KnowledgeBase matching its connection and space, keeping
-// local FTS5 search and reader immediately up to date without waiting for a full sync.
+// refreshMatchingWikiKBMirrors 将刚创建或更新的 Wiki 页面增量写入匹配的本地 Wiki 镜像目录
+// 并重建该库 FTS5 索引，使本地全文搜索与阅读器立即可见，无需等待下一次全量同步。
 func (s *Service) refreshMatchingWikiKBMirrors(ctx context.Context, connID string, p components.WikiPage) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -240,7 +247,7 @@ func (s *Service) refreshMatchingWikiKBMirrors(ctx context.Context, connID strin
 			continue
 		}
 		if rootPageID != "" && p.PageID != rootPageID && p.ParentID != rootPageID {
-			// For subtree KBs, only refresh if page already exists in mirror or is direct child/root
+			// 对限定根页面子树的知识库，仅当该页已在镜像中存在或其为根页/直接子页时才增量写入，避免误吞子树外页面。
 			mirrorDir := knowledge.RootDir(kb)
 			if existingRel := findMirroredWikiPageRel(mirrorDir, p.PageID); existingRel == "" {
 				continue
@@ -326,7 +333,7 @@ func sanitizeWikiPathSegment(raw string) string {
 
 func buildWikiPageRelPath(p components.WikiPage, used map[string]bool) string {
 	parts := make([]string, 0, len(p.AncestorTitles)+1)
-	// Keep at most 3 ancestor levels so directory paths stay clean and readable
+	// 最多保留最近 3 层祖先标题作为子目录，防止深层页面树导致路径过长；同目录标题冲突时追加 PageID 消歧。
 	ancs := p.AncestorTitles
 	if len(ancs) > 3 {
 		ancs = ancs[len(ancs)-3:]

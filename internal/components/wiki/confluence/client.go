@@ -1,5 +1,14 @@
-// Package confluence implements the L2 WikiProvider driver for Confluence
-// Server / Data Center (REST API v1) using HTTP Basic Auth or Personal Access Token.
+// Package confluence 实现面向 Confluence Server / Data Center（REST API v1）的
+// L2 components.WikiProvider 适配器。
+//
+// 认证、读写安全与上游兼容策略：
+//   - 支持 HTTP Basic Auth（默认）与 Personal Access Token（Bearer），凭据仅在内存中拼装请求头；
+//   - TestConnection 优先调用 /rest/api/user/current 并显式拦截 type=="anonymous" 伪成功会话，
+//     对旧版 Confluence Server 则自动回退至 /rest/api/space?limit=1 探测；
+//   - resolvePageID 兼容纯数字 pageId、?pageId= 查询参数、/spaces/.../pages/<id> 与 /display/<SPACE>/<Title> 四类输入；
+//   - UpdatePage 强制要求传入 expected_version 做乐观锁校验（防多人并发覆盖），并在页面含复杂 Confluence 宏/布局时
+//     默认拦截 Markdown 整页覆写，要求显式走 content_format="storage" 或 force_overwrite_macros=true 保护原排版；
+//   - 遵循 WikiProvider 契约，不提供删除接口。
 package confluence
 
 import (
@@ -32,6 +41,7 @@ func init() {
 	})
 }
 
+// normalizeBaseURL 归一化 Confluence 服务根地址：去除尾部斜杠及误填的 /rest/api 后缀。
 func normalizeBaseURL(raw string) string {
 	u := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if idx := strings.Index(u, "/rest/api"); idx > 0 {
@@ -143,6 +153,9 @@ func (c *Client) doRequest(ctx context.Context, method, pathAndQuery string, bod
 	return data, resp.StatusCode, nil
 }
 
+// TestConnection 验证 Confluence 凭据与连通性：
+// 优先请求 /rest/api/user/current 并拒绝匿名回话（部分内网实例在未认证时仍返回 HTTP 200 anonymous）；
+// 若旧版实例无该接口，则回退探测 /rest/api/space?limit=1 并检查响应是否为合法 JSON（识别 SSO 登录页重定向）。
 func (c *Client) TestConnection(ctx context.Context) (string, error) {
 	data, _, err := c.doRequest(ctx, http.MethodGet, "/rest/api/user/current", nil)
 	if err == nil {
@@ -248,6 +261,8 @@ func escapeCQLString(raw string) string {
 	return r.Replace(strings.TrimSpace(raw))
 }
 
+// SearchPages 构造经 CQL 转义的安全查询语句调用 /rest/api/content/search，
+// 返回清洗掉 HTML 高亮标签的页面摘要列表。
 func (c *Client) SearchPages(ctx context.Context, query, spaceKey string, limit int) ([]components.WikiPageSummary, error) {
 	qText := strings.TrimSpace(query)
 	if qText == "" {
@@ -289,6 +304,8 @@ func (c *Client) SearchPages(ctx context.Context, query, spaceKey string, limit 
 	return out, nil
 }
 
+// ListSpacePages 拉取指定空间全量页面或从 rootPageID 出发的子树页面（用于本地知识库镜像同步）。
+// 若指定了 rootPageID，则切换至 BFS 子树遍历（listSubtreePages）避免拉取整个空间无关页面。
 func (c *Client) ListSpacePages(ctx context.Context, spaceKey, rootPageID string, limit int) ([]components.WikiPage, error) {
 	sk := strings.TrimSpace(spaceKey)
 	rootID := strings.TrimSpace(rootPageID)
@@ -337,6 +354,7 @@ func (c *Client) ListSpacePages(ctx context.Context, spaceKey, rootPageID string
 	return out, nil
 }
 
+// listSubtreePages 以广度优先（BFS）递归拉取根页面及其所有子页面，通过 seen 去重防止异常循环引用。
 func (c *Client) listSubtreePages(ctx context.Context, rootPageID string, limit int) ([]components.WikiPage, error) {
 	rootPage, err := c.GetPage(ctx, rootPageID)
 	if err != nil {
@@ -395,6 +413,8 @@ var (
 	reDisplayURL   = regexp.MustCompile(`/display/([^/]+)/(.+)$`)
 )
 
+// resolvePageID 将纯数字 ID、带 pageId 参数的 URL、/spaces/.../pages/<id> 链接
+// 或 /display/<SPACE>/<Title> 展示链接统一解析为 Confluence 数字 pageId。
 func (c *Client) resolvePageID(ctx context.Context, pageIDOrURL string) (string, error) {
 	raw := strings.TrimSpace(pageIDOrURL)
 	if raw == "" {
@@ -504,6 +524,9 @@ func (c *Client) CreatePage(ctx context.Context, in components.WikiCreatePageInp
 	return c.toWikiPage(created), nil
 }
 
+// UpdatePage 以乐观锁方式更新 Confluence 页面：
+// 先读取远端当前版本核对 ExpectedVersion，避免静默覆盖他人编辑；
+// 当以 Markdown 模式回写且目标页包含不可逆复杂宏/布局时，默认拒绝覆写以保护团队原页面结构。
 func (c *Client) UpdatePage(ctx context.Context, in components.WikiUpdatePageInput) (components.WikiPage, error) {
 	if strings.TrimSpace(in.PageID) == "" {
 		return components.WikiPage{}, errors.New("更新 Confluence 页面需提供 page_id")

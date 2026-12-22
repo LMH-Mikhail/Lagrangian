@@ -1,5 +1,6 @@
-// Package storage implements SQLite persistence and local attachment file
-// storage for Lagrangian using a pure-Go SQLite driver (no CGO required).
+// Package storage 实现 Lagrangian 的 SQLite 持久化层与本地附件存储。
+// 全程基于纯 Go 驱动 modernc.org/sqlite，保持零 CGO 单二进制部署特性。
+// 并发模型采用「单写连接 + SQLite WAL 模式 + 独立只读连接池」以消除写锁竞争。
 package storage
 
 import (
@@ -26,24 +27,34 @@ import (
 var migrationFS embed.FS
 
 var (
+	// ErrNotFound 表示按主键或唯一条件未检索到目标记录。
 	ErrNotFound = errors.New("record not found")
+	// ErrConflict 表示写入触发唯一性约束冲突或受保护资源状态不允许当前变更。
 	ErrConflict = errors.New("record conflict")
 )
 
+// Store 封装 SQLite 读写连接池及本地附件根目录。
+// db 固定为单连接用于串行化写入；readDB 在非内存库场景下以 query_only(ON) 打开多连接池供高并发读取。
 type Store struct {
 	db             *sql.DB
 	readDB         *sql.DB
 	attachmentsDir string
 }
 
+// TaskFilter 定义任务列表的过滤条件。
 type TaskFilter struct {
 	Status          string
 	Search          string
 	IncludeArchived bool
 }
 
-// Open initializes the SQLite database (WAL + foreign keys), runs pending SQL
-// migrations, and ensures the attachments directory exists.
+// Open 初始化 SQLite 数据库与附件目录，并自动执行待应用的迁移脚本及内置工作流模板初始化。
+//
+// 并发策略说明：
+//   - 写连接启用 SQLite WAL、foreign_keys(ON)、Busy Timeout (5000ms) 与 synchronous(NORMAL)，
+//     并显式限制 SetMaxOpenConns(1) 串行化写事务，避免纯 Go SQLite 驱动下并发写入触发 SQLITE_BUSY。
+//   - 对磁盘数据库额外开启 query_only(ON) 独立读连接池（最多 8 连接），利用 WAL 读写不互斥特性提升查询吞吐；
+//     内存库（:memory:）无法跨连接共享数据，因此读写复用同一连接。
 func Open(dbPath, attachmentsDir string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 		return nil, fmt.Errorf("create db parent dir: %w", err)
@@ -85,6 +96,7 @@ func Open(dbPath, attachmentsDir string) (*Store, error) {
 	return s, nil
 }
 
+// reader 返回用于只读查询的连接池（磁盘库走 WAL 只读池，内存库回退到主连接）。
 func (s *Store) reader() *sql.DB {
 	if s.readDB != nil {
 		return s.readDB
@@ -92,6 +104,7 @@ func (s *Store) reader() *sql.DB {
 	return s.db
 }
 
+// Close 依次释放只读连接池与主写连接，返回首个关闭错误。
 func (s *Store) Close() error {
 	if s == nil {
 		return nil
@@ -110,10 +123,17 @@ func (s *Store) Close() error {
 	return firstErr
 }
 
+// AttachmentsDir 返回本地附件文件落盘根目录。
 func (s *Store) AttachmentsDir() string {
 	return s.attachmentsDir
 }
 
+// migrate 按嵌入目录 migrations/*.sql 的文件名字典序单向执行尚未应用的 DDL 迁移。
+//
+// 迁移版本不可变约束：
+//   - schema_migrations 仅按文件名记录已应用版本，不校验内容哈希也不支持回滚；
+//   - 已发布或已执行过的迁移脚本严禁原地修改，后续表结构变更必须追加更高编号的新迁移文件；
+//   - 每个迁移脚本在独立事务内与版本记录原子提交，防止半成品 Schema 残留。
 func (s *Store) migrate(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -168,6 +188,8 @@ func (s *Store) migrate(ctx context.Context) error {
 
 // --- Workstation Nodes ---
 
+// UpsertWorkstation 注册或刷新工作站节点元数据及心跳时间。
+// 冲突更新时保留已存在的有效非空字段，避免部分字段缺失的心跳覆盖既有主机信息。
 func (s *Store) UpsertWorkstation(ctx context.Context, node domain.WorkstationNode) error {
 	mode := strings.TrimSpace(node.Mode)
 	if mode == "" {
@@ -201,6 +223,7 @@ func (s *Store) UpsertWorkstation(ctx context.Context, node domain.WorkstationNo
 	return err
 }
 
+// ListWorkstations 按最近心跳时间降序返回所有已注册工作站（无心跳记录排在末尾）。
 func (s *Store) ListWorkstations(ctx context.Context) ([]domain.WorkstationNode, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, name, mode, os, arch, agent_version, last_heartbeat_at, created_at
@@ -257,6 +280,7 @@ func decodeTaskAutoScope(raw string) *domain.TaskAutoScope {
 	return &s
 }
 
+// CreateTask 持久化新建任务及其初始标签、自动作用域与实时态快照。
 func (s *Store) CreateTask(ctx context.Context, t domain.Task) (domain.Task, error) {
 	tagsBytes, _ := json.Marshal(nonNilStrings(t.Tags))
 	scopeRaw := encodeTaskAutoScope(t.AutoScope)
@@ -287,6 +311,8 @@ func (s *Store) CreateTask(ctx context.Context, t domain.Task) (domain.Task, err
 	return t, nil
 }
 
+// UpdateTask 更新任务核心字段与归档/完成状态；不覆盖自动生成的实时态快照字段。
+// 若目标任务不存在返回 ErrNotFound。
 func (s *Store) UpdateTask(ctx context.Context, t domain.Task) (domain.Task, error) {
 	tagsBytes, _ := json.Marshal(nonNilStrings(t.Tags))
 	scopeRaw := encodeTaskAutoScope(t.AutoScope)
@@ -319,6 +345,8 @@ func (s *Store) UpdateTask(ctx context.Context, t domain.Task) (domain.Task, err
 	return t, nil
 }
 
+// DeleteTask 删除任务记录（由外键级联清理关联子表），并在删除成功后同步清理该任务关联的本地附件文件。
+// 若任务不存在返回 ErrNotFound。
 func (s *Store) DeleteTask(ctx context.Context, id string) error {
 	atts, _ := s.ListAttachments(ctx, id)
 	res, err := s.db.ExecContext(ctx, `DELETE FROM tasks WHERE id = ?`, id)
@@ -337,6 +365,8 @@ func (s *Store) DeleteTask(ctx context.Context, id string) error {
 	return nil
 }
 
+// GetTask 通过 WAL 只读池查询单条任务，并聚合进展、有效提交、仓库绑定、附件、子任务及开启中 MR 计数。
+// 未命中时返回 ErrNotFound。
 func (s *Store) GetTask(ctx context.Context, id string) (domain.Task, error) {
 	row := s.reader().QueryRowContext(ctx, `
 		SELECT
@@ -362,6 +392,7 @@ func (s *Store) GetTask(ctx context.Context, id string) (domain.Task, error) {
 	return t, err
 }
 
+// ListTasks 通过 WAL 只读池按条件检索任务列表，默认排除已归档任务并按未归档优先、更新时间降序排列。
 func (s *Store) ListTasks(ctx context.Context, f TaskFilter) ([]domain.Task, error) {
 	var conds []string
 	var args []any
@@ -422,6 +453,7 @@ func (s *Store) ListTasks(ctx context.Context, f TaskFilter) ([]domain.Task, err
 
 // --- Progress Entries ---
 
+// CreateProgress 追加一条任务进展记录，并同步推进所属任务的 updated_at。
 func (s *Store) CreateProgress(ctx context.Context, p domain.ProgressEntry) (domain.ProgressEntry, error) {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO task_progress (id, task_id, title, body, occurred_on, source, dedup_key, evidence_fingerprint, created_at, updated_at)
@@ -437,6 +469,7 @@ func (s *Store) CreateProgress(ctx context.Context, p domain.ProgressEntry) (dom
 	return p, nil
 }
 
+// GetProgressByDedupKey 按 (task_id, dedup_key) 查找最新进展记录，供自动同步幂等去重使用。
 func (s *Store) GetProgressByDedupKey(ctx context.Context, taskID, dedupKey string) (domain.ProgressEntry, error) {
 	dedupKey = strings.TrimSpace(dedupKey)
 	if dedupKey == "" {
@@ -462,6 +495,7 @@ func (s *Store) GetProgressByDedupKey(ctx context.Context, taskID, dedupKey stri
 	return p, nil
 }
 
+// UpsertProgressByDedupKey 按 dedup_key 幂等写入或更新进展；dedup_key 为空时直接新增记录。
 func (s *Store) UpsertProgressByDedupKey(ctx context.Context, p domain.ProgressEntry) (domain.ProgressEntry, error) {
 	p.DedupKey = strings.TrimSpace(p.DedupKey)
 	if p.DedupKey == "" {
@@ -489,6 +523,7 @@ func (s *Store) UpsertProgressByDedupKey(ctx context.Context, p domain.ProgressE
 	return p, nil
 }
 
+// ListProgress 按发生日期与创建时间降序返回任务的全部进展记录。
 func (s *Store) ListProgress(ctx context.Context, taskID string) ([]domain.ProgressEntry, error) {
 	rows, err := s.reader().QueryContext(ctx, `
 		SELECT id, task_id, title, body, occurred_on, source, dedup_key, evidence_fingerprint, created_at, updated_at
@@ -515,6 +550,7 @@ func (s *Store) ListProgress(ctx context.Context, taskID string) ([]domain.Progr
 	return out, rows.Err()
 }
 
+// GetProgress 按 (task_id, progress_id) 查询单条进展记录；未找到返回 ErrNotFound。
 func (s *Store) GetProgress(ctx context.Context, taskID, progressID string) (domain.ProgressEntry, error) {
 	var p domain.ProgressEntry
 	var createdRaw, updatedRaw string
@@ -534,6 +570,7 @@ func (s *Store) GetProgress(ctx context.Context, taskID, progressID string) (dom
 	return p, nil
 }
 
+// UpdateProgress 更新单条进展内容并刷新所属任务的 updated_at；未命中返回 ErrNotFound。
 func (s *Store) UpdateProgress(ctx context.Context, p domain.ProgressEntry) (domain.ProgressEntry, error) {
 	nowStr := p.UpdatedAt.UTC().Format(time.RFC3339Nano)
 	res, err := s.db.ExecContext(ctx, `
@@ -552,6 +589,7 @@ func (s *Store) UpdateProgress(ctx context.Context, p domain.ProgressEntry) (dom
 	return p, nil
 }
 
+// DeleteProgress 删除任务下的指定进展记录；未命中返回 ErrNotFound。
 func (s *Store) DeleteProgress(ctx context.Context, taskID, progressID string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM task_progress WHERE id = ? AND task_id = ?`, progressID, taskID)
 	if err != nil {
@@ -566,6 +604,8 @@ func (s *Store) DeleteProgress(ctx context.Context, taskID, progressID string) e
 
 // --- Attachments ---
 
+// SaveAttachment 流式写入附件到临时文件并同步计算 SHA256，校验落盘后再原子重命名并写入数据库。
+// 若数据库插入失败，自动删除已落盘文件，避免孤儿文件泄漏。
 func (s *Store) SaveAttachment(ctx context.Context, att domain.Attachment, content io.Reader) (domain.Attachment, error) {
 	taskDir := filepath.Join(s.attachmentsDir, sanitizeSegment(att.TaskID))
 	if err := os.MkdirAll(taskDir, 0o755); err != nil {
@@ -617,6 +657,7 @@ func (s *Store) SaveAttachment(ctx context.Context, att domain.Attachment, conte
 	return att, nil
 }
 
+// ListAttachments 查询任务下的全部附件元数据并补全下载路径。
 func (s *Store) ListAttachments(ctx context.Context, taskID string) ([]domain.Attachment, error) {
 	rows, err := s.reader().QueryContext(ctx, `
 		SELECT id, task_id, COALESCE(progress_id, ''), filename, mime_type, size_bytes, sha256, storage_rel_path, created_at
@@ -643,6 +684,7 @@ func (s *Store) ListAttachments(ctx context.Context, taskID string) ([]domain.At
 	return out, rows.Err()
 }
 
+// GetAttachment 返回指定附件元数据及其本地绝对文件路径；未命中返回 ErrNotFound。
 func (s *Store) GetAttachment(ctx context.Context, id string) (domain.Attachment, string, error) {
 	var a domain.Attachment
 	var createdRaw string
@@ -661,6 +703,7 @@ func (s *Store) GetAttachment(ctx context.Context, id string) (domain.Attachment
 	return a, filepath.Join(s.attachmentsDir, a.StorageRelPath), nil
 }
 
+// DeleteAttachment 删除附件数据库记录，仅当同一存储路径不再被任何其他附件引用时才清理磁盘文件。
 func (s *Store) DeleteAttachment(ctx context.Context, taskID, attachmentID string) error {
 	var relPath string
 	err := s.db.QueryRowContext(ctx, `
@@ -691,6 +734,7 @@ func (s *Store) DeleteAttachment(ctx context.Context, taskID, attachmentID strin
 
 // --- Repo Bindings ---
 
+// CreateRepoBinding 绑定任务与代码仓库/分支；触发唯一索引冲突时返回 ErrConflict。
 func (s *Store) CreateRepoBinding(ctx context.Context, b domain.RepoBinding) (domain.RepoBinding, error) {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO repo_bindings (id, task_id, workstation_id, repo_name, repo_path, branch_name, remote_url, created_at)
@@ -705,6 +749,7 @@ func (s *Store) CreateRepoBinding(ctx context.Context, b domain.RepoBinding) (do
 	return b, nil
 }
 
+// ListRepoBindings 查询指定任务关联的全部仓库绑定。
 func (s *Store) ListRepoBindings(ctx context.Context, taskID string) ([]domain.RepoBinding, error) {
 	rows, err := s.reader().QueryContext(ctx, `
 		SELECT id, task_id, workstation_id, repo_name, repo_path, branch_name, remote_url, created_at
@@ -728,6 +773,7 @@ func (s *Store) ListRepoBindings(ctx context.Context, taskID string) ([]domain.R
 	return out, rows.Err()
 }
 
+// ListAllRepoBindings 返回全局所有仓库绑定记录，供跨任务匹配与索引使用。
 func (s *Store) ListAllRepoBindings(ctx context.Context) ([]domain.RepoBinding, error) {
 	rows, err := s.reader().QueryContext(ctx, `
 		SELECT id, task_id, workstation_id, repo_name, repo_path, branch_name, remote_url, created_at
@@ -751,6 +797,7 @@ func (s *Store) ListAllRepoBindings(ctx context.Context) ([]domain.RepoBinding, 
 	return out, rows.Err()
 }
 
+// DeleteRepoBinding 解除任务与指定仓库的绑定关系；未命中返回 ErrNotFound。
 func (s *Store) DeleteRepoBinding(ctx context.Context, taskID, bindingID string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM repo_bindings WHERE id = ? AND task_id = ?`, bindingID, taskID)
 	if err != nil {
@@ -765,6 +812,7 @@ func (s *Store) DeleteRepoBinding(ctx context.Context, taskID, bindingID string)
 
 // --- Commit Links & Rebase Supersede ---
 
+// CreateCommitLink 记录任务与 Git 提交的关联；同一仓库重复 SHA 返回 ErrConflict。
 func (s *Store) CreateCommitLink(ctx context.Context, c domain.CommitLink) (domain.CommitLink, error) {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO commit_links (
@@ -782,6 +830,7 @@ func (s *Store) CreateCommitLink(ctx context.Context, c domain.CommitLink) (doma
 	return c, nil
 }
 
+// UpdateCommitLinkMetadata 仅用非空入参补充或修正既有提交记录的分支、标题、作者等元数据。
 func (s *Store) UpdateCommitLinkMetadata(ctx context.Context, id, branchName, title, author, committedAt, source string) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE commit_links
@@ -795,6 +844,7 @@ func (s *Store) UpdateCommitLinkMetadata(ctx context.Context, id, branchName, ti
 	return err
 }
 
+// GetCommitLinkByRepoSHA 按 (repo_name, sha) 查找提交关联记录；未命中返回 ErrNotFound。
 func (s *Store) GetCommitLinkByRepoSHA(ctx context.Context, repoName, sha string) (domain.CommitLink, error) {
 	var c domain.CommitLink
 	var createdRaw string
@@ -816,6 +866,7 @@ func (s *Store) GetCommitLinkByRepoSHA(ctx context.Context, repoName, sha string
 	return c, nil
 }
 
+// ListCommitLinks 查询任务关联的提交列表；includeSuperseded 为 false 时过滤掉已被 rebase 替代的旧提交。
 func (s *Store) ListCommitLinks(ctx context.Context, taskID string, includeSuperseded bool) ([]domain.CommitLink, error) {
 	cond := "task_id = ?"
 	if !includeSuperseded {
@@ -849,6 +900,7 @@ func (s *Store) ListCommitLinks(ctx context.Context, taskID string, includeSuper
 	return out, rows.Err()
 }
 
+// DeleteCommitLink 删除任务下的指定提交关联；未命中返回 ErrNotFound。
 func (s *Store) DeleteCommitLink(ctx context.Context, taskID, commitID string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM commit_links WHERE id = ? AND task_id = ?`, commitID, taskID)
 	if err != nil {
@@ -861,8 +913,8 @@ func (s *Store) DeleteCommitLink(ctx context.Context, taskID, commitID string) e
 	return nil
 }
 
-// SupersedeCommit atomically marks oldCommitID as superseded by newCommit.SHA
-// and ensures newCommit is bound to the same task.
+// SupersedeCommit 在单事务内原子标记 oldCommitID 已被 rebase 后的 newCommit.SHA 替代，
+// 并确保新提交绑定到同一任务（若已存在则幂等跳过插入），避免历史重写产生重复计数。
 func (s *Store) SupersedeCommit(ctx context.Context, oldCommitID string, newCommit domain.CommitLink) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -895,6 +947,7 @@ func (s *Store) SupersedeCommit(ctx context.Context, oldCommitID string, newComm
 	return tx.Commit()
 }
 
+// CountActiveCommits 统计全局未被 rebase 替代的有效提交总数。
 func (s *Store) CountActiveCommits(ctx context.Context) (int, error) {
 	var cnt int
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM commit_links WHERE superseded_by = ''`).Scan(&cnt)

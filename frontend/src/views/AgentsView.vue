@@ -1,4 +1,12 @@
 <script setup lang="ts">
+/**
+ * AI 对话同步与溯源视图（AgentsView）：管理各工作站采集的 Codex / Antigravity 历史对话、结构化证据及任务关联。
+ *
+ * Props / Emits 契约：
+ * - `initialWorkstationId`：支持从星轨或全局检索跳转时预筛选指定工作站节点；
+ * - `changed`：批量归类、屏蔽/恢复或同步完成后通知父级刷新星轨快照；
+ * - `open-task` / `open-settings`：支持从关联标签直达任务台账或跳转同步源设置。
+ */
 import DOMPurify from 'dompurify'
 import { marked } from 'marked'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
@@ -45,6 +53,7 @@ function onAgentKeydown(ev: KeyboardEvent) {
   }
 }
 
+/** 切换「活跃对话 / 已屏蔽」标签页：清空当前勾选与右侧详情避免跨状态误操作，随后按新口径重载列表。 */
 function setShowIgnoredMode(val: boolean) {
   if (showIgnored.value === val) return
   showIgnored.value = val
@@ -217,6 +226,12 @@ function toggleSelectAllVisibleThreads() {
   }
 }
 
+/**
+ * 批量处理会话动作：
+ * - `reconcile`：校准历史归类与关联计数，无需前置勾选；
+ * - `link`：将已选会话批量关联至 `bindTaskId`；
+ * - `ignore`：二次确认后批量移除并写入屏蔽表（本地源文件不受影响，后续同步自动跳过）。
+ */
 async function runBatchThreadAction(action: 'ignore' | 'link' | 'reconcile') {
   if (batchBusy.value) return
   if (action !== 'reconcile' && selectedThreadIds.value.length === 0) return
@@ -304,6 +319,7 @@ async function syncLocalNode(ws: WorkstationSummary) {
   }
 }
 
+/** 生成远端工作站单次同步 CLI 命令，按当前所选来源范围与配置模式拼接参数。 */
 function buildRemoteSyncCommand(ws: WorkstationSummary): string {
   const sourceFlag =
     scanSourceScope.value === 'all' ? '' : ` \\\n  --sources ${scanSourceScope.value}`
@@ -321,6 +337,7 @@ function buildRemoteSyncCommand(ws: WorkstationSummary): string {
   )
 }
 
+/** 复制远端同步命令：优先使用 Clipboard API，非 HTTPS 或权限受限时降级为隐藏 textarea + `execCommand('copy')`。 */
 async function copyRemoteCommand(ws: WorkstationSummary) {
   const text = buildRemoteSyncCommand(ws)
   errMsg.value = ''
@@ -362,6 +379,7 @@ async function copyRemoteCommand(ws: WorkstationSummary) {
   }
 }
 
+/** 移除并屏蔽单条会话：提前计算相邻条目作为下一焦点，避免操作后右侧详情区出现空白闪烁。 */
 async function ignoreThread(t: AgentThread) {
   const ok = await askConfirm({
     title: '移除并屏蔽会话',
@@ -449,6 +467,7 @@ async function unbindTask(taskId: string) {
   }
 }
 
+/** 安全渲染对话正文 Markdown：经 `DOMPurify.sanitize` 净化后供 `v-html` 展示。 */
 function renderMarkdown(text: string): string {
   const html = marked.parse(text || '', { gfm: true, breaks: true }) as string
   return DOMPurify.sanitize(html)

@@ -1,6 +1,6 @@
-// Package agentclient implements the cross-platform workstation sync runner
-// used by the lagrangian-agent binary to push redacted Codex/Antigravity
-// conversation indexes and Git branch/commit snapshots to a remote lagrangian-server.
+// Package agentclient 实现跨平台工作站同步客户端（供 lagrangian-agent 使用），
+// 负责采集本地 Codex/Antigravity 对话索引、工作区 Git 仓库状态与提交 Patch-ID，
+// 通过增量指纹去重与分批推送（每批 15 条）将载荷安全上报至远端 lagrangian-server。
 package agentclient
 
 import (
@@ -28,10 +28,10 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/gitops"
 )
 
+// AgentVersion 标识当前工作站同步客户端协议版本号，随心跳上报至服务端。
 const AgentVersion = "0.3.0"
 
-// SourceConfig holds per-source CLI or YAML configuration matching the
-// server's WorkstationAgentSource model.
+// SourceConfig 保存单条 CLI 或 YAML 声明的本地 Agent 数据源配置，字段对齐服务端 WorkstationAgentSource。
 type SourceConfig struct {
 	Driver        string `yaml:"driver" json:"driver"` // "codex" | "antigravity"
 	Name          string `yaml:"name" json:"name"`
@@ -41,7 +41,7 @@ type SourceConfig struct {
 	MaxThreads    int    `yaml:"max_threads" json:"max_threads"`
 }
 
-// SourceSyncStat reports the per-source scan outcome for terminal logging.
+// SourceSyncStat 记录单个数据源的扫描目录、条数与报错，用于终端结构化日志输出。
 type SourceSyncStat struct {
 	Driver         string `json:"driver"`
 	Name           string `json:"name"`
@@ -53,7 +53,7 @@ type SourceSyncStat struct {
 	Error          string `json:"error,omitempty"`
 }
 
-// SyncDetail enriches WorkstationSyncResult with client-side per-source scan stats.
+// SyncDetail 在服务端响应 WorkstationSyncResult 基础上附加客户端配置来源、各源扫描统计与增量跳过计数。
 type SyncDetail struct {
 	Result                  domain.WorkstationSyncResult
 	ConfigOrigin            string // "server" | "cli_init" | "cli_override"
@@ -61,15 +61,15 @@ type SyncDetail struct {
 	ThreadsSkippedUnchanged int
 }
 
-// SyncState retains per-thread content fingerprints across daemon sync ticks
-// so unchanged threads are skipped instead of re-uploading full transcripts
-// every minute, with periodic full reconciliation as a safety net.
+// SyncState 在守护进程多轮同步之间缓存每条对话的内容指纹，跳过未变化的完整对话重传，
+// 并按 FullSyncInterval（默认 30 分钟）定期全量兜底对账，兼顾带宽节约与数据最终一致。
 type SyncState struct {
 	ThreadFingerprints map[string]string
 	LastFullSyncAt     time.Time
 	FullSyncInterval   time.Duration
 }
 
+// NewSyncState 初始化带有 30 分钟全量对账兜底周期的增量同步状态。
 func NewSyncState() *SyncState {
 	return &SyncState{
 		ThreadFingerprints: map[string]string{},
@@ -106,6 +106,7 @@ func threadFingerprint(t domain.PushedAgentThread) string {
 	return hex.EncodeToString(h.Sum(nil)[:12])
 }
 
+// Config 封装 lagrangian-agent 的全部连接参数、对话采集源、本地仓库与守护周期配置。
 type Config struct {
 	ServerURL            string         `yaml:"server_url" json:"server_url"`
 	Token                string         `yaml:"token" json:"token"`
@@ -132,6 +133,7 @@ type Config struct {
 	Interval             time.Duration  `yaml:"interval" json:"interval"`
 }
 
+// Normalize 规整服务端 URL、鉴权令牌，并在未显式指定时基于主机名推导默认 WorkstationID 与 Name。
 func (c *Config) Normalize() {
 	c.ServerURL = strings.TrimRight(strings.TrimSpace(c.ServerURL), "/")
 	c.Token = strings.TrimSpace(c.Token)
@@ -150,8 +152,8 @@ func (c *Config) Normalize() {
 	}
 }
 
-// BuildInitialSources derives the workstation's initial AgentSource list from
-// explicit Sources (YAML), SelectedDrivers (--sources), or per-driver flags.
+// BuildInitialSources 按「YAML 显式 sources 数组 > --sources 驱动筛选 > 单驱动参数」优先级
+// 构造本工作站首次注册（或 --override-sources 强制覆盖）时上报的初始采集源列表。
 func BuildInitialSources(cfg Config) []domain.WorkstationAgentSource {
 	cfg.Normalize()
 
@@ -255,8 +257,8 @@ func BuildInitialSources(cfg Config) []domain.WorkstationAgentSource {
 	return out
 }
 
-// FetchRemoteSources pulls the server-authoritative source list for this
-// workstation. Returns (sources, foundOnServer, err).
+// FetchRemoteSources 从服务端拉取该工作站权威生效的 AgentSource 列表；
+// 返回 (列表, 服务端是否已有配置, 错误)，确保工作站配置统一以服务端为准。
 func FetchRemoteSources(ctx context.Context, cfg Config, httpClient *http.Client) ([]domain.WorkstationAgentSource, bool, error) {
 	cfg.Normalize()
 	if cfg.ServerURL == "" || cfg.WorkstationID == "" {
@@ -295,8 +297,8 @@ func FetchRemoteSources(ctx context.Context, cfg Config, httpClient *http.Client
 	return decoded.Sources, len(decoded.Sources) > 0, nil
 }
 
-// BuildPayloadWithSources scans local Agent directories according to the
-// provided authoritative source list plus configured local Git repositories.
+// BuildPayloadWithSources 按生效采集源扫描本地 Codex/Antigravity 目录与显式配置的 Git 仓库，
+// 组装待上报的 WorkstationSyncPayload 与单源扫描统计。
 func BuildPayloadWithSources(ctx context.Context, cfg Config, activeSources, initialSources []domain.WorkstationAgentSource) (domain.WorkstationSyncPayload, []SourceSyncStat, []string) {
 	cfg.Normalize()
 	var warnings []string
@@ -398,24 +400,20 @@ func BuildPayloadWithSources(ctx context.Context, cfg Config, activeSources, ini
 	return payload, stats, warnings
 }
 
-// BuildPayload collects local workstation metadata using local Config sources directly.
+// BuildPayload 直接使用本地 Config 声明的采集源执行一次全量扫描并构建同步载荷。
 func BuildPayload(ctx context.Context, cfg Config) (domain.WorkstationSyncPayload, []string) {
 	initial := BuildInitialSources(cfg)
 	payload, _, warnings := BuildPayloadWithSources(ctx, cfg, initial, initial)
 	return payload, warnings
 }
 
-// SyncOnceWithDetail pulls the server's latest per-workstation source config
-// (unless OverrideSources is true or first connect), scans local sources, pushes
-// the redacted payload, and returns detailed per-source scan metrics.
+// SyncOnceWithDetail 执行单次全量同步（不启用增量指纹缓存）并返回客户端详尽扫描统计。
 func SyncOnceWithDetail(ctx context.Context, cfg Config, httpClient *http.Client) (SyncDetail, []string, error) {
 	return SyncOnceWithState(ctx, cfg, httpClient, nil)
 }
 
-// SyncOnceWithState executes a sync cycle with optional incremental thread
-// deduplication state. When state is non-nil, threads whose fingerprint has not
-// changed since the last successful push are skipped (while still sending a
-// lightweight heartbeat/workspace payload), with periodic full reconciliation.
+// SyncOnceWithState 执行一轮工作站同步：先同步服务端权威采集源与工作区扫描配置，再执行本地扫描；
+// 当传入非空 state 时基于内容指纹跳过未变更对话，并按 15 条/批拆分大载荷防止触发 HTTP 请求体上限或超时。
 func SyncOnceWithState(ctx context.Context, cfg Config, httpClient *http.Client, state *SyncState) (SyncDetail, []string, error) {
 	cfg.Normalize()
 	if cfg.ServerURL == "" {
@@ -632,7 +630,7 @@ func SyncOnceWithState(ctx context.Context, cfg Config, httpClient *http.Client,
 	}, warnings, nil
 }
 
-// SyncOnce executes a single sync cycle and returns the server sync summary.
+// SyncOnce 执行单次全量同步并仅返回服务端汇总结果。
 func SyncOnce(ctx context.Context, cfg Config, httpClient *http.Client) (domain.WorkstationSyncResult, []string, error) {
 	detail, warnings, err := SyncOnceWithDetail(ctx, cfg, httpClient)
 	return detail.Result, warnings, err
@@ -692,6 +690,8 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+// computePatchID 通过 `git show | git patch-id --stable` 计算提交的稳定补丁内容指纹，
+// 使分支 Rebase 改写提交 SHA 后服务端仍可无痛完成新旧提交对账。
 func computePatchID(ctx context.Context, dir, sha string) string {
 	showCmd := exec.CommandContext(ctx, "git", "-C", dir, "show", "--format=", "--no-color", sha)
 	patchCmd := exec.CommandContext(ctx, "git", "patch-id", "--stable")

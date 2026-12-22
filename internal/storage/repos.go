@@ -1,3 +1,5 @@
+// repos.go 实现工作区代码仓库快照、三模式仓库源（workstation / server_local / remote_host）、
+// 工作站扫描配置、安全 Git 分支操作队列（BranchActionJob）以及项目级默认主分支设置的持久化。
 package storage
 
 import (
@@ -14,6 +16,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
+// WorkspaceRepoFilter 定义工作区仓库列表的多维筛选条件。
 type WorkspaceRepoFilter struct {
 	WorkstationID string
 	SourceMode    string
@@ -43,8 +46,9 @@ func deterministicRepoID(workstationID, repoPath string) string {
 	return "wrepo-" + hex.EncodeToString(sum[:8])
 }
 
-// ReplaceWorkstationRepos upserts the discovered repositories for a workstation
-// and optionally prunes stale rows that no longer exist on disk when pruneMissing is true.
+// ReplaceWorkstationRepos 在单事务内批量 Upsert 指定工作站发现的仓库快照。
+// 按 (workstation_id, repo_path) 冲突更新并保留确定性哈希 ID；
+// 当 pruneMissing 为 true 时，同步删除该工作站下本次未上报的陈旧仓库记录。
 func (s *Store) ReplaceWorkstationRepos(ctx context.Context, workstationID string, repos []domain.WorkspaceRepo, pruneMissing bool) (int, error) {
 	wsID := strings.TrimSpace(workstationID)
 	if wsID == "" {
@@ -147,12 +151,19 @@ func (s *Store) ReplaceWorkstationRepos(ctx context.Context, workstationID strin
 	return count, nil
 }
 
-// UpsertWorkspaceRepo updates a single discovered repository snapshot (e.g. after a branch action).
+// UpsertWorkspaceRepo 增量刷新单个仓库的状态快照（如分支操作完成后），不清理同工作站其他仓库。
 func (s *Store) UpsertWorkspaceRepo(ctx context.Context, r domain.WorkspaceRepo) error {
 	_, err := s.ReplaceWorkstationRepos(ctx, r.WorkstationID, []domain.WorkspaceRepo{r}, false)
 	return err
 }
 
+// ListWorkspaceRepos 按筛选条件查询工作区仓库列表（脏仓库优先排序），并回填每个仓库关联的未归档任务。
+//
+// 任务与仓库绑定匹配策略：
+//   - 优先按 repo_path 忽略大小写精确匹配（覆盖远端仓库路径与本机绝对路径）；
+//   - 对未记录路径或记录为本机文件系统路径的绑定，回退按 repo_name 忽略大小写补充匹配，
+//     以兼容跨工作站同名仓库及仅按名称绑定的历史数据；
+//   - 合并结果按 "task_id|branch_name" 去重，避免同一任务分支被重复展示。
 func (s *Store) ListWorkspaceRepos(ctx context.Context, f WorkspaceRepoFilter) ([]domain.WorkspaceRepo, error) {
 	var where []string
 	var args []any
@@ -272,6 +283,7 @@ func (s *Store) ListWorkspaceRepos(ctx context.Context, f WorkspaceRepoFilter) (
 	return out, nil
 }
 
+// GetWorkspaceRepoByPath 按 (workstation_id, repo_path) 精确检索单个工作区仓库；未命中返回 ErrNotFound。
 func (s *Store) GetWorkspaceRepoByPath(ctx context.Context, workstationID, repoPath string) (domain.WorkspaceRepo, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT wr.id, wr.source_mode, wr.source_id, wr.connection_id, wr.web_url,
@@ -320,7 +332,8 @@ func scanWorkspaceRepo(sc interface{ Scan(...any) error }) (domain.WorkspaceRepo
 	return r, nil
 }
 
-// ReplaceSourceRepos atomically replaces all workspace_repos owned by a specific RepoSource.
+// ReplaceSourceRepos 在单事务内原子替换指定 RepoSource 归属的全部 workspace_repos，
+// 并清理该 source_id 下本次同步未包含的陈旧仓库记录。
 func (s *Store) ReplaceSourceRepos(ctx context.Context, sourceID string, repos []domain.WorkspaceRepo) (int, error) {
 	sid := strings.TrimSpace(sourceID)
 	if sid == "" {
@@ -424,6 +437,7 @@ func (s *Store) ReplaceSourceRepos(ctx context.Context, sourceID string, repos [
 
 // --- Three-Mode Repo Sources CRUD ---
 
+// ListRepoSources 返回全部三模式仓库源配置，并关联计算各数据源下的仓库数量。
 func (s *Store) ListRepoSources(ctx context.Context) ([]domain.RepoSource, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT rs.id, rs.name, rs.mode, rs.workstation_id, COALESCE(wn.name, ''),
@@ -453,6 +467,7 @@ func (s *Store) ListRepoSources(ctx context.Context) ([]domain.RepoSource, error
 	return out, rows.Err()
 }
 
+// GetRepoSource 按 ID 查询单个仓库源配置；未命中返回 ErrNotFound。
 func (s *Store) GetRepoSource(ctx context.Context, id string) (domain.RepoSource, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT rs.id, rs.name, rs.mode, rs.workstation_id, COALESCE(wn.name, ''),
@@ -474,6 +489,7 @@ func (s *Store) GetRepoSource(ctx context.Context, id string) (domain.RepoSource
 	return src, err
 }
 
+// CreateRepoSource 创建新的仓库源配置，未指定扫描深度或忽略目录时填充安全默认值。
 func (s *Store) CreateRepoSource(ctx context.Context, src domain.RepoSource) (domain.RepoSource, error) {
 	now := time.Now().UTC()
 	if src.CreatedAt.IsZero() {
@@ -506,6 +522,7 @@ func (s *Store) CreateRepoSource(ctx context.Context, src domain.RepoSource) (do
 	return s.GetRepoSource(ctx, src.ID)
 }
 
+// UpdateRepoSource 更新指定仓库源配置；目标不存在时返回 ErrNotFound。
 func (s *Store) UpdateRepoSource(ctx context.Context, src domain.RepoSource) (domain.RepoSource, error) {
 	now := time.Now().UTC()
 	if src.MaxDepth <= 0 {
@@ -538,6 +555,7 @@ func (s *Store) UpdateRepoSource(ctx context.Context, src domain.RepoSource) (do
 	return s.GetRepoSource(ctx, src.ID)
 }
 
+// MarkRepoSourceSynced 记录仓库源最近一次同步时间与错误信息（成功时传空字符串）。
 func (s *Store) MarkRepoSourceSynced(ctx context.Context, id, lastErr string) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	_, err := s.db.ExecContext(ctx, `
@@ -546,6 +564,7 @@ func (s *Store) MarkRepoSourceSynced(ctx context.Context, id, lastErr string) er
 	return err
 }
 
+// DeleteRepoSource 在单事务内删除仓库源及其关联的 workspace_repos 快照；未命中返回 ErrNotFound。
 func (s *Store) DeleteRepoSource(ctx context.Context, id string) error {
 	sid := strings.TrimSpace(id)
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -600,10 +619,12 @@ func scanRepoSource(sc interface{ Scan(...any) error }) (domain.RepoSource, erro
 
 // --- Per-Workstation Workspace Scan Config ---
 
+// DefaultWorkspaceExcludes 返回本地工作区扫描默认跳过的依赖/构建/元数据目录集合。
 func DefaultWorkspaceExcludes() []string {
 	return []string{".git", "node_modules", "vendor", ".venv", ".venv-desktop", ".idea", ".vscode", "dist", "build", "target", "__pycache__"}
 }
 
+// GetWorkstationWorkspaceConfig 查询指定工作站的扫描目录配置；若尚未配置返回中性默认配置及 exists=false。
 func (s *Store) GetWorkstationWorkspaceConfig(ctx context.Context, workstationID string) (domain.WorkstationWorkspaceConfig, bool, error) {
 	wsID := strings.TrimSpace(workstationID)
 	var rootsJSON, excludeJSON, updatedRaw string
@@ -641,6 +662,7 @@ func (s *Store) GetWorkstationWorkspaceConfig(ctx context.Context, workstationID
 	return cfg, true, nil
 }
 
+// SaveWorkstationWorkspaceConfig 规范化并 Upsert 工作站扫描目录配置（深度上限钳制为 10，目录自动去重）。
 func (s *Store) SaveWorkstationWorkspaceConfig(ctx context.Context, cfg domain.WorkstationWorkspaceConfig) (domain.WorkstationWorkspaceConfig, error) {
 	wsID := strings.TrimSpace(cfg.WorkstationID)
 	if wsID == "" {
@@ -690,6 +712,7 @@ func (s *Store) SaveWorkstationWorkspaceConfig(ctx context.Context, cfg domain.W
 
 // --- Branch Action Jobs ---
 
+// CreateBranchActionJob 持久化一条安全 Git 分支操作任务（初始为 preview 或 queued）。
 func (s *Store) CreateBranchActionJob(ctx context.Context, job domain.BranchActionJob) (domain.BranchActionJob, error) {
 	now := time.Now().UTC()
 	if job.CreatedAt.IsZero() {
@@ -724,6 +747,7 @@ func (s *Store) CreateBranchActionJob(ctx context.Context, job domain.BranchActi
 	return job, nil
 }
 
+// GetBranchActionJob 查询单条分支操作任务详情；未命中返回 ErrNotFound。
 func (s *Store) GetBranchActionJob(ctx context.Context, id string) (domain.BranchActionJob, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT j.id, j.workstation_id, COALESCE(wn.name, j.workstation_id),
@@ -741,6 +765,7 @@ func (s *Store) GetBranchActionJob(ctx context.Context, id string) (domain.Branc
 	return job, err
 }
 
+// ListBranchActionJobs 返回已确认执行的分支操作历史记录（过滤未执行的 preview 草稿）。
 func (s *Store) ListBranchActionJobs(ctx context.Context, workstationID string, limit int) ([]domain.BranchActionJob, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 30
@@ -779,6 +804,7 @@ func (s *Store) ListBranchActionJobs(ctx context.Context, workstationID string, 
 	return out, rows.Err()
 }
 
+// UpdateBranchActionJob 更新分支操作任务的执行状态与输出日志；finished 为 true 时固化完成时间戳。
 func (s *Store) UpdateBranchActionJob(ctx context.Context, id string, status, output, errMsg string, finished bool) (domain.BranchActionJob, error) {
 	now := time.Now().UTC()
 	var fin any
@@ -800,6 +826,7 @@ func (s *Store) UpdateBranchActionJob(ctx context.Context, id string, status, ou
 	return s.GetBranchActionJob(ctx, id)
 }
 
+// CountPendingBranchJobs 统计指定工作站待拉取执行的 queued 分支操作数。
 func (s *Store) CountPendingBranchJobs(ctx context.Context, workstationID string) (int, error) {
 	var cnt int
 	err := s.db.QueryRowContext(ctx, `
@@ -809,7 +836,8 @@ func (s *Store) CountPendingBranchJobs(ctx context.Context, workstationID string
 	return cnt, err
 }
 
-// ClaimNextBranchActionJob atomically claims the oldest queued branch action job for a workstation.
+// ClaimNextBranchActionJob 在事务内按 FIFO 原子抢占指定工作站最旧的 queued 分支操作并置为 running。
+// 队列为空时返回 (nil, nil)。
 func (s *Store) ClaimNextBranchActionJob(ctx context.Context, workstationID string) (*domain.BranchActionJob, error) {
 	wsID := strings.TrimSpace(workstationID)
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -878,6 +906,7 @@ func scanBranchActionJob(sc interface{ Scan(...any) error }) (domain.BranchActio
 
 // --- Project-Level Manual Settings (e.g. Pinned Main Branch) ---
 
+// ListProjectSettings 返回全部项目级人工配置（如固定默认主分支），键为归一化小写 project_key。
 func (s *Store) ListProjectSettings(ctx context.Context) (map[string]domain.ProjectSetting, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT project_key, project_name, default_branch, updated_at
@@ -901,6 +930,7 @@ func (s *Store) ListProjectSettings(ctx context.Context) (map[string]domain.Proj
 	return out, rows.Err()
 }
 
+// UpsertProjectSetting 按小写 project_key 写入或覆盖项目级主分支配置。
 func (s *Store) UpsertProjectSetting(ctx context.Context, ps domain.ProjectSetting) (domain.ProjectSetting, error) {
 	key := strings.ToLower(strings.TrimSpace(ps.ProjectKey))
 	if key == "" {
@@ -931,6 +961,7 @@ func (s *Store) UpsertProjectSetting(ctx context.Context, ps domain.ProjectSetti
 	}, nil
 }
 
+// DeleteProjectSetting 移除指定项目的自定义配置覆盖，恢复系统自动推断。
 func (s *Store) DeleteProjectSetting(ctx context.Context, projectKey string) error {
 	key := strings.ToLower(strings.TrimSpace(projectKey))
 	if key == "" {

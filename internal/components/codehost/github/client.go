@@ -1,6 +1,11 @@
-// Package github implements the components.CodeHost adapter for GitHub REST API v3
-// (github.com and GitHub Enterprise Server). Supports Personal Access Token (Bearer),
-// repository listing, pull request search/listing, and remote branch/PR commit lookup.
+// Package github 实现面向 GitHub REST API v3（github.com 与 GitHub Enterprise Server）的
+// L2 components.CodeHost 适配器。
+//
+// 认证与兼容策略：
+//   - 认证方式为 Personal Access Token（Bearer Token），HTTP Git 克隆用户名通过驱动注册表声明为 x-access-token；
+//   - 将 GitHub Pull Request 映射为统一的 MergeRequest 模型（区分 open/closed/merged，状态口径与 GitLab 对齐）；
+//   - 查询远端分支提交时，若目标分支在 PR 合并后已被删除，自动回退检索对应 head 分支的已关闭 PR 提交列表；
+//   - 支持 bare 仓库名（自动按配置用户名或 /user 登录名补全 owner）、HTTPS/SSH URL 与 owner/repo 多种输入格式。
 package github
 
 import (
@@ -60,6 +65,8 @@ func init() {
 	})
 }
 
+// NormalizeBaseURL 规整 GitHub API 地址：留空或传入网页主域名 github.com 时自动映射为 https://api.github.com，
+// 自建 GitHub Enterprise Server 地址则保留用户配置并去除尾部斜杠。
 func NormalizeBaseURL(raw string) string {
 	u := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if u == "" || strings.EqualFold(u, "https://github.com") || strings.EqualFold(u, "http://github.com") {
@@ -108,7 +115,7 @@ func (c *Client) Health(ctx context.Context) components.Status {
 	}
 }
 
-// TestConnection verifies credentials against GET /user.
+// TestConnection 调用 GET /user 验证 PAT 有效性与当前归属账号。
 func (c *Client) TestConnection(ctx context.Context) (string, error) {
 	var resp struct {
 		Login string `json:"login"`
@@ -199,7 +206,8 @@ func (c *Client) QueryMergeRequests(ctx context.Context, project, scope, state, 
 	return c.QueryPullRequests(ctx, project, scope, state, search, limit)
 }
 
-// QueryPullRequests lists PRs for a specific owner/repo or searches PRs across repositories.
+// QueryPullRequests 按指定仓库（/repos/{owner}/{repo}/pulls）或全局检索（/search/issues）查询 PR，
+// 并将 GitHub 仅有的 open/closed 状态结合 merged_at 归一化为 open / merged / closed。
 func (c *Client) QueryPullRequests(ctx context.Context, repo, scope, state, search string, perPage int) ([]components.MergeRequest, error) {
 	if perPage <= 0 || perPage > 100 {
 		perPage = 20
@@ -348,8 +356,8 @@ func (c *Client) QueryPullRequests(ctx context.Context, repo, scope, state, sear
 }
 
 
-// ListRemoteCommits queries commits on a GitHub branch. If the branch was deleted
-// after PR merge, it falls back to closed/merged PRs matching that head branch name.
+// ListRemoteCommits 查询指定分支的远端提交记录；若该分支在 PR 合并后已被删除导致直接查询失败或为空，
+// 自动回退到最近关闭的 PR 列表中按 head.ref 匹配并拉取该 PR 的提交列表，并支持按作者别名过滤。
 func (c *Client) ListRemoteCommits(ctx context.Context, project, branch string, authors []string) ([]components.RemoteCommit, error) {
 	project = strings.TrimSpace(project)
 	branch = strings.TrimSpace(branch)
@@ -358,7 +366,7 @@ func (c *Client) ListRemoteCommits(ctx context.Context, project, branch string, 
 	}
 	owner, name, ok := splitRepo(project)
 	if !ok && !strings.Contains(project, "/") && !strings.Contains(project, ":") {
-		// Bare repo name (e.g. "Lagrangian"): resolve owner from configured username or /user login
+	// 仅传裸仓库名（如 "repo"）时，按配置 Username 或 /user 登录名推断默认 owner。
 		inferredOwner := strings.TrimSpace(c.cfg.Username)
 		if inferredOwner == "" {
 			var me struct {
@@ -399,7 +407,7 @@ func (c *Client) ListRemoteCommits(ctx context.Context, project, branch string, 
 	commitsPath := fmt.Sprintf("/repos/%s/%s/commits", url.PathEscape(owner), url.PathEscape(name))
 	err := c.getJSON(ctx, commitsPath, q, &raw)
 	if err != nil || len(raw) == 0 {
-		// Fallback: branch may have been deleted after PR merge -> find closed PRs with head ref == branch
+		// 回退策略：分支可能在 PR 合并后已被删除，改查 closed PR 中 head.ref 匹配的提交记录。
 		prQ := url.Values{}
 		prQ.Set("state", "closed")
 		prQ.Set("per_page", "30")
@@ -720,8 +728,8 @@ func matchesAuthor(name, email, login string, aliases []string) bool {
 }
 
 
-// CompareBranchCommits uses GitHub three-dot compare (from...to) to return ONLY
-// commits exclusive to toRef not reachable from fromRef.
+// CompareBranchCommits 使用 GitHub 三点比较（from...to）仅返回 toRef 相对 fromRef 的独占提交，
+// 避免主分支合入后的历史提交干扰特性分支变更统计。
 func (c *Client) CompareBranchCommits(ctx context.Context, project, fromRef, toRef string) ([]components.RemoteCommit, error) {
 	owner, name, ok := splitRepo(project)
 	from := strings.TrimSpace(fromRef)
@@ -947,6 +955,8 @@ func (c *Client) ListTree(ctx context.Context, project, ref, dirPath string) ([]
 	return out, nil
 }
 
+// GetFileRaw 通过 Accept: application/vnd.github.raw+json 直接读取远端文件原始字节流（跳过 Base64 解码），
+// 并使用 maxBytes+1 有界读取以准确探测是否发生截断，防止大文件撑爆内存。
 func (c *Client) GetFileRaw(ctx context.Context, project, ref, filePath string, maxBytes int64) ([]byte, bool, error) {
 	owner, repoName, ok := splitRepo(project)
 	if !ok {

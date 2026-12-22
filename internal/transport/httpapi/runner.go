@@ -1,3 +1,5 @@
+// runner.go 注册 7x24 Autonomous Task Runner、工作流模板、Agent Runner 执行器、
+// 周期调度（Autopilot）、人机协同决策、环境互斥锁、外部编排同步及远端 Worker 协议的 HTTP 路由与处理器。
 package httpapi
 
 import (
@@ -14,6 +16,11 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+// registerRunnerRoutes 分组注册自动化执行子系统的全部 REST 接口（统一受主令牌 s.auth 保护）：
+//   - 工作流模板（含知识库 SSOT 同步、契约校验渲染与派单）与 Agent Runner 运维；
+//   - AutoRun 队列、批量操作、实时纠偏（Steer）、结构化事件流与周期调度；
+//   - 人机协同决策、步骤级环境互斥锁、外部编排同步与远端 Worker 认领/上报协议；
+//   - 隐藏内部能力 pickup-rules：当 components.runner.enable_auto_pickup=false 时由核心层返回 403 feature_disabled。
 func (s *Server) registerRunnerRoutes() {
 	// Workflow Templates (KB-synced SSOT + customizable built-ins + custom user templates)
 	s.mux.HandleFunc("GET /api/v1/runner/templates", s.auth(s.handleListWorkflowTemplates))
@@ -356,6 +363,8 @@ func (s *Server) handleGetAutoRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, detail)
 }
 
+// handleGetAutoRunFile 提供 AutoRun 工作区产物目录与文件的只读预览或下载。
+// 安全与体积边界：JSON 预览上限 256 KiB 超出截断；SVG/HTML 响应强制施加 Content-Security-Policy: sandbox 与 nosniff。
 func (s *Server) handleGetAutoRunFile(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("id")
 	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
@@ -482,6 +491,9 @@ func (s *Server) handleUpdateAutoRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, updated)
 }
 
+// handleStartAutoRun 触发指定 AutoRun 执行：
+//   - 传 ?sync=1 时同步阻塞至执行完成返回 200；
+//   - 默认模式先校验存在性与执行模式（非 local_runner 拒绝并提示由远端 Worker 认领），随后异步启动并返回 202 Accepted。
 func (s *Server) handleStartAutoRun(w http.ResponseWriter, r *http.Request) {
 	syncMode := r.URL.Query().Get("sync") == "1" || r.URL.Query().Get("sync") == "true"
 	id := r.PathValue("id")
@@ -603,6 +615,7 @@ func (s *Server) handleClaimRemoteRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"claimed": claimed})
 }
 
+// handleReportRemoteRun 接收远端 Worker 回传的阶段日志与执行产物；请求体上限放宽至 16 MiB。
 func (s *Server) handleReportRemoteRun(w http.ResponseWriter, r *http.Request) {
 	var in core.RemoteRunReportInput
 	if err := decodeJSONLimit(r, &in, 16<<20); err != nil {

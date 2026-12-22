@@ -1,3 +1,9 @@
+// cli_process.go 负责底层 Agent CLI 子进程的解析、启动、流式输出采集与生命周期管控。
+// 核心保障包括：
+// 1. 自动补齐常见用户态工具目录到 PATH，解决非交互式守护进程找不到 CLI 的问题；
+// 2. 独立 Process Group 托管子进程，确保取消、超时或人工 Steer 时整组强杀零孤儿进程；
+// 3. CPU 活跃感知静默看门狗：避免长推理/长回复无输出时误杀仍在消耗 CPU 的活跃进程；
+// 4. 原生会话续接（Session Resume）及异常时的安全降级回退。
 package runner
 
 import (
@@ -15,6 +21,8 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
+// resolveAgentCLIExec 为非交互式运行环境补全常见用户级工具目录（npm-global/go/homebrew 等），
+// 并尝试将 binName 解析为可执行文件绝对路径，返回增强后的环境变量与解析路径。
 func resolveAgentCLIExec(binName string) ([]string, string) {
 	extraDirs := []string{"/opt/homebrew/bin", "/usr/local/bin"}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
@@ -73,9 +81,9 @@ func resolveAgentCLIExec(binName string) ([]string, string) {
 	return env, resolved
 }
 
-// injectCodexSkipGitRepoCheckIfNeeded automatically adds --skip-git-repo-check
-// after `codex exec` when workDir is not itself a git repository root (such as
-// a multi-repo joint workspace parent dir or a readonly no-repo run).
+// injectCodexSkipGitRepoCheckIfNeeded 在 workDir 本身并非 Git 仓库根目录时
+// （例如多仓联合工作区父目录或无仓只读任务），自动在 `codex exec` 后注入
+// `--skip-git-repo-check`，防止 Codex CLI 拒绝启动。
 func injectCodexSkipGitRepoCheckIfNeeded(r domain.AgentRunner, binName, workDir string, args []string) []string {
 	isCodex := strings.EqualFold(r.Driver, "codex_cli") || strings.EqualFold(filepath.Base(binName), "codex")
 	if !isCodex || len(args) == 0 || args[0] != "exec" {
@@ -97,7 +105,8 @@ func injectCodexSkipGitRepoCheckIfNeeded(r domain.AgentRunner, binName, workDir 
 	return out
 }
 
-// ResolveAgentCLIExec enriches PATH with common user-local tool dirs and resolves binName.
+// ResolveAgentCLIExec 补全用户级 PATH 并检查目标 CLI 是否真实存在且具备可执行权限。
+// 返回增强后的环境变量切片、解析后的路径以及是否可用的布尔值。
 func ResolveAgentCLIExec(binName string) ([]string, string, bool) {
 	env, resolved := resolveAgentCLIExec(binName)
 	if strings.Contains(resolved, string(os.PathSeparator)) {
@@ -112,8 +121,7 @@ func ResolveAgentCLIExec(binName string) ([]string, string, bool) {
 	return env, resolved, false
 }
 
-// ProbeAgentCLI runs a lightweight one-shot prompt against an AgentRunner to
-// verify live credentials & model connectivity.
+// ProbeAgentCLI 对指定 AgentRunner 执行一次轻量探测 Prompt，用于验证凭据与模型连通性。
 func ProbeAgentCLI(ctx context.Context, r domain.AgentRunner, workDir, prompt string) (string, error) {
 	return invokeAgentCLIStream(ctx, r, workDir, prompt, nil)
 }
@@ -126,14 +134,15 @@ func truncateTail(s string, maxRunes int) string {
 	return "…（前文已折叠，显示最新日志）…\n" + string(r[len(r)-maxRunes:])
 }
 
+// cliInvokeOptions 聚合单次 CLI 子进程调用所需的执行参数、会话状态与实时回调。
 type cliInvokeOptions struct {
 	Runner            domain.AgentRunner
 	WorkDir           string
 	Prompt            string
 	RunID             string
 	Stage             string
-	InactivityTimeout time.Duration
-	SessionID         string
+	InactivityTimeout time.Duration // 静默无输出看门狗阈值（<=0 表示不启用）
+	SessionID         string        // 上次捕获的原生 CLI 会话 ID，非空时优先尝试续接
 	SteerCh           <-chan domain.AutoRunSteer
 	OnChunk           func(live string)
 	OnSessionID       func(string)
@@ -141,6 +150,7 @@ type cliInvokeOptions struct {
 	OnHeartbeat       func()
 }
 
+// cliInvokeResult 封装单次 CLI 执行结果，包含提纯输出、最新会话 ID 及是否被人工 Steer 中断。
 type cliInvokeResult struct {
 	Output         string
 	SessionID      string
@@ -243,8 +253,8 @@ func invokeAgentCLIV2(ctx context.Context, opts cliInvokeOptions) (cliInvokeResu
 	}
 	args = injectCodexSkipGitRepoCheckIfNeeded(runner, fields[0], workDir, args)
 
-	// Prefer native CLI session resume when a session ID was previously captured
-	// for this runner; fall back to fresh invocation if resume fails due to CLI/session mismatch.
+	// 若存在历史原生 Session ID，优先改写为原生续接命令以保留上下文；
+	// 当续接因会话失效/参数不兼容失败（且非配额或鉴权故障）时，自动降级为同工作区全新会话。
 	usingResume := false
 	freshArgs := InjectJSONStreamFlag(runner, fields[0], args)
 	execArgs := freshArgs
@@ -259,7 +269,7 @@ func invokeAgentCLIV2(ctx context.Context, opts cliInvokeOptions) (cliInvokeResu
 	res, err := runCLIProcessOnce(ctx, fields[0], execArgs, workDir, prompt, usedPrompt, opts)
 	if err != nil && usingResume && !errors.Is(err, ErrInactivityTimeout) && !errors.Is(err, ErrSteerRequested) && ctx.Err() == nil {
 		cat := ClassifyExecutionError(err.Error(), res.Output)
-		// Only fall back to fresh session when the resume command/session itself failed (not quota/auth).
+		// 仅在非配额耗尽/鉴权失效时回退全新会话，避免掩盖应触发 Runner 故障切换的错误。
 		if !ShouldFailoverRunner(cat) {
 			if opts.OnEvent != nil {
 				opts.OnEvent(domain.AutoRunEvent{
@@ -277,6 +287,9 @@ func invokeAgentCLIV2(ctx context.Context, opts cliInvokeOptions) (cliInvokeResu
 	return res, err
 }
 
+// runCLIProcessOnce 启动单次 CLI 子进程并统一处理四类中断源：
+// 进程自然退出、父 Context 取消/超时、人工 Steer 介入、以及 CPU 活跃感知静默看门狗。
+// 任一异常中断均通过 terminateProcessGroup 对整个 Process Group 发起 SIGTERM→SIGKILL 清理。
 func runCLIProcessOnce(
 	ctx context.Context,
 	binName string,
@@ -413,6 +426,9 @@ func runCLIProcessOnce(
 			alreadyExtended := graceExtended
 			sharedMu.Unlock()
 
+			// CPU 活跃感知静默看门狗：
+			// 在静默过半时先采样一次 Process Group 累计 CPU 基线；达到静默阈值时若 CPU 增量 >= 50ms，
+			// 说明子进程仍在密集计算或接收非流式长响应，自动宽限至 2x 上限；否则判定真卡死并强杀进程组。
 			if inactivity > 0 && idle >= inactivity/2 && !cpuSampled && cmd.Process != nil {
 				if c, ok := processGroupCPUMillis(cmd.Process.Pid); ok {
 					sharedMu.Lock()
@@ -528,9 +544,8 @@ func (s *streamSink) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// isUnifiedDiffNoiseLine identifies unified-diff content lines so
-// extractCLIErrorSummary does not misreport code lines (e.g. "+ error: ...")
-// as execution errors when a process exits due to a signal or failure.
+// isUnifiedDiffNoiseLine 识别统一 Diff（unified diff）内容行，避免在进程异常退出时
+// extractCLIErrorSummary 将代码变更里的 "+ error: ..." 误判为真实执行报错。
 func isUnifiedDiffNoiseLine(rawLine string) bool {
 	if strings.HasPrefix(rawLine, "diff --git ") || strings.HasPrefix(rawLine, "@@ ") {
 		return true
@@ -547,8 +562,8 @@ func isUnifiedDiffNoiseLine(rawLine string) bool {
 	return false
 }
 
-// extractCLIErrorSummary pulls the most relevant error line from CLI output
-// (preferring trailing ERROR/fatal lines over leading deprecation warnings).
+// extractCLIErrorSummary 从合并输出中反向提取最具代表性的报错行，
+// 优先匹配尾部 error/fatal 等高置信特征，跳过前置废弃警告和 Diff 噪声行。
 func extractCLIErrorSummary(combined string, maxRunes int) string {
 	lines := strings.Split(strings.TrimSpace(combined), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {

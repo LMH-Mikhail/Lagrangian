@@ -1,6 +1,13 @@
-// Package bot implements pluggable BotChannel adapters for multi-instance WeCom
-// bots (WeCom AI Bot WebSocket long-connection, WeCom group webhook, WeCom
-// enterprise app API) and generic HTTP webhooks.
+// Package bot 实现面向多实例 IM 机器人的 L2 components.BotChannel 适配器与长连接会话管理，
+// 支持企微智能机器人（wecom_aibot WebSocket 双向长连接）、企微群机器人 Webhook（wecom_webhook）、
+// 企微企业应用 API（wecom_app）以及通用 HTTP Webhook（generic_webhook）。
+//
+// 协议约束与可靠性设计：
+//   - 企微 Markdown 单条消息存在 4096 字节硬限制，本包统一使用 3800 字节 UTF-8 安全分片（预留分片序号头与边界余量）；
+//   - wecom_aibot 采用常驻 WebSocket 长连接：30 秒应用层 ping 心跳保活、指数退避自动重连（2s..30s）、
+//     按 req_id 匹配异步回执，并支持流式气泡原地刷新（1.2s 节流 + 19000 字节单帧安全截断）；
+//   - 主动推送优先复用 AIBotHub 活跃长连接，若会话未就绪则报错留存 Outbox 重试，未纳管会话则降级为一次性短连接发送；
+//   - 所有机器人密钥仅通过解密后的内存参数传入，不落盘、不写入结构化健康详情。
 package bot
 
 import (
@@ -24,20 +31,23 @@ import (
 )
 
 const (
+	// DefaultWeComAIBotWSURL 企微智能机器人官方 WebSocket 网关地址。
 	DefaultWeComAIBotWSURL   = "wss://openws.work.weixin.qq.com"
+	// maxWeComChunkBytes 企微普通 Markdown 消息单次发送的安全字节上限（留足余量低于 4096B 协议上限，兼容分片前缀）。
 	maxWeComChunkBytes       = 3800
+	// maxWeComStreamBytes 企微 AI Bot 流式响应单帧安全字节上限（低于官方 20480B 帧限制，避免截断后仍超限）。
 	maxWeComStreamBytes      = 19000 // safely under WeCom AI Bot 20480-byte per-frame stream cap
+	// minWeComStreamInterval 流式进度帧的最小刷新间隔，防止高频更新触发企微单会话限流。
 	minWeComStreamInterval   = 1200 * time.Millisecond
 )
 
-// StreamProgressFunc publishes an intermediate in-place Markdown progress update
-// for an active inbound bot request (used by channels that support native streaming
-// bubble updates such as WeCom AI Bot WebSocket).
+// StreamProgressFunc 用于在入站机器人请求处理期间推送中间态 Markdown 进度（原地刷新流式消息气泡，
+// 如企微 AI Bot WebSocket 的 stream 帧）。
 type StreamProgressFunc func(contentMD string)
 
 type streamProgressCtxKey struct{}
 
-// WithStreamProgress attaches a protocol-neutral progress emitter to ctx.
+// WithStreamProgress 将协议中性的流式进度回调挂载到 ctx，使 L1 业务层无需感知具体 IM 通道实现。
 func WithStreamProgress(ctx context.Context, fn StreamProgressFunc) context.Context {
 	if fn == nil {
 		return ctx
@@ -65,6 +75,8 @@ func EmitStreamProgress(ctx context.Context, contentMD string) {
 	}
 }
 
+// truncateUTF8Bytes 按字节上限安全截断 UTF-8 字符串：回退跳过 10xxxxxx 续字节边界，
+// 防止将多字节中文字符拦腰截断导致企微网关报非法 UTF-8 或渲染乱码。
 func truncateUTF8Bytes(s string, maxBytes int) string {
 	if maxBytes <= 0 || len(s) <= maxBytes {
 		return s
@@ -76,8 +88,8 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 	return strings.TrimSpace(s[:cut]) + "\n…（内容过长已截断）"
 }
 
-// SenderHub allows outbox delivery to route proactive messages through live
-// WebSocket sessions (e.g. wecom_aibot) managed by the background scheduler.
+// SenderHub 供 L1 Outbox 投递层将主动推送路由到后台常驻管理的 WebSocket 活跃会话（如 wecom_aibot），
+// 避免频繁建连触发网关限制。
 type SenderHub interface {
 	SendViaSession(ctx context.Context, botID, target, markdown string) (bool, error)
 }
@@ -116,7 +128,8 @@ func NewChannel(inst domain.BotInstance, secret string, hub SenderHub) (componen
 	}
 }
 
-// SplitMarkdownChunks splits a Markdown payload into UTF-8 safe byte chunks.
+// SplitMarkdownChunks 将长 Markdown 文本按 UTF-8 字节上限安全切分：
+// 优先按换行符边界聚合以保持段落/列表结构完整；对单个超长行再按 UTF-8 码点起始字节回退切割。
 func SplitMarkdownChunks(text string, limit int) []string {
 	if limit <= 0 {
 		limit = maxWeComChunkBytes
@@ -403,13 +416,13 @@ func (c *wecomAIBotChannel) SendMarkdown(ctx context.Context, target, markdown s
 	if chatID == "" {
 		return errors.New("wecom_aibot 缺少接收会话 chatid / owner_userid")
 	}
-	// Prefer active persistent WebSocket session managed by the scheduler.
+	// 优先复用后台常驻 WebSocket 会话，避免与长连接并发抢占同一 bot_id 订阅通道。
 	if c.hub != nil {
 		if ok, err := c.hub.SendViaSession(ctx, c.inst.ID, chatID, markdown); ok {
 			return err
 		}
 	}
-	// Fallback: open a short-lived WebSocket connection, subscribe, and send.
+	// 兜底路径：仅在未接入常驻 Hub（如测试发送或一次性工具调用）时建立短连接订阅并推送。
 	botID := strings.TrimSpace(c.inst.Options["bot_id"])
 	if botID == "" || c.secret == "" {
 		return errors.New("wecom_aibot 缺少 bot_id 或 secret")
@@ -491,8 +504,8 @@ type InboundHandler func(ctx context.Context, botID, senderUserID, text string) 
 // StatusReporter persists live online/degraded state for a wecom_aibot instance.
 type StatusReporter func(ctx context.Context, botID, status, lastErr string)
 
-// AIBotHub manages concurrent persistent WebSocket sessions for all enabled
-// wecom_aibot instances with automatic reconnect and heartbeat.
+// AIBotHub 统一管理全部已启用 wecom_aibot 实例的常驻 WebSocket 长连接生命周期，
+// 负责配置热同步、断线指数退避重连、30 秒心跳保活、入站回调分发以及主动推送的 req_id 回执关联。
 type AIBotHub struct {
 	mu       sync.RWMutex
 	sessions map[string]*aiBotSession
@@ -521,7 +534,8 @@ type aiBotSession struct {
 	acks    map[string]chan aibotFrame
 }
 
-// Sync reconciles active wecom_aibot WebSocket sessions against desired bots.
+// Sync 将运行中的 wecom_aibot 长连接集合与最新配置对齐：
+// 若机器人被停用或 bot_id / secret / ws_url 任一变更，先取消旧会话再按新配置重建。
 func (h *AIBotHub) Sync(parentCtx context.Context, bots []domain.BotInstance, secretsByBot map[string]string) {
 	desired := map[string]domain.BotInstance{}
 	for _, b := range bots {
@@ -581,6 +595,9 @@ func (h *AIBotHub) StopAll() {
 	}
 }
 
+// SendViaSession 通过指定机器人的活跃长连接发送分片 Markdown，并通过 req_id 通道同步等待网关回执。
+// 返回值 handled=true 表示该 botID 已由 Hub 纳管：即使当前处于重连窗口（conn==nil），也直接返回错误
+// 让消息滞留在 Outbox 等待重连补发，而非降级开新短连接踢掉正在恢复的长连接。
 func (h *AIBotHub) SendViaSession(ctx context.Context, botID, target, markdown string) (bool, error) {
 	h.mu.RLock()
 	sess, ok := h.sessions[botID]
@@ -679,6 +696,8 @@ func (h *AIBotHub) runSession(ctx context.Context, sess *aiBotSession) {
 	}
 }
 
+// connectAndServe 完成单次 WebSocket 建连、aibot_subscribe 鉴权、启动 30s ping 保活协程，
+// 并持续读取下行帧：将 aibot_msg_callback 异步派发给业务处理器，将其余带 req_id 的回执投递给等待方。
 func (h *AIBotHub) connectAndServe(ctx context.Context, sess *aiBotSession) error {
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
 	conn, _, err := dialer.DialContext(ctx, sess.wsURL, nil)
@@ -848,8 +867,7 @@ func (h *AIBotHub) handleCallback(ctx context.Context, sess *aiBotSession, frame
 			streamMu.Unlock()
 			return
 		}
-		// Always allow the first progress frame immediately; throttle subsequent
-		// frames to stay safely under WeCom's per-conversation rate limit.
+		// 首帧进度立即发出以尽快给用户反馈，后续中间帧按 minWeComStreamInterval 节流防限流。
 		if streamSent && time.Since(lastSentAt) < minWeComStreamInterval {
 			streamMu.Unlock()
 			return

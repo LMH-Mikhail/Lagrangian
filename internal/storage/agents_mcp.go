@@ -1,3 +1,5 @@
+// agents_mcp.go 实现工作站节点摘要、Agent 采集数据源配置、AI Agent 会话（含消息与证据项）同步、
+// 任务会话关联，以及独立 MCP 客户端 Token 凭据的持久化管理。
 package storage
 
 import (
@@ -11,6 +13,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
+// AgentThreadFilter 定义 Agent 会话列表的过滤与分页参数。
 type AgentThreadFilter struct {
 	WorkstationID string
 	Source        string
@@ -20,6 +23,7 @@ type AgentThreadFilter struct {
 	Limit         int
 }
 
+// GetWorkstation 按 ID 查询单个工作站节点；未命中返回 ErrNotFound。
 func (s *Store) GetWorkstation(ctx context.Context, id string) (domain.WorkstationNode, error) {
 	var n domain.WorkstationNode
 	var hbRaw, createdRaw string
@@ -39,6 +43,7 @@ func (s *Store) GetWorkstation(ctx context.Context, id string) (domain.Workstati
 	return n, nil
 }
 
+// DeleteWorkstation 删除工作站节点（级联清理归属数据源）；未命中返回 ErrNotFound。
 func (s *Store) DeleteWorkstation(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM workstation_nodes WHERE id = ?`, id)
 	if err != nil {
@@ -51,6 +56,8 @@ func (s *Store) DeleteWorkstation(ctx context.Context, id string) error {
 	return nil
 }
 
+// ListWorkstationSummaries 返回所有工作站摘要、在线状态判定及各 Agent 数据源的会话计数。
+// 在线判定策略：local_direct 模式恒定在线；远端推送节点按心跳距今是否超过 onlineThreshold 区分 online/offline/pending。
 func (s *Store) ListWorkstationSummaries(ctx context.Context, onlineThreshold time.Duration) ([]domain.WorkstationSummary, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT
@@ -135,6 +142,7 @@ func (s *Store) ListWorkstationSummaries(ctx context.Context, onlineThreshold ti
 
 // --- Per-Workstation Agent Sources ---
 
+// ListWorkstationSources 返回指定工作站下配置的全部 Agent 会话采集源。
 func (s *Store) ListWorkstationSources(ctx context.Context, workstationID string) ([]domain.WorkstationAgentSource, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, workstation_id, driver, name, base_dir, enabled, redact_secrets, max_threads, created_at, updated_at
@@ -167,6 +175,7 @@ func (s *Store) ListWorkstationSources(ctx context.Context, workstationID string
 	return out, rows.Err()
 }
 
+// CreateWorkstationSource 为指定工作站新增 Agent 会话采集源，默认最大采集条数为 60。
 func (s *Store) CreateWorkstationSource(ctx context.Context, src domain.WorkstationAgentSource) (domain.WorkstationAgentSource, error) {
 	now := time.Now().UTC()
 	if src.ID == "" {
@@ -195,6 +204,7 @@ func (s *Store) CreateWorkstationSource(ctx context.Context, src domain.Workstat
 	return src, nil
 }
 
+// UpdateWorkstationSource 通过回调原地修改并持久化指定工作站的 Agent 采集源；未命中返回 ErrNotFound。
 func (s *Store) UpdateWorkstationSource(ctx context.Context, workstationID, sourceID string, mutate func(*domain.WorkstationAgentSource) error) (domain.WorkstationAgentSource, error) {
 	var src domain.WorkstationAgentSource
 	var enabled, redact int
@@ -242,6 +252,7 @@ func (s *Store) UpdateWorkstationSource(ctx context.Context, workstationID, sour
 	return src, nil
 }
 
+// DeleteWorkstationSource 删除工作站下的指定 Agent 采集源；未命中返回 ErrNotFound。
 func (s *Store) DeleteWorkstationSource(ctx context.Context, workstationID, sourceID string) error {
 	res, err := s.db.ExecContext(ctx, `
 		DELETE FROM workstation_agent_sources WHERE id = ? AND workstation_id = ?
@@ -256,6 +267,7 @@ func (s *Store) DeleteWorkstationSource(ctx context.Context, workstationID, sour
 	return nil
 }
 
+// ReplaceWorkstationSources 在单事务内全量替换指定工作站的 Agent 采集源配置。
 func (s *Store) ReplaceWorkstationSources(ctx context.Context, workstationID string, sources []domain.WorkstationAgentSource) ([]domain.WorkstationAgentSource, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -302,10 +314,12 @@ func (s *Store) ReplaceWorkstationSources(ctx context.Context, workstationID str
 	return out, nil
 }
 
-// UpsertAgentThreadWithEvidence atomically upserts an agent thread by
-// (workstation_id, source, external_id) and replaces its full messages and
-// extracted evidence items. If the thread was previously ignored by the user,
-// it is skipped (skippedIgnored=true) so it is not re-imported on future syncs.
+// UpsertAgentThreadWithEvidence 在单事务内按 (workstation_id, source, external_id) 幂等同步 Agent 会话，
+// 并全量替换其消息列表与提取出的证据项。
+//
+// 幂等与防写放大契约：
+//   - 若该会话此前已被用户标记忽略（ignored=1），直接跳过并返回 skippedIgnored=true，防止后续同步重复拉回；
+//   - 若标题、摘要、更新时间及消息/证据条数均未变化，仅更新 synced_at 而跳过删除重建，显著降低单写连接锁占用。
 func (s *Store) UpsertAgentThreadWithEvidence(
 	ctx context.Context,
 	thread domain.AgentThread,
@@ -481,6 +495,8 @@ func (s *Store) UpsertAgentThreadWithEvidence(
 	return thread, insertedEvidence, false, nil
 }
 
+// IgnoreAgentThread 在单事务内将会话标记为已忽略，并清理其消息、证据项及任务关联。
+// 保留主表壳记录（ignored=1）以作为墓碑，防止后续同步再次导入该会话。
 func (s *Store) IgnoreAgentThread(ctx context.Context, threadID string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -508,6 +524,7 @@ func (s *Store) IgnoreAgentThread(ctx context.Context, threadID string) error {
 	return tx.Commit()
 }
 
+// RestoreAgentThread 取消会话的忽略标记，并依据是否仍有关联任务恢复 triage_state 为 linked 或 pending。
 func (s *Store) RestoreAgentThread(ctx context.Context, threadID string) error {
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE agent_threads
@@ -528,8 +545,7 @@ func (s *Store) RestoreAgentThread(ctx context.Context, threadID string) error {
 	return nil
 }
 
-// ReconcileAgentThreadTriageStates aligns legacy triage_state values with
-// actual ignored flags and task_agent_threads links.
+// ReconcileAgentThreadTriageStates 修复历史数据的 triage_state 与实际 ignored/任务关联状态的一致性。
 func (s *Store) ReconcileAgentThreadTriageStates(ctx context.Context) (int64, error) {
 	var total int64
 	if res, err := s.db.ExecContext(ctx, `UPDATE agent_threads SET triage_state = 'ignored' WHERE ignored = 1 AND triage_state != 'ignored'`); err != nil {
@@ -550,6 +566,7 @@ func (s *Store) ReconcileAgentThreadTriageStates(ctx context.Context) (int64, er
 	return total, nil
 }
 
+// ListAgentThreads 按工作站、来源、忽略态、未关联筛选及关键词分页查询 Agent 会话列表。
 func (s *Store) ListAgentThreads(ctx context.Context, f AgentThreadFilter) ([]domain.AgentThread, error) {
 	var where []string
 	var args []any
@@ -630,6 +647,7 @@ func (s *Store) ListAgentThreads(ctx context.Context, f AgentThreadFilter) ([]do
 	return out, rows.Err()
 }
 
+// GetAgentThreadDetail 聚合查询单个 Agent 会话的元数据、完整消息序列、证据项与关联任务 ID 列表。
 func (s *Store) GetAgentThreadDetail(ctx context.Context, threadID string) (domain.AgentThreadDetail, error) {
 	var t domain.AgentThread
 	var redacted, ignored int
@@ -740,6 +758,7 @@ func (s *Store) GetAgentThreadDetail(ctx context.Context, threadID string) (doma
 	}, nil
 }
 
+// CountAgentThreads 统计全局未忽略的 Agent 会话总数。
 func (s *Store) CountAgentThreads(ctx context.Context) (int, error) {
 	var cnt int
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM agent_threads WHERE ignored = 0`).Scan(&cnt); err != nil {
@@ -748,6 +767,7 @@ func (s *Store) CountAgentThreads(ctx context.Context) (int, error) {
 	return cnt, nil
 }
 
+// LinkTaskAgentThread 幂等建立任务与 Agent 会话的关联，并将 pending 状态会话推进为 linked。
 func (s *Store) LinkTaskAgentThread(ctx context.Context, taskID, threadID string) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	_, err := s.db.ExecContext(ctx, `
@@ -762,6 +782,7 @@ func (s *Store) LinkTaskAgentThread(ctx context.Context, taskID, threadID string
 	return nil
 }
 
+// UnlinkTaskAgentThread 解除任务与指定 Agent 会话的关联；未命中返回 ErrNotFound。
 func (s *Store) UnlinkTaskAgentThread(ctx context.Context, taskID, threadID string) error {
 	res, err := s.db.ExecContext(ctx, `
 		DELETE FROM task_agent_threads WHERE task_id = ? AND thread_id = ?
@@ -776,6 +797,7 @@ func (s *Store) UnlinkTaskAgentThread(ctx context.Context, taskID, threadID stri
 	return nil
 }
 
+// ListTaskAgentThreads 通过 WAL 只读池查询指定任务关联的全部 Agent 会话。
 func (s *Store) ListTaskAgentThreads(ctx context.Context, taskID string) ([]domain.AgentThread, error) {
 	rows, err := s.reader().QueryContext(ctx, `
 		SELECT
@@ -819,6 +841,7 @@ func (s *Store) ListTaskAgentThreads(ctx context.Context, taskID string) ([]doma
 
 // --- MCP Independent Client Tokens ---
 
+// ListMCPClients 列出所有独立 MCP 客户端凭据元数据（仅含脱敏前缀，不含明文 Token 与哈希）。
 func (s *Store) ListMCPClients(ctx context.Context) ([]domain.MCPClient, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, name, token_prefix, allow_write, enabled, last_used_at, created_at, updated_at
@@ -841,6 +864,7 @@ func (s *Store) ListMCPClients(ctx context.Context) ([]domain.MCPClient, error) 
 	return out, rows.Err()
 }
 
+// GetMCPClient 按 ID 查询单个 MCP 客户端配置；未命中返回 ErrNotFound。
 func (s *Store) GetMCPClient(ctx context.Context, id string) (domain.MCPClient, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, name, token_prefix, allow_write, enabled, last_used_at, created_at, updated_at
@@ -854,6 +878,7 @@ func (s *Store) GetMCPClient(ctx context.Context, id string) (domain.MCPClient, 
 	return c, err
 }
 
+// FindMCPClientByTokenHash 按 SHA256 Token 哈希检索 MCP 客户端，用于 MCP 传输层独立鉴权。
 func (s *Store) FindMCPClientByTokenHash(ctx context.Context, tokenHash string) (domain.MCPClient, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, name, token_prefix, allow_write, enabled, last_used_at, created_at, updated_at
@@ -867,6 +892,7 @@ func (s *Store) FindMCPClientByTokenHash(ctx context.Context, tokenHash string) 
 	return c, err
 }
 
+// CreateMCPClient 持久化新的 MCP 客户端记录，数据库中仅落盘 tokenHash 与脱敏展示前缀。
 func (s *Store) CreateMCPClient(ctx context.Context, c domain.MCPClient, tokenHash string) (domain.MCPClient, error) {
 	if c.ID == "" {
 		c.ID = uuid.NewString()
@@ -891,6 +917,7 @@ func (s *Store) CreateMCPClient(ctx context.Context, c domain.MCPClient, tokenHa
 	return c, nil
 }
 
+// UpdateMCPClient 修改 MCP 客户端名称、写权限开关（allow_write）或启用状态；未命中返回 ErrNotFound。
 func (s *Store) UpdateMCPClient(ctx context.Context, id string, fn func(*domain.MCPClient) error) (domain.MCPClient, error) {
 	c, err := s.GetMCPClient(ctx, id)
 	if err != nil {
@@ -911,6 +938,7 @@ func (s *Store) UpdateMCPClient(ctx context.Context, id string, fn func(*domain.
 	return c, nil
 }
 
+// RotateMCPClientToken 轮换指定 MCP 客户端的 Token 哈希与前缀，旧 Token 立即失效。
 func (s *Store) RotateMCPClientToken(ctx context.Context, id, tokenHash, tokenPrefix string) (domain.MCPClient, error) {
 	c, err := s.GetMCPClient(ctx, id)
 	if err != nil {
@@ -929,6 +957,7 @@ func (s *Store) RotateMCPClientToken(ctx context.Context, id, tokenHash, tokenPr
 	return c, nil
 }
 
+// TouchMCPClientLastUsed 记录 MCP 客户端最近一次鉴权活跃时间。
 func (s *Store) TouchMCPClientLastUsed(ctx context.Context, id string, at time.Time) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE mcp_clients SET last_used_at = ? WHERE id = ?
@@ -936,6 +965,7 @@ func (s *Store) TouchMCPClientLastUsed(ctx context.Context, id string, at time.T
 	return err
 }
 
+// DeleteMCPClient 永久删除指定 MCP 客户端凭据；未命中返回 ErrNotFound。
 func (s *Store) DeleteMCPClient(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM mcp_clients WHERE id = ?`, id)
 	if err != nil {

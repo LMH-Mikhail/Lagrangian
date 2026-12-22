@@ -1,4 +1,15 @@
 <script setup lang="ts">
+/**
+ * 自主执行引擎视图（RunnerView）：统一承载本地自主执行队列、外部编排器记录、可编排工作流模板（DAG/契约）与定时计划。
+ *
+ * 核心机制与状态机：
+ * - 跨视图入队上下文：`initialBatchIssues`（来自「工单跟踪」批量勾选）与 `initialTemplateLaunch`（来自「任务台账」一键启动模板），
+ *   消费后立刻通过 `consumed-*` 事件通知父级清空，避免反复弹窗；
+ * - 后台轮询与实时日志跟随：存在 `queued / claimed / running` 活跃任务时，仅在 `runs` 子标签下每 2s 静默轮询刷新；
+ *   日志区通过 `userOverrideStage` 区分自动跟随运行中步骤与用户手动检视历史步骤，并仅在滚动条接近底部时自动吸底；
+ * - 提交前轻量预检（Preflight）：监听表单关键字段变化后防抖 300ms 触发环境/路径/执行器校验，支持一键调用 `fixAgentRunner` 自动修复；
+ * - 队列聚合与产物预览：自动按 `batch_id` 折叠批次任务，并将输出 Markdown 中的相对文件路径改写为站内安全预览弹窗（支持图片画廊与目录逐级下钻）。
+ */
 import DOMPurify from 'dompurify'
 import { marked } from 'marked'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
@@ -283,6 +294,7 @@ const hasActiveRuns = computed(() =>
   runs.value.some((r) => r.status === 'running' || r.status === 'claimed' || r.status === 'queued'),
 )
 
+// 活跃任务后台轮询定时器：仅当处于 runs 子页且存在进行中/排队任务时每 2s 静默拉取
 let pollTimer: number | null = null
 
 onMounted(async () => {
@@ -332,6 +344,7 @@ async function runPreflightCheck() {
   }
 }
 
+/** 对提交表单关键变更做防抖（默认 350ms）触发服务端轻量预检，避免输入过程中高频请求。 */
 function schedulePreflightCheck(delayMs = 350) {
   if (!showEnqueueForm.value) return
   if (preflightTimer !== null) {
@@ -393,6 +406,7 @@ watch(
   { deep: true },
 )
 
+/** 切换步骤日志展开态：仅当用户主动展开“当前运行中步骤”时恢复自动跟随，查看任意已完成/等待步骤时锁定手动焦点。 */
 function toggleStageExpand(stageKey: string) {
   const runningStage = (selectedDetail.value?.stages || []).find((s) => s.status === 'running')
   if (expandedStage.value === stageKey) {
@@ -400,8 +414,6 @@ function toggleStageExpand(stageKey: string) {
     userOverrideStage.value = true
   } else {
     expandedStage.value = stageKey
-    // Resume auto-follow only when the user explicitly expands the currently running stage;
-    // keep manual focus pinned when viewing any completed/pending step.
     userOverrideStage.value = !(runningStage && runningStage.stage === stageKey)
   }
 }
@@ -592,6 +604,7 @@ function openFreshEnqueueForm() {
   }
 }
 
+/** 消费来自「工单跟踪」的批量工单上下文：打开新建入队表单，多工单时默认开启按工单拆分入队，并通知父级清空一次性载荷。 */
 function applyIncomingBatchIssues(incoming?: RunIssueRef[]) {
   if (!incoming || incoming.length === 0) return
   subTab.value = 'runs'
@@ -614,6 +627,7 @@ watch(
   },
 )
 
+/** 消费来自「任务台账」的工作流模板直达上下文：切至模板页并打开契约下发弹窗预填任务关联入参。 */
 async function applyIncomingTemplateLaunch(incoming?: TemplateLaunchContext | null) {
   if (!incoming || !incoming.template_id) return
   const tpl = templates.value.find((t) => t.id === incoming.template_id)
@@ -800,6 +814,7 @@ function toDateTimeLocalInput(raw?: string): string {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`
 }
 
+/** 将浏览器 `<input type="datetime-local">` 无时区字符串补齐本地时区偏移为标准 RFC3339 时间戳供后端调度器解析。 */
 function toRFC3339Local(raw: string): string {
   const s = raw.trim()
   if (!s) return ''
@@ -1338,6 +1353,11 @@ async function flushDeferredNow() {
   }
 }
 
+/**
+ * 选中本地执行任务并拉取阶段详情：
+ * - 切换至新任务时重置手动展开锁定，以便自动跟随当前运行阶段；
+ * - 若运行中阶段处于展开态且日志容器已处于底部附近（<120px），自动平滑滚动吸底，不打断用户向上翻看历史日志。
+ */
 async function selectRun(id: string, silent = false) {
   selectedExternalRunId.value = ''
   const switched = selectedRunId.value !== id
@@ -1379,6 +1399,12 @@ function splitLines(raw: string): string[] {
     .filter(Boolean)
 }
 
+/**
+ * 统一提交入口，按当前表单状态分流三种模式：
+ * 1. 编辑已存在的排队/失败任务（`editingRunId`）-> 更新契约并重置为排队态；
+ * 2. 挂载多个工单且开启按工单拆分（`splitByIssue`）-> 调用批量入队接口创建串行/并发批次；
+ * 3. 单任务入队 -> 直接提交单条自主执行记录。
+ */
 async function submitEnqueue() {
   if (!enq.value.task_id) {
     error.value = '请先选择关联任务'
@@ -1649,6 +1675,11 @@ function isImagePath(rawPath: string): boolean {
   return /\.(png|jpe?g|webp|gif|svg|bmp|ico)$/i.test(cleanPath)
 }
 
+/**
+ * 安全渲染执行结果/审校 Markdown，并改写指向工作区产物的相对路径：
+ * - 经 `DOMPurify.sanitize` 净化后，将非外链 `<a>` 与 `<img>` 标记 `data-run-file-path` 并重写为带鉴权参数的产物直链；
+ * - 点击时由 `onRunMarkdownClick` 拦截并优先在站内模态预览器中展示（支持代码行号定位、图片画廊与目录浏览）。
+ */
 function renderMarkdown(raw?: string): string {
   const txt = (raw || '').trim()
   if (!txt) return ''
@@ -1911,6 +1942,10 @@ function firstSummaryLineFromMD(body: string): string {
   return ''
 }
 
+/**
+ * 历史 `single_session` 兼容解析器：
+ * 早期后端仅记录单条折叠阶段时，按 Markdown 标题/粗体/步骤列表结构从 `output_md` 中拆出可读步骤卡片。
+ */
 function parseLegacyNumberedStepsFromMD(
   md: string,
   fallbackStatus: string,
@@ -2297,6 +2332,7 @@ function countBatchRuns(list: AutoRun[]): BatchCounts {
   return c
 }
 
+/** 将本地执行记录（按 `batch_id` 归并批次或作为独立项）与外部编排器记录统一按时间倒序组装为左侧执行队列。 */
 const groupedRunQueue = computed<QueueEntry[]>(() => {
   const entries: QueueEntry[] = []
   const parseTs = (raw?: string): number => {

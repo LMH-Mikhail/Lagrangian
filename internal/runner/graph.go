@@ -1,3 +1,10 @@
+// graph.go 实现自定义工作流的有向图（DAG + 受控循环）编排引擎。
+// 核心机制与安全约束：
+// 1. 波次（Wave）调度：基于忽略回边的正向可达性计算无死锁并行扇出与汇合节点；
+// 2. 分支路由协议：解析 AI 输出中的 [[BRANCH:<id>]] 标记，条件不明时自动挂起交由人工裁决；
+// 3. 循环次数上限与全局熔断：每条循环边按 MaxIterations（默认 3 轮）执行上限控制（支持 fail 熔断或人工审批追加轮次），
+//    同时全局执行总步数受 maxTotalSteps = max(len(Steps)*10, 50) 硬上限保护，彻底杜绝死循环；
+// 4. 图检查点持久化：将挂起节点、原因与循环计数编码为 HTML 注释嵌入 Transcript，支持人工决策后精确恢复图状态。
 package runner
 
 import (
@@ -15,6 +22,8 @@ import (
 const graphCheckpointPrefix = "<!-- LAGRANGIAN_GRAPH_CHECKPOINT:"
 const graphCheckpointSuffix = " -->"
 
+// graphCheckpoint 记录有向图执行挂起时的拓扑断点状态，序列化后随 Transcript 持久化，
+// 使人工决策（步骤确认、循环达限审批或歧义分支裁决）完成后能精准恢复到原波次与循环计数。
 type graphCheckpoint struct {
 	StepID      string         `json:"step_id"`
 	Reason      string         `json:"reason"` // "step_decision" | "loop_limit" | "branch_ambiguous"
@@ -64,8 +73,8 @@ func stripGraphCheckpoints(transcript string) string {
 	return strings.TrimSpace(out)
 }
 
-// ParseBranchSelections extracts [[BRANCH:<id>]] selections from AI output,
-// skipping echoed prompt-template placeholders.
+// ParseBranchSelections 从 AI 输出中提取所有匹配的 [[BRANCH:<id>]] 出口选择，
+// 支持按边 ID、目标节点 ID 或结束节点别名匹配，同时自动跳过被回显的模板占位符。
 func ParseBranchSelections(output string, outgoing []domain.WorkflowEdge) []domain.WorkflowEdge {
 	const startTag = "[[BRANCH:"
 	const endTag = "]]"
@@ -176,8 +185,8 @@ func buildBranchProtocolPrompt(outgoing []domain.WorkflowEdge, stepMap map[strin
 	return b.String()
 }
 
-// buildGraphSOPSection compiles steps + directed edges (branches, parallel fan-out,
-// join points, and multi-step loops) into a structured SOP prompt for single_session mode.
+// buildGraphSOPSection 将步骤与有向边（条件分支、并行分叉、汇合点及多步循环）
+// 编译为结构化 SOP 提示词，供 single_session 模式在单次会话中按图拓扑推进。
 func buildGraphSOPSection(steps []domain.WorkflowStep, edges []domain.WorkflowEdge) (string, []domain.WorkflowStep, int) {
 	stepMap := map[string]domain.WorkflowStep{}
 	stepNumMap := map[string]int{}
@@ -293,8 +302,8 @@ func buildGraphSOPSection(steps []domain.WorkflowStep, edges []domain.WorkflowEd
 	return b.String(), postSteps, len(execSteps)
 }
 
-// executeCustomGraph executes a directed workflow graph in per_step mode with
-// true parallel fan-out & join, conditional/AI branch routing, and bounded multi-step loops.
+// executeCustomGraph 在 per_step 模式下按波次执行有向工作流图，
+// 支持真正并发的扇出与无死锁汇合、AI 条件分支路由、单边循环上限控制与全局步数熔断。
 func executeCustomGraph(parentCtx context.Context, budget *execBudget, timeoutSec int, c domain.RunContract, opts ExecuteOptions) ExecuteOutcome {
 	stageKeys := CustomStepStageKeys(c.Steps)
 	outcome := ExecuteOutcome{
@@ -464,7 +473,7 @@ func executeCustomGraph(parentCtx context.Context, budget *execBudget, timeoutSe
 		}
 	}
 
-	// Precompute forward reachability (ignoring loop edges) for deadlock-free parallel joins
+	// 预计算忽略回边（IsLoop=false）的正向可达性，用于在波次调度中延迟仍被其他待执行节点上游阻塞的汇合点，确保并行汇合无死锁。
 	canReachForward := func(src, dst string) bool {
 		if src == dst {
 			return false
@@ -599,6 +608,7 @@ func executeCustomGraph(parentCtx context.Context, budget *execBudget, timeoutSe
 		}
 	}
 
+	// 全局总执行步数安全熔断上限：即便存在多条合法循环边交叉回跳，也绝不允许超过该阈值。
 	maxTotalSteps := len(c.Steps) * 10
 	if maxTotalSteps < 50 {
 		maxTotalSteps = 50
@@ -956,7 +966,8 @@ func executeCustomGraph(parentCtx context.Context, budget *execBudget, timeoutSe
 			}
 		}
 
-		// Ready nodes in this wave: nodes in uniqPending not reachable forward from any OTHER node in uniqPending
+		// 从去重后的 pending 集合中筛选本波次就绪节点：
+		// 只要节点不被同集合中任何其他节点正向可达，即可立即并发执行；其余汇合节点延后至下一波次。
 		var wave []string
 		var deferred []string
 		for _, id := range uniqPending {
@@ -1070,6 +1081,8 @@ func executeCustomGraph(parentCtx context.Context, budget *execBudget, timeoutSe
 			}
 
 			for _, e := range fired {
+				// 循环边上限守卫：默认上限 3 轮（允许人工审批按 loopLimitBonus 逐轮追加）；
+				// 达限后按 OnLimit="fail" 直接熔断，或默认挂起为 waiting_input 交由人工选择继续/跳出。
 				if e.IsLoop {
 					maxIter := e.MaxIterations
 					if maxIter <= 0 {

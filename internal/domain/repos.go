@@ -1,8 +1,10 @@
+// repos.go 定义工作区代码仓库发现源（本地/远端工作站/远端代码托管）、仓库实时状态快照、
+// 项目级主分支偏好以及 Safe Git 分支预览与派发作业（BranchActionJob）领域模型。
 package domain
 
 import "time"
 
-// BoundTaskRef links a discovered workspace repository back to a Lagrangian task.
+// BoundTaskRef 记录已发现的工作区仓库反查到的关联任务及绑定分支。
 type BoundTaskRef struct {
 	TaskID     string `json:"task_id"`
 	TaskTitle  string `json:"task_title"`
@@ -10,11 +12,10 @@ type BoundTaskRef struct {
 	BranchName string `json:"branch_name"`
 }
 
-// RepoSource configures one repository discovery source for the workspace_repo component.
-// Mode:
-//   - "workstation":  remote workstation scanned via lagrangian-agent
-//   - "server_local": directories directly on the lagrangian-server host
-//   - "remote_host":  remote GitLab / GitHub projects via a configured CodeHost connection
+// RepoSource 配置一个代码仓库发现来源：
+//   - "workstation"：通过远端 lagrangian-agent 扫描开发机目录；
+//   - "server_local"：直接扫描 lagrangian-server 宿主机本地目录；
+//   - "remote_host"：通过已配置的 CodeHost 连接拉取远端 GitLab / GitHub 项目。
 type RepoSource struct {
 	ID               string     `json:"id"`
 	Name             string     `json:"name"`
@@ -37,7 +38,7 @@ type RepoSource struct {
 	UpdatedAt        time.Time  `json:"updated_at"`
 }
 
-// WorkspaceRepo represents a discovered Git repository from a workstation, server host, or remote code host.
+// WorkspaceRepo 表示已发现的单个 Git 仓库快照（分支、工作区脏状态、领先/落后计数及最新提交）。
 type WorkspaceRepo struct {
 	ID                string         `json:"id"`
 	SourceMode        string         `json:"source_mode"` // "workstation" | "server_local" | "remote_host"
@@ -70,7 +71,7 @@ type WorkspaceRepo struct {
 	UpdatedAt         time.Time      `json:"updated_at"`
 }
 
-// ProjectSetting persists project-level preferences (such as a manually pinned main branch).
+// ProjectSetting 持久化项目级偏好设置（如人工锁定的默认主分支，优先级高于自动探测）。
 type ProjectSetting struct {
 	ProjectKey    string    `json:"project_key"`
 	ProjectName   string    `json:"project_name"`
@@ -78,7 +79,7 @@ type ProjectSetting struct {
 	UpdatedAt     time.Time `json:"updated_at"`
 }
 
-// WorkstationWorkspaceConfig defines which directories a workstation scans for Git repositories.
+// WorkstationWorkspaceConfig 定义特定工作站节点用于扫描 Git 仓库的根目录、递归深度与排除列表。
 type WorkstationWorkspaceConfig struct {
 	WorkstationID string    `json:"workstation_id"`
 	Roots         []string  `json:"roots"`
@@ -87,14 +88,14 @@ type WorkstationWorkspaceConfig struct {
 	UpdatedAt     time.Time `json:"updated_at"`
 }
 
-// PrepareRepoTarget represents one repo+branch target inside a batch prepare_task branch action.
+// PrepareRepoTarget 表示批量 prepare_task 分支作业中的单个仓库与目标分支项。
 type PrepareRepoTarget struct {
 	RepoPath   string `json:"repo_path"`
 	RepoName   string `json:"repo_name"`
 	BranchName string `json:"branch_name"`
 }
 
-// BranchActionParams holds structured parameters for a previewed/queued Git branch action.
+// BranchActionParams 保存一次 Safe Git 预览或排队的分支操作结构化参数。
 type BranchActionParams struct {
 	TargetBranch string              `json:"target_branch,omitempty"`
 	BaseRef      string              `json:"base_ref,omitempty"`
@@ -103,7 +104,7 @@ type BranchActionParams struct {
 	Items        []PrepareRepoTarget `json:"items,omitempty"`
 }
 
-// BranchActionJob tracks a previewed, locally executed, or remotely dispatched Git branch action.
+// BranchActionJob 追踪 Safe Git 分支操作的完整生命周期（先预览命令并设有效期，再确认本地执行或派发远端节点）。
 type BranchActionJob struct {
 	ID              string             `json:"id"`
 	WorkstationID   string             `json:"workstation_id"`

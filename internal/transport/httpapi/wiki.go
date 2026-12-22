@@ -1,3 +1,5 @@
+// wiki.go 注册外部 Wiki 平台（如 Confluence）空间枚举、全文检索、页面读取
+// 以及带乐观锁版本号保护的页面创建/更新 HTTP 路由与处理器。
 package httpapi
 
 import (
@@ -8,6 +10,8 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/components"
 )
 
+// registerWikiRoutes 注册外部 Wiki 在线读写路由（受主令牌 s.auth 保护）；
+// 页面读取同时支持路径参数 /pages/{pageId} 与查询参数 /page?page_id=...&url=...。
 func (s *Server) registerWikiRoutes() {
 	s.mux.HandleFunc("GET /api/v1/wiki/spaces", s.auth(s.handleListWikiSpaces))
 	s.mux.HandleFunc("GET /api/v1/wiki/search", s.auth(s.handleSearchWikiPages))
@@ -41,6 +45,7 @@ func (s *Server) handleSearchWikiPages(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"pages": hits})
 }
 
+// handleGetWikiPage 按路径参数 pageId、查询参数 page_id 或完整页面 URL 依次回退解析并读取远端 Wiki 页面。
 func (s *Server) handleGetWikiPage(w http.ResponseWriter, r *http.Request) {
 	connID := strings.TrimSpace(r.URL.Query().Get("connection_id"))
 	pageRef := strings.TrimSpace(r.PathValue("pageId"))

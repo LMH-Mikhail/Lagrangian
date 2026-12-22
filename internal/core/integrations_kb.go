@@ -1,3 +1,7 @@
+// 本文件实现外部集成连接（CodeHost / IssueTracker / AgentOrchestrator / WikiProvider）
+// 与通用知识库（local_dir / remote_git / wiki）的全生命周期管理、凭据加密存储与任务远端链接同步。
+// 关键不变量：新建连接或变更鉴权字段前强制执行远端连通性校验；落库失败时回滚清理凭据；
+// 知识库写入与删除严格执行 ReadOnly 与 Wiki 防误删安全边界。
 package core
 
 import (
@@ -22,10 +26,11 @@ import (
 
 // --- External Integration Connections (CodeHost / IssueTracker via L2 Registry) ---
 
+// CreateConnectionInput 定义创建或草稿测试外部集成连接的入参；编辑态测试时可传 ConnectionID 复用已存凭据。
 type CreateConnectionInput struct {
-	ConnectionID string            `json:"connection_id,omitempty"` // optional: used by TestConnectionDraft when editing an existing connection
-	Kind         string            `json:"kind"`                    // "code_host" | "issue_tracker" | "agent_orchestrator"
-	Driver       string            `json:"driver"`                  // "gitlab" | "github" | "jira" | "multica"
+	ConnectionID string            `json:"connection_id,omitempty"` // 可选：编辑已有连接测试草稿且未重填 Secret 时用于复用库中凭据
+	Kind         string            `json:"kind"`                    // "code_host" | "issue_tracker" | "agent_orchestrator" | "wiki_provider"
+	Driver       string            `json:"driver"`                  // 各组件族已注册驱动名（如 gitlab/github/jira/multica/confluence）
 	Name         string            `json:"name"`
 	BaseURL      string            `json:"base_url"`
 	AuthType     string            `json:"auth_type"` // "pat" | "basic" | "oauth_password"
@@ -35,6 +40,7 @@ type CreateConnectionInput struct {
 	Enabled      *bool             `json:"enabled"`
 }
 
+// UpdateConnectionInput 定义外部集成连接的局部更新字段；nil 字段保持原值。
 type UpdateConnectionInput struct {
 	Name     *string            `json:"name"`
 	BaseURL  *string            `json:"base_url"`
@@ -45,6 +51,7 @@ type UpdateConnectionInput struct {
 	Enabled  *bool              `json:"enabled"`
 }
 
+// ListConnections 按连接类型（传空返回全部）查询已保存的外部集成连接列表。
 func (s *Service) ListConnections(ctx context.Context, kind string) ([]domain.IntegrationConnection, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -270,6 +277,8 @@ func (s *Service) verifyConnectionDraft(
 	}
 }
 
+// CreateConnection 校验参数与远端连通性后保存新集成连接：凭据加密写入 secretStore，
+// 若数据库落盘失败则同步回滚删除已写入的凭据，避免孤立密钥残留。
 func (s *Service) CreateConnection(ctx context.Context, in CreateConnectionInput) (domain.IntegrationConnection, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -299,7 +308,7 @@ func (s *Service) CreateConnection(ctx context.Context, in CreateConnectionInput
 	username := strings.TrimSpace(in.Username)
 	rawSecret := strings.TrimSpace(in.Secret)
 
-	// Always verify remote connectivity before persisting any connection or secret.
+	// 强制先验连通性再写凭据与数据库，确保库中不出现配置错误的无效连接。
 	now := time.Now().UTC()
 	_, secretToStore, _, verr := s.verifyConnectionDraft(ctx, kind, driver, baseURL, authType, username, rawSecret, nil, false)
 	if verr != nil {
@@ -341,6 +350,7 @@ func (s *Service) CreateConnection(ctx context.Context, in CreateConnectionInput
 	}
 	created, err := store.CreateConnection(ctx, conn)
 	if err != nil {
+		// 回滚已写入的加密凭据，保证存储层与凭据库状态一致。
 		if secretRef != "" && s.secretStore != nil {
 			_ = s.secretStore.Delete(secretRef)
 		}
@@ -349,6 +359,8 @@ func (s *Service) CreateConnection(ctx context.Context, in CreateConnectionInput
 	return created, nil
 }
 
+// UpdateConnection 局部更新外部集成连接。只要地址、认证方式、用户名或凭据任一发生变更，
+// 均会先执行远端连通性复核，校验通过后才更新凭据与数据库记录。
 func (s *Service) UpdateConnection(ctx context.Context, id string, in UpdateConnectionInput) (domain.IntegrationConnection, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -425,6 +437,7 @@ func (s *Service) UpdateConnection(ctx context.Context, id string, in UpdateConn
 	return store.UpdateConnection(ctx, conn)
 }
 
+// DeleteConnection 删除指定集成连接，同时级联清理该连接对应的外部执行记录（编排平台）及加密凭据。
 func (s *Service) DeleteConnection(ctx context.Context, id string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -446,6 +459,7 @@ func (s *Service) DeleteConnection(ctx context.Context, id string) error {
 	return nil
 }
 
+// ConnectionTestResult 封装集成连接连通性探测结果、远端身份标识及可选的状态列表（如工单系统状态白名单辅助）。
 type ConnectionTestResult struct {
 	OK        bool     `json:"ok"`
 	Identity  string   `json:"identity,omitempty"`
@@ -454,9 +468,8 @@ type ConnectionTestResult struct {
 	Statuses  []string `json:"statuses,omitempty"`
 }
 
-// TestConnectionDraft verifies remote connectivity for unsaved connection parameters
-// without writing anything to SQLite or secret storage. For Jira, it also fetches
-// the instance's available localized status names to assist whitelist selection.
+// TestConnectionDraft 在不修改数据库和凭据库的前提下测试未保存连接参数的连通性；
+// 若为外部工单系统连接，额外拉取可用状态列表辅助用户配置巡检白名单。
 func (s *Service) TestConnectionDraft(ctx context.Context, in CreateConnectionInput) (ConnectionTestResult, error) {
 	driver := strings.ToLower(strings.TrimSpace(in.Driver))
 	kind, err := inferDriverKind(in.Kind, driver)
@@ -499,6 +512,7 @@ func (s *Service) TestConnectionDraft(ctx context.Context, in CreateConnectionIn
 	return ConnectionTestResult{OK: true, Identity: identity, CheckedAt: nowStr, Statuses: statuses}, nil
 }
 
+// TestConnection 对已持久化连接执行实时连通性探活，并将检查时间与错误信息回写连接记录。
 func (s *Service) TestConnection(ctx context.Context, id string) (ConnectionTestResult, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -577,6 +591,7 @@ func (s *Service) resolveCodeHostEffectiveSecret(ctx context.Context, conn domai
 		if err != nil || session.AccessToken == "" {
 			return "", fmt.Errorf("%s OAuth2 会话数据无效，请重新配置连接", spec.Driver)
 		}
+		// 预留 30 秒缓冲期主动使用 refresh_token 换取新访问令牌并回写加密存储，防止临界过期导致请求失败。
 		if session.ExpiresAt > 0 && time.Now().Unix()+30 >= session.ExpiresAt {
 			if session.RefreshToken == "" || spec.RefreshOAuthToken == nil {
 				return "", fmt.Errorf("%s OAuth2 令牌已过期且无 refresh_token，请重新登录或改用 PAT", spec.Driver)
@@ -632,7 +647,7 @@ func (s *Service) getCodeHostConn(ctx context.Context, connID string) (domain.In
 	return conn, nil
 }
 
-// CodeHostProjects lists repositories/projects from any registered CodeHost connection.
+// CodeHostProjects 查询指定代码托管连接下可见的项目/仓库列表（最多 500 条）。
 func (s *Service) CodeHostProjects(ctx context.Context, connID, search string) ([]components.CodeHostProject, error) {
 	conn, err := s.getCodeHostConn(ctx, connID)
 	if err != nil {
@@ -645,7 +660,7 @@ func (s *Service) CodeHostProjects(ctx context.Context, connID, search string) (
 	return client.ListProjects(ctx, search, 500)
 }
 
-// CodeHostMergeRequests lists MRs/PRs from any registered CodeHost connection using a unified contract.
+// CodeHostMergeRequests 通过统一 CodeHost 契约查询指定连接的 MR/PR 列表。
 func (s *Service) CodeHostMergeRequests(ctx context.Context, connID, project, scope, state, search string) ([]components.MergeRequest, error) {
 	conn, err := s.getCodeHostConn(ctx, connID)
 	if err != nil {
@@ -658,7 +673,7 @@ func (s *Service) CodeHostMergeRequests(ctx context.Context, connID, project, sc
 	return client.QueryMergeRequests(ctx, project, scope, state, search, 20)
 }
 
-// CodeHostRemoteCommits lists remote branch/merged-PR commits from any registered CodeHost connection.
+// CodeHostRemoteCommits 拉取远端代码托管仓库指定分支的提交列表，优先使用连接级作者别名过滤，缺省回退全局 Git 配置。
 func (s *Service) CodeHostRemoteCommits(ctx context.Context, connID, project, branch string) ([]components.RemoteCommit, error) {
 	conn, err := s.getCodeHostConn(ctx, connID)
 	if err != nil {
@@ -675,8 +690,7 @@ func (s *Service) CodeHostRemoteCommits(ctx context.Context, connID, project, br
 	return client.ListRemoteCommits(ctx, project, branch, authors)
 }
 
-// CodeHostBranches searches/lists remote branches for a project on any registered CodeHost
-// honoring the connection's branch_limit & branch_sort options (with optional override).
+// CodeHostBranches 查询远端仓库分支名列表，遵循连接配置的 branch_limit / branch_sort 策略（支持调用方覆盖上限，最高 1000）。
 func (s *Service) CodeHostBranches(ctx context.Context, connID, project, search string, limitOverride int) ([]string, error) {
 	conn, err := s.getCodeHostConn(ctx, connID)
 	if err != nil {
@@ -710,17 +724,18 @@ func (s *Service) CodeHostBranches(ctx context.Context, connID, project, search 
 
 // --- IssueTracker Remote Queries & Local Followups ---
 
+// JiraIssueWithFollowup 在通用工单条目基础上叠加本地跟进态（active/paused/pending_retest/verified）与备注原因。
 type JiraIssueWithFollowup struct {
 	components.IssueItem
 	LocalState string `json:"local_state"`
 	Reason     string `json:"reason"`
 }
 
-// IssueWithFollowup enriches a generic IssueTracker item with local follow-up metadata.
+// IssueWithFollowup 是协议中性的工单跟进视图别名，等价于 JiraIssueWithFollowup。
 type IssueWithFollowup = JiraIssueWithFollowup
 
-// SearchIssues queries any enabled issue_tracker component connection through
-// the generic components.IssueTracker contract.
+// SearchIssues 通过通用 IssueTracker 契约检索外部工单，自动注入连接默认状态白名单与项目过滤，
+// 同时被动刷新本地任务已关联同工单的 remote_links 状态，并合并本地跟进态返回。
 func (s *Service) SearchIssues(ctx context.Context, connID string, q components.IssueQuery) ([]IssueWithFollowup, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -779,6 +794,7 @@ func (s *Service) SearchIssues(ctx context.Context, connID string, q components.
 	return out, nil
 }
 
+// JiraSearchIssues 为历史命名兼容别名，直接委托给通用 SearchIssues。
 func (s *Service) JiraSearchIssues(ctx context.Context, connID string, q components.IssueQuery) ([]JiraIssueWithFollowup, error) {
 	return s.SearchIssues(ctx, connID, q)
 }
@@ -858,8 +874,8 @@ func (s *Service) resolveIssueTrackerConn(ctx context.Context, store *storage.St
 	return domain.IntegrationConnection{}, fmt.Errorf("%w: 当前尚未启用外部工单系统连接", ErrValidation)
 }
 
-// GetIssueDetail fetches full description, comments, and attachment metadata
-// for an external issue via any enabled issue_tracker component.
+// GetIssueDetail 按工单号或完整工单 URL 拉取外部工单详情（描述、评论与附件列表），
+// 并顺带刷新任务已关联同工单号的 remote_links 状态缓存。
 func (s *Service) GetIssueDetail(ctx context.Context, connID, keyOrURL string) (components.IssueDetail, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -886,7 +902,7 @@ func (s *Service) GetIssueDetail(ctx context.Context, connID, keyOrURL string) (
 	return det, nil
 }
 
-// DownloadIssueAttachment downloads an attachment from an enabled issue_tracker connection.
+// DownloadIssueAttachment 通过对应工单系统连接代理下载工单附件，受 maxBytes 大小上限约束。
 func (s *Service) DownloadIssueAttachment(ctx context.Context, connID, contentURL string, maxBytes int64) ([]byte, string, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -903,6 +919,7 @@ func (s *Service) DownloadIssueAttachment(ctx context.Context, connID, contentUR
 	return tracker.DownloadAttachment(ctx, contentURL, maxBytes)
 }
 
+// SetFollowupInput 定义设置工单本地跟进态与暂缓/复测说明的入参。
 type SetFollowupInput struct {
 	ConnectionID string `json:"connection_id"`
 	IssueKey     string `json:"issue_key"`
@@ -913,6 +930,7 @@ type SetFollowupInput struct {
 	Reason       string `json:"reason"`
 }
 
+// SetIssueFollowup 幂等更新外部工单的本地跟进状态，并主动失效星轨工单缓存使 Ring 2 视图立即反映变化。
 func (s *Service) SetIssueFollowup(ctx context.Context, in SetFollowupInput) (domain.IssueFollowup, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -948,6 +966,7 @@ func (s *Service) SetIssueFollowup(ctx context.Context, in SetFollowupInput) (do
 	return saved, err
 }
 
+// ListIssueFollowups 按连接与本地跟进状态查询已记录的工单跟进元数据。
 func (s *Service) ListIssueFollowups(ctx context.Context, connID, localState string) ([]domain.IssueFollowup, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -958,6 +977,7 @@ func (s *Service) ListIssueFollowups(ctx context.Context, connID, localState str
 
 // --- Task Remote Links ---
 
+// CreateRemoteLinkInput 定义为任务绑定外部工单、MR/PR 或 Wiki 文档链接的入参。
 type CreateRemoteLinkInput struct {
 	ConnectionID  string `json:"connection_id"`
 	RemoteKind    string `json:"remote_kind"` // "issue" | "merge_request" | "wiki_page"
@@ -979,6 +999,8 @@ func normalizeMRStateCategory(state string) string {
 	}
 }
 
+// LinkRemote 为任务幂等关联外部工单、MR/PR 或 Wiki 页面；
+// 关联 wiki_page 时会实时向 WikiProvider 反查页面规范键（SPACE#PageID）、标题与版本号。
 func (s *Service) LinkRemote(ctx context.Context, taskID string, in CreateRemoteLinkInput) (domain.RemoteLink, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -1055,6 +1077,7 @@ func (s *Service) LinkRemote(ctx context.Context, taskID string, in CreateRemote
 	})
 }
 
+// UnlinkRemote 解除任务与指定远端链接的关联。
 func (s *Service) UnlinkRemote(ctx context.Context, taskID, linkID string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -1063,6 +1086,7 @@ func (s *Service) UnlinkRemote(ctx context.Context, taskID, linkID string) error
 	return store.DeleteRemoteLink(ctx, taskID, linkID)
 }
 
+// TaskRemoteSyncResult 汇总单任务远端链接同步后的最新列表及工单/MR/Wiki 更新与发现计数。
 type TaskRemoteSyncResult struct {
 	RemoteLinks   []domain.RemoteLink `json:"remote_links"`
 	IssuesUpdated int                 `json:"issues_updated"`
@@ -1076,9 +1100,8 @@ func isGenericBaseBranch(branch, repoDefault string) bool {
 	return isPublicOrBaseBranch(branch, repoDefault)
 }
 
-// SyncTaskRemoteLinks refreshes remote_state/title for all external issues and
-// MRs linked to a task, and optionally discovers and links MRs/PRs matching
-// the task's bound repository branches.
+// SyncTaskRemoteLinks 手动全量刷新任务已关联工单、MR/PR 与 Wiki 页面的最新远端状态，
+// 并在 discoverMRs=true 时按任务已绑定的特性分支自动发现本人创建的 MR/PR。
 func (s *Service) SyncTaskRemoteLinks(ctx context.Context, taskID string, discoverMRs bool) (TaskRemoteSyncResult, error) {
 	return s.syncTaskRemoteLinks(ctx, taskID, discoverMRs, false)
 }
@@ -1133,6 +1156,7 @@ func (s *Service) syncTaskRemoteLinks(ctx context.Context, taskID string, discov
 		if rl.RemoteKind == "merge_request" {
 			existingMRKeys[strings.ToUpper(rl.ConnectionID+"|"+rl.RemoteKey)] = true
 		}
+		// 定时轮询模式下对已终态工单/MR 与低频变更的 Wiki 文档施加刷新冷却，降低远端 API 压力；手动同步始终直查。
 		if periodic && !rl.SyncedAt.IsZero() {
 			if isTerminalRemoteLink(rl) && time.Since(rl.SyncedAt) < terminalLinkRefreshTTL {
 				continue
@@ -1380,8 +1404,7 @@ func (s *Service) syncTaskRemoteLinks(ctx context.Context, taskID string, discov
 				selfMRTotal := 0
 				selfMRTerminal := 0
 				for _, mr := range mrs {
-					// Strict self-only guard: when MR author metadata is present,
-					// only auto-discover MRs authored by the authenticated token user.
+					// 严格仅限本人门禁：MR 返回作者信息时，必须与当前 Token 认证身份或个人别名匹配才允许自动关联。
 					if strings.TrimSpace(mr.AuthorUsername) != "" || strings.TrimSpace(mr.AuthorName) != "" {
 						if !hasCurUser || !matchesCodeHostIdentity(curUser, conn.Username, cfg.Git.AuthorAliases, mr.AuthorUsername, mr.AuthorName) {
 							continue
@@ -1458,15 +1481,17 @@ func (s *Service) fetchSingleCodeHostMR(ctx context.Context, conn domain.Integra
 
 // --- Generic Knowledge Bases (Local Dir & Remote Git + FTS5) ---
 
+// CreateKnowledgeBaseInput 定义创建知识库的入参；支持 local_dir、remote_git 与 wiki 三类来源。
 type CreateKnowledgeBaseInput struct {
 	Name       string `json:"name"`
-	SourceType string `json:"source_type"` // "local_dir" | "remote_git"
+	SourceType string `json:"source_type"` // "local_dir" | "remote_git" | "wiki"
 	Location   string `json:"location"`
 	Branch     string `json:"branch"`
 	Secret     string `json:"secret"`
 	ReadOnly   bool   `json:"readonly"`
 }
 
+// ListKnowledgeBases 返回所有已配置的知识库列表。
 func (s *Service) ListKnowledgeBases(ctx context.Context) ([]domain.KnowledgeBase, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -1475,6 +1500,8 @@ func (s *Service) ListKnowledgeBases(ctx context.Context) ([]domain.KnowledgeBas
 	return store.ListKnowledgeBases(ctx)
 }
 
+// CreateKnowledgeBase 创建知识库记录，为 remote_git/wiki 分配独立镜像目录并在创建后立即触发首次同步建索引。
+// 若数据库创建失败会回滚删除已写入的加密凭据。
 func (s *Service) CreateKnowledgeBase(ctx context.Context, in CreateKnowledgeBaseInput) (domain.KnowledgeBase, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -1547,6 +1574,8 @@ func (s *Service) CreateKnowledgeBase(ctx context.Context, in CreateKnowledgeBas
 	return store.GetKnowledgeBase(ctx, kb.ID)
 }
 
+// SyncKnowledgeBase 拉取远端 Git/Wiki 最新快照（local_dir 直接扫描磁盘），重建 SQLite FTS5 文档索引，
+// 并在该知识库被绑定为工作流模板真源时自动级联同步工作流模板。
 func (s *Service) SyncKnowledgeBase(ctx context.Context, kbID string) (domain.KnowledgeBase, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -1598,6 +1627,8 @@ func (s *Service) SyncKnowledgeBase(ctx context.Context, kbID string) (domain.Kn
 	return syncedKB, gerr
 }
 
+// DeleteKnowledgeBase 删除知识库元数据与 FTS5 索引，同时清理其加密凭据及 remote_git 本地镜像目录
+// （保留用户自有 local_dir 原始目录不被误删）。
 func (s *Service) DeleteKnowledgeBase(ctx context.Context, kbID string) error {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -1619,6 +1650,7 @@ func (s *Service) DeleteKnowledgeBase(ctx context.Context, kbID string) error {
 	return nil
 }
 
+// ListKnowledgeDocs 返回指定知识库已建索引的文档目录清单。
 func (s *Service) ListKnowledgeDocs(ctx context.Context, kbID string) ([]domain.KnowledgeDoc, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -1627,6 +1659,7 @@ func (s *Service) ListKnowledgeDocs(ctx context.Context, kbID string) ([]domain.
 	return store.ListKnowledgeDocs(ctx, kbID)
 }
 
+// ReadKnowledgeDoc 读取知识库中指定相对路径文档的正文内容与元数据。
 func (s *Service) ReadKnowledgeDoc(ctx context.Context, kbID, relPath string) (domain.KnowledgeDocContent, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -1646,6 +1679,8 @@ func (s *Service) ReadKnowledgeDoc(ctx context.Context, kbID, relPath string) (d
 	return doc, nil
 }
 
+// SaveKnowledgeDoc 保存知识库文档并更新 FTS5 索引；只读知识库与 Wiki 知识库拒绝通过此通用写接口修改
+// （Wiki 必须走带版本乐观锁与宏保护的专用更新接口）。remote_git 类型会自动提交并推送远端。
 func (s *Service) SaveKnowledgeDoc(ctx context.Context, kbID, relPath, content string) (domain.KnowledgeDocContent, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -1670,6 +1705,7 @@ func (s *Service) SaveKnowledgeDoc(ctx context.Context, kbID, relPath, content s
 			return domain.KnowledgeDocContent{}, fmt.Errorf("%w: %v", ErrValidation, err)
 		}
 		nowStr := time.Now().UTC().Format(time.RFC3339)
+		// 若推送前拉取到了远端新提交，需全量重扫文档索引以防其他人的远端变更漏建索引。
 		if res.PulledRemote {
 			if docs, scanErr := knowledge.ScanDocs(kb.ID, knowledge.RootDir(kb)); scanErr == nil {
 				_ = store.ReplaceKnowledgeDocs(ctx, kb.ID, docs)
@@ -1693,6 +1729,7 @@ func (s *Service) SaveKnowledgeDoc(ctx context.Context, kbID, relPath, content s
 	return domain.KnowledgeDocContent{Doc: indexed.Doc, Content: content}, nil
 }
 
+// DeleteKnowledgeDoc 删除知识库中的指定文档并同步移除索引；严禁对只读知识库或远端 Wiki 执行删除。
 func (s *Service) DeleteKnowledgeDoc(ctx context.Context, kbID, relPath string) error {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -1720,6 +1757,7 @@ func (s *Service) DeleteKnowledgeDoc(ctx context.Context, kbID, relPath string) 
 			return fmt.Errorf("%w: %v", ErrValidation, err)
 		}
 		nowStr := time.Now().UTC().Format(time.RFC3339)
+		// 若推送前拉取到了远端新提交，需全量重扫文档索引以防其他人的远端变更漏建索引。
 		if res.PulledRemote {
 			if docs, scanErr := knowledge.ScanDocs(kb.ID, knowledge.RootDir(kb)); scanErr == nil {
 				_ = store.ReplaceKnowledgeDocs(ctx, kb.ID, docs)
@@ -1766,6 +1804,7 @@ func resolveGitAuthor(aliases []string) (name, email string) {
 	return name, email
 }
 
+// SearchKnowledge 通过 SQLite FTS5 在指定或全部知识库中执行全文检索。
 func (s *Service) SearchKnowledge(ctx context.Context, query, kbID string, limit int) ([]domain.KnowledgeSearchHit, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -1774,6 +1813,7 @@ func (s *Service) SearchKnowledge(ctx context.Context, query, kbID string, limit
 	return store.SearchKnowledge(ctx, query, strings.TrimSpace(kbID), limit)
 }
 
+// KnowledgeGraph 解析知识库内文档间的双向链接与引用关系，生成知识图谱节点与边。
 func (s *Service) KnowledgeGraph(ctx context.Context, kbID string) (domain.KnowledgeGraph, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -1810,8 +1850,8 @@ func splitComma(raw string) []string {
 	return cleanStrings(parts)
 }
 
-// livePhase2Statuses enriches component registry status with real DB-backed
-// GitLab/Jira connections and KnowledgeBases for Settings & OrbitView.
+// livePhase2Statuses 将静态组件注册表快照与数据库中的实时集成连接、知识库状态合并，
+// 当存在真实连接或知识库实例时隐藏对应的 ":unconfigured" 占位节点。
 func (s *Service) livePhase2Statuses(ctx context.Context) []components.Status {
 	base := s.registry.Snapshot(ctx)
 	store, _, err := s.requireStore()

@@ -1,3 +1,4 @@
+// external_runs.go 实现外部自动化执行平台（External Runner）同步记录的持久化与任务归属关联。
 package storage
 
 import (
@@ -11,6 +12,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
+// ExternalRunFilter 定义外部执行记录的组合查询条件。
 type ExternalRunFilter struct {
 	ConnectionID string
 	Provider     string
@@ -21,6 +23,11 @@ type ExternalRunFilter struct {
 	Limit        int
 }
 
+// UpsertExternalRun 按 (connection_id, external_run_id) 幂等写入或更新外部执行记录，返回 (记录, 是否发生变更, 错误)。
+//
+// 关联保护与写优化契约：
+//   - 已有人工绑定（link_source == "manual"）无条件保留，不被后续自动同步覆盖；
+//   - 若全部业务字段与存量完全一致，直接跳过 SQLite UPDATE 并返回 changed=false，减少单写连接争用。
 func (s *Store) UpsertExternalRun(ctx context.Context, run domain.ExternalRun) (domain.ExternalRun, bool, error) {
 	now := time.Now().UTC()
 	if strings.TrimSpace(run.ID) == "" {
@@ -143,6 +150,7 @@ func (s *Store) UpsertExternalRun(ctx context.Context, run domain.ExternalRun) (
 	return run, true, nil
 }
 
+// GetExternalRun 按 ID 查询单条外部执行记录及关联任务标题；未命中返回 ErrNotFound。
 func (s *Store) GetExternalRun(ctx context.Context, id string) (domain.ExternalRun, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT er.id, er.connection_id, er.provider, er.workspace_name, er.external_issue_id, er.external_key,
@@ -161,6 +169,7 @@ func (s *Store) GetExternalRun(ctx context.Context, id string) (domain.ExternalR
 	return run, err
 }
 
+// ListExternalRuns 按连接、驱动、任务、状态与时间范围筛选外部执行记录，按开始/同步时间倒序分页返回。
 func (s *Store) ListExternalRuns(ctx context.Context, f ExternalRunFilter) ([]domain.ExternalRun, error) {
 	var conds []string
 	var args []any
@@ -229,6 +238,7 @@ func (s *Store) ListExternalRuns(ctx context.Context, f ExternalRunFilter) ([]do
 	return out, rows.Err()
 }
 
+// LinkExternalRunTask 更新外部执行记录的归属任务及绑定来源（如 manual / auto）；未命中返回 ErrNotFound。
 func (s *Store) LinkExternalRunTask(ctx context.Context, id, taskID, linkSource string) (domain.ExternalRun, error) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	res, err := s.db.ExecContext(ctx, `
@@ -246,9 +256,8 @@ func (s *Store) LinkExternalRunTask(ctx context.Context, id, taskID, linkSource 
 	return s.GetExternalRun(ctx, id)
 }
 
-// FindLinkedTaskByExternalKey looks up whether an external issue key (e.g. a
-// parent issue or previously linked issue) is already bound to a Lagrangian
-// task via external_runs or remote_links.
+// FindLinkedTaskByExternalKey 根据外部工单号反查已绑定的本地任务 ID。
+// 查找优先级：先查 external_runs（人工绑定优先于自动绑定），未命中再回退查 remote_links。
 func (s *Store) FindLinkedTaskByExternalKey(ctx context.Context, key string) string {
 	key = strings.TrimSpace(key)
 	if key == "" {
@@ -276,6 +285,7 @@ func (s *Store) FindLinkedTaskByExternalKey(ctx context.Context, key string) str
 	return ""
 }
 
+// DeleteExternalRunsByConnection 清理指定集成连接下的全部外部执行记录。
 func (s *Store) DeleteExternalRunsByConnection(ctx context.Context, connectionID string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM external_runs WHERE connection_id = ?`, connectionID)
 	return err

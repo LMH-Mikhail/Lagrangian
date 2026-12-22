@@ -1,6 +1,13 @@
-// Package gitlab implements the components.CodeHost adapter for GitLab REST API v4.
-// Supports Personal Access Token (PRIVATE-TOKEN) and OAuth2 password grant (/oauth/token -> Bearer),
-// project listing, merge request queries, and remote branch/MR commit lookup.
+// Package gitlab 实现面向 GitLab REST API v4 的 L2 components.CodeHost 与
+// components.MergeRequestCommitLister 适配器。
+//
+// 认证与上游兼容策略：
+//   - 同时支持 Personal Access Token（PRIVATE-TOKEN 请求头）与 OAuth2 密码授权（/oauth/token 换取
+//     Bearer access_token + refresh_token 刷新），HTTP Git 克隆用户名通过驱动注册表声明为 oauth2；
+//   - ListProjects 默认优先查 membership=true，若关键词搜索为空则自动回退到全量可见项目，兼顾内部/群组可见仓库；
+//   - resolveProjectIdentifier 兼容完整 HTTPS/SSH URL（含 /-/tree 等路径）、group/repo、数字 ID 与裸短仓库名；
+//   - ListRemoteCommits 在源分支已随 MR 合并删除时，自动回退按 source_branch 查询已合并 MR 的提交列表并去重；
+//   - CompareBranchCommits 显式传 straight=false 使用三点比较语义，仅返回目标分支相对基准分支的新增提交。
 package gitlab
 
 import (
@@ -203,6 +210,9 @@ func (c *Client) listProjectsPaged(ctx context.Context, search string, limit int
 	return out, nil
 }
 
+// ListProjects 分页拉取当前账号可见的 GitLab 项目列表。
+// 优先带 membership=true 聚焦本人参与项目；当带关键词搜索无命中时，自动回退不限 membership，
+// 以便发现有只读权限的同组或内部可见仓库。
 func (c *Client) ListProjects(ctx context.Context, search string, limit int) ([]Project, error) {
 	out, err := c.listProjectsPaged(ctx, search, limit, true)
 	if err != nil {
@@ -223,10 +233,10 @@ func (c *Client) ListMergeRequests(ctx context.Context, project, state string) (
 	return c.QueryMergeRequests(ctx, project, "all", state, "", 20)
 }
 
-// resolveProjectIdentifier normalizes a GitLab project input:
-// - Full HTTP/SSH URL (e.g. https://gitlab.example.com/group/repo.git or /-/tree/...) -> "group/repo"
-// - Numeric ID or "group/repo" -> kept as-is
-// - Bare short repo name (e.g. "web-app") -> resolved via /api/v4/projects search to "group/repo".
+// resolveProjectIdentifier 将多种形式的 GitLab 项目输入归一化为可供 API PathEscape 使用的标识：
+//   - HTTPS/SSH URL（如 https://gitlab.example.com/group/repo.git 或带 /-/tree/... 后缀）-> "group/repo"
+//   - 已包含命名空间的路径（"group/repo"）或纯数字项目 ID -> 原样返回
+//   - 裸短仓库名（如 "web-app"）-> 先查 membership 项目再回退全量可见项目，按末段路径或项目名精确匹配。
 func (c *Client) resolveProjectIdentifier(ctx context.Context, raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -367,8 +377,9 @@ func (c *Client) QueryMergeRequests(ctx context.Context, project, scope, state, 
 }
 
 
-// ListRemoteCommits reads commits for a remote branch, falling back to merged MRs
-// with the same source branch if the remote branch was already deleted after merge.
+// ListRemoteCommits 读取远端指定分支的提交列表；
+// 若目标分支在 MR 合并后已被删除（导致 repository/commits 报错），自动回退按 source_branch 检索
+// 最近已合并（state=merged）的 MR 并汇总其 commits（按 SHA 去重），避免已归档任务丢失代码证据。
 func (c *Client) ListRemoteCommits(ctx context.Context, project, branch string, authors []string) ([]components.RemoteCommit, error) {
 	resolved := c.resolveProjectIdentifier(ctx, project)
 	projEsc := url.PathEscape(resolved)
@@ -394,7 +405,7 @@ func (c *Client) ListRemoteCommits(ctx context.Context, project, branch string, 
 	var rawCommits []glCommit
 	err := c.getJSON(ctx, "/api/v4/projects/"+projEsc+"/repository/commits", q, &rawCommits)
 	if err != nil && strings.TrimSpace(branch) != "" {
-		// Fallback: look up merged MRs originating from the deleted branch.
+		// 回退策略：分支可能在合并后已删除，转查该 source_branch 对应的已合并 MR 提交记录并按 SHA 去重。
 		mrQ := url.Values{}
 		mrQ.Set("source_branch", strings.TrimSpace(branch))
 		mrQ.Set("state", "merged")
@@ -440,7 +451,8 @@ func (c *Client) ListRemoteCommits(ctx context.Context, project, branch string, 
 	return out, nil
 }
 
-// ListMergeRequestCommits returns the exact commits introduced by a specific GitLab MR.
+// ListMergeRequestCommits 实现 components.MergeRequestCommitLister，
+// 直接按项目与 MR IID 拉取该 MR 引入的精确提交列表。
 func (c *Client) ListMergeRequestCommits(ctx context.Context, project string, iid int) ([]components.RemoteCommit, error) {
 	if iid <= 0 {
 		return nil, nil
@@ -477,8 +489,8 @@ func (c *Client) ListMergeRequestCommits(ctx context.Context, project string, ii
 	return out, nil
 }
 
-// CompareBranchCommits uses GitLab three-dot compare (from...to) to return ONLY
-// commits exclusive to toRef that are not reachable from fromRef.
+// CompareBranchCommits 调用 GitLab repository/compare（straight=false 三点比较），
+// 仅返回 toRef 相对 fromRef 的独占提交，排除基准分支自身演进的历史提交。
 func (c *Client) CompareBranchCommits(ctx context.Context, project, fromRef, toRef string) ([]components.RemoteCommit, error) {
 	from := strings.TrimSpace(fromRef)
 	to := strings.TrimSpace(toRef)
@@ -522,8 +534,8 @@ func (c *Client) CompareBranchCommits(ctx context.Context, project, fromRef, toR
 }
 
 
-// ExchangePasswordToken exchanges GitLab username + password for an OAuth2
-// access/refresh token pair via POST /oauth/token (grant_type=password).
+// ExchangePasswordToken 通过 POST /oauth/token（grant_type=password）用账号密码换取
+// OAuth2 access_token / refresh_token；原始密码仅在本次请求中传递，由 L1 仅加密落盘返回后的令牌对。
 func (c *Client) ExchangePasswordToken(ctx context.Context, username, password string) (OAuthSession, error) {
 	form := url.Values{}
 	form.Set("grant_type", "password")
@@ -532,7 +544,8 @@ func (c *Client) ExchangePasswordToken(ctx context.Context, username, password s
 	return c.postOAuthToken(ctx, form, "")
 }
 
-// RefreshOAuthToken refreshes an expired OAuth2 session using refresh_token.
+// RefreshOAuthToken 使用 refresh_token 静默续期 OAuth2 会话；
+// 若上游未轮换返回新的 refresh_token，则保留原 fallbackRefresh 防止续期后丢失刷新凭据。
 func (c *Client) RefreshOAuthToken(ctx context.Context, refreshToken string) (OAuthSession, error) {
 	form := url.Values{}
 	form.Set("grant_type", "refresh_token")
@@ -1046,6 +1059,8 @@ func (c *Client) ListTree(ctx context.Context, project, ref, dirPath string) ([]
 	return out, nil
 }
 
+// GetFileRaw 通过 GitLab /repository/files/{path}/raw 拉取文件原始字节流，
+// 使用 maxBytes+1 有界读取并在超限时返回 truncated=true，避免大文件耗尽内存。
 func (c *Client) GetFileRaw(ctx context.Context, project, ref, filePath string, maxBytes int64) ([]byte, bool, error) {
 	if c.cfg.BaseURL == "" {
 		return nil, false, fmt.Errorf("GitLab base_url 未配置")

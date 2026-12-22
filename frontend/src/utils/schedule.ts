@@ -1,3 +1,10 @@
+/**
+ * 5 段式标准 Cron 表达式（分 时 日 月 周）的校验、匹配、自然语言描述、近期触发预览与表单状态双向转换工具。
+ *
+ * 约定：
+ * - 星期字段同时兼容 `0` 与 `7` 表示周日，内部统一归一化为 `0`（与 `Date.getDay()` 一致）；
+ * - 空表达式统一映射为 `mode: 'manual'`（仅手动触发）；超出可视化表单表达能力的复杂表达式自动回落至 `mode: 'custom'` 无损保留原文。
+ */
 export type ScheduleMode = 'manual' | 'hours' | 'minutes' | 'daily' | 'weekly' | 'custom'
 export type DayScope = 'every_day' | 'workdays'
 
@@ -87,6 +94,7 @@ function validateCronField(field: string, minVal: number, maxVal: number): boole
   return true
 }
 
+/** 校验 5 段式 Cron 表达式合法性；空字符串视为“仅手动触发”返回 `null`，格式非法时返回面向用户的中文错误说明。 */
 export function validateCronExpr(expr: string): string | null {
   const trimmed = expr.trim()
   if (!trimmed) return null
@@ -145,6 +153,7 @@ function matchCronField(field: string, val: number, minVal: number, maxVal: numb
   return false
 }
 
+/** 判断给定本地时间 `d`（精确到分钟）是否命中 5 段式 Cron 表达式。 */
 export function matchCronExpr(expr: string, d: Date): boolean {
   const fields = expr.trim().split(/\s+/)
   if (fields.length !== 5) return false
@@ -200,6 +209,7 @@ function formatWeekdaysField(days: number[]): string {
   return norm.join(',')
 }
 
+/** 将可视化调度表单状态（`ScheduleState`）编译为标准 5 段式 Cron 表达式；`manual` 返回空串，`custom` 原样透传。 */
 export function buildCronFromSchedule(s: ScheduleState): string {
   if (s.mode === 'manual') return ''
   if (s.mode === 'custom') return s.rawCron.trim()
@@ -240,6 +250,10 @@ export function buildCronFromSchedule(s: ScheduleState): string {
   return `${min} ${hourField} * * ${dow}`
 }
 
+/**
+ * 将 5 段式 Cron 表达式逆向解析为可视化表单状态（`ScheduleState`）。
+ * 依次尝试识别分钟间隔 -> 小时间隔 -> 固定时间点（每日/每周）；包含日/月限定或非常规组合时安全降级为 `custom` 模式。
+ */
 export function parseCronToSchedule(expr: string): ScheduleState {
   const base = defaultScheduleState()
   const trimmed = (expr || '').trim()
@@ -386,6 +400,7 @@ function formatWeekdaysText(days: number[]): string {
   return '每周' + norm.map((d) => map[d]).join('、')
 }
 
+/** 生成人类可读的中文调度摘要，供规则卡片、报告模板列表与机器人推送配置直接展示。 */
 export function describeCronExpr(expr: string): string {
   const trimmed = (expr || '').trim()
   if (!trimmed) return '仅手动触发'
@@ -420,6 +435,10 @@ export function describeCronExpr(expr: string): string {
   return `自定义计划 (${trimmed})`
 }
 
+/**
+ * 从基准时间 `from` 的下一分钟起逐分钟向前扫描（上限 14 天 / 20160 步），推算最近 `count` 次触发时刻的友好文案，
+ * 供 `SchedulePicker` 实时验证调度计划是否符合预期。
+ */
 export function previewNextRuns(expr: string, count = 3, from = new Date()): string[] {
   const trimmed = (expr || '').trim()
   if (!trimmed || validateCronExpr(trimmed) !== null) return []

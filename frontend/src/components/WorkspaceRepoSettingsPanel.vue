@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * WorkspaceRepoSettingsPanel — 工作区代码仓库来源配置面板（工作节点 / 服务节点本地 / 远端代码托管三模式）
+ *
+ * 契约边界：
+ * - Props：`embedded` 标识是否嵌入在统一设置页中（控制引导提示与跳转按钮显示）；`codeHostVersion` 递增时触发重拉可用代码托管连接。
+ * - Emits：`changed` 在仓库来源增删改或同步后通知父级刷新目录；`switch-section` 引导父级跳转至代码托管连接配置区块。
+ */
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api/client'
 import FloatingToast from './FloatingToast.vue'
@@ -228,6 +235,7 @@ function clearSelectedRemoteProjects() {
   form.selected_projects = []
 }
 
+// 兼容用户粘贴的 SSH（git@host:group/repo.git）、HTTP(S) 仓库页（含 GitLab `/-/` 子路径）及简写路径，统一归一化为 `namespace/repo`
 function normalizeManualProjectPath(raw: string): string {
   let s = raw.trim()
   if (!s) return ''
@@ -310,6 +318,7 @@ async function saveSource() {
       noticeMsg.value = `已添加仓库来源「${saved.name}」。`
     }
 
+    // workstation 模式由开发机侧 lagrangian-agent 异步拉取配置并扫描上报，服务端无法直接扫盘，因此仅对 server_local / remote_host 执行保存后即时同步
     const shouldSync = form.sync_after_save && form.mode !== 'workstation'
     const prevMode = form.mode
     resetForm(prevMode)
@@ -392,6 +401,7 @@ async function removeSource(src: RepoSource) {
 async function copyCliSnippet() {
   const text = agentCliSnippet.value
   let ok = false
+  // 优先走 Clipboard API；局域网 HTTP 等非安全上下文下自动降级为隐藏 textarea + execCommand，保证内网环境可一键复制
   if (typeof navigator !== 'undefined' && navigator.clipboard && window.isSecureContext) {
     try {
       await navigator.clipboard.writeText(text)
@@ -432,6 +442,7 @@ function shortTime(raw?: string): string {
   return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
+// 父级增删改代码托管连接后会递增 codeHostVersion，此处同步刷新可选 GitLab/GitHub 连接列表
 watch(
   () => props.codeHostVersion,
   (next, prev) => {

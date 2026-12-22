@@ -1,10 +1,10 @@
+// external_runs.go 定义外部 Agent 编排平台（L4 外部运行器/编排器）同步回来的执行记录模型，
+// 使其与本地 AutoRun 并列呈现，并统一汇入每日进展摘要与周期性工作报告。
 package domain
 
 import "time"
 
-// ExternalRun records an execution run synced from an external agent
-// orchestration platform (e.g. Multica) so it is visible alongside local
-// AutoRuns and flows into daily progress digests and periodic work reports.
+// ExternalRun 表示从外部编排平台同步的单次 Agent 执行记录及与本地任务的关联状态。
 type ExternalRun struct {
 	ID              string    `json:"id"`
 	ConnectionID    string    `json:"connection_id"`
@@ -33,6 +33,7 @@ type ExternalRun struct {
 	UpdatedAt       time.Time `json:"updated_at"`
 }
 
+// ExternalRunSyncResult 汇总单次或全量外部执行记录同步的拉取数、入库数、自动关联数与错误信息。
 type ExternalRunSyncResult struct {
 	ConnectionID string   `json:"connection_id,omitempty"`
 	Connections  int      `json:"connections"`

@@ -1,6 +1,10 @@
-// Package antigravity implements the components.AgentSource adapter for
-// Antigravity local conversation transcripts and artifact metadata across
-// macOS, Linux, and Windows.
+// Package antigravity 实现面向 Antigravity 本地对话日志与产物元数据的 L2 components.AgentSource 适配器。
+//
+// 核心兼容与过滤策略：
+//   - 跨平台扫描 <baseDir>/brain/<conversation-id>（兼容直接指向 brain 目录的旧配置）；
+//   - 结合只读 SQLite（conversation_summaries.db）与 annotations/*.pbtxt 还原用户重命名标题与工作区路径；
+//   - 严格过滤内部子 Agent 会话（通过 parent_conversation_id / nesting_depth、SYSTEM_MESSAGE 特征及无 USER_INPUT 规则双重拦截），
+//     防止内部工具调度线程污染用户的任务对话索引。
 package antigravity
 
 import (
@@ -38,8 +42,9 @@ func init() {
 	})
 }
 
-// IsNoiseThread identifies legacy pushed Antigravity subagent threads that have
-// no explicit user prompt (defense-in-depth for older remote agents).
+// IsNoiseThread 识别旧版远端工作节点上报的 Antigravity 内部子 Agent 噪声会话（纵深防御）。
+// 仅当标题退化为“工具执行”或默认“Antigravity 会话 …”前缀、摘要中无“诉求:”且消息列表不包含任何有效 user 消息时，
+// 才判定为噪声会话并过滤。
 func IsNoiseThread(pt domain.PushedAgentThread) bool {
 	title := strings.TrimSpace(pt.Title)
 	if title != "工具执行" && !strings.HasPrefix(title, "Antigravity 会话 ") {
@@ -141,8 +146,8 @@ func (s *Source) ListThreads(ctx context.Context) ([]components.AgentThreadMeta,
 	return out, nil
 }
 
-// ScanThreads reads Antigravity conversation directories under <baseDir>/brain/<conversation-id>
-// (or <baseDir>/<conversation-id>) and extracts redacted metadata + evidence items.
+// ScanThreads 扫描 <baseDir>/brain/<conversation-id>（或直接以 baseDir 为会话父目录）下的对话目录，
+// 按最新修改时间倒序解析并提取可选脱敏后的消息流与结构化证据摘要（用户指令、工具调用、Markdown 产物索引）。
 func ScanThreads(ctx context.Context, opts agentsource.ScanOptions) ([]domain.PushedAgentThread, error) {
 	baseDir := agentsource.ExpandPath(opts.BaseDir)
 	if baseDir == "" {
@@ -338,7 +343,7 @@ func parseConversationDir(convID, convPath string, fallbackMod time.Time, redact
 		})
 	}
 
-	// Inspect top-level markdown artifacts as structured artifact evidence (index only, not raw dump)
+	// 仅扫描顶层 Markdown 产物作为结构化证据索引（提取首行标题，不整文件转储原文）。
 	if entries, err := os.ReadDir(convPath); err == nil {
 		for _, e := range entries {
 			if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
@@ -375,7 +380,7 @@ func parseConversationDir(convID, convPath string, fallbackMod time.Time, redact
 	if len(messages) == 0 && len(evidence) == 0 {
 		return domain.PushedAgentThread{}, false
 	}
-	// Skip internal subagent / tool-only runs that have no explicit user prompt.
+	// 噪声过滤：跳过无显式用户提问的内部子 Agent 会话（含 SYSTEM_MESSAGE 转发标记或无明确标题的工具线程）。
 	if firstUserMsg == "" && (hasSubagentSystemMsg || strings.TrimSpace(meta.title) == "") {
 		return domain.PushedAgentThread{}, false
 	}
@@ -501,9 +506,10 @@ var (
 	reUserSetBlock = regexp.MustCompile(`(?s)<USER_SETTINGS>.*?</USER_SETTINGS>`)
 )
 
-// loadAntigravityMetaIndex resolves renamed conversation titles, workspaces, and subagent flags:
-//  1. conversation_summaries.db (title + workspace_uris + parent_conversation_id/nesting_depth) as baseline
-//  2. annotations/<conversation-id>.pbtxt (title:"...") overriding with user's latest rename
+// loadAntigravityMetaIndex 汇总会话重命名标题、工作区路径与子 Agent 标记（两级合并）：
+//  1. 以只读方式查询 conversation_summaries.db（mode=ro + query_only + busy_timeout）作为基线，
+//     避免与正在写入的本地 Antigravity 客户端发生 SQLite 锁竞争；同时兼容不含 parent_conversation_id 列的旧库表结构；
+//  2. 读取 annotations/<conversation-id>.pbtxt 中的 title 字段覆盖基线，确保反映用户最新重命名结果。
 func loadAntigravityMetaIndex(baseDir string) map[string]conversationMeta {
 	index := map[string]conversationMeta{}
 
@@ -578,7 +584,7 @@ func parsePbtxtTitle(raw string) string {
 	if len(match) < 2 {
 		return ""
 	}
-	// strconv.Unquote handles Go/C/protobuf escapes including \", \\, \n, \uXXXX and octal \349\241\271
+	// 使用 strconv.Unquote 还原 protobuf text 格式中的转义序列（如 \"、\\、\n、\uXXXX 与八进制 UTF-8 字节）。
 	if unquoted, err := strconv.Unquote(`"` + match[1] + `"`); err == nil {
 		return strings.TrimSpace(unquoted)
 	}
@@ -599,6 +605,8 @@ func firstWorkspaceFromURIs(raw string) string {
 	return u
 }
 
+// cleanAntigravityUserInput 剥离 Antigravity 注入的系统包裹标签（<ADDITIONAL_METADATA>、<USER_SETTINGS>），
+// 优先提取 <USER_REQUEST> 区块内的真实用户诉求文本，避免系统上下文噪声污染标题与摘要。
 func cleanAntigravityUserInput(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {

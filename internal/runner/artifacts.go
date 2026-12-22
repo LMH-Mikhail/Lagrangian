@@ -1,3 +1,7 @@
+// artifacts.go 管理单次 AutoRun 在 Git 仓库之外的隔离产物暂存目录。
+// 每一步执行完成后将完整、未截断的输出落盘到 step-NN.md 并刷新 INDEX.md，
+// 使下游步骤（尤其是汇总步骤或断点续跑）可直接读取原始长输出，既避免撑爆 Prompt 上下文，
+// 也确保 readonly 只读模式下不会污染任何 Git 仓库工作区。
 package runner
 
 import (
@@ -9,6 +13,7 @@ import (
 	"sync"
 )
 
+// stepArtifactEntry 记录单个已落盘步骤产物的元信息，用于生成 INDEX.md 与 Prompt 索引。
 type stepArtifactEntry struct {
 	Seq        int
 	StageTitle string
@@ -17,17 +22,16 @@ type stepArtifactEntry struct {
 	Chars      int
 }
 
-// runArtifacts manages an isolated, writable scratch/artifact directory strictly
-// outside any Git repository for a single AutoRun. Every completed step's full
-// untruncated output is persisted here so downstream steps (especially final
-// synthesis steps or resumed attempts) can read full prior outputs from disk
-// without blowing up prompt/session context or mutating read-only repositories.
+// runArtifacts 管理单次 AutoRun 的隔离可写暂存目录（严格位于 Git 仓库之外）。
+// 并发安全地持久化各步骤完整输出并维护目录索引，供跨步骤引用及断点恢复复用。
 type runArtifacts struct {
 	mu      sync.Mutex
 	dir     string
 	entries map[int]stepArtifactEntry
 }
 
+// newRunArtifacts 初始化当前运行的独立产物目录；若存在历史落盘文件（如暂停恢复或重试），
+// 会自动扫描恢复已有索引，避免覆盖或丢失前序产物引用。
 func newRunArtifacts(runID, worktreeBaseDir string) *runArtifacts {
 	slug := sanitizeBranchPart(runID)
 	var base string
@@ -87,8 +91,8 @@ func (ra *runArtifacts) loadExisting() {
 	}
 }
 
-// SaveStepOutput writes the full untruncated output of a step to step-NN.md
-// and refreshes INDEX.md in the artifacts directory.
+// SaveStepOutput 将步骤完整、未截断输出写入 step-NN.md 并同步更新 INDEX.md。
+// 空内容或非法步骤序号直接忽略，返回落盘绝对路径（失败时返回空串）。
 func (ra *runArtifacts) SaveStepOutput(seq int, stageTitle, status, body string) string {
 	if ra == nil || seq <= 0 {
 		return ""
@@ -131,8 +135,9 @@ func (ra *runArtifacts) writeIndexLocked() {
 	_ = os.WriteFile(filepath.Join(ra.dir, "INDEX.md"), []byte(b.String()), 0o644)
 }
 
-// DescribeForPrompt builds a concise prompt block informing the agent about
-// the isolated writable scratch directory and any already-persisted prior step files.
+// DescribeForPrompt 生成注入给 Agent 的暂存目录说明与前序步骤产物索引。
+// 在 readonly 模式下显式告知 Agent 严禁改仓库、应将长文档分段落盘至该目录，
+// 以规避单条长回复触发静默超时并保证只读红线不被突破。
 func (ra *runArtifacts) DescribeForPrompt(workspaceMode string) string {
 	if ra == nil || ra.dir == "" {
 		return ""

@@ -1,8 +1,11 @@
-// Package runner implements the shared 7x24 autonomous task execution pipeline
-// used by both lagrangian-server (local_runner) and lagrangian-agent (remote_worker).
-// It enforces isolated git worktrees, read-only zero-modification checks, path
-// whitelists/blacklists, diff thresholds, TDD reproduction checks, verification
-// command gates with bounded auto-fix rounds, and protected-branch redlines.
+// Package runner 实现 lagrangian-server（local_runner）与 lagrangian-agent（remote_worker）
+// 共用的 7x24 自主任务执行引擎。
+// 核心安全与可靠性红线：
+// 1. 隔离 Git Worktree：所有写操作均在分离头指针隔离工作区中执行，绝不污染用户主工作目录；
+// 2. 只读零改动校验：readonly 模式前后比对 git status，发现未授权文件修改立即拦截；
+// 3. 范围守卫（Scope Guard）：强制校验路径白黑名单及最大变更文件数/行数阈值；
+// 4. 受保护分支红线：禁止在 main/master/develop/prod/release/*/hotfix/* 上自动提交或推送；
+// 5. 有界自动修复与 TDD 复现门禁：验证失败按 MaxFixRounds 限次修复，并在每轮修复后复查范围守卫。
 package runner
 
 import (
@@ -20,24 +23,32 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
+// StageUpdateFunc 在阶段状态、摘要或实时日志变化时触发，用于持久化与前端实时推送。
 type StageUpdateFunc func(stage domain.AutoRunStage)
+
+// WorkspaceReadyFunc 在隔离 Worktree 准备就绪后回调，便于调度层提前落库分支与目录路径。
 type WorkspaceReadyFunc func(workBranch, worktreePath string, repos []domain.RunRepoTarget)
+
+// ReviewFunc 注入独立大模型审校能力，基于契约、Diff 与输出判断是否偏离目标或遗漏验收项。
 type ReviewFunc func(ctx context.Context, contract domain.RunContract, diffSummary, diffBody, outputMD string) (passed bool, reviewMD string)
+
+// DetectDecisionFunc 注入可选的语义分类器，用于识别未严格遵循 [[NEED_DECISION]] 标签的人工确认请求。
 type DetectDecisionFunc func(ctx context.Context, stageName, output string) (*domain.PendingDecisionPrompt, bool)
 
+// ExecuteOptions 封装单次 AutoRun 执行所需的全部输入契约、断点恢复上下文与运行时回调钩子。
 type ExecuteOptions struct {
 	Run               domain.AutoRun
 	Template          domain.WorkflowTemplate
 	Runner            domain.AgentRunner
 	ExtraContext      string
-	StagedFiles       []domain.RunStagedFile
-	WorktreeBaseDir   string
-	ResumeFromSeq     int
-	ResumeTranscript  string
+	StagedFiles       []domain.RunStagedFile // 待落盘至仓库外隔离目录的工单附件或上传文件
+	WorktreeBaseDir   string                 // 隔离 Worktree 根存储目录（为空时回退系统临时目录）
+	ResumeFromSeq     int                    // 断点恢复跳过的已完成阶段数（0 表示全新执行）
+	ResumeTranscript  string                 // 挂起前累积的执行纪要（DAG 模式下含检查点标记）
 	ResolvedDecisions []domain.AutoRunDecision
-	InactivityTimeout time.Duration
-	CLISessionID      string
-	SteerCh           <-chan domain.AutoRunSteer
+	InactivityTimeout time.Duration              // 静默看门狗超时覆盖值（<=0 时依次回退契约/Runner/默认 10 分钟）
+	CLISessionID      string                     // 历史原生 CLI 会话 ID，用于同步续接
+	SteerCh           <-chan domain.AutoRunSteer // 人工实时 Steer 介入通道
 	OnStage           StageUpdateFunc
 	OnWorkspaceReady  WorkspaceReadyFunc
 	OnReview          ReviewFunc
@@ -48,6 +59,7 @@ type ExecuteOptions struct {
 	EnvLocks          *EnvLockCallbacks
 }
 
+// ExecuteOutcome 汇总单次 AutoRun 执行结束或挂起后的最终状态、代码交付物、审校结果与分阶段明细。
 type ExecuteOutcome struct {
 	Status          string                        `json:"status"` // "succeeded" | "needs_review" | "waiting_input" | "failed" | "canceled" | "steered"
 	CurrentStage    string                        `json:"current_stage"`
@@ -156,9 +168,9 @@ func (h *runExecHooks) getSessionID() string {
 	return h.sessionID
 }
 
-// prepareStepSession isolates native CLI sessions across distinct steps in
-// per_step/DAG mode unless the step explicitly sets session_mode="reuse".
-// Same-step retries, steers, and breakpoint resumes preserve the step's session.
+// prepareStepSession 在 per_step / DAG 模式下跨步骤隔离原生 CLI 会话，
+// 防止上一步的冗长上下文污染后续步骤；仅当步骤显式配置 session_mode="reuse" 时才沿用会话。
+// 同一步骤内的重试、Steer 与挂起恢复仍保留该步原有会话 ID。
 func (h *runExecHooks) prepareStepSession(stageTitle, sessionMode string) {
 	if h == nil {
 		return
@@ -205,9 +217,9 @@ func (h *runExecHooks) getSteer() *domain.AutoRunSteer {
 	return h.steerRequested
 }
 
-// Execute runs the full configured stage pipeline for a single AutoRun.
-// On failure or timeout, isolated git worktrees and branches are intentionally
-// preserved so the user can inspect and take over safely.
+// Execute 运行单次 AutoRun 的完整配置流水线（支持自定义步骤/DAG 与经典固定阶段两种引擎）。
+// 安全与现场保护契约：失败、超时、取消或人工挂起时有意保留隔离 Git Worktree 与分支现场，
+// 便于开发者安全排查与接管；但临时落盘附件会在终态退出时自动清理（waiting_input/steered 除外）。
 func Execute(ctx context.Context, opts ExecuteOptions) ExecuteOutcome {
 	c := mergeContract(opts.Template, opts.Run.Contract)
 	timeoutSec := c.TimeoutSec
@@ -531,7 +543,7 @@ func Execute(ctx context.Context, opts ExecuteOptions) ExecuteOutcome {
 				if fixErr != nil {
 					return failRun(stage, fmt.Sprintf("第 %d 轮自动修复调用 Agent 失败: %v", round+1, fixErr), verifyLog.String())
 				}
-				// Re-check scope guard after auto-fix to ensure fix didn't violate boundaries!
+				// 每轮自动修复后必须复查范围守卫，防止 Agent 为绕过报错修改禁区路径或突破 Diff 上限。
 				scOK, scSum, db := applyScopeGuardResult(runCtx, &ws, c, &outcome)
 				lastDiffBody = db
 				if !scOK {
@@ -703,6 +715,8 @@ func truncateLine(s string, max int) string {
 	return string(r[:max]) + "…"
 }
 
+// materializeStagedFiles 将任务携带的附件/图片/日志落盘到仓库外的独立临时目录，
+// 并生成注入 Prompt 的清单摘要（小体积 UTF-8 文本文件附带内容预览），避免污染 Git 工作区。
 func materializeStagedFiles(runID string, files []domain.RunStagedFile) (string, string) {
 	if len(files) == 0 {
 		return "", ""

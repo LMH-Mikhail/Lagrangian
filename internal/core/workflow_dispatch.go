@@ -1,3 +1,8 @@
+// 本文件实现基于已核验工作流模板的统一任务下发与批量编排入口，负责：
+// 1. 探测外部编排平台可下发的工作区/Agent/项目目标；
+// 2. 向外部编排平台单条或批量建单并立即入库 ExternalRun；
+// 3. 向 Lagrangian AutoRunner 创建单次、时间窗、定时、周期 Cron 或批量执行任务。
+// 关键不变量：批量模式执行「全量原子预校验」，任一条目校验不通过即整体拒绝，绝不产生半成品下发。
 package core
 
 import (
@@ -12,6 +17,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+// OrchestratorConnectionTargets 汇总单个外部编排连接下可下发的工作区、Agent 与项目清单。
 type OrchestratorConnectionTargets struct {
 	ConnectionID   string                                    `json:"connection_id"`
 	ConnectionName string                                    `json:"connection_name"`
@@ -20,10 +26,11 @@ type OrchestratorConnectionTargets struct {
 	Error          string                                    `json:"error,omitempty"`
 }
 
+// DispatchOrchestratorTaskRequest 定义基于工作流模板向外部编排平台下发单条或批量任务的入参。
 type DispatchOrchestratorTaskRequest struct {
 	TemplateID    string           `json:"template_id"`
 	Inputs        map[string]any   `json:"inputs"`
-	BatchItems    []map[string]any `json:"batch_items,omitempty"` // optional per-item overrides merged onto Inputs
+	BatchItems    []map[string]any `json:"batch_items,omitempty"` // 可选：批量模式下逐条覆写合并至公共 Inputs
 	TitleOverride string           `json:"title_override,omitempty"`
 	ConnectionID  string           `json:"connection_id,omitempty"`
 	Workspace     string           `json:"workspace,omitempty"`
@@ -32,9 +39,10 @@ type DispatchOrchestratorTaskRequest struct {
 	Project       string           `json:"project,omitempty"`
 	Priority      string           `json:"priority,omitempty"`
 	Status        string           `json:"status,omitempty"`
-	TaskID        string           `json:"task_id,omitempty"` // optional Lagrangian task to link immediately
+	TaskID        string           `json:"task_id,omitempty"` // 可选：立即关联的 Lagrangian 主任务 ID
 }
 
+// DispatchOrchestratorTaskResult 返回外部编排下发后的渲染规范、远端建单结果与入库记录（批量模式附带 Items）。
 type DispatchOrchestratorTaskResult struct {
 	Rendered   domain.RenderedWorkflowSpec           `json:"rendered"`
 	Dispatched components.OrchestratorDispatchResult `json:"dispatched"`
@@ -44,11 +52,12 @@ type DispatchOrchestratorTaskResult struct {
 	Items      []DispatchOrchestratorTaskResult      `json:"items,omitempty"`
 }
 
+// CreateAutoRunFromTemplateRequest 定义基于工作流模板创建 Lagrangian 自动执行任务或周期 Cron 调度的入参。
 type CreateAutoRunFromTemplateRequest struct {
 	TemplateID    string           `json:"template_id"`
 	Inputs        map[string]any   `json:"inputs"`
-	BatchItems    []map[string]any `json:"batch_items,omitempty"` // optional per-item overrides merged onto Inputs
-	BatchMode     string           `json:"batch_mode,omitempty"`  // "parallel" (default for batch: parallel coding + env-lock serialization) | "serial"
+	BatchItems    []map[string]any `json:"batch_items,omitempty"` // 可选：批量模式下逐条覆写合并至公共 Inputs
+	BatchMode     string           `json:"batch_mode,omitempty"`  // "parallel"（默认：编码并行 + 环境互斥锁串行）| "serial"
 	TitleOverride string           `json:"title_override,omitempty"`
 	TaskID        string           `json:"task_id,omitempty"`
 	RunnerID      string           `json:"runner_id,omitempty"`
@@ -56,19 +65,21 @@ type CreateAutoRunFromTemplateRequest struct {
 	RepoPath       string           `json:"repo_path,omitempty"`
 	BaseBranch     string           `json:"base_branch,omitempty"`
 	ScheduleMode   string           `json:"schedule_mode,omitempty"`   // "immediate" | "window" | "scheduled" | "cron"
-	ScheduleWindow string           `json:"schedule_window,omitempty"` // e.g. "23:00-07:00"
-	ScheduledAt    string           `json:"scheduled_at,omitempty"`    // RFC3339
-	CronExpr       string           `json:"cron_expr,omitempty"`       // 5-field Cron when schedule_mode == "cron"
-	ScheduleName   string           `json:"schedule_name,omitempty"`   // optional override for recurring schedule name
+	ScheduleWindow string           `json:"schedule_window,omitempty"` // 例如 "23:00-07:00"
+	ScheduledAt    string           `json:"scheduled_at,omitempty"`    // RFC3339 计划执行时间
+	CronExpr       string           `json:"cron_expr,omitempty"`       // schedule_mode=="cron" 时的标准 5 位 Cron 表达式
+	ScheduleName   string           `json:"schedule_name,omitempty"`   // 可选：覆盖周期调度名称
 	OverlapPolicy  string           `json:"overlap_policy,omitempty"`  // "skip_if_running" | "allow"
 }
 
+// CreateAutoRunFromTemplateItem 表示批量创建 AutoRun 结果中的单条渲染规范与入队详情。
 type CreateAutoRunFromTemplateItem struct {
 	Index    int                         `json:"index"`
 	Rendered domain.RenderedWorkflowSpec `json:"rendered"`
 	Run      domain.AutoRunDetail        `json:"run"`
 }
 
+// CreateAutoRunFromTemplateResult 返回模板建单结果：单次/批量执行填充 Run/Items，周期 Cron 填充 Schedule/Schedules。
 type CreateAutoRunFromTemplateResult struct {
 	Rendered   domain.RenderedWorkflowSpec     `json:"rendered"`
 	Run        domain.AutoRunDetail            `json:"run"`
@@ -80,8 +91,8 @@ type CreateAutoRunFromTemplateResult struct {
 	Items      []CreateAutoRunFromTemplateItem `json:"items,omitempty"`
 }
 
-// ListOrchestratorDispatchTargets discovers dispatchable workspaces/agents/projects
-// across enabled agent_orchestrator connections.
+// ListOrchestratorDispatchTargets 查询已启用外部编排连接下可下发的工作区、Agent 与项目列表；
+// 单个连接探测失败仅写入对应条目的 Error 字段，不中断其他连接的返回。
 func (s *Service) ListOrchestratorDispatchTargets(ctx context.Context, connectionID string) ([]OrchestratorConnectionTargets, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -129,9 +140,9 @@ func (s *Service) ListOrchestratorDispatchTargets(ctx context.Context, connectio
 	return out, nil
 }
 
-// DispatchWorkflowToOrchestrator validates and renders a verified workflow
-// template, dispatches the task to the configured external orchestrator
-// (e.g. Multica), and immediately records/links the external run in Lagrangian.
+// DispatchWorkflowToOrchestrator 校验并渲染已核验工作流模板（支持 BatchItems 批量全量原子预校验），
+// 向外部编排平台创建任务并立即在本地落库 ExternalRun 与刷新关联任务子任务。
+// 路由参数遵循「请求显式指定 > 模板 OrchestratorHints > 连接默认首个工作区」优先级。
 func (s *Service) DispatchWorkflowToOrchestrator(
 	ctx context.Context,
 	req DispatchOrchestratorTaskRequest,
@@ -141,8 +152,8 @@ func (s *Service) DispatchWorkflowToOrchestrator(
 		return DispatchOrchestratorTaskResult{}, nil, err
 	}
 
-	// Build item specs (1 item for single mode, N merged items for batch mode)
-	// and validate ALL items atomically before creating any external task.
+	// 构建单条或批量展开后的入参列表，并在发起任何外部建单 API 调用前完成全量原子预校验，
+	// 防止批量中后段参数出错导致前半批已在外部平台孤立建单。
 	isBatch := len(req.BatchItems) > 0
 	itemInputsList := []map[string]any{req.Inputs}
 	if isBatch {
@@ -304,9 +315,10 @@ func (s *Service) DispatchWorkflowToOrchestrator(
 	return out, nil, nil
 }
 
-// CreateAutoRunFromTemplate validates inputs against a verified workflow
-// template and enqueues one (or, when BatchItems is set, N isolated)
-// Lagrangian AutoRun(s) using the rendered contract and env lock.
+// CreateAutoRunFromTemplate 基于已核验工作流模板校验并渲染执行契约（含 ConcurrencyLock 与多步骤 DAG）：
+//   - schedule_mode=="cron" 时创建持久化 AutoRunSchedule 周期调度；
+//   - 其余模式按单次或批量（共享 batch_id 与 batch_mode）入队 AutoRun。
+// 批量模式下先全量原子预校验所有条目，任一失败即整体中止不入队。
 func (s *Service) CreateAutoRunFromTemplate(
 	ctx context.Context,
 	req CreateAutoRunFromTemplateRequest,
@@ -328,7 +340,7 @@ func (s *Service) CreateAutoRunFromTemplate(
 		}
 	}
 
-	// Atomic pre-validation across all items before enqueuing any run.
+	// 全量原子预校验：全部条目均通过模板契约校验后才进入实际建单/建调度阶段。
 	renderedList := make([]domain.RenderedWorkflowSpec, 0, len(itemInputsList))
 	var allIssues []WorkflowValidationIssue
 	for idx, itemInputs := range itemInputsList {

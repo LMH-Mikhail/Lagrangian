@@ -1,3 +1,6 @@
+// 本文件管理工作区仓库目录查询、项目级手动主分支覆盖、本机工作区扫描，以及
+// 「先预览（180s 有效期）再确认执行」的 Safe Git 分支操作状态机（支持远端 API、服务端直执与工作站代理认领）。
+// 关键不变量：本地仓库处于 Dirty 状态时拒绝切换或新建分支；预览过期后强制失效禁止执行。
 package core
 
 import (
@@ -16,6 +19,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+// ScanLocalWorkspaceInput 定义服务端本机目录扫描参数；未传字段回退复用已保存的工作站扫描配置。
 type ScanLocalWorkspaceInput struct {
 	WorkstationID string   `json:"workstation_id"`
 	Roots         []string `json:"roots"`
@@ -23,12 +27,14 @@ type ScanLocalWorkspaceInput struct {
 	ExcludeNames  []string `json:"exclude_names"`
 }
 
+// ScanLocalWorkspaceResult 返回本机工作区扫描发现的仓库总数与存在未提交改动的仓库数。
 type ScanLocalWorkspaceResult struct {
 	WorkstationID string `json:"workstation_id"`
 	ScannedCount  int    `json:"scanned_count"`
 	DirtyCount    int    `json:"dirty_count"`
 }
 
+// PreviewBranchActionInput 定义 Safe Git 分支操作预览请求的入参。
 type PreviewBranchActionInput struct {
 	WorkstationID string `json:"workstation_id"`
 	RepoPath      string `json:"repo_path"`
@@ -39,6 +45,7 @@ type PreviewBranchActionInput struct {
 	TaskID        string `json:"task_id"`
 }
 
+// ReportBranchActionInput 定义远端 lagrangian-agent 执行完分支作业后回传的结果与最新仓库快照。
 type ReportBranchActionInput struct {
 	WorkstationID string                 `json:"workstation_id"`
 	Status        string                 `json:"status"` // "succeeded" | "failed"
@@ -47,6 +54,7 @@ type ReportBranchActionInput struct {
 	UpdatedRepos  []domain.WorkspaceRepo `json:"updated_repos,omitempty"`
 }
 
+// ListWorkspaceRepos 查询工作区仓库列表，并按「project_settings 手动覆盖 > 自动推导」规则填充每个仓库的默认主分支及来源。
 func (s *Service) ListWorkspaceRepos(ctx context.Context, f storage.WorkspaceRepoFilter) ([]domain.WorkspaceRepo, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -70,6 +78,7 @@ func (s *Service) ListWorkspaceRepos(ctx context.Context, f storage.WorkspaceRep
 	return repos, nil
 }
 
+// ListProjectSettings 返回全部已配置的项目级主分支手动覆盖记录。
 func (s *Service) ListProjectSettings(ctx context.Context) ([]domain.ProjectSetting, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -86,8 +95,8 @@ func (s *Service) ListProjectSettings(ctx context.Context) ([]domain.ProjectSett
 	return out, nil
 }
 
-// SetProjectDefaultBranch pins a manual main branch for a project (case-insensitive canonical name).
-// Passing an empty defaultBranch clears the manual override and restores automatic inference.
+// SetProjectDefaultBranch 为指定项目（按小写规范名匹配）手动锁定默认主分支；
+// 当 defaultBranch 传入空字符串时删除手动覆盖并恢复自动推导。
 func (s *Service) SetProjectDefaultBranch(ctx context.Context, projectName, defaultBranch string) (domain.ProjectSetting, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -117,6 +126,7 @@ func (s *Service) SetProjectDefaultBranch(ctx context.Context, projectName, defa
 	})
 }
 
+// GetWorkstationWorkspaceConfig 查询指定工作站的仓库扫描根目录与排除规则配置。
 func (s *Service) GetWorkstationWorkspaceConfig(ctx context.Context, workstationID string) (domain.WorkstationWorkspaceConfig, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -126,6 +136,7 @@ func (s *Service) GetWorkstationWorkspaceConfig(ctx context.Context, workstation
 	return cfg, err
 }
 
+// SaveWorkstationWorkspaceConfig 保存指定工作站的仓库扫描根目录、扫描深度与排除目录配置。
 func (s *Service) SaveWorkstationWorkspaceConfig(ctx context.Context, cfg domain.WorkstationWorkspaceConfig) (domain.WorkstationWorkspaceConfig, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -137,8 +148,8 @@ func (s *Service) SaveWorkstationWorkspaceConfig(ctx context.Context, cfg domain
 	return store.SaveWorkstationWorkspaceConfig(ctx, cfg)
 }
 
-// ScanLocalWorkspaceRepos scans directories directly on the server host, registers a local workstation
-// node if absent, saves the scan roots, and updates the workspace_repos catalog.
+// ScanLocalWorkspaceRepos 在服务端宿主机直接扫描本地 Git 仓库目录：若本地工作站节点不存在则自动注册，
+// 持久化扫描配置并用最新扫描结果全量替换该节点的 workspace_repos 目录。
 func (s *Service) ScanLocalWorkspaceRepos(ctx context.Context, in ScanLocalWorkspaceInput) (ScanLocalWorkspaceResult, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -216,8 +227,8 @@ func (s *Service) ScanLocalWorkspaceRepos(ctx context.Context, in ScanLocalWorks
 	}, nil
 }
 
-// PreviewBranchAction validates parameters, computes exact preview Git commands,
-// and stores a short-lived preview job (180s) for user confirmation.
+// PreviewBranchAction 校验分支操作参数与本地工作区干净度，生成即将执行的精确 Git 命令或 API 动作预览，
+// 并落库一条有效期 180 秒的 preview 状态作业供用户二次确认。
 func (s *Service) PreviewBranchAction(ctx context.Context, in PreviewBranchActionInput) (domain.BranchActionJob, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -276,6 +287,7 @@ func (s *Service) PreviewBranchAction(ctx context.Context, in PreviewBranchActio
 				isRemoteHost = true
 				remoteRepo = wr
 			}
+			// 本地工作区有未提交改动时在预览阶段即阻断切换/建分支，防止破坏未保存代码。
 			if !isRemoteHost && (op == "switch_existing" || op == "create_branch") && wr.Dirty {
 				return domain.BranchActionJob{}, fmt.Errorf("%w: 仓库 %s 当前存在未提交改动，请先清理或暂存后再切换/创建分支", ErrValidation, wr.Name)
 			}
@@ -343,9 +355,11 @@ func (s *Service) PreviewBranchAction(ctx context.Context, in PreviewBranchActio
 	return store.CreateBranchActionJob(ctx, job)
 }
 
+// canExecuteLocallyOnServer 判断分支作业是否可由当前服务端宿主机直接执行：
+// 对 remote_push 类型工作站，仅当服务端与该工作站位于同一台物理机且目标仓库目录真实存在时才允许本机直执。
 func canExecuteLocallyOnServer(ws *domain.WorkstationNode, job domain.BranchActionJob) bool {
 	if ws != nil && ws.Mode == "remote_push" {
-		// Still allow local execution ONLY if server is literally running on the exact same machine & path exists
+		// 即使注册为 remote_push，只要同机运行且路径可达也支持本机即时执行，避免必须等待代理轮询。
 		hostname, _ := os.Hostname()
 		sameHost := hostname != "" && (strings.EqualFold(ws.Name, hostname) || strings.EqualFold(ws.ID, "ws:"+sanitizeNodeSlug(hostname)))
 		if !sameHost {
@@ -364,9 +378,10 @@ func canExecuteLocallyOnServer(ws *domain.WorkstationNode, job domain.BranchActi
 	return err == nil && st.IsDir()
 }
 
-// ExecuteBranchAction confirms a previewed BranchActionJob. If the target repository exists
-// on this host, it executes immediately; otherwise it transitions to "queued" for the target
-// workstation's lagrangian-agent to claim and execute.
+// ExecuteBranchAction 确认并执行预览态的 BranchActionJob（超时未确认则直接标为 expired 拒绝执行）：
+// - remote:* 仓库直接调用 CodeHost API 执行；
+// - 本机路径可达时由服务端同步执行并回写仓库元数据；
+// - 其余远端工作站作业转为 queued，等待对应 lagrangian-agent 轮询认领。
 func (s *Service) ExecuteBranchAction(ctx context.Context, jobID string) (domain.BranchActionJob, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -409,6 +424,7 @@ func (s *Service) ExecuteBranchAction(ctx context.Context, jobID string) (domain
 		out, updatedRepos, execErr := gitops.ExecuteBranchJob(ctx, job)
 		for _, ur := range updatedRepos {
 			ur.WorkstationID = job.WorkstationID
+			// 保留既有的相对路径 RelPath，防止单仓即时扫描结果覆盖目录分组信息。
 			if prev, gerr := store.GetWorkspaceRepoByPath(ctx, job.WorkstationID, ur.RepoPath); gerr == nil && prev.RelPath != "" {
 				ur.RelPath = prev.RelPath
 			}
@@ -424,6 +440,7 @@ func (s *Service) ExecuteBranchAction(ctx context.Context, jobID string) (domain
 	return store.UpdateBranchActionJob(ctx, job.ID, "queued", "", "", false)
 }
 
+// GetBranchActionJob 按 ID 查询单条分支操作作业的当前状态与执行日志。
 func (s *Service) GetBranchActionJob(ctx context.Context, id string) (domain.BranchActionJob, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -436,6 +453,7 @@ func (s *Service) GetBranchActionJob(ctx context.Context, id string) (domain.Bra
 	return job, nil
 }
 
+// ListBranchActionJobs 查询指定工作站（传空查询全部）的分支操作历史作业列表。
 func (s *Service) ListBranchActionJobs(ctx context.Context, workstationID string, limit int) ([]domain.BranchActionJob, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -444,6 +462,7 @@ func (s *Service) ListBranchActionJobs(ctx context.Context, workstationID string
 	return store.ListBranchActionJobs(ctx, workstationID, limit)
 }
 
+// ClaimBranchActionJob 供远端 lagrangian-agent 原子认领下一条分配给该工作站的 queued 分支作业。
 func (s *Service) ClaimBranchActionJob(ctx context.Context, workstationID string) (*domain.BranchActionJob, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -455,6 +474,7 @@ func (s *Service) ClaimBranchActionJob(ctx context.Context, workstationID string
 	return store.ClaimNextBranchActionJob(ctx, workstationID)
 }
 
+// ReportBranchActionJob 接收远端 lagrangian-agent 回传的分支作业终态、日志输出及更新后的仓库快照。
 func (s *Service) ReportBranchActionJob(ctx context.Context, jobID string, in ReportBranchActionInput) (domain.BranchActionJob, error) {
 	store, _, err := s.requireStore()
 	if err != nil {

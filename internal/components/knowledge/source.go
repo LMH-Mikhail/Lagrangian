@@ -1,6 +1,13 @@
-// Package knowledge implements generic local-directory and remote-Git knowledge
-// base synchronization, safe document read/write, auto-commit/rebase/push for
-// writable remote Git repositories, and Markdown title extraction.
+// Package knowledge 实现通用本地目录与远端 Git 知识库的同步、安全读写、可写远端仓库自动
+// commit/rebase/push 以及 Markdown 标题提取与索引构建。
+//
+// 安全与并发约束：
+//   - 凭据保护：所有远端 Git 操作通过 GIT_TERMINAL_PROMPT=0 与临时 0700 权限 GIT_ASKPASS 脚本注入令牌，
+//     命令结束后立即删除临时脚本，严禁将密码或 Token 写入 .git/config 或命令行参数；
+//   - 路径沙箱：所有读写/删除均通过 safeJoin 阻止相对路径穿越（..）与根目录越界，且仅放行 .md/.markdown/.txt；
+//   - 并发串行化：按 kbID 维护进程内互斥锁（lockKB），防止同一镜像仓库并发写文件或执行 Git 变基造成工作区损坏；
+//   - 安全写回：可写 remote_git 采用 fetch -> commit -> rebase（有远端领先时）-> push（绝不 force-push），
+//     任何冲突或推送失败都会自动 abort rebase 并 reset --hard 回滚至操作前 preSHA，保持镜像洁净。
 package knowledge
 
 import (
@@ -56,8 +63,8 @@ var skipDirs = map[string]bool{
 	"build":        true,
 }
 
-// RootDir returns the active local directory that holds the knowledge base files:
-// Location for local_dir, MirrorDir for remote_git and wiki.
+// RootDir 返回知识库当前生效的本地文件根目录：
+// local_dir 直接使用用户配置的 Location，remote_git 与 wiki 使用平台托管的 MirrorDir。
 func RootDir(kb domain.KnowledgeBase) string {
 	if kb.SourceType == "remote_git" || kb.SourceType == "wiki" {
 		return kb.MirrorDir
@@ -65,8 +72,8 @@ func RootDir(kb domain.KnowledgeBase) string {
 	return kb.Location
 }
 
-// SyncRemoteGit clones or updates a remote Git repository into kb.MirrorDir.
-// Credentials (if any) are supplied via temporary GIT_ASKPASS so secrets never enter .git/config.
+// SyncRemoteGit 将远端 Git 知识库克隆或更新至 kb.MirrorDir（只读库使用 --depth 1 浅克隆以节省流量）。
+// 认证凭据通过临时 GIT_ASKPASS 脚本传递，确保密钥绝不进入 .git/config。
 func SyncRemoteGit(ctx context.Context, kb domain.KnowledgeBase, secret string) (string, error) {
 	if kb.SourceType != "remote_git" {
 		return "", nil
@@ -140,9 +147,8 @@ type RemotePushResult struct {
 	PulledRemote bool
 }
 
-// WriteAndPushRemoteGit writes a document in a writable remote_git KB, commits it,
-// safely rebases on top of any newer remote commits (aborting & rolling back on conflict),
-// and pushes back to the tracked remote branch.
+// WriteAndPushRemoteGit 在可写 remote_git 知识库中落盘文档变更、生成提交、
+// 若远端分支领先则安全 rebase（冲突时自动 rebase --abort 并回滚至 preSHA），最后非强制推送回远端分支。
 func WriteAndPushRemoteGit(
 	ctx context.Context,
 	kb domain.KnowledgeBase,
@@ -172,7 +178,7 @@ func WriteAndPushRemoteGit(
 	}
 	defer cleanup()
 
-	// If mirror was previously shallow-cloned, unshallow so rebase/push works reliably.
+	// 若镜像先前以只读模式执行过浅克隆，写入前先 unshallow 还原完整历史，确保后续 rebase/push 正常。
 	if _, err := os.Stat(filepath.Join(gitDir, "shallow")); err == nil {
 		_, _ = runGitEnv(ctx, env, "-C", kb.MirrorDir, "fetch", "--unshallow", "origin")
 	}
@@ -258,7 +264,7 @@ func WriteAndPushRemoteGit(
 		}
 	}
 
-	// Push to remote branch (never force-push).
+	// 严禁使用 --force：推送失败时回滚本地镜像至 preSHA，避免覆盖远端他人提交。
 	if _, pushErr := runGitEnv(ctx, env, "-C", kb.MirrorDir, "push", "origin", "HEAD:refs/heads/"+branch); pushErr != nil {
 		_, _ = runGitEnv(ctx, env, "-C", kb.MirrorDir, "reset", "--hard", preSHA)
 		return RemotePushResult{}, fmt.Errorf("推送至远端仓库失败，已回滚本地镜像（请检查写入权限或先同步远端最新提交）: %w", pushErr)
@@ -275,8 +281,8 @@ func WriteAndPushRemoteGit(
 	}, nil
 }
 
-// DeleteAndPushRemoteGit deletes an existing document in a writable remote_git KB,
-// commits the removal, safely rebases on newer remote commits, and pushes back.
+// DeleteAndPushRemoteGit 在可写 remote_git 知识库中删除指定文档并提交推送：
+// 删除前优先尝试 --ff-only 快进同步远端最新提交，提交后若仍落后则尝试 rebase，失败均回滚至 preSHA。
 func DeleteAndPushRemoteGit(
 	ctx context.Context,
 	kb domain.KnowledgeBase,
@@ -421,7 +427,7 @@ func DeleteAndPushRemoteGit(
 	}, nil
 }
 
-// ScanDocs walks rootDir and extracts indexable Markdown/text documents.
+// ScanDocs 遍历 rootDir 提取可索引的 Markdown/纯文本文档，自动跳过隐藏目录、构建产物目录与 >2MiB 大文件。
 func ScanDocs(kbID, rootDir string) ([]storage.IndexedDoc, error) {
 	info, err := os.Stat(rootDir)
 	if err != nil || !info.IsDir() {
@@ -560,6 +566,7 @@ func extractTitle(relPath, content string) string {
 	return strings.TrimSuffix(base, filepath.Ext(base))
 }
 
+// safeJoin 校验并拼接相对路径，显式拒绝绝对路径、空路径与任何试图逃逸 rootDir 边界的 ".." 穿越。
 func safeJoin(rootDir, relPath string) (string, string, error) {
 	cleanRel := filepath.ToSlash(filepath.Clean(strings.TrimSpace(relPath)))
 	if cleanRel == "" || cleanRel == "." || strings.HasPrefix(cleanRel, "/") || strings.HasPrefix(cleanRel, "..") || strings.Contains(cleanRel, "/../") {
@@ -577,6 +584,8 @@ func safeJoin(rootDir, relPath string) (string, string, error) {
 	return full, cleanRel, nil
 }
 
+// gitAuthEnv 构造非交互式 Git 子进程环境变量：始终禁用终端交互提示（GIT_TERMINAL_PROMPT=0），
+// 并在存在密钥时生成一次性 GIT_ASKPASS 脚本，调用方必须 defer cleanup() 确保临时脚本用完即删。
 func gitAuthEnv(secret string) ([]string, func(), error) {
 	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	if strings.TrimSpace(secret) == "" {
@@ -590,6 +599,8 @@ func gitAuthEnv(secret string) ([]string, func(), error) {
 	return env, cleanup, nil
 }
 
+// writeAskPassScript 在系统临时目录创建仅当前用户可读执行（0700）的 POSIX sh 脚本，
+// 对单引号做 POSIX 安全转义，按 Git 询问提示返回用户名或令牌，避免凭据暴露在进程命令行或仓库配置中。
 func writeAskPassScript(username, secret string) (string, func(), error) {
 	f, err := os.CreateTemp("", "lg-git-askpass-*.sh")
 	if err != nil {

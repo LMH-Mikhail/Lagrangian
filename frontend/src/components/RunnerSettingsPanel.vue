@@ -1,4 +1,12 @@
 <script setup lang="ts">
+/**
+ * RunnerSettingsPanel — 自动执行引擎与外部编排平台综合设置面板
+ *
+ * 契约边界：
+ * - Props：`config` 当前全局配置（含 `components.runner` 并发上限、执行窗口、静默提问窗口与 Worktree 目录）。
+ * - Emits：`updated` 在全局运行参数更新后回传最新 `AppConfig`；`changed` 在执行器或外部编排连接增删改后通知父级刷新状态。
+ * - 核心职责：管理全局调度参数、本地/跨机 AI 执行器（含 Codex 权限档位预设、环境体检、模型实测与一键修复）以及外部编排平台连接。
+ */
 import { onMounted, ref, watch } from 'vue'
 import { api } from '../api/client'
 import FloatingToast from './FloatingToast.vue'
@@ -47,6 +55,7 @@ const CODEX_TIER_OPTIONS: {
   },
 ]
 
+// 通过命令特征反向识别 Codex 沙箱权限档位，实现预设单选卡片与自由编辑命令模板的双向同步
 function detectCodexTier(tpl: string): CodexPermissionTier {
   const low = (tpl || '').toLowerCase()
   if (low.includes('danger-full-access') || low.includes('dangerously-bypass-approvals-and-sandbox')) {
@@ -295,6 +304,7 @@ async function saveOrch() {
         name: orchForm.value.name.trim(),
         base_url: orchForm.value.base_url.trim(),
         auth_type: 'pat',
+        // 编辑模式下留空 PAT 时传 undefined，保持后端加密库中的既有凭据不被覆盖
         secret: orchForm.value.secret.trim() || undefined,
         options: opts,
         enabled: orchForm.value.enabled,
@@ -317,6 +327,7 @@ async function saveOrch() {
     closeOrchModal()
     await loadData()
     emit('changed')
+    // 启用态连接保存后后台异步触发一次即时同步，避免用户等待下一轮定时轮询才能看到外部执行记录
     if (savedId && orchForm.value.enabled) {
       void syncOrchNow(savedId)
     }
@@ -582,6 +593,7 @@ async function saveRunner() {
       name: runnerForm.value.name.trim(),
       driver: runnerForm.value.driver,
       execution_mode: runnerForm.value.execution_mode,
+      // 仅远端 Worker 模式携带 workstation_id，防止切回本机执行时残留旧节点绑定导致调度误路由
       workstation_id:
         runnerForm.value.execution_mode === 'remote_worker'
           ? runnerForm.value.workstation_id.trim()
@@ -590,6 +602,7 @@ async function saveRunner() {
       timeout_sec: Number(runnerForm.value.timeout_sec) || 1800,
       inactivity_timeout_sec: Math.max(60, Number(runnerForm.value.inactivity_timeout_sec) || 600),
       max_concurrent: parsedConc,
+      // 过滤指向自身的 ID，避免配置出自循环的备用执行器链
       fallback_runner_ids: runnerForm.value.fallback_runner_ids.filter((fid) => fid !== editingRunnerId.value),
       enabled: runnerForm.value.enabled,
     }
@@ -605,6 +618,7 @@ async function saveRunner() {
     resetRunnerForm()
     await loadData()
     emit('changed')
+    // 保存后自动触发一次零模型消耗的环境体检，第一时间反馈 CLI 路径或权限配置问题
     const saved = runners.value.find((item) => item.id === savedId)
     if (saved) {
       void checkRunner(saved, false)

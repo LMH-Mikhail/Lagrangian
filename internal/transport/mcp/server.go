@@ -1,6 +1,6 @@
-// Package mcp implements Lagrangian's universal Model Context Protocol (MCP)
-// gateway supporting both Streamable HTTP / SSE (for cross-host access) and
-// local stdio transport (direct or remote-bridged).
+// Package mcp 实现 Lagrangian 的通用 Model Context Protocol (MCP) 网关，
+// 同时支持跨主机 Streamable HTTP / SSE、本地 stdio 直连以及 stdio -> HTTP 代理桥接，
+// 并基于 JSON-RPC 2.0 协议与上下文写权限门控对外暴露任务、知识库、Wiki 与工作流编排工具。
 package mcp
 
 import (
@@ -66,13 +66,13 @@ type ctxKey string
 
 const ctxKeyAllowWrite ctxKey = "mcp_allow_write"
 
-// WithAllowWrite attaches a per-request effective write permission to ctx,
-// allowing independent MCP client tokens to restrict write access below the
-// global components.mcp.allow_write setting.
+// WithAllowWrite 将单次请求的最终生效写权限注入 ctx。
+// 配合 HTTP 层的 mcpAuth 使用，使独立 MCP 客户端 Token 可以在全局 components.mcp.allow_write 开启时进一步收紧为只读。
 func WithAllowWrite(ctx context.Context, allowWrite bool) context.Context {
 	return context.WithValue(ctx, ctxKeyAllowWrite, allowWrite)
 }
 
+// allowWriteFromContext 读取单请求写权限；若未由鉴权中间件显式注入（例如本地 stdio 模式），则回退使用全局配置值。
 func allowWriteFromContext(ctx context.Context, defaultAllow bool) bool {
 	if ctx != nil {
 		if v, ok := ctx.Value(ctxKeyAllowWrite).(bool); ok {
@@ -82,14 +82,18 @@ func allowWriteFromContext(ctx context.Context, defaultAllow bool) bool {
 	return defaultAllow
 }
 
+// Gateway 封装 MCP 协议调度器，将 JSON-RPC 2.0 工具调用与资源读取映射至 core.Service。
 type Gateway struct {
 	svc *core.Service
 }
 
+// NewGateway 创建绑定到指定核心服务的 MCP 网关实例。
 func NewGateway(svc *core.Service) *Gateway {
 	return &Gateway{svc: svc}
 }
 
+// ToolCatalog 根据最终生效的 allowWrite 动态裁剪对外可见的 MCP 工具清单；
+// 只读令牌下自动隐藏所有标记 Write=true 的变更类工具。
 func (g *Gateway) ToolCatalog(allowWrite bool) []ToolSpec {
 	all := []ToolSpec{
 		{
@@ -415,8 +419,15 @@ func (g *Gateway) ToolCatalog(allowWrite bool) []ToolSpec {
 	return out
 }
 
-// HandleRequest processes a single JSON-RPC 2.0 MCP message.
-// Returns (response, hasResponse). Notifications return hasResponse=false.
+// HandleRequest 分发并执行单条 JSON-RPC 2.0 MCP 消息，返回 (响应, 是否需要回包)。
+//
+// 协议与错误码映射契约：
+//   - 通知消息（notifications/* 或无有效 id）静默处理并返回 hasResponse=false；
+//   - -32601：未知 JSON-RPC 方法或未注册工具（errUnknownTool）；
+//   - -32602：tools/call 或 resources/read 参数结构无效；
+//   - -32003：写权限门控拦截（errWriteDenied，覆盖客户端绕过 tools/list 直接调用写工具的场景）；
+//   - -32002：resources/read 目标资源不存在或读取失败；
+//   - 其余工具执行期的业务/校验错误按 MCP 规范包装为 result.isError=true，便于 LLM 读取错误原因并自纠正。
 func (g *Gateway) HandleRequest(ctx context.Context, req JSONRPCRequest) (JSONRPCResponse, bool) {
 	isNotification := len(bytes.TrimSpace(req.ID)) == 0 || string(bytes.TrimSpace(req.ID)) == "null"
 	if strings.HasPrefix(req.Method, "notifications/") {
@@ -543,6 +554,7 @@ var (
 	errUnknownTool = errors.New("unknown tool")
 )
 
+// callTool 执行具体的 MCP 工具逻辑；所有写工具入口均强制复核 allowWrite 门控。
 func (g *Gateway) callTool(ctx context.Context, name string, args map[string]any, allowWrite bool) (any, error) {
 	if args == nil {
 		args = map[string]any{}
@@ -1056,6 +1068,7 @@ func (g *Gateway) callTool(ctx context.Context, name string, args map[string]any
 	}
 }
 
+// resolveKnowledgeBaseID 将调用方传入的知识库 ID、名称或仓库尾段解析为唯一知识库 ID；命中多个候选时返回明确消歧提示。
 func (g *Gateway) resolveKnowledgeBaseID(ctx context.Context, ref string) (string, error) {
 	needle := strings.TrimSpace(ref)
 	if needle == "" {
@@ -1112,7 +1125,13 @@ func (g *Gateway) readResource(ctx context.Context, uri string) (any, error) {
 	}
 }
 
-// ServeHTTP handles MCP Streamable HTTP & SSE requests on /mcp and /api/v1/mcp.
+// ServeHTTP 处理挂载于 /mcp 与 /api/v1/mcp 的 Streamable HTTP 及 SSE 协议请求。
+//
+// 传输与门控契约：
+//   - 全局开关 components.mcp.enabled 关闭时直接拒绝并返回 403 (mcp_disabled)；
+//   - GET 请求：Accept 包含 text/event-stream 时建立 SSE 长连接并每 15 秒发送保活注释帧；否则返回服务端能力自省 JSON；
+//   - POST 请求：限制请求体 20 MiB，兼容单条与数组批量 JSON-RPC 2.0 请求；纯通知回 202 Accepted；
+//     支持按客户端 Accept 头选择 text/event-stream 或 application/json 响应编码。
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cfg := g.svc.Config()
 	if !cfg.Components.MCP.Enabled {
@@ -1231,8 +1250,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(respPayload)
 }
 
-// ServeStdio runs a newline-delimited JSON-RPC 2.0 MCP loop directly against
-// the embedded local core.Service.
+// ServeStdio 在本地标准输入/输出上运行按行分隔的 JSON-RPC 2.0 MCP 事件循环（单行缓冲上限 20 MiB），
+// 直接调用同进程内嵌的 core.Service。
 func (g *Gateway) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) error {
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 0, 64*1024), 20*1024*1024)
@@ -1263,8 +1282,8 @@ func (g *Gateway) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) e
 	return scanner.Err()
 }
 
-// ServeStdioProxy bridges local stdin/stdout JSON-RPC messages to a remote
-// Lagrangian server's Streamable HTTP /mcp endpoint using Bearer Token auth.
+// ServeStdioProxy 将本地 stdin/stdout JSON-RPC 2.0 消息通过 Bearer Token 透传至远端 Lagrangian /mcp 端点。
+// 远端网络故障映射为 JSON-RPC 错误码 -32000，HTTP >= 400 响应映射为 -32001，单次响应读取上限 8 MiB。
 func ServeStdioProxy(ctx context.Context, serverURL, token string, in io.Reader, out io.Writer) error {
 	endpoint := strings.TrimRight(strings.TrimSpace(serverURL), "/")
 	if !strings.HasSuffix(endpoint, "/mcp") {

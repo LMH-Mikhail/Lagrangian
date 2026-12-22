@@ -1,3 +1,7 @@
+// 本文件实现任务阶段进展的证据采集、日间零 LLM 规则草稿滚动刷新以及定时/手动/状态变更触发的
+// AI 阶段进展提炼（Progress Digest）。
+// 关键不变量：同一天通过 auto:YYYY-MM-DD 去重键与 EvidenceFingerprint 幂等合并；
+// 规则草稿绝不覆盖已有 auto_digest 正文，仅追加待重提炼提示并保留旧指纹以触发下次 AI 重算。
 package core
 
 import (
@@ -19,12 +23,14 @@ import (
 
 const pendingDigestMarker = "\n\n---\n> _后续已捕获新增工程活动，待下次 AI 提炼自动合并。_"
 
+// DigestTaskProgressInput 定义任务阶段进展提炼的触发参数。
 type DigestTaskProgressInput struct {
-	Date   string `json:"date,omitempty"`   // YYYY-MM-DD (local); default today
-	Force  bool   `json:"force,omitempty"`  // re-generate even if fingerprint unchanged
-	Reason string `json:"reason,omitempty"` // "manual" | "daily_cron" | "status_change"
+	Date   string `json:"date,omitempty"`   // YYYY-MM-DD（本地时区）；留空默认当天
+	Force  bool   `json:"force,omitempty"`  // 为 true 时忽略活动指纹一致检查强制重新提炼
+	Reason string `json:"reason,omitempty"` // 触发来源："manual" | "daily_cron" | "status_change"
 }
 
+// DigestTaskProgressResult 返回进展提炼结果、跳过原因、是否调用 AI 及降级错误信息。
 type DigestTaskProgressResult struct {
 	Progress    *domain.ProgressEntry `json:"progress,omitempty"`
 	Skipped     bool                  `json:"skipped"`
@@ -106,9 +112,8 @@ func scoreAssistantMilestone(text string) int {
 	return score
 }
 
-// extractThreadPeriodHighlights inspects stored messages in th and extracts
-// per-day substantive assistant conclusions falling inside [startDate, endDate].
-// Returns (formattedHighlights, activeDays, matchedInRange).
+// extractThreadPeriodHighlights 从对话消息中提取落在 [startDate, endDate] 内的每日高价值助手结论
+// （里程碑高分回复 + 当日末条回复），返回格式化摘要、活跃天数与窗口内是否有消息命中。
 func extractThreadPeriodHighlights(
 	ctx context.Context,
 	store *storage.Store,
@@ -264,6 +269,7 @@ func (s *Service) collectTaskActivity(ctx context.Context, store *storage.Store,
 		return b
 	}
 
+	// 当日无活动时，仅对手动触发或状态切换放开近 7 天回溯，定时日报严格只看当日以防旧活动反复生成每日进展。
 	bundle := collectForWindow(date, date)
 	if !bundle.HasSignals() && allowRecentFallback {
 		refDate, err := time.ParseInLocation("2006-01-02", date, time.Local)
@@ -421,8 +427,8 @@ func (s *Service) taskStatusLabel(statusKey string) string {
 	return statusKey
 }
 
-// RefreshTaskAutoProgressDraft updates today's rolling rule-based progress draft
-// for an active task when new engineering signals arrive. Zero LLM calls.
+// RefreshTaskAutoProgressDraft 在新增提交/MR/工单/对话等信号到达时滚动刷新当日规则进展草稿（零 LLM 调用）。
+// 若当日记录已由 AI 提炼（auto_digest），只追加待合并提示并保持旧指纹不变，避免覆盖精炼内容。
 func (s *Service) RefreshTaskAutoProgressDraft(ctx context.Context, taskID string) {
 	store, cfg, err := s.requireStore()
 	if err != nil || !cfg.ProgressDigest.Enabled || !cfg.ProgressDigest.AutoDraft {
@@ -444,9 +450,8 @@ func (s *Service) RefreshTaskAutoProgressDraft(ctx context.Context, taskID strin
 		if existing.EvidenceFingerprint == bundle.Fingerprint {
 			return
 		}
-		// Never overwrite an already AI-synthesized digest with a rule draft;
-		// only append a subtle pending notice while preserving the old fingerprint
-		// so the next scheduled/status/manual AI digest knows to re-synthesize.
+		// 绝不用规则草稿覆盖已由 AI 提炼完成的 auto_digest：仅追加提示语并保留原指纹，
+		// 使后续定时/状态变更/手动触发的 AI 提炼能感知指纹差异并重新合并最新活动。
 		if existing.Source == "auto_digest" {
 			if !strings.Contains(existing.Body, strings.TrimSpace(pendingDigestMarker)) {
 				now := time.Now().UTC()
@@ -483,6 +488,7 @@ func (s *Service) RefreshTaskAutoProgressDraft(ctx context.Context, taskID strin
 	})
 }
 
+// DefaultProgressDigestTemplate 是未配置自定义模板时使用的默认阶段进展 Markdown 输出结构。
 const DefaultProgressDigestTemplate = `### 阶段进展
 （概括本阶段实际推进或完成了什么功能/修复）
 ### 关键改动与设计决策
@@ -590,9 +596,9 @@ func buildProgressDigestPrompt(task domain.Task, statusLabel string, b taskActiv
 	return sb.String()
 }
 
-// DigestTaskProgress synthesizes a structured, human-readable progress entry for
-// the given task on input.Date using the configured "digest" LLM route, with
-// automatic fallback to rule-based summary if the LLM is unavailable.
+// DigestTaskProgress 基于指定日期（手动/状态变更时支持回溯近 7 天）的真实工程活动，
+// 通过 "digest" LLM 路由生成结构化阶段进展并按 auto:YYYY-MM-DD 幂等落库。
+// 若 LLM 不可用且开启了 AutoDraft，则降级写入规则摘要；关闭 AutoDraft 时不写入草稿仅返回降级错误。
 func (s *Service) DigestTaskProgress(ctx context.Context, taskID string, in DigestTaskProgressInput) (DigestTaskProgressResult, error) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -671,8 +677,7 @@ func (s *Service) DigestTaskProgress(ctx context.Context, taskID string, in Dige
 		}, nil
 	}
 
-	// Graceful fallback to rule-based summary only when auto_draft is enabled;
-	// otherwise skip writing an unwanted rule draft and report the LLM error cleanly.
+	// 仅在开启 AutoDraft 时降级写入规则摘要；否则跳过写库并向上透传失败原因，避免污染进展时间线。
 	fbErr := ""
 	if llmErr != nil {
 		fbErr = llmErr.Error()
@@ -712,8 +717,8 @@ func (s *Service) DigestTaskProgress(ctx context.Context, taskID string, in Dige
 	}, nil
 }
 
-// RunDailyProgressDigest scans all active (non-archived) tasks and synthesizes
-// today's progress for tasks that had new activity on date.
+// RunDailyProgressDigest 扫描全部未归档任务，对在指定日期产生新活动的任务批量执行 AI 阶段进展提炼，
+// 返回已扫描数、成功使用 AI 提炼数与跳过数。
 func (s *Service) RunDailyProgressDigest(ctx context.Context, date string) (processed, digested, skipped int) {
 	store, cfg, err := s.requireStore()
 	if err != nil || !cfg.ProgressDigest.Enabled {

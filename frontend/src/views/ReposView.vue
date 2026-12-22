@@ -1,4 +1,14 @@
 <script setup lang="ts">
+/**
+ * 项目代码仓库目录、分支安全管理、在线代码浏览与 MR/PR 聚合视图（ReposView）。
+ *
+ * 核心设计：
+ * - 多来源同仓归并：基于规范化后的远端 URL（兼容 SSH 与 HTTP(S)）或仓库名将同一项目在「工作节点 / 服务节点 / 远端托管」
+ *   的多个实例聚合成单张卡片，按本地优先顺序（`workstation -> server_local -> remote_host`）选定主视图实例；
+ * - Safe Git 预览执行闭环：切分支、建分支与 fetch 均走“服务端生成待执行命令预览（`previewBranchAction`）-> 用户确认 ->
+ *   本地立即执行或派发远端节点队列并轮询状态（1.5s，上限 40 次）”，组件卸载前主动停止轮询；
+ * - 支持 `initialRepo` / `initialConnectionId` 跨视图定位，以及按目录懒加载缓存的代码树与单文件只读浏览。
+ */
 import DOMPurify from 'dompurify'
 import { marked } from 'marked'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
@@ -174,6 +184,10 @@ watch(sourceFilterOptions, (opts) => {
   }
 })
 
+/**
+ * 将 SSH（`git@host:group/repo.git`）或 HTTP(S) 远端地址归一化为 `host/path`，
+ * 用于跨工作站、服务端镜像与远端代码托管识别并合并同一物理仓库。
+ */
 function normalizeRemoteIdentity(raw?: string): string {
   const s = (raw || '').trim()
   if (!s) return ''
@@ -199,6 +213,7 @@ function canonicalRepoKey(r: WorkspaceRepo): string {
   return `name:${(r.name || r.repo_path).trim().toLowerCase()}`
 }
 
+/** 同一项目的默认实例展示优先级：优先本机工作站，其次服务端本地，最后远端只读托管。 */
 const MODE_PRIORITY: Record<'workstation' | 'server_local' | 'remote_host', number> = {
   workstation: 0,
   server_local: 1,
@@ -238,8 +253,9 @@ function instanceMatchesFilter(
   return true
 }
 
+/** 将同一仓库的多个来源实例聚合为 `MergedRepoGroup`，汇总脏状态、绑定任务与分支集合并确定当前主实例。 */
 function buildMergedGroup(key: string, rawInstances: WorkspaceRepo[], activeOpt: SourceFilterOption | null): MergedRepoGroup {
-  // Local-first priority: workstation -> server_local -> remote_host; dirty first within same mode
+  // 本地优先排序：workstation -> server_local -> remote_host；同模式下有未提交改动的实例排前
   const instances = [...rawInstances].sort((a, b) => {
     const pa = MODE_PRIORITY[resolveSourceMode(a)]
     const pb = MODE_PRIORITY[resolveSourceMode(b)]
@@ -370,6 +386,7 @@ function selectGroup(g: MergedRepoGroup) {
   selectedId.value = g.primary.id
 }
 
+// 筛选条件变化时保持选中焦点连续性：若当前仓库组仍可见则优先留在同组，否则切到筛选结果首项
 watch([filterSourceMode, filterSourceKey, filterState, searchQuery], () => {
   if (filteredGroups.value.length === 0) {
     selectedId.value = ''
@@ -592,7 +609,7 @@ watch(selectedRepo, (r) => {
   }
 })
 
-// --- Code Browser State ---
+// --- 只读代码浏览器状态（按目录路径懒加载并缓存于 `codeTreeCache`，切换仓库或分支 ref 时整体重置） ---
 type RepoDetailViewMode = 'manage' | 'code'
 interface CodeTreeEntry {
   name: string
@@ -912,6 +929,7 @@ async function openMRsForRepo(r: WorkspaceRepo) {
   await queryCodeHostMRs()
 }
 
+/** 消费来自星轨或 URL 参数的初始定位目标：优先按仓库名/路径匹配目录项，其次按代码托管连接 ID 过滤或切至 MR 列表。 */
 function applyInitialTarget() {
   const wantRepo = (props.initialRepo || '').trim().toLowerCase()
   if (wantRepo) {
@@ -1179,6 +1197,7 @@ function stopPolling() {
   }
 }
 
+/** 轮询远端工作节点异步认领的分支操作作业（每 1.5s 查询，达终态或超过 40 次自动停表），完成后刷新目录与星轨。 */
 function startPollingJob(jobId: string) {
   stopPolling()
   let tries = 0

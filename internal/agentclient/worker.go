@@ -1,3 +1,5 @@
+// worker.go 实现远端工作节点（remote_worker）轮询认领自主执行任务（AutoRun）、
+// 在本机隔离 Git Worktree 中复用共享 runner 引擎执行，并将完整阶段结果回传服务端的闭环逻辑。
 package agentclient
 
 import (
@@ -16,7 +18,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/runner"
 )
 
-// WorkerConfig configures remote autonomous task claiming and execution on a workstation.
+// WorkerConfig 配置远端工作节点认领与执行自主任务所需的服务端连接、身份与 Worktree 目录。
 type WorkerConfig struct {
 	ServerURL       string
 	Token           string
@@ -25,16 +27,15 @@ type WorkerConfig struct {
 	WorktreeBaseDir string
 }
 
-// WorkerRunResult reports the outcome of one claim-execute-report cycle.
+// WorkerRunResult 记录单次「认领 → 执行 → 回传」周期的认领状态、运行 ID 与完整执行产出。
 type WorkerRunResult struct {
 	Claimed bool
 	RunID   string
 	Outcome runner.ExecuteOutcome
 }
 
-// ClaimAndExecuteOnce polls the server for one eligible remote_worker AutoRun
-// assigned to this workstation, runs the shared 8-stage pipeline locally in an
-// isolated git worktree, and reports the full stage log and result back.
+// ClaimAndExecuteOnce 向服务端轮询认领一条分配给本工作站的待执行 AutoRun，
+// 在本机隔离 Git Worktree 中运行与服务端一致的 runner.Execute 流水线，并将最终阶段日志与交付元数据回传服务端。
 func ClaimAndExecuteOnce(ctx context.Context, cfg WorkerConfig, client *http.Client) (WorkerRunResult, error) {
 	serverURL := strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
 	if serverURL == "" {

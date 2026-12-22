@@ -1,3 +1,5 @@
+// runner_metrics.go 提供面向 Runner 模板可靠性与阶段耗时瓶颈分析的轻量只读指标查询。
+// 查询统一走 SQLite WAL 只读连接池并裁剪大字段（如日志正文与完整契约），控制聚合内存开销。
 package storage
 
 import (
@@ -6,6 +8,7 @@ import (
 	"time"
 )
 
+// RunnerRunMetricRow 表示单次 AutoRun 执行的轻量统计投影。
 type RunnerRunMetricRow struct {
 	ID              string
 	TemplateID      string
@@ -18,6 +21,7 @@ type RunnerRunMetricRow struct {
 	CreatedAt       time.Time
 }
 
+// RunnerStageMetricRow 表示单次阶段执行的轻量统计投影（附带父级 template_id）。
 type RunnerStageMetricRow struct {
 	RunID      string
 	TemplateID string
@@ -27,8 +31,7 @@ type RunnerStageMetricRow struct {
 	FinishedAt *time.Time
 }
 
-// ListAutoRunMetricsRows returns lightweight execution rows from auto_runs
-// on the WAL read pool for template & reliability metrics aggregation.
+// ListAutoRunMetricsRows 在 SQLite WAL 只读池上拉取轻量 Run 指标行，供核心层聚合成功率、重试率与失败分类。
 func (s *Store) ListAutoRunMetricsRows(ctx context.Context, since *time.Time) ([]RunnerRunMetricRow, error) {
 	query := `
 		SELECT id, template_id, status, COALESCE(failure_category, ''), COALESCE(error_msg, ''),
@@ -77,8 +80,7 @@ func (s *Store) ListAutoRunMetricsRows(ctx context.Context, since *time.Time) ([
 	return out, rows.Err()
 }
 
-// ListAutoRunStageMetricsRows returns lightweight per-stage execution rows
-// joined with parent run template_id for bottleneck & failure-hotspot metrics.
+// ListAutoRunStageMetricsRows 在 SQLite WAL 只读池上拉取各阶段执行记录，用于识别耗时瓶颈与失败热点阶段。
 func (s *Store) ListAutoRunStageMetricsRows(ctx context.Context, since *time.Time) ([]RunnerStageMetricRow, error) {
 	query := `
 		SELECT st.run_id, r.template_id, st.stage, st.status,

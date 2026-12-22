@@ -1,3 +1,5 @@
+// runner_v2.go 实现 AutoRun V2 扩展表的持久化，涵盖结构化执行事件流、运行中实时纠偏指令（Steer）、
+// 周期性 Cron 调度计划（AutoRunSchedule）以及级联删除与依赖任务唤醒查询。
 package storage
 
 import (
@@ -14,6 +16,7 @@ import (
 
 // --- AutoRun Structured Events ---
 
+// AppendAutoRunEvent 追加一条结构化执行事件；未指定 seq 时自动按该 run_id 当前最大序号递增。
 func (s *Store) AppendAutoRunEvent(ctx context.Context, ev domain.AutoRunEvent) (domain.AutoRunEvent, error) {
 	if strings.TrimSpace(ev.ID) == "" {
 		ev.ID = "ev-" + uuid.NewString()[:10]
@@ -39,6 +42,7 @@ func (s *Store) AppendAutoRunEvent(ctx context.Context, ev domain.AutoRunEvent) 
 	return ev, nil
 }
 
+// ListAutoRunEvents 按 seq 与时间升序返回指定 AutoRun 的结构化事件流。
 func (s *Store) ListAutoRunEvents(ctx context.Context, runID string, limit int) ([]domain.AutoRunEvent, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 200
@@ -72,6 +76,7 @@ func (s *Store) ListAutoRunEvents(ctx context.Context, runID string, limit int) 
 
 // --- AutoRun Live Steer Messages ---
 
+// CreateAutoRunSteer 向运行中的 AutoRun 写入一条待消费的人工纠偏指令（初始状态 pending）。
 func (s *Store) CreateAutoRunSteer(ctx context.Context, runID, message string) (domain.AutoRunSteer, error) {
 	st := domain.AutoRunSteer{
 		ID:        "steer-" + uuid.NewString()[:8],
@@ -90,6 +95,7 @@ func (s *Store) CreateAutoRunSteer(ctx context.Context, runID, message string) (
 	return st, nil
 }
 
+// MarkAutoRunSteerApplied 标记纠偏指令已被执行器吸收应用并记录时间。
 func (s *Store) MarkAutoRunSteerApplied(ctx context.Context, steerID string) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	_, err := s.db.ExecContext(ctx, `
@@ -98,6 +104,7 @@ func (s *Store) MarkAutoRunSteerApplied(ctx context.Context, steerID string) err
 	return err
 }
 
+// ListAutoRunSteers 按创建时间升序列出指定 AutoRun 的纠偏指令，可按 status（如 pending）过滤。
 func (s *Store) ListAutoRunSteers(ctx context.Context, runID, status string, limit int) ([]domain.AutoRunSteer, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
@@ -143,6 +150,7 @@ func (s *Store) ListAutoRunSteers(ctx context.Context, runID, status string, lim
 
 // --- Recurring Cron Schedules (Autopilot) ---
 
+// ListAutoRunSchedules 返回全部周期性 Autopilot 调度计划及关联的任务/Runner 名称。
 func (s *Store) ListAutoRunSchedules(ctx context.Context) ([]domain.AutoRunSchedule, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT sc.id, sc.name, sc.cron_expr, sc.task_id, COALESCE(t.title, ''),
@@ -170,6 +178,7 @@ func (s *Store) ListAutoRunSchedules(ctx context.Context) ([]domain.AutoRunSched
 	return out, rows.Err()
 }
 
+// GetAutoRunSchedule 按 ID 查询单个周期调度计划；未命中返回 ErrNotFound。
 func (s *Store) GetAutoRunSchedule(ctx context.Context, id string) (domain.AutoRunSchedule, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT sc.id, sc.name, sc.cron_expr, sc.task_id, COALESCE(t.title, ''),
@@ -189,6 +198,7 @@ func (s *Store) GetAutoRunSchedule(ctx context.Context, id string) (domain.AutoR
 	return sc, err
 }
 
+// CreateAutoRunSchedule 创建周期性执行计划，补全默认执行模式、交付策略与重叠策略（skip_if_running）。
 func (s *Store) CreateAutoRunSchedule(ctx context.Context, sc domain.AutoRunSchedule) (domain.AutoRunSchedule, error) {
 	if strings.TrimSpace(sc.ID) == "" {
 		sc.ID = "sched-" + uuid.NewString()[:8]
@@ -222,6 +232,7 @@ func (s *Store) CreateAutoRunSchedule(ctx context.Context, sc domain.AutoRunSche
 	return s.GetAutoRunSchedule(ctx, sc.ID)
 }
 
+// UpdateAutoRunSchedule 通过回调修改调度计划配置或最近触发记录；未命中返回 ErrNotFound。
 func (s *Store) UpdateAutoRunSchedule(ctx context.Context, id string, fn func(*domain.AutoRunSchedule) error) (domain.AutoRunSchedule, error) {
 	sc, err := s.GetAutoRunSchedule(ctx, id)
 	if err != nil {
@@ -254,6 +265,7 @@ func (s *Store) UpdateAutoRunSchedule(ctx context.Context, id string, fn func(*d
 	return s.GetAutoRunSchedule(ctx, sc.ID)
 }
 
+// DeleteAutoRunSchedule 删除指定周期调度计划；未命中返回 ErrNotFound。
 func (s *Store) DeleteAutoRunSchedule(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM auto_run_schedules WHERE id = ?`, id)
 	if err != nil {
@@ -265,9 +277,8 @@ func (s *Store) DeleteAutoRunSchedule(ctx context.Context, id string) error {
 	return nil
 }
 
-// DeleteAutoRun permanently deletes an AutoRun record and all dependent child
-// records (events, steers, decisions, stages) while clearing dangling references
-// from other runs or schedules. It never modifies task progress entries.
+// DeleteAutoRun 在单事务内永久删除 AutoRun 及其全部子表记录（events/steers/decisions/stages），
+// 并解除其他 Run 的 depends_on_run_id 引用与 Schedule 的 last_run_id 悬空指针；绝不修改任务进展记录。
 func (s *Store) DeleteAutoRun(ctx context.Context, runID string) error {
 	id := strings.TrimSpace(runID)
 	if id == "" {
@@ -301,6 +312,7 @@ func (s *Store) DeleteAutoRun(ctx context.Context, runID string) error {
 	return tx.Commit()
 }
 
+// HasActiveRunForSchedule 检查指定周期计划是否已有尚未结束的 Run，用于实现 skip_if_running 防重叠策略。
 func (s *Store) HasActiveRunForSchedule(ctx context.Context, scheduleID string) (bool, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx, `
@@ -310,6 +322,7 @@ func (s *Store) HasActiveRunForSchedule(ctx context.Context, scheduleID string) 
 	return n > 0, err
 }
 
+// ListActiveLocalAutoRuns 列出本机执行模式（local_runner）中处于 claimed/running 的记录，供服务启动时做孤儿恢复检测。
 func (s *Store) ListActiveLocalAutoRuns(ctx context.Context) ([]domain.AutoRun, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT ar.id, ar.task_id, COALESCE(t.title, ''), ar.template_id, COALESCE(wt.name, ar.template_id),
@@ -343,6 +356,7 @@ func (s *Store) ListActiveLocalAutoRuns(ctx context.Context) ([]domain.AutoRun, 
 	return out, rows.Err()
 }
 
+// ListDependentQueuedAutoRuns 查询依赖指定父 Run 且处于 queued 状态的下游执行，供父 Run 终态后评估触发条件。
 func (s *Store) ListDependentQueuedAutoRuns(ctx context.Context, parentRunID string) ([]domain.AutoRun, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT ar.id, ar.task_id, COALESCE(t.title, ''), ar.template_id, COALESCE(wt.name, ar.template_id),

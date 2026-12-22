@@ -1,3 +1,7 @@
+// 文件职责：提供机器人 Tool Calling 通用参数解析、跨模块模糊实体消歧，以及高风险写操作的两阶段确认状态机。
+// 关键不变量：所有不可逆/高风险写操作在首次调用时仅落库为带 TTL（15 分钟）和短码 C# 的 pending 预览，
+// 仅在校验机器人写权限且用户显式确认且未过期后才真正分发执行，防止模型误触发破坏性变更。
+
 package core
 
 import (
@@ -14,8 +18,10 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+// botPendingActionTTL 为待确认高风险操作的有效期，超期后拒绝执行以防陈旧预览被误确认。
 const botPendingActionTTL = 15 * time.Minute
 
+// botToolArgs 封装 LLM Tool Calling 传入的弱类型 JSON 参数，容错处理字符串/数字/数组等常见模型序列化偏差。
 type botToolArgs struct {
 	raw map[string]any
 }
@@ -165,6 +171,8 @@ func normalizeBotSenderKey(sender string) string {
 
 // --- Shared Fuzzy Entity Resolvers ---
 
+// resolveBotTask 按「精确 ID -> 关键词搜索 -> 精确标题（忽略大小写）」顺序解析任务；
+// 命中多条候选时返回候选切片（最多 8 条）交由上层触发消歧提示，禁止静默猜测目标。
 func (s *Service) resolveBotTask(ctx context.Context, store *storage.Store, idOrHint string, includeArchived bool) (domain.Task, []domain.Task, error) {
 	needle := strings.TrimSpace(idOrHint)
 	if needle == "" {
@@ -201,6 +209,8 @@ func (s *Service) resolveBotTask(ctx context.Context, store *storage.Store, idOr
 	return domain.Task{}, all, nil
 }
 
+// resolveBotAutoRun 优先按精确 RunID、其次按 ID 前后缀、最后按任务标题/目标关键词匹配运行记录；
+// 存在多条歧义匹配时返回候选列表由用户确认。
 func (s *Service) resolveBotAutoRun(ctx context.Context, store *storage.Store, idOrHint string) (domain.AutoRun, []domain.AutoRun, error) {
 	needle := strings.TrimSpace(idOrHint)
 	if needle == "" {
@@ -246,6 +256,7 @@ func (s *Service) resolveBotAutoRun(ctx context.Context, store *storage.Store, i
 	return domain.AutoRun{}, nil, fmt.Errorf("未找到匹配「%s」的自主执行记录", needle)
 }
 
+// resolveBotWorkspaceRepo 优先匹配精确路径/名称，其次模糊匹配；多工作站存在同名仓库时返回候选供用户消歧。
 func (s *Service) resolveBotWorkspaceRepo(ctx context.Context, workstationID, repoHint string) (domain.WorkspaceRepo, []domain.WorkspaceRepo, error) {
 	hint := strings.TrimSpace(repoHint)
 	if hint == "" {
@@ -475,6 +486,8 @@ type deleteWorkstationSourcePayload struct {
 	Name          string `json:"name"`
 }
 
+// stageBotPendingAction 将高风险写操作的参数载荷与 Markdown 预览持久化为待确认记录（状态 pending，分配短码 C#）。
+// 调用方应将 formatPendingActionPreview 返回给模型，等待用户二次确认后再执行。
 func (s *Service) stageBotPendingAction(
 	ctx context.Context,
 	b domain.BotInstance,
@@ -505,6 +518,8 @@ func (s *Service) stageBotPendingAction(
 	})
 }
 
+// resolveSingleOrCodedPendingAction 按发送人会话（并兼容主动推送产生的共享待确认项）查找待确认操作：
+// 指定 codeOrID 时精确查找；未指定时仅在恰好存在 1 条 pending 项时自动选中，多条时返回列表要求显式编号。
 func (s *Service) resolveSingleOrCodedPendingAction(ctx context.Context, store *storage.Store, botID, sender, codeOrID string) (domain.BotPendingAction, []domain.BotPendingAction, error) {
 	senderKey := normalizeBotSenderKey(sender)
 	code := strings.TrimSpace(codeOrID)
@@ -539,6 +554,8 @@ func (s *Service) resolveSingleOrCodedPendingAction(ctx context.Context, store *
 	return pending[0], nil, nil
 }
 
+// ConfirmBotPendingAction 校验机器人写入权限、操作 pending 状态与 TTL 有效期后执行已挂起的高风险操作，
+// 并将其流转为 confirmed 终态（防止重放重复执行）；已过期的操作自动标记为 expired。
 func (s *Service) ConfirmBotPendingAction(ctx context.Context, b domain.BotInstance, sender, codeOrID string) (domain.BotPendingAction, string, error) {
 	if !canBotWriteTools(b) {
 		return domain.BotPendingAction{}, "", fmt.Errorf("当前机器人未开启写入权限，无法确认执行写操作")
@@ -578,6 +595,7 @@ func (s *Service) ConfirmBotPendingAction(ctx context.Context, b domain.BotInsta
 	return resolved, resultMD, nil
 }
 
+// CancelBotPendingAction 将指定或唯一的 pending 高风险操作作废为 canceled 终态，取消执行。
 func (s *Service) CancelBotPendingAction(ctx context.Context, b domain.BotInstance, sender, codeOrID string) (domain.BotPendingAction, string, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -605,6 +623,7 @@ func (s *Service) CancelBotPendingAction(ctx context.Context, b domain.BotInstan
 	return resolved, fmt.Sprintf("已取消待确认操作 **`%s`**（%s）。", resolved.ShortCode, resolved.TargetSummary), nil
 }
 
+// executeConfirmedBotAction 按 ActionType 反序列化持久化载荷并调用对应的领域写方法完成真正落地。
 func (s *Service) executeConfirmedBotAction(ctx context.Context, act domain.BotPendingAction) (string, error) {
 	switch act.ActionType {
 	case "auto_enqueue_issue":
@@ -881,6 +900,8 @@ func isPendingActionCode(tok string) bool {
 	return true
 }
 
+// parseChineseConfirmAction / parseChineseCancelAction 识别中文快捷确认与取消语句，
+// 仅匹配明确意图或带合法 C# 编号的短句，避免将普通聊天句子误判为确认指令。
 func parseChineseConfirmAction(text string) (string, bool) {
 	t := strings.TrimSpace(text)
 	switch t {

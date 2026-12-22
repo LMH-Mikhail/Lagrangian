@@ -1,4 +1,12 @@
 <script setup lang="ts">
+/**
+ * SchedulePicker — 可视化 5 段 Cron 表达式选择器（支持 v-model 双向同步）
+ *
+ * 契约边界：
+ * - Props：`modelValue` 当前 5 段 Cron 表达式（空串表示仅手动）；`allowManual` 控制是否展示「仅手动」模式页签。
+ * - Emits：`update:modelValue` 向上游输出归一化后的 Cron 字符串或手写原始值。
+ * - 同步机制：可视化控件、快捷预设与高级手写输入框三方双向联动；合法手写值实时反解回可视化模式，非法/复杂值退回 `custom` 模式保留原文。
+ */
 import { computed, reactive, ref, watch } from 'vue'
 import {
   SCHEDULE_PRESETS,
@@ -42,7 +50,8 @@ const MINUTE_INTERVALS = [5, 10, 15, 20, 30]
 const QUICK_MINUTES = [0, 15, 30, 45]
 const ALL_HOURS = Array.from({ length: 24 }, (_, i) => i)
 
-// Sync external modelValue changes (e.g. when switching between create & edit modals)
+// 仅在外部 modelValue 与本地 rawInput 存在实质差异时反解同步（如切换编辑不同规则），
+// 避免内部手写或点选触发 emit 后回流覆盖用户正在输入中的自定义表达式
 watch(
   () => props.modelValue,
   (val) => {
@@ -80,6 +89,7 @@ function applyPreset(cron: string) {
 function toggleWeekday(day: number) {
   const idx = state.weekdays.indexOf(day)
   if (idx >= 0) {
+    // 至少保留 1 个星期，防止周字段被清空生成非法 Cron
     if (state.weekdays.length > 1) {
       state.weekdays.splice(idx, 1)
     }
@@ -98,12 +108,14 @@ function addHourPoint() {
 }
 
 function removeHourPoint(h: number) {
+  // 至少保留 1 个触发整点，防止小时字段为空
   if (state.hours.length <= 1) return
   state.hours = state.hours.filter((x) => x !== h)
   emitFromState()
 }
 
 function onWindowChange() {
+  // 保障 Cron 小时区间满足 startHour <= endHour，防止生成非法倒挂区间
   if (state.endHour < state.startHour) {
     state.endHour = state.startHour
   }
@@ -119,6 +131,7 @@ function onRawCronInput(val: string) {
     emit('update:modelValue', '')
     return
   }
+  // 合法表达式即时反解回可视化状态；尚未输入完整或语法有误时切入 custom 模式保留原文并由下方摘要展示错误
   if (validateCronExpr(trimmed) === null) {
     const parsed = parseCronToSchedule(trimmed)
     Object.assign(state, parsed)

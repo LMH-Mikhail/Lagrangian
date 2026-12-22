@@ -1,9 +1,16 @@
+// llm_reports_bots.go 定义多模型路由（LLMProfile / LLMRoute）、可配置工作报告引擎（ReportConfig / Snapshot / Job）
+// 以及多渠道聊天机器人（BotInstance / BotRoute / Outbox / 二次确认动作）领域模型。
+// 职责边界约束：
+// 1. ReportConfig 拥有工作报告的唯一 Cron 计划、事实核验阻断与快照存档；
+// 2. BotRoute 承载实时巡检/告警的独立 Cron，以及对 ReportConfig 定时完成事件的订阅投递（不设重复 Cron）；
+// 3. 所有敏感凭据均通过 SecretRef（json:"-"）引用加密凭据库，绝不以明文返回前端。
 package domain
 
 import "time"
 
-// --- Unified Multi-LLM Router ---
+// --- 统一多 LLM 路由 ---
 
+// LLMProfile 描述一个可复用的大模型接入配置（OpenAI 兼容接口、Ollama 或外部 CLI 桥接）。
 type LLMProfile struct {
 	ID              string            `json:"id"`
 	Name            string            `json:"name"`
@@ -25,6 +32,7 @@ type LLMProfile struct {
 	UpdatedAt       time.Time         `json:"updated_at"`
 }
 
+// LLMRoute 将业务场景（report / bot / digest / knowledge_qa）绑定到主用及备用 LLMProfile。
 type LLMRoute struct {
 	Scenario          string    `json:"scenario"` // "report" | "bot" | "digest" | "knowledge_qa"
 	ProfileID         string    `json:"profile_id"`
@@ -32,6 +40,7 @@ type LLMRoute struct {
 	UpdatedAt         time.Time `json:"updated_at"`
 }
 
+// LLMTestResult 记录一次模型连通性探测的耗时、输出预览或错误信息。
 type LLMTestResult struct {
 	OK        bool   `json:"ok"`
 	Model     string `json:"model"`
@@ -40,10 +49,10 @@ type LLMTestResult struct {
 	Error     string `json:"error,omitempty"`
 }
 
-// --- Configurable Report Engine ---
+// --- 可配置工作报告引擎 ---
 
-// ReportPeriodRule defines custom statistical date-window resolution for
-// period_type="custom" report configs (both cron-triggered and manual).
+// ReportPeriodRule 为 period_type="custom" 的工作报告模板定义灵活的统计日期窗口解析规则
+// （支持滚动天数与自然周/月/自定义星期区间，定时与手动触发共用同一口径）。
 type ReportPeriodRule struct {
 	Mode         string `json:"mode,omitempty"`          // "rolling_days" | "natural"
 	Days         int    `json:"days,omitempty"`          // rolling_days: 1..365 (inclusive of end day)
@@ -52,6 +61,7 @@ type ReportPeriodRule struct {
 	EndWeekday   int    `json:"end_weekday,omitempty"`   // weekday_range: 0=trigger day, 1=Mon..7=Sun
 }
 
+// ReportConfig 定义单个工作报告模板的统计周期、数据源、排除项、Markdown 模板、事实核验开关与唯一定时计划。
 type ReportConfig struct {
 	ID             string            `json:"id"`
 	Name           string            `json:"name"`
@@ -70,6 +80,7 @@ type ReportConfig struct {
 	UpdatedAt      time.Time         `json:"updated_at"`
 }
 
+// ReportEvidenceSummary 汇总本次报告采集到的真实工程事实计数与白名单锚点，供事实核验对照。
 type ReportEvidenceSummary struct {
 	TasksCount        int      `json:"tasks_count"`
 	ProgressCount     int      `json:"progress_count"`
@@ -82,6 +93,7 @@ type ReportEvidenceSummary struct {
 	KnownRemoteKeys   []string `json:"known_remote_keys,omitempty"`
 }
 
+// FactCheckResult 记录报告自动事实核验结果；核验未通过时可阻断自动机器人投递，直至人工审批放行。
 type FactCheckResult struct {
 	Enabled          bool     `json:"enabled"`
 	Passed           bool     `json:"passed"`
@@ -93,6 +105,7 @@ type FactCheckResult struct {
 	BlockedReason    string   `json:"blocked_reason,omitempty"`
 }
 
+// ReportSnapshot 持久化单次生成的工作报告成品、所依据的事实摘要及核验状态。
 type ReportSnapshot struct {
 	ID           string                `json:"id"`
 	ConfigID     string                `json:"config_id"`
@@ -109,6 +122,7 @@ type ReportSnapshot struct {
 	CreatedAt    time.Time             `json:"created_at"`
 }
 
+// ReportGenerationStep 表示异步报告生成作业中的单个阶段进展（事实采集、LLM 撰稿、核验、存档）。
 type ReportGenerationStep struct {
 	Key        string `json:"key"`
 	Label      string `json:"label"`
@@ -119,6 +133,7 @@ type ReportGenerationStep struct {
 	DurationMS int64  `json:"duration_ms,omitempty"`
 }
 
+// ReportGenerationJob 跟踪一次异步报告生成的实时进度、日志流与最终快照关联。
 type ReportGenerationJob struct {
 	ID           string                 `json:"id"`
 	ConfigID     string                 `json:"config_id,omitempty"`
@@ -140,8 +155,9 @@ type ReportGenerationJob struct {
 	FinishedAt   *time.Time             `json:"finished_at,omitempty"`
 }
 
-// --- Multi-Bot Channel, Router & Outbox ---
+// --- 多机器人渠道、路由与可靠 Outbox ---
 
+// BotInstance 描述一个已注册的聊天机器人渠道实例及其角色标签与运行选项（如系统提示词、工具权限、记忆轮数）。
 type BotInstance struct {
 	ID              string            `json:"id"`
 	Name            string            `json:"name"`
@@ -158,6 +174,8 @@ type BotInstance struct {
 	UpdatedAt       time.Time         `json:"updated_at"`
 }
 
+// BotRoute 定义机器人的主动推送规则（inspection / task_alert 拥有独立 Cron）
+// 或对工作报告事件的订阅规则（event_kind="report" 不设独立 Cron，仅随 ReportConfig 定时完成投递）。
 type BotRoute struct {
 	ID        string            `json:"id"`
 	BotID     string            `json:"bot_id"` // optional: empty routes to all enabled bots with matching Role
@@ -172,6 +190,7 @@ type BotRoute struct {
 	UpdatedAt time.Time         `json:"updated_at"`
 }
 
+// OutboxMessage 表示持久化防丢的机器人出站消息，支持幂等去重键（DedupeKey）与指数退避重试直至死信。
 type OutboxMessage struct {
 	ID          string     `json:"id"`
 	BotID       string     `json:"bot_id"`
@@ -191,6 +210,7 @@ type OutboxMessage struct {
 	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
+// BotInboundResult 封装单次机器人入站消息的意图识别结果与 Markdown 回复。
 type BotInboundResult struct {
 	BotID   string `json:"bot_id"`
 	BotName string `json:"bot_name"`
@@ -199,6 +219,7 @@ type BotInboundResult struct {
 	Handled bool   `json:"handled"`
 }
 
+// BotChatMessage 记录单个机器人与特定发送者的多轮会话历史消息。
 type BotChatMessage struct {
 	ID        string    `json:"id"`
 	BotID     string    `json:"bot_id"`
@@ -208,6 +229,7 @@ type BotChatMessage struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// BotPendingAction 表示经由机器人触发的高风险/破坏性操作二次确认凭据（通过短码如 C1 确认或取消，超时自动失效）。
 type BotPendingAction struct {
 	ID            string     `json:"id"`
 	ShortCode     string     `json:"short_code"` // e.g. "C1", "C2"
@@ -224,6 +246,7 @@ type BotPendingAction struct {
 	ResolvedAt    *time.Time `json:"resolved_at,omitempty"`
 }
 
+// OutboxFlushResult 汇总一轮 Outbox 投递冲洗的处理、成功、重试与死信计数。
 type OutboxFlushResult struct {
 	Processed int `json:"processed"`
 	Sent      int `json:"sent"`

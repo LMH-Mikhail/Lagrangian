@@ -89,6 +89,17 @@ export const PRESET_STAGES: PresetStageMeta[] = [
 </script>
 
 <script setup lang="ts">
+/**
+ * WorkflowFlowEditor — 工作流可视化编排编辑器（自由 DAG/受控循环图 + 经典 8 阶段预设双模式）
+ *
+ * 契约边界：
+ * - Props：`modelValue`（`WorkflowFlowDraft` 流程草稿）、`mode`（`'custom' | 'preset'`）、`llmProfiles`（独立审校模型候选）、`showWorkspaceMode`。
+ * - Emits：`update:modelValue` / `update:mode` 实现双向绑定（草稿内步骤与边数组就地维护，确保父弹窗表单直接同步）。
+ * - 核心设计：
+ *   1) 延迟显式化连线：未配置 `edges` 时自动按步骤顺序推导隐式线性链，首次编辑分支/循环边时再物化为显式 `edges`；
+ *   2) 循环边安全约束：按节点拓扑序号自动识别回跳边（`toIdx <= fromIdx`）并强制补齐 `max_iterations` 与 `on_limit` 防死循环；
+ *   3) 分层自动布局：对前向非循环边做最长路径拓扑分层，循环边走顶部独立拱形轨道、提前结束边走底部通道，避免交叉遮挡。
+ */
 import { computed, ref, watch } from 'vue'
 import type {
   LLMProfile,
@@ -196,9 +207,10 @@ function nextEdgeId(): string {
   return `edge-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`
 }
 
+// 虚拟终结节点 ID：用于显式表达「某分支条件满足时直接结束流程」，避免和真实步骤 ID 冲突
 const END_NODE_ID = '__end__'
 
-// Effective edges: explicit edges if configured, else implicit linear chain
+// 有效边集合：用户已配置显式 edges 时过滤掉因删步产生的悬空边；否则按 steps 顺序推导隐式线性链
 const hasCustomEdges = computed(() => (form.value.edges || []).length > 0)
 
 const effectiveEdges = computed<WorkflowEdge[]>(() => {
@@ -222,6 +234,7 @@ const effectiveEdges = computed<WorkflowEdge[]>(() => {
   return implicit
 })
 
+// 延迟物化显式边：在线性流程首次引入分支、循环或删改边前，先把隐式相邻连线固化进 form.edges，避免已有顺序流丢失
 function ensureExplicitEdges(): WorkflowEdge[] {
   if (!form.value.edges) {
     form.value.edges = []
@@ -243,6 +256,11 @@ function ensureExplicitEdges(): WorkflowEdge[] {
   return form.value.edges
 }
 
+/**
+ * 依据步骤列表中的相对顺序自动判定循环边并维护防死循环约束：
+ * - 指向终结节点 `__end__` 永不为循环；
+ * - 目标步骤位于当前步骤之前或自身（`toIdx <= fromIdx`）则标记 `is_loop = true`，强制补齐最大轮次（默认 3）与超限策略（默认 ask_human）。
+ */
 function syncEdgeLoopFlag(edge: WorkflowEdge) {
   if (edge.to === END_NODE_ID) {
     edge.is_loop = false
@@ -308,6 +326,7 @@ function removeStep(idx: number) {
     const incoming = form.value.edges.filter((e) => e.to === removed.id && !e.is_loop)
     const outgoing = form.value.edges.filter((e) => e.from === removed.id && !e.is_loop)
     form.value.edges = form.value.edges.filter((e) => e.from !== removed.id && e.to !== removed.id)
+    // 若被删节点恰好处于单入单出的主干链路中，自动桥接其前驱与后继节点，避免删步后流程图断裂成孤岛
     if (incoming.length === 1 && outgoing.length === 1 && incoming[0].from !== outgoing[0].to) {
       const bridged: WorkflowEdge = {
         id: nextEdgeId(),
@@ -332,6 +351,7 @@ function moveStep(idx: number, delta: number) {
   const [item] = arr.splice(idx, 1)
   arr.splice(target, 0, item)
   form.value.steps = arr
+  // 步骤重排会改变节点前后次序，需同步重算全部显式边的 is_loop 标志与迭代上限
   if (hasCustomEdges.value) {
     for (const e of form.value.edges) {
       syncEdgeLoopFlag(e)
@@ -459,6 +479,7 @@ function addOutgoingEdgeForSelected(preferLoop = false) {
 }
 
 function updateOutgoingEdge(edgeId: string, patch: Partial<WorkflowEdge>) {
+  // 若当前仍为隐式线性链，先记录目标边在隐式数组中的下标再物化显式边，避免物化生成新 edgeId 后无法定位原边
   const wasImplicit = !hasCustomEdges.value
   const curEdgeIndex = wasImplicit
     ? effectiveEdges.value.findIndex((e) => e.id === edgeId)
@@ -476,6 +497,7 @@ function updateOutgoingEdge(edgeId: string, patch: Partial<WorkflowEdge>) {
 }
 
 function removeOutgoingEdge(edgeId: string) {
+  // 同 updateOutgoingEdge：在隐式链模式下按位置映射删除对应物化后的显式边
   const wasImplicit = !hasCustomEdges.value
   const curEdgeIndex = wasImplicit
     ? effectiveEdges.value.findIndex((e) => e.id === edgeId)
@@ -564,7 +586,7 @@ const graphLayout = computed(() => {
   const endEdges = fwdAllEdges.filter((e) => e.to === END_NODE_ID)
   const loopEdges = edges.filter((e) => e.is_loop)
 
-  // Longest-path topological layering on forward step-to-step edges
+  // 对前向非循环边执行最长路径拓扑分层（Bellman-Ford 风格松弛 + maxLayerCap 钳位），保证并发分叉自然对齐且容忍异常前向环不死循环
   const layerMap = new Map<string, number>()
   steps.forEach((s) => layerMap.set(s.id, 0))
   const maxLayerCap = Math.max(0, steps.length - 1)
@@ -639,7 +661,7 @@ const graphLayout = computed(() => {
   const width = endX + TERM_W + 14
   const height = topPad + bodyH + bottomPad
 
-  // Determine entry & implicit exit nodes (skip auto-terminal line if node already has an explicit __end__ edge)
+  // 判定入口节点（无前向入边）与隐式出口节点（无前向出边且未配置显式 __end__ 边，避免重复绘制指向「完成」的连线）
   const inFwdSet = new Set(fwdEdges.map((e) => e.to))
   const outFwdSet = new Set(fwdEdges.map((e) => e.from))
   const explicitEndFromSet = new Set(endEdges.map((e) => e.from))
@@ -742,7 +764,7 @@ const graphLayout = computed(() => {
     }
   }
 
-  // Build non-overlapping arched top paths for loop back-edges
+  // 为循环回跳边在画布顶部按 laneIdx 分层绘制非重叠拱形轨道；自环或极窄跨度改用三次贝塞尔曲线避免折角挤压
   loopEdges.forEach((e, laneIdx) => {
     const src = nodeById.get(e.from)
     const dst = nodeById.get(e.to)
@@ -792,6 +814,7 @@ const graphLayout = computed(() => {
   }
 })
 
+// 将经典 8 阶段预设按当前勾选状态无损展开为自定义步骤列表，并清空 edges 交由隐式线性链衔接，便于继续做 DAG/循环定制
 function convertPresetToCustomSteps() {
   const active = new Set(form.value.stages || [])
   const out: WorkflowStep[] = []

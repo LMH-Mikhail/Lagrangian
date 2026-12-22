@@ -1,3 +1,6 @@
+// 文件职责：聚合自主执行引擎（AutoRunner）在指定时间窗口内的成功率、耗时、重试与失败归因指标。
+// 关键不变量：仅统计有效终态（succeeded/needs_review/failed）作为成功率分母，自动排除取消与异常超长耗时样本。
+
 package core
 
 import (
@@ -10,12 +13,14 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/runner"
 )
 
+// RunnerFailureBucket 表示按失败归因类别汇总的计数桶。
 type RunnerFailureBucket struct {
 	Category string `json:"category"`
 	Label    string `json:"label"`
 	Count    int    `json:"count"`
 }
 
+// RunnerStageMetrics 表示单个流水线阶段的执行次数、成败分布与平均耗时。
 type RunnerStageMetrics struct {
 	Stage          string `json:"stage"`
 	Total          int    `json:"total"`
@@ -24,6 +29,7 @@ type RunnerStageMetrics struct {
 	AvgDurationSec int    `json:"avg_duration_sec"`
 }
 
+// RunnerTemplateMetrics 表示按工作流模板维度聚合的可靠性与失败分布指标。
 type RunnerTemplateMetrics struct {
 	TemplateID         string                `json:"template_id"`
 	TotalRuns          int                   `json:"total_runs"`
@@ -41,6 +47,7 @@ type RunnerTemplateMetrics struct {
 	FailureBreakdown   []RunnerFailureBucket `json:"failure_breakdown"`
 }
 
+// RunnerMetricsSummary 为自主执行引擎的全局可观测性汇总视图，包含模板维度与热点瓶颈阶段（Top 6）。
 type RunnerMetricsSummary struct {
 	WindowDays       int                     `json:"window_days"`
 	TotalRuns        int                     `json:"total_runs"`
@@ -58,9 +65,8 @@ type RunnerMetricsSummary struct {
 	HotspotStages    []RunnerStageMetrics    `json:"hotspot_stages"`
 }
 
-// GetRunnerMetrics computes template-level and stage-level reliability,
-// duration, retry, and failure-category metrics over the requested time window.
-// windowDays <= 0 aggregates across all recorded runs.
+// GetRunnerMetrics 计算指定天数窗口内的模板级与阶段级可靠性、耗时、重试率及失败归因分布。
+// windowDays <= 0 时聚合全量历史记录，上限截断至 365 天；耗时统计自动剔除超过 7 天的异常离群样本。
 func (s *Service) GetRunnerMetrics(ctx context.Context, windowDays int) (RunnerMetricsSummary, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
@@ -154,6 +160,7 @@ func (s *Service) GetRunnerMetrics(ctx context.Context, windowDays int) (RunnerM
 			acc.metrics.Active++
 		}
 
+		// 过滤超过 7 天的异常长耗时样本（如历史进程挂死），避免污染平均耗时统计。
 		if r.StartedAt != nil && r.FinishedAt != nil && r.FinishedAt.After(*r.StartedAt) {
 			sec := r.FinishedAt.Sub(*r.StartedAt).Seconds()
 			if sec > 0 && sec < 86400*7 {

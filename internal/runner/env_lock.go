@@ -1,3 +1,8 @@
+// env_lock.go 负责执行引擎的步骤级环境互斥锁桥接、占位符替换以及活跃执行时间预算管理。
+// 关键设计边界：
+// 1. 等待环境锁排队期间使用父 Context，不消耗 execBudget 的活跃执行超时预算；
+// 2. 步骤因人工决策挂起（waiting_input）时通过 keepForHuman 保留环境锁，防止其他任务污染现场；
+// 3. single_session 模式下按环境锁边界自动分段，确保无锁步骤自由并发、有锁段严格互斥。
 package runner
 
 import (
@@ -11,14 +16,14 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
-// EnvLockCallbacks bridges L1 environment lock coordination into the runner engine.
+// EnvLockCallbacks 将 L1 环境锁协调器（排队获取与释放）桥接至 runner 执行引擎。
 type EnvLockCallbacks struct {
 	Acquire func(ctx context.Context, envKey, runID, stage string, onWaiting func(holder domain.EnvLockRecord)) (acquiredKey string, waited time.Duration, err error)
 	Release func(ctx context.Context, envKey, runID string)
 }
 
-// ResolveStepEnvLockKey returns the normalized environment lock key for a step,
-// or "" if the step does not require an environment lock or no target key can be resolved.
+// ResolveStepEnvLockKey 计算单个步骤规范化后的小写环境锁键；
+// 未开启 RequireEnvLock 或无法解析目标环境键时返回空串。
 func ResolveStepEnvLockKey(step domain.WorkflowStep, targetEnv string) string {
 	if !step.RequireEnvLock {
 		return ""
@@ -34,7 +39,7 @@ func ResolveStepEnvLockKey(step domain.WorkflowStep, targetEnv string) string {
 	return strings.ToLower(strings.TrimSpace(raw))
 }
 
-// ReplaceEnvPlaceholders substitutes {env} and {target_env} placeholders in prompts/commands.
+// ReplaceEnvPlaceholders 将 Prompt 或命令中的 {env}、{target_env} 占位符替换为实际目标环境名。
 func ReplaceEnvPlaceholders(s, targetEnv string) string {
 	env := strings.TrimSpace(targetEnv)
 	if env == "" || s == "" {
@@ -45,8 +50,7 @@ func ReplaceEnvPlaceholders(s, targetEnv string) string {
 	return out
 }
 
-// execBudget tracks remaining active execution time across steps/segments so time
-// spent waiting in an environment lock queue does NOT burn the execution timeout.
+// execBudget 跨步骤/跨分段累计剩余活跃执行时长，使等待环境锁排队的时间不计入任务总超时预算。
 type execBudget struct {
 	mu        sync.Mutex
 	remaining time.Duration
@@ -62,8 +66,8 @@ func newExecBudget(timeoutSec int) *execBudget {
 	}
 }
 
-// Start creates a child context bounded by min(remaining budget, stepTimeoutSec).
-// Calling the returned stop func cancels the context and deducts elapsed active time.
+// Start 创建受 min(剩余总预算, stepTimeoutSec) 约束的子 Context。
+// 调用返回的 stop 函数会取消子 Context 并从剩余预算中扣除本次实际活跃耗时（幂等）。
 func (b *execBudget) Start(parentCtx context.Context, stepTimeoutSec int) (context.Context, func()) {
 	b.mu.Lock()
 	rem := b.remaining
@@ -115,9 +119,9 @@ func (b *execBudget) Exhausted(ctxErr error) bool {
 	return b.exhausted
 }
 
-// acquireStepEnvLock waits on parentCtx (outside execBudget) until the step's
-// environment lock is acquired. The returned release function releases the lock
-// unless keepForHuman is true (preserving the lock during waiting_input pauses).
+// acquireStepEnvLock 在 parentCtx 上阻塞等待获取步骤所需的环境锁（不扣减活跃超时预算）。
+// 返回的 release 函数默认释放锁；若传入 keepForHuman=true（如进入 waiting_input 人工挂起），
+// 则有意保留环境锁以保护待确认现场，直至任务恢复或终止。
 func acquireStepEnvLock(
 	parentCtx context.Context,
 	opts ExecuteOptions,
@@ -165,6 +169,8 @@ type singleSessionSegment struct {
 	Steps    []domain.WorkflowStep
 }
 
+// partitionSingleSessionSegments 按相邻步骤的环境锁键将执行步骤切分为若干连续分段，
+// 避免在无需锁的前后置步骤期间长时间占用共享测试环境。
 func partitionSingleSessionSegments(execSteps []domain.WorkflowStep, targetEnv string) ([]singleSessionSegment, bool) {
 	if len(execSteps) == 0 {
 		return nil, false

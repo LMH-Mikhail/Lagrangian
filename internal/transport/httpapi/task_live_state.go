@@ -1,3 +1,5 @@
+// task_live_state.go 注册任务结构化子任务（Subtasks）、顶部实时全景态（Live State）刷新
+// 以及 Agent 会话自动分诊（Auto-Triage）触发相关的 HTTP 路由与处理器。
 package httpapi
 
 import (
@@ -6,6 +8,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/core"
 )
 
+// registerTaskLiveStateRoutes 注册任务子项 CRUD、实时态强制刷新及全局自动分诊触发路由（受 s.auth 保护）。
 func (s *Server) registerTaskLiveStateRoutes() {
 	s.mux.HandleFunc("GET /api/v1/tasks/{id}/subtasks", s.auth(s.handleListTaskSubtasks))
 	s.mux.HandleFunc("POST /api/v1/tasks/{id}/subtasks", s.auth(s.handleCreateTaskSubtask))
@@ -60,6 +63,7 @@ func (s *Server) handleDeleteTaskSubtask(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
+// handleRefreshTaskLiveState 强制重算并持久化指定任务的实时全景态快照（忽略证据指纹缓存）。
 func (s *Server) handleRefreshTaskLiveState(w http.ResponseWriter, r *http.Request) {
 	var in core.RefreshLiveStateOptions
 	if r.Body != nil && r.ContentLength != 0 {

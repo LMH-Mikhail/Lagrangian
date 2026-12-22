@@ -1,3 +1,11 @@
+/**
+ * 星轨总览（OrbitView）与星轨设置面板共享的轨道分层布局引擎。
+ *
+ * 职责契约：
+ * - 归一化各星区（`tasks / products / components / repos / issues`）的环数（1..5）与每环硬容量（1..100）；
+ * - 按“手动固定优先 -> 剩余按加入时间排序填满 -> 超容溢出收纳（ring = 0）”规则计算每个节点所属轨道层，
+ *   保证设置页预览与星轨 Canvas 渲染 1:1 一致。
+ */
 import type { AppConfig, OrbitConfig, OrbitNode, OrbitSectorConfig, OrbitSnapshot } from '../types/models'
 
 export type OrbitSectorKey = 'tasks' | 'products' | 'components' | 'repos' | 'issues'
@@ -32,6 +40,7 @@ export function defaultOrbitSectorConfig(): OrbitSectorConfig {
   }
 }
 
+/** 将缺省或非法星区配置归一化到安全边界（环数 1..5，单环容量 1..100，手动固定环号收敛至 `ring_count` 内）。 */
 export function normalizeOrbitSectorConfig(raw?: Partial<OrbitSectorConfig> | null): OrbitSectorConfig {
   const ringCount = Math.max(1, Math.min(5, Math.floor(raw?.ring_count || 2)))
   const defaults = defaultRingCapacities(ringCount)
@@ -90,14 +99,10 @@ function parseJoinTimestamp(raw?: string): number {
 }
 
 /**
- * Strictly enforces per-ring hard capacities (1..ring_count):
- * 1) Manually pinned items are assigned first into their target ring (clamped
- *    to ring_count) ONLY while that ring has remaining capacity (< cap). Any
- *    excess manual pins after a capacity reduction fall back to unpinned queue.
- * 2) Unpinned items are ordered by joinedAt according to sort_order
- *    (newest_first or oldest_first), filling remaining slots in rings 1..ring_count.
- * 3) Items exceeding total capacity across all rings receive ring = 0
- *    (off-orbit, accessible via the bottom-left catalog search overlay).
+ * 严格按每层硬容量执行轨道分层分配（`1..ring_count` 为上轨层，`0` 为超容溢出收纳至左下角目录检索）：
+ * 1. 先处理手动固定（`node_rings`）的节点，按时间确定性排序后写入目标层；若某层因容量缩容已满，多余固定项退回未固定队列；
+ * 2. 未固定节点按 `joinedAt` 与 `sort_order`（`newest_first` / `oldest_first`）排序，依次填满第 1..N 层剩余槽位；
+ * 3. 超出全部轨道总容量的节点标记为 `ring = 0`（离轨收纳，不参与 Canvas 绘制，避免星图拥挤）。
  */
 export function assignOrbitRings<T extends RingAssignableItem>(
   items: T[],
@@ -131,7 +136,7 @@ export function assignOrbitRings<T extends RingAssignableItem>(
     }
   }
 
-  // Deterministic order when capacity is shrunk below existing manual pins
+  // 当用户调小某环容量低于已有固定数时，按时间排序保证保留/退回结果具备确定性
   pinnedCandidates.sort((a, b) => sortByTime(a.item, b.item))
   for (const { item, targetRing } of pinnedCandidates) {
     if (usedCount[targetRing] < cfg.ring_capacities[targetRing - 1]) {
@@ -161,8 +166,8 @@ export function assignOrbitRings<T extends RingAssignableItem>(
 }
 
 /**
- * Counts how many currently present nodes are manually pinned to each ring
- * (1..ring_count), optionally excluding one nodeId (for dropdown availability).
+ * 统计当前快照中各轨道环（`1..ring_count`）已被手动固定的节点数，
+ * 可通过 `excludeNodeId` 排除正在编辑的自身节点，用于下拉菜单的满额禁用判断。
  */
 export function countPinnedPerRing(
   nodeIds: string[],
@@ -221,8 +226,8 @@ export interface SectorNodeEntry {
 }
 
 /**
- * Extracts the exact list of assignable nodes for a given orbit sector from an
- * OrbitSnapshot, matching OrbitView's sector entities 1-to-1.
+ * 从 `OrbitSnapshot` 中提取指定星区的可分配节点清单，与 `OrbitView.vue` 的各星区实体口径保持 1:1 对齐。
+ * 其中 `products` 星区以任务节点（ring 1）为锚点聚合产品线，再把关联工单/仓库归并计入该产品线时间轴。
  */
 export function extractSectorNodes(
   snapshot: OrbitSnapshot | null,

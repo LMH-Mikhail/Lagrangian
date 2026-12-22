@@ -1,3 +1,7 @@
+// 本文件实现工作流模板契约校验与确定性五段式执行规范渲染引擎，供 Agent 直执、外部编排平台、
+// Lagrangian Runner 与前端实时预览共用同一套强校验与渲染契约。
+// 关键不变量：未核验/已废弃模板（非预览模式）、不兼容执行入口、缺失必填参数或存在未解析 {{placeholder}}
+// 均会阻断渲染并返回结构化 WorkflowValidationIssue 列表。
 package core
 
 import (
@@ -11,26 +15,27 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
+// WorkflowValidationIssue 描述工作流模板校验或渲染阶段发现的单条结构化字段错误。
 type WorkflowValidationIssue struct {
 	Field   string `json:"field"`
 	Code    string `json:"code"`
 	Message string `json:"message"`
 }
 
+// RenderWorkflowTemplateRequest 定义工作流模板校验与渲染的输入参数。
 type RenderWorkflowTemplateRequest struct {
 	TemplateID      string         `json:"template_id"`
-	Target          string         `json:"target"` // "agent_direct" | "orchestrator" | "lagrangian_runner" (legacy alias: "multica")
+	Target          string         `json:"target"` // "agent_direct" | "orchestrator" | "lagrangian_runner"（兼容旧别名 "multica"）
 	Inputs          map[string]any `json:"inputs"`
 	TitleOverride   string         `json:"title_override,omitempty"`
-	AllowUnverified bool           `json:"allow_unverified,omitempty"` // preview-only override in UI
+	AllowUnverified bool           `json:"allow_unverified,omitempty"` // 仅限 UI 预览场景放行未核验/草稿模板
 }
 
 var templatePlaceholderRe = regexp.MustCompile(`\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}`)
 
-// ValidateAndRenderWorkflowTemplate enforces verification status, target
-// compatibility, typed input validation, and placeholder completeness, then
-// returns a deterministic standardized execution specification shared by all
-// execution entries (Agent direct, external orchestrator, Lagrangian MCP, UI).
+// ValidateAndRenderWorkflowTemplate 对指定模板依次执行核验态门禁、目标入口兼容性校验、
+// 类型化入参校验与转换（默认值回填/正则/枚举/列表解析）及全量占位符完备性检查，
+// 全部通过后输出标准化的五段式 Markdown 执行规范与渲染后的步骤/互斥锁配置。
 func (s *Service) ValidateAndRenderWorkflowTemplate(
 	ctx context.Context,
 	req RenderWorkflowTemplateRequest,
@@ -154,7 +159,8 @@ func (s *Service) ValidateAndRenderWorkflowTemplate(
 		return domain.RenderedWorkflowSpec{}, issues, fmt.Errorf("%w: %s", ErrValidation, issues[0].Message)
 	}
 
-	// Interpolate placeholders & catch unresolved variables
+	// 对正文与标题执行占位符替换：已声明但未填写的可选字段使用兜底文本；
+	// 仅 lagrangian_runner 入口保留内置运行时变量（如 {{workdir}}）；其余未提供值的占位符一律记为阻断错误。
 	var unresolved []string
 	seenUnresolved := map[string]bool{}
 	interpolateWithOptional := func(text, optionalFallback string) string {
@@ -197,6 +203,7 @@ func (s *Service) ValidateAndRenderWorkflowTemplate(
 			}
 		}
 		if tplTitle != "" {
+			// 标题模板对未填写的可选占位符替换为空串并清理多余空格，避免标题出现“（未指定）”噪点。
 			title = cleanRenderedTitle(interpolateWithOptional(tplTitle, ""))
 		}
 	}
@@ -249,7 +256,8 @@ func (s *Service) ValidateAndRenderWorkflowTemplate(
 		orchHints = &oh
 	}
 
-	// Build deterministic 5-section standardized execution specification
+	// 按确定性五段式结构拼装标准化执行规范（入参表 -> 前置检查 -> 护栏 -> 正文流程 -> 输出契约），
+	// 顶部嵌入 HTML 注释元信息便于后续溯源模板版本与提交 SHA。
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("<!-- workflow_template=%s version=%s source=%s commit=%s target=%s -->\n",
 		tpl.ID, nonEmpty(tpl.TemplateVersion, "1.0"), nonEmpty(tpl.SourceRelPath, tpl.SourceKind), shortSHA(tpl.SourceCommitSHA), target))

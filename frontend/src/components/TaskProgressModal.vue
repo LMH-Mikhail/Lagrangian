@@ -1,4 +1,12 @@
 <script setup lang="ts">
+/**
+ * TaskProgressModal — 任务工作进展记录与证据附件编辑弹窗
+ *
+ * 契约边界：
+ * - Props：`open` 显隐、`taskId` 所属任务 ID、`editingEntry` 待编辑进展（为 null 时进入新建模式）。
+ * - Emits：`close` 关闭弹窗；`saved` 回传目标 `progressId` 与提示文案供父级刷新；`error` 上报校验或接口异常。
+ * - 交互约定：支持 Ctrl/Cmd+V 直接粘贴剪贴板截图；已有附件删除采用「先标记、保存时再真实提交删除」防误操作。
+ */
 import { reactive, ref, watch } from 'vue'
 import { api } from '../api/client'
 import type { Attachment, ProgressEntry } from '../types/models'
@@ -52,6 +60,7 @@ watch(
   { immediate: true },
 )
 
+// 已有附件采用软标记删除（仅在最终点击保存时调用删除 API），支持误点撤销且取消弹窗时不破坏原数据
 function toggleRemoveExistingAttachment(attId: string) {
   const idx = removedAttachmentIds.value.indexOf(attId)
   if (idx >= 0) {
@@ -73,10 +82,12 @@ function onFileSelect(ev: Event) {
   const input = ev.target as HTMLInputElement
   if (input.files) {
     pendingFiles.value.push(...Array.from(input.files))
+    // 立即清空 input.value，防止用户移除待上传项后重新选择同名文件时不触发 change 事件
     input.value = ''
   }
 }
 
+// 在弹窗容器捕获粘贴事件中的文件项，支持用户直接粘贴截屏图片作为进展证据附件
 function onPasteProgress(ev: ClipboardEvent) {
   const items = ev.clipboardData?.items
   if (!items) return
@@ -98,6 +109,8 @@ async function submitProgress() {
   const taskId = props.taskId
   const editId = props.editingEntry?.id || null
   try {
+    // 严格按「落盘进展正文 → 删除已标记旧附件 → 顺序上传新附件」次序执行：
+    // 既保证新建模式先获得 progressId 再挂载附件，也避免正文保存失败时误删原有附件
     let targetProgressId: string
     if (editId) {
       await api.updateProgress(taskId, editId, {

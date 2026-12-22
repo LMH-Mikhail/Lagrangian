@@ -1,3 +1,9 @@
+// workspace.go 统一抽象单仓与多仓协同工作区（Worktree 隔离检出、只读多仓符号链接包装、
+// 基线分支解析、多分支状态回采、范围守卫聚合以及安全交付提交/推送）。
+// 关键安全边界：
+// 1. Worktree 一律以 detached HEAD 检出，不预建命名分支，避免未修改仓库产生垃圾分支；
+// 2. 交付阶段严格执行受保护分支红线检查，拒绝在受保护分支上 commit 或 push；
+// 3. 多仓只读模式通过临时目录内符号链接聚合各仓库，退出时自动清理临时包装目录且绝不修改源仓。
 package runner
 
 import (
@@ -12,6 +18,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
+// workspaceRepoEntry 保存单个目标仓库在本次运行中的隔离目录、基线快照及最终交付元数据。
 type workspaceRepoEntry struct {
 	RepoName         string
 	RepoPath         string
@@ -21,18 +28,19 @@ type workspaceRepoEntry struct {
 	BranchResults    []domain.RunBranchResult
 	WorkDir          string
 	BaselineHEAD     string
-	BaselineBranches map[string]string
-	BaselineStatus   string
+	BaselineBranches map[string]string // 运行前本地 refs/heads 快照，用于识别本轮新增或推进的分支
+	BaselineStatus   string            // 运行前 `git status --porcelain` 快照，供 readonly 零改动校验比对
 	CommitSHA        string
 	DiffSummary      string
 }
 
+// workspaceSet 封装单仓或多仓联合运行的工作区集合。
 type workspaceSet struct {
 	RootDir        string
 	FallbackBranch string
 	Repos          []workspaceRepoEntry
 	IsMulti        bool
-	TempDir        string // readonly multi-repo symlink wrapper dir
+	TempDir        string // 多仓 readonly 模式创建的临时符号链接聚合目录，退出时由 cleanupTemp 清理
 }
 
 func initWorkspaceSet(ctx context.Context, opts ExecuteOptions, c domain.RunContract) workspaceSet {
@@ -137,6 +145,8 @@ func (ws *workspaceSet) cleanupTemp() {
 	}
 }
 
+// resolveGitStartRef 按「本地分支 → origin 远端跟踪分支 → 提交/标签引用 → 按需 fetch」顺序
+// 解析 Worktree 检出基线，兼容托管镜像仓与普通本地工作副本。
 func resolveGitStartRef(ctx context.Context, repoPath, baseBranch string) (string, error) {
 	b := strings.TrimSpace(baseBranch)
 	if b == "" {
@@ -186,6 +196,9 @@ func resolveReusedWorktreeBaseline(ctx context.Context, repoPath, workDir, baseB
 	return ""
 }
 
+// prepareWorktrees 为单仓或多仓创建（或复用）隔离的 detached HEAD Git Worktree。
+// 延迟建分支策略：不在准备阶段预创建命名分支，交由 AI 按需建分支或在 deliverChanges 时按需懒创建兜底分支，
+// 防止受保护分支被触碰或无改动仓库残留空分支。
 func (ws *workspaceSet) prepareWorktrees(ctx context.Context, opts ExecuteOptions, currentBranch string) (workBranch, worktreePath, summary string, err error) {
 	if len(ws.Repos) == 0 {
 		return "", "", "", fmt.Errorf("worktree 模式必须提供至少一个有效的本地 Git 仓库路径")
@@ -403,9 +416,8 @@ func worktreeCheckedOutBranches(ctx context.Context, dir string) map[string]stri
 	return out
 }
 
-// syncRepoStates inspects each worktree after AI execution to capture all
-// branches (including multi-branch runs and detached HEAD fallback), commits,
-// and diff summaries created directly by AI steps.
+// syncRepoStates 在 AI 执行完毕后巡检各隔离 Worktree，回采本轮新建或推进的全部非保护分支
+// （过滤被其他并发 Worktree 占用的分支，并兼容 detached HEAD 兜底场景）、提交 SHA 及 Diff 摘要。
 func (ws *workspaceSet) syncRepoStates(ctx context.Context) (primaryBranch, primarySHA, combinedDiff string) {
 	var diffParts []string
 	for i := range ws.Repos {
@@ -552,6 +564,8 @@ func (ws *workspaceSet) syncRepoStates(ctx context.Context) (primaryBranch, prim
 	return primaryBranch, primarySHA, strings.Join(diffParts, "; ")
 }
 
+// evaluateScopeGuard 对单仓或多仓集合执行统一范围守卫校验：
+// 多仓模式下同时校验相对路径与 `repoName/relPath` 两种白黑名单格式，并累加跨仓总文件数/总行数上限。
 func (ws *workspaceSet) evaluateScopeGuard(ctx context.Context, c domain.RunContract) (ok bool, summary string, diffFiles, diffLines int, diffBody string) {
 	if len(ws.Repos) == 0 {
 		if c.WorkspaceMode == "readonly" {
@@ -660,6 +674,9 @@ func (ws *workspaceSet) evaluateScopeGuard(ctx context.Context, c domain.RunCont
 	return true, fmt.Sprintf("范围守卫通过（总计 %d 文件 / %d 行：%s）", totalFiles, totalLines, strings.Join(repoSummaries, "；")), totalFiles, totalLines, fullBody
 }
 
+// deliverChanges 汇总并交付各隔离 Worktree 中的代码变更：
+// 无改动仓库直接跳过不建分支；存在改动时先校验非受保护分支红线（处于 detached HEAD 时懒创建兜底分支），
+// 再自动提交未暂存改动；仅当交付策略要求推送且独立审校未失败时，才执行 `git push -u origin <branch>`（绝不强推）。
 func (ws *workspaceSet) deliverChanges(ctx context.Context, templateID, goal, policy string, reviewPassed bool, reviewMD string) (primarySHA string, deliverLog string, err error) {
 	var logBuf strings.Builder
 	var shas []string

@@ -1,3 +1,4 @@
+// repos.go 实现远端工作站拉取权威仓库扫描配置，以及认领、本地执行并回传 Safe Git 分支作业的 HTTP 客户端逻辑。
 package agentclient
 
 import (
@@ -15,7 +16,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/gitops"
 )
 
-// BranchJobRunResult summarizes one branch-job claim/execute/report cycle.
+// BranchJobRunResult 汇总单次远端分支作业「认领 → 执行 → 上报」闭环的处理结果。
 type BranchJobRunResult struct {
 	Claimed   bool
 	JobID     string
@@ -25,8 +26,8 @@ type BranchJobRunResult struct {
 	ErrorMsg  string
 }
 
-// FetchRemoteWorkspaceConfig pulls the server's authoritative workspace scan config
-// for this workstation. Returns (cfg, hasConfiguredRoots, err).
+// FetchRemoteWorkspaceConfig 从服务端拉取当前工作站权威生效的仓库扫描目录配置；
+// 返回 (配置, 服务端是否已配置有效根目录, 错误)。404 表示尚未配置，视为无错误回退本地默认。
 func FetchRemoteWorkspaceConfig(ctx context.Context, cfg Config, httpClient *http.Client) (domain.WorkstationWorkspaceConfig, bool, error) {
 	cfg.Normalize()
 	if cfg.ServerURL == "" || cfg.WorkstationID == "" {
@@ -63,8 +64,8 @@ func FetchRemoteWorkspaceConfig(ctx context.Context, cfg Config, httpClient *htt
 	return decoded, len(decoded.Roots) > 0, nil
 }
 
-// ClaimAndExecuteBranchJobOnce claims the oldest queued BranchActionJob targeting this workstation,
-// executes it locally using gitops.ExecuteBranchJob, and reports status/output/updated repos back.
+// ClaimAndExecuteBranchJobOnce 向服务端认领一条归属本工作站的最早排队 BranchActionJob，
+// 在本机通过 gitops.ExecuteBranchJob 按 Safe Git 原则执行，并将日志、状态与最新仓库快照回传服务端。
 func ClaimAndExecuteBranchJobOnce(ctx context.Context, cfg Config, httpClient *http.Client) (BranchJobRunResult, error) {
 	cfg.Normalize()
 	if cfg.ServerURL == "" {

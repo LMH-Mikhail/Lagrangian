@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * MarkdownAttachmentPreview — Markdown 附件正文渲染与 Mermaid 流程图灯箱预览组件
+ *
+ * 契约边界：
+ * - Props：`attachment` 目标附件元信息；`mode`（`'inline' | 'modal'`，默认 `'inline'`，仅 modal 模式展示右侧目录大纲 TOC）。
+ * - Emits：无（内部闭环处理远程拉取、模块级内容缓存、Mermaid 异步渲染与全屏缩放平移灯箱）。
+ */
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { attachmentAccessURL } from '../api/client'
 import type { Attachment } from '../types/models'
@@ -6,6 +13,7 @@ import { renderKnowledgeMarkdown } from '../utils/markdown'
 import { renderMermaidBlocks } from '../utils/mermaid'
 import { useTheme } from '../utils/theme'
 
+// 模块级按附件 ID 缓存原文：在行内预览与放大弹窗之间切换同一附件时免于重复请求后端
 const contentCache = new Map<string, string>()
 
 const props = withDefaults(
@@ -66,6 +74,7 @@ async function fetchMarkdown() {
     }
     const text = await resp.text()
     contentCache.set(att.id, text)
+    // 校验当前活跃附件 ID，防止快速切换附件时先发后至的响应覆盖最新内容
     if (props.attachment.id === att.id) {
       rawContent.value = text
     }
@@ -95,6 +104,8 @@ watch(
   { immediate: true },
 )
 
+// flush: 'post' 确保 v-html 已将最新 Markdown DOM 落盘后再扫描渲染 Mermaid；
+// 同时订阅 isDark，保证深浅色主题切换时图表自动按新主题重绘
 watch(
   () => [rendered.value.html, isDark.value] as const,
   () => {
@@ -106,6 +117,7 @@ watch(
 function openMermaidLightbox(diagramEl: HTMLElement) {
   const svgEl = diagramEl.querySelector('svg')
   if (!svgEl) return
+  // 克隆 SVG 并显式写入自然尺寸、移除 maxWidth 约束，避免进入灯箱后仍受正文宽度压缩导致放大失真
   const clone = svgEl.cloneNode(true) as SVGSVGElement
   const vb = svgEl.viewBox?.baseVal
   const rect = svgEl.getBoundingClientRect()
@@ -129,6 +141,7 @@ function openMermaidLightbox(diagramEl: HTMLElement) {
   mermaidLightboxOpen.value = true
 }
 
+// 纵向长图在默认居中缩放时会把顶部裁出视口，向下补偿初始偏移量使图表起点优先可见
 function initialMermaidPanY(zoom: number): number {
   const stageH = Math.max(300, window.innerHeight - 64)
   const scaledH = (mermaidNaturalHeight + 48) * zoom
@@ -211,6 +224,7 @@ function scrollToHeading(id: string) {
 }
 
 function onKeyDown(e: KeyboardEvent) {
+  // 在捕获阶段拦截 Esc 并阻断后续监听器：确保全屏 Mermaid 灯箱打开时按 Esc 仅关闭灯箱，不连带关掉外层附件弹窗
   if (e.key === 'Escape' && mermaidLightboxOpen.value) {
     e.stopImmediatePropagation()
     closeMermaidLightbox()

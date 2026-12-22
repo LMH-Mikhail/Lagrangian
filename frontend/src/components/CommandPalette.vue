@@ -1,4 +1,12 @@
 <script setup lang="ts">
+/**
+ * CommandPalette — 全局跨实体快速检索面板（Teleport 至 body）
+ *
+ * 契约边界：
+ * - Props：`open` 控制弹窗显隐（受控模式）。
+ * - Emits：`select` 将用户选中的跨实体命中项回传父级执行跳转；`close` 请求关闭面板。
+ * - 核心机制：160ms 输入防抖（Debounce）+ 递增序号防乱序覆盖 + 展平索引跨分组循环键盘导航。
+ */
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from '../api/client'
 import type { GlobalSearchHit, GlobalSearchResult } from '../types/models'
@@ -18,6 +26,7 @@ const inputEl = ref<HTMLInputElement | null>(null)
 const activeIndex = ref(0)
 const result = ref<GlobalSearchResult | null>(null)
 let debounceTimer: ReturnType<typeof setTimeout> | null = null
+// 递增请求序号：用于丢弃慢返回的过期响应，防止快速输入时旧结果覆盖新结果
 let reqSeq = 0
 
 interface SearchGroup {
@@ -40,6 +49,7 @@ const groups = computed<SearchGroup[]>(() => {
   return list.filter((g) => g.items.length > 0)
 })
 
+// 将按实体分组的命中项展平为一维序列，使上下方向键与鼠标悬停共享统一高亮索引，支持无缝跨组移动
 const flatHits = computed<GlobalSearchHit[]>(() => groups.value.flatMap((g) => g.items))
 
 function hitIndex(hit: GlobalSearchHit): number {
@@ -50,12 +60,14 @@ watch(
   () => props.open,
   async (val) => {
     if (val) {
+      // 每次呼出重置查询态并在 DOM 挂载后自动聚焦，确保即开即输
       query.value = ''
       result.value = null
       activeIndex.value = 0
       await nextTick()
       inputEl.value?.focus()
     } else if (debounceTimer) {
+      // 关闭时立即取消待触发的防抖检索，避免隐藏后仍发无效请求
       clearTimeout(debounceTimer)
       debounceTimer = null
     }
@@ -66,11 +78,13 @@ watch(query, (val) => {
   if (debounceTimer) clearTimeout(debounceTimer)
   const trimmed = val.trim()
   if (!trimmed) {
+    // 清空关键词时立刻复位结果，避免残留上一次的检索列表
     result.value = null
     loading.value = false
     activeIndex.value = 0
     return
   }
+  // 160ms Debounce：兼顾连续键入响应速度与后端多表模糊检索压力
   debounceTimer = setTimeout(() => {
     void runSearch(trimmed)
   }, 160)
@@ -98,6 +112,7 @@ function choose(hit: GlobalSearchHit) {
 }
 
 function onKeydown(e: KeyboardEvent) {
+  // 面板未打开时直接放行，避免劫持页面其他区域的全局快捷键
   if (!props.open) return
   if (e.key === 'Escape') {
     e.preventDefault()
@@ -106,6 +121,7 @@ function onKeydown(e: KeyboardEvent) {
   }
   const total = flatHits.value.length
   if (total === 0) return
+  // 取模实现首尾循环高亮，提升纯键盘长列表定位效率
   if (e.key === 'ArrowDown') {
     e.preventDefault()
     activeIndex.value = (activeIndex.value + 1) % total

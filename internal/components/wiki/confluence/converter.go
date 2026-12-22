@@ -1,3 +1,13 @@
+// 文件职责：实现 Confluence Storage Format（XHTML + ac:/ri:/at: 自定义命名空间）与标准 Markdown
+// 之间的双向转换器，并同步检测页面中的不可逆复杂宏与布局结构。
+//
+// 转换约定与边界：
+//   - Storage -> Markdown：包裹合成命名空间根节点后以非严格 XML 模式（HTMLAutoClose + HTMLEntity）流式解析，
+//     将 ac:structured-macro(code/noformat) 还原为围栏代码块；其余自定义宏与 ac:layout / ac:task-list
+//     记入 ComplexMacros 集合并以引用占位提示渲染，供 UpdatePage 写入门禁识别；遇到严重畸形 XML 时回退去标签纯文本；
+//   - Markdown -> Storage：支持 ATX 标题、段落、无序/有序列表、引用块、GFM 表格、围栏代码块
+//     （转为 ac:structured-macro code + CDATA，自动拆分嵌套 "]]>" 序列）、图片（ac:image + ri:url）、
+//     链接与行内样式；行内转换先用控制字符哨兵保护行内代码与 <br /> 再做 XML 转义，防止代码内容被误解析。
 package confluence
 
 import (
@@ -11,9 +21,8 @@ import (
 	"strings"
 )
 
-// StorageToMarkdown converts Confluence Storage Format (XHTML) into readable
-// Markdown while detecting irreversible Confluence macros/layouts so write
-// guards can protect rich existing team pages from accidental overwrite.
+// StorageToMarkdown 将 Confluence Storage Format（XHTML）转换为可读 Markdown，
+// 同时返回页面是否包含不可逆复杂宏/布局及其去重排序后的名称列表，供写回保护门禁使用。
 func StorageToMarkdown(rawStorage string) (string, bool, []string) {
 	trimmed := strings.TrimSpace(rawStorage)
 	if trimmed == "" {
@@ -35,7 +44,7 @@ func StorageToMarkdown(rawStorage string) (string, bool, []string) {
 			break
 		}
 		if err != nil {
-			// Fallback to plain stripped text if storage XML is severely malformed
+			// 容错回退：当上游 Storage Format XML 严重损坏无法解析时，退化为去标签纯文本避免整页读取失败。
 			fallback := stripTagsFallback(trimmed)
 			return fallback, len(c.macrosSeen) > 0, c.sortedMacros()
 		}
@@ -157,7 +166,7 @@ func (p *storageParser) activeMacro() *macroCtx {
 func (p *storageParser) handleStart(el xml.StartElement) {
 	name := fullElemName(el.Name)
 
-	// Inside a code/noformat macro body, only watch for plain-text-body and parameter
+	// 位于宏内部时优先捕获参数名（如 code 宏的 language）与纯文本/富文本体标记。
 	if m := p.activeMacro(); m != nil {
 		switch name {
 		case "ac:parameter":
@@ -399,7 +408,7 @@ func (p *storageParser) handleText(raw string) {
 		p.write(raw)
 		return
 	}
-	// Normalize non-breaking spaces and collapse inter-tag newlines
+	// 归一化不间断空格（NBSP），并折叠标签间纯空白节点，避免 Markdown 中产生多余空行。
 	text := strings.ReplaceAll(raw, "\u00a0", " ")
 	if strings.TrimSpace(text) == "" {
 		if strings.Contains(text, " ") {
@@ -464,9 +473,8 @@ func stripTagsFallback(s string) string {
 	return strings.TrimSpace(txt)
 }
 
-// MarkdownToStorage converts standard Markdown into valid Confluence Storage
-// Format XHTML (headings, paragraphs, lists, blockquotes, tables, fenced code
-// blocks as ac:structured-macro code, links, images, and inline emphasis).
+// MarkdownToStorage 将标准 Markdown 转换为合法的 Confluence Storage Format XHTML
+// （覆盖标题、段落、列表、引用、表格、转写为 ac:structured-macro code 的围栏代码块、图片与行内格式）。
 func MarkdownToStorage(md string) string {
 	lines := strings.Split(strings.ReplaceAll(md, "\r\n", "\n"), "\n")
 	var out strings.Builder
@@ -664,6 +672,9 @@ var (
 	reStrike     = regexp.MustCompile(`~~([^~]+)~~`)
 )
 
+// renderInlineStorage 将单行/段落内的 Markdown 行内语法转为安全 XHTML：
+// 先用 \x00 哨兵保护行内代码与 <br />，对其余文本执行 XML 实体转义后再展开图片/链接/强调标签，
+// 最后回填行内代码，确保代码片段中的特殊符号与 Markdown 标记不被二次转义或误替换。
 func renderInlineStorage(raw string) string {
 	// Protect inline code spans first with unique tokens
 	var codeTokens []string

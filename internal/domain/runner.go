@@ -1,12 +1,13 @@
+// runner.go 定义 7x24 自主任务执行引擎与可组合工作流（WorkflowTemplate / Step / Edge / ContractSpec）、
+// 执行器注册（AgentRunner）、运行实例（AutoRun / Stage / Decision / Event / Steer / Schedule）以及环境锁模型。
 package domain
 
 import "time"
 
-// --- Phase 4.5: 7x24 Autonomous Task Runner & Customizable Workflow Engine ---
+// --- 7x24 自主任务执行器与可组合工作流引擎 ---
 
-// WorkflowStep defines a single user-composable node in a custom workflow template.
-// When WorkflowTemplate.Steps is non-empty, the runner executes these steps in
-// exact user order instead of the fixed 8-stage preset pipeline.
+// WorkflowStep 定义自定义工作流中的单个可组合节点。
+// 当 WorkflowTemplate.Steps 非空时，执行引擎按用户编排的步骤/图拓扑运行，替代经典固定阶段流水线。
 type WorkflowStep struct {
 	ID                   string   `json:"id" yaml:"id"`
 	Name                 string   `json:"name" yaml:"name"`
@@ -24,13 +25,11 @@ type WorkflowStep struct {
 	Enabled              bool     `json:"enabled" yaml:"enabled"`
 }
 
-// WorkflowEndNodeID is the built-in terminal target ID allowing any conditional,
-// failure, or normal branch edge to terminate the workflow cleanly as succeeded.
+// WorkflowEndNodeID 为内置结束伪节点 ID，允许任意条件边、失败边或常规边提前正常结束流程。
 const WorkflowEndNodeID = "__end__"
 
-// WorkflowEdge defines a directed transition between two WorkflowStep nodes
-// (or from a WorkflowStep to WorkflowEndNodeID), enabling parallel fan-out/join,
-// conditional routing, early completion, and multi-step loops.
+// WorkflowEdge 定义两个步骤节点之间（或指向 WorkflowEndNodeID）的有向流转边，
+// 支持并行扇出/汇合、条件分支路由、提前结束及带次数上限的受控循环回跳。
 type WorkflowEdge struct {
 	ID            string `json:"id" yaml:"id"`
 	From          string `json:"from" yaml:"from"`
@@ -43,8 +42,7 @@ type WorkflowEdge struct {
 	OnLimit       string `json:"on_limit,omitempty" yaml:"on_limit,omitempty"`             // "ask_human" (default) | "fail"
 }
 
-// WorkflowInputField defines a strongly-typed input parameter declared by a
-// workflow template contract.
+// WorkflowInputField 定义工作流模板契约中声明的强类型入参字段。
 type WorkflowInputField struct {
 	Name        string   `json:"name" yaml:"name"`
 	Label       string   `json:"label,omitempty" yaml:"label,omitempty"`
@@ -57,8 +55,7 @@ type WorkflowInputField struct {
 	Description string   `json:"description,omitempty" yaml:"description,omitempty"`
 }
 
-// WorkflowPreflightCheck defines a mandatory pre-execution readiness gate rendered
-// at the top of the execution specification.
+// WorkflowPreflightCheck 定义渲染在执行规范顶部的强制前置就绪检查项。
 type WorkflowPreflightCheck struct {
 	ID     string `json:"id,omitempty" yaml:"id,omitempty"`
 	Title  string `json:"title" yaml:"title"`
@@ -66,7 +63,7 @@ type WorkflowPreflightCheck struct {
 	OnFail string `json:"on_fail,omitempty" yaml:"on_fail,omitempty"` // "abort" | "block_and_report"
 }
 
-// WorkflowGuardrails defines concurrency, retry/polling caps, and safety constraints.
+// WorkflowGuardrails 定义模板级并发锁、重试/轮询上限、只读要求及禁止动作护栏。
 type WorkflowGuardrails struct {
 	ConcurrencyLock  string   `json:"concurrency_lock,omitempty" yaml:"concurrency_lock,omitempty"`
 	MaxRetries       int      `json:"max_retries,omitempty" yaml:"max_retries,omitempty"`
@@ -75,15 +72,14 @@ type WorkflowGuardrails struct {
 	ForbiddenActions []string `json:"forbidden_actions,omitempty" yaml:"forbidden_actions,omitempty"`
 }
 
-// WorkflowOutputContract defines required output structure and writeback rules.
+// WorkflowOutputContract 定义模板要求的输出结构、必选章节与回写规则。
 type WorkflowOutputContract struct {
 	SummaryFormat    string   `json:"summary_format,omitempty" yaml:"summary_format,omitempty"`
 	RequiredSections []string `json:"required_sections,omitempty" yaml:"required_sections,omitempty"`
 	WritebackRules   string   `json:"writeback_rules,omitempty" yaml:"writeback_rules,omitempty"`
 }
 
-// WorkflowOrchestratorDefaults carries optional neutral dispatch hints for
-// external orchestrators declared inside a user's template file.
+// WorkflowOrchestratorDefaults 承载模板声明的中性外部编排器默认派发提示参数。
 type WorkflowOrchestratorDefaults struct {
 	Workspace     string `json:"workspace,omitempty" yaml:"workspace,omitempty"`
 	Agent         string `json:"agent,omitempty" yaml:"agent,omitempty"`
@@ -93,8 +89,7 @@ type WorkflowOrchestratorDefaults struct {
 	TitleTemplate string `json:"title_template,omitempty" yaml:"title_template,omitempty"`
 }
 
-// WorkflowTemplateContractSpec stores the structured contract metadata parsed
-// from a knowledge-base workflow template (or configured on a template).
+// WorkflowTemplateContractSpec 存储从知识库模板文档解析（或直接配置）的结构化契约元数据。
 type WorkflowTemplateContractSpec struct {
 	Targets              []string                      `json:"targets,omitempty" yaml:"targets,omitempty"` // "agent_direct" | "orchestrator" | "lagrangian_runner" (legacy alias: "multica")
 	TitleTemplate        string                        `json:"title_template,omitempty" yaml:"title_template,omitempty"`
@@ -103,13 +98,11 @@ type WorkflowTemplateContractSpec struct {
 	Guardrails           WorkflowGuardrails            `json:"guardrails,omitempty" yaml:"guardrails,omitempty"`
 	OutputContract       WorkflowOutputContract        `json:"output_contract,omitempty" yaml:"output_contract,omitempty"`
 	OrchestratorDefaults *WorkflowOrchestratorDefaults `json:"orchestrator_defaults,omitempty" yaml:"orchestrator_defaults,omitempty"`
-	// MulticaDefaults is retained as a backward-compatible alias for templates
-	// authored with the legacy `multica_defaults` YAML key.
+	// MulticaDefaults 保留为向后兼容别名，用于兼容旧版使用 `multica_defaults` YAML 键编写的模板。
 	MulticaDefaults *WorkflowOrchestratorDefaults `json:"multica_defaults,omitempty" yaml:"multica_defaults,omitempty"`
 }
 
-// EffectiveOrchestratorDefaults returns neutral OrchestratorDefaults with
-// fallback to legacy MulticaDefaults.
+// EffectiveOrchestratorDefaults 返回中性编排默认配置，未设置时兼容回退至旧版 MulticaDefaults。
 func (s *WorkflowTemplateContractSpec) EffectiveOrchestratorDefaults() *WorkflowOrchestratorDefaults {
 	if s == nil {
 		return nil
@@ -120,8 +113,7 @@ func (s *WorkflowTemplateContractSpec) EffectiveOrchestratorDefaults() *Workflow
 	return s.MulticaDefaults
 }
 
-// RenderedWorkflowSpec is the validated, deterministic output of rendering a
-// workflow template for any execution entry (Agent direct / External Orchestrator / Runner).
+// RenderedWorkflowSpec 是经过入参校验与确定性渲染后的执行规范产物，可投递给 Agent 直跑、外部编排器或内置 Runner。
 type RenderedWorkflowSpec struct {
 	TemplateID         string                        `json:"template_id"`
 	TemplateName       string                        `json:"template_name"`
@@ -142,6 +134,8 @@ type RenderedWorkflowSpec struct {
 	MulticaHints       *WorkflowOrchestratorDefaults `json:"multica_hints,omitempty"`
 }
 
+// WorkflowTemplate 定义可复用的工程工作流模板（支持内置、手工编排与知识库单向同步三种来源），
+// 声明工作区模式、阶段/步骤图、安全边界、验证门禁与交付策略。
 type WorkflowTemplate struct {
 	ID                 string                        `json:"id"`
 	Name               string                        `json:"name"`
@@ -177,6 +171,7 @@ type WorkflowTemplate struct {
 	UpdatedAt          time.Time                     `json:"updated_at"`
 }
 
+// AgentRunner 表示一个已注册的编码 Agent 执行器（本地 CLI 或远端工作站节点），支持并发上限与备用故障切换链。
 type AgentRunner struct {
 	ID                   string    `json:"id"`
 	Name                 string    `json:"name"`
@@ -194,12 +189,14 @@ type AgentRunner struct {
 	UpdatedAt            time.Time `json:"updated_at"`
 }
 
+// RunBranchResult 记录单仓多分支执行中某个独立分支的提交 SHA 与 Diff 摘要。
 type RunBranchResult struct {
 	Branch      string `json:"branch"`
 	CommitSHA   string `json:"commit_sha,omitempty"`
 	DiffSummary string `json:"diff_summary,omitempty"`
 }
 
+// RunRepoTarget 描述单次执行绑定的单个仓库目标及其隔离 Worktree、产出分支与变更摘要。
 type RunRepoTarget struct {
 	RepoName      string            `json:"repo_name,omitempty"`
 	RepoPath      string            `json:"repo_path"`
@@ -212,6 +209,7 @@ type RunRepoTarget struct {
 	DiffSummary   string            `json:"diff_summary,omitempty"`
 }
 
+// RunIssueRef 表示执行契约引用的外部工单锚点。
 type RunIssueRef struct {
 	ConnectionID string `json:"connection_id,omitempty"`
 	Key          string `json:"key"`
@@ -219,12 +217,14 @@ type RunIssueRef struct {
 	WebURL       string `json:"web_url,omitempty"`
 }
 
+// RunKnowledgeRef 表示执行契约引用的知识库文档锚点。
 type RunKnowledgeRef struct {
 	KBID    string `json:"kb_id"`
 	RelPath string `json:"rel_path"`
 	Title   string `json:"title,omitempty"`
 }
 
+// RunStagedFile 表示随任务挂载的附件载荷（本地直传路径，远端节点采用 Base64 传输后落盘至隔离目录）。
 type RunStagedFile struct {
 	Filename  string `json:"filename"`
 	MimeType  string `json:"mime_type,omitempty"`
@@ -233,6 +233,7 @@ type RunStagedFile struct {
 	LocalPath string `json:"local_path,omitempty"` // local file path when running on server host
 }
 
+// RunContract 封装单次自主执行的完整目标、验收标准、多仓/工单/知识库上下文及对模板默认约束的实例化覆盖。
 type RunContract struct {
 	BatchID            string            `json:"batch_id,omitempty"`
 	BatchTitle         string            `json:"batch_title,omitempty"`
@@ -263,6 +264,7 @@ type RunContract struct {
 	PromptTemplate     string            `json:"prompt_template,omitempty"`
 }
 
+// AutoRun 表示一次自主任务执行实例的全生命周期状态、调度依赖、重试/会话状态与代码交付产出。
 type AutoRun struct {
 	ID              string      `json:"id"`
 	TaskID          string      `json:"task_id"`
@@ -311,6 +313,7 @@ type AutoRun struct {
 	UpdatedAt       time.Time   `json:"updated_at"`
 }
 
+// AutoRunStage 记录一次 AutoRun 内单个阶段或自定义步骤的状态、耗时与截断日志。
 type AutoRunStage struct {
 	ID         string     `json:"id"`
 	RunID      string     `json:"run_id"`
@@ -323,6 +326,7 @@ type AutoRunStage struct {
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
 }
 
+// AutoRunDecision 记录执行挂起等待人工拍板的单次决策请求、通知状态与最终人工答复（短码如 D1）。
 type AutoRunDecision struct {
 	ID              string     `json:"id"`
 	ShortCode       string     `json:"short_code"` // e.g. "D1", "D2"
@@ -343,6 +347,7 @@ type AutoRunDecision struct {
 	UpdatedAt       time.Time  `json:"updated_at"`
 }
 
+// PendingDecisionPrompt 是执行引擎在需要人工决策时返回给调度层的挂起现场描述。
 type PendingDecisionPrompt struct {
 	StageSeq   int      `json:"stage_seq"`
 	StageName  string   `json:"stage_name"`
@@ -351,6 +356,7 @@ type PendingDecisionPrompt struct {
 	Transcript string   `json:"transcript,omitempty"`
 }
 
+// AutoRunEvent 记录执行过程中采集的细粒度实时事件（会话建立、命令执行、文件变更、Steer、故障切换等）。
 type AutoRunEvent struct {
 	ID        string            `json:"id"`
 	RunID     string            `json:"run_id"`
@@ -363,6 +369,7 @@ type AutoRunEvent struct {
 	CreatedAt time.Time         `json:"created_at"`
 }
 
+// AutoRunSteer 表示用户在任务运行期间追加的实时纠偏/引导指令（Steer），引擎会安全中断当前轮次并携带新指令续跑。
 type AutoRunSteer struct {
 	ID        string     `json:"id"`
 	RunID     string     `json:"run_id"`
@@ -372,6 +379,7 @@ type AutoRunSteer struct {
 	CreatedAt time.Time  `json:"created_at"`
 }
 
+// AutoRunSchedule 定义周期性 Cron 定时触发自主执行的调度配置与重入策略（skip_if_running / allow）。
 type AutoRunSchedule struct {
 	ID              string      `json:"id"`
 	Name            string      `json:"name"`
@@ -394,6 +402,7 @@ type AutoRunSchedule struct {
 	UpdatedAt       time.Time   `json:"updated_at"`
 }
 
+// AutoRunDetail 聚合单次自主执行的完整详情（运行本体、各阶段进展、决策记录、事件流与 Steer 指令）。
 type AutoRunDetail struct {
 	Run       AutoRun           `json:"run"`
 	Stages    []AutoRunStage    `json:"stages"`
@@ -402,8 +411,7 @@ type AutoRunDetail struct {
 	Steers    []AutoRunSteer    `json:"steers,omitempty"`
 }
 
-// ClaimedAutoRun bundles everything a remote lagrangian-agent worker needs to
-// execute a claimed run autonomously.
+// ClaimedAutoRun 打包远端 lagrangian-agent 领单后独立执行所需的全量上下文、附件与断点恢复数据。
 type ClaimedAutoRun struct {
 	Run               AutoRun           `json:"run"`
 	Template          WorkflowTemplate  `json:"template"`
@@ -415,8 +423,8 @@ type ClaimedAutoRun struct {
 	ResolvedDecisions []AutoRunDecision `json:"resolved_decisions,omitempty"`
 }
 
-// AutoPickupRule is the internal backend rule model for tag-based automatic
-// queueing (gated behind components.runner.enable_auto_pickup, hidden by default).
+// AutoPickupRule 是基于任务标签自动入队的隐藏后端规则模型
+// （受 components.runner.enable_auto_pickup 门控，默认关闭且不在前端暴露）。
 type AutoPickupRule struct {
 	ID             string    `json:"id"`
 	Name           string    `json:"name"`
@@ -432,8 +440,8 @@ type AutoPickupRule struct {
 	UpdatedAt      time.Time `json:"updated_at"`
 }
 
-// BuiltinWorkflowTemplates returns the 5 universal engineering templates that
-// are seeded into SQLite and remain fully customizable by the user (and restorable).
+// BuiltinWorkflowTemplates 返回 5 个语言与技术栈无关的通用内置工程模板，
+// 首次启动时写入 SQLite，用户可自由编辑定制并支持随时恢复默认。
 func BuiltinWorkflowTemplates() []WorkflowTemplate {
 	return []WorkflowTemplate{
 		{
@@ -529,12 +537,14 @@ func BuiltinWorkflowTemplates() []WorkflowTemplate {
 	}
 }
 
+// EnvLockWaiter 记录正在排队等待特定共享环境互斥锁的运行任务。
 type EnvLockWaiter struct {
 	RunID     string    `json:"run_id"`
 	Stage     string    `json:"stage,omitempty"`
 	WaitingAt time.Time `json:"waiting_at"`
 }
 
+// EnvLockRecord 描述单个共享环境键（如测试环境）的当前持锁者与排队等待列表。
 type EnvLockRecord struct {
 	EnvKey          string          `json:"env_key"`
 	HolderRunID     string          `json:"holder_run_id"`

@@ -1,4 +1,12 @@
 <script setup lang="ts">
+/**
+ * 应用根外壳（App Shell）：负责全局鉴权门控、URL 路由同步、顶栏导航、外观切换、全局检索面板（⌘K）与跨视图上下文中转。
+ *
+ * 架构约定：
+ * - 不引入 `vue-router`，通过 `window.history.pushState/replaceState` 与 `popstate` 维护单级路径 + 查询参数路由状态（`RouteState`）；
+ * - 9 个一级视图均通过 `defineAsyncComponent` 按需分包加载，降低首屏体积；
+ * - 跨视图联动（如工单批量送入自动执行、任务台账预填工作流模板）通过一次性 `pending*` 状态中转，子视图消费后立即发事件清空，避免切回标签页重复触发。
+ */
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref } from 'vue'
 import {
   PhCheck,
@@ -69,6 +77,10 @@ const secondaryNavItems: { key: Exclude<Tab, 'settings'>; label: string }[] = [
   { key: 'runner', label: '自动执行' },
 ]
 
+/**
+ * 各一级视图共享的 URL 路由状态契约：
+ * 首段路径决定 `tab`，其余查询参数仅在对应视图下有效（切换视图时由 `navigateTo` 自动清理无关字段）。
+ */
 interface RouteState {
   tab: Tab
   taskId: string
@@ -80,6 +92,7 @@ interface RouteState {
   ws: string
 }
 
+/** 从当前浏览器 `location` 解析 SPA 路由状态；未知路径一律回退到 `orbit`。 */
 function parseLocation(): RouteState {
   if (typeof window === 'undefined') {
     return { tab: 'orbit', taskId: '', section: '', repo: '', conn: '', issue: '', kb: '', ws: '' }
@@ -99,6 +112,7 @@ function parseLocation(): RouteState {
   }
 }
 
+/** 将 `RouteState` 序列化为规范 URL；仅保留当前 `tab` 语义允许的查询参数以保持地址栏整洁。 */
 function buildURL(state: RouteState): string {
   const params = new URLSearchParams()
   if (state.tab === 'tasks' && state.taskId) params.set('id', state.taskId)
@@ -131,21 +145,25 @@ const focusIssue = ref<string>(initialRoute.issue)
 const focusKB = ref<string>(initialRoute.kb)
 const focusWS = ref<string>(initialRoute.ws)
 const createTaskTrigger = ref(0)
+// 跨视图一次性上下文：从「工单跟踪」批量下发或从「任务台账」启动模板时写入，由 RunnerView 消费后清空
 const pendingBatchIssues = ref<RunIssueRef[]>([])
 const pendingTemplateLaunch = ref<TemplateLaunchContext | null>(null)
 const showCommandPalette = ref(false)
 const settingsSection = ref<string>(initialRoute.section)
 
+/** 接收工单视图选中的工单列表，深拷贝后跳转至自动执行视图入队。 */
 function launchBatchRunnerFromIssues(issues: RunIssueRef[]) {
   pendingBatchIssues.value = issues.map((x) => ({ ...x }))
   navigateTo('runner')
 }
 
+/** 接收任务台账构造的工作流模板预填上下文并跳转至自动执行视图。 */
 function launchTemplateFromTask(ctx: TemplateLaunchContext) {
   pendingTemplateLaunch.value = { ...ctx, default_inputs: { ...ctx.default_inputs } }
   navigateTo('runner')
 }
 
+/** 全局快捷键监听：在已鉴权状态下响应 `⌘K / Ctrl+K` 开关跨实体检索面板。 */
 function handleGlobalKeydown(ev: KeyboardEvent) {
   if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
     ev.preventDefault()
@@ -155,6 +173,7 @@ function handleGlobalKeydown(ev: KeyboardEvent) {
   }
 }
 
+/** 根据全局检索命中的实体类型路由至对应视图并携带定位参数；无关联任务的远端链接直接新标签打开。 */
 function handleGlobalSearchSelect(hit: GlobalSearchHit) {
   switch (hit.kind) {
     case 'task':
@@ -203,6 +222,10 @@ function syncFromLocation() {
   focusWS.value = next.ws
 }
 
+/**
+ * 统一 SPA 导航入口：更新响应式视图焦点状态并同步浏览器 History 栈。
+ * 为避免污染其他视图的筛选上下文，仅保留目标 `tab` 对应的参数字段，其余字段重置为空。
+ */
 function navigateTo(
   tab: Tab,
   opts?: {
@@ -314,6 +337,10 @@ async function bootstrap() {
   }
 }
 
+/**
+ * 启动期并发拉取系统配置与星轨快照：
+ * 任一接口返回 HTTP 401 时切换至令牌登录屏（`needAuth = true`），而非将其视为服务端宕机错误。
+ */
 async function loadWorkspace() {
   needAuth.value = false
   authError.value = ''
@@ -344,14 +371,16 @@ async function submitToken() {
   }
 }
 
+/** 静默刷新星轨快照：供各业务视图在数据变更（`@changed`）后同步更新总览，瞬态失败不阻断当前操作。 */
 async function refreshOrbit() {
   try {
     orbit.value = await api.orbitSnapshot()
   } catch {
-    // ignore transient refresh failure
+    // 后台刷新失败时静默忽略，避免打断当前视图交互
   }
 }
 
+/** 清空 LocalStorage 中的 API Token 与内存配置，强制回到令牌校验界面。 */
 function logout() {
   saveToken('')
   appConfig.value = null

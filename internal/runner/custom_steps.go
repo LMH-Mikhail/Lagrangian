@@ -1,3 +1,8 @@
+// custom_steps.go 实现可组合自定义步骤（WorkflowStep）的顺序编排与单次会话连续执行模式。
+// 支持三种执行拓扑分流：
+// 1. single_session：将可连续执行步骤编译为统一 SOP 在单次会话推进（遇环境锁边界自动分段），后置独立运行范围守卫/审校/交付门禁；
+// 2. DAG 有向图模式（存在 Edges）：委派给 executeCustomGraph 支持并行扇出/汇合、分支路由与有界循环；
+// 3. 默认顺序逐步骤模式（per_step）：逐步执行 agent_prompt / shell_cmd / llm_review / scope_guard / deliver 并支持失败自动修复与人工挂起续跑。
 package runner
 
 import (
@@ -10,7 +15,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
-// applyScopeGuardResult evaluates path/diff scope guards and populates outcome diff fields.
+// applyScopeGuardResult 执行路径白黑名单与 Diff 阈值校验，并将变更统计回填至 ExecuteOutcome。
 func applyScopeGuardResult(ctx context.Context, ws *workspaceSet, c domain.RunContract, outcome *ExecuteOutcome) (bool, string, string) {
 	ok, summary, diffFiles, diffLines, diffBody := ws.evaluateScopeGuard(ctx, c)
 	outcome.DiffFiles = diffFiles
@@ -20,8 +25,8 @@ func applyScopeGuardResult(ctx context.Context, ws *workspaceSet, c domain.RunCo
 	return ok, summary, diffBody
 }
 
-// deliverWorktreeOutcome resolves the effective delivery policy, commits/pushes changes,
-// and updates outcome commit/repo fields.
+// deliverWorktreeOutcome 按「步骤覆盖 > 运行实例 > 模板默认」优先级解析交付策略，
+// 在受保护分支红线约束下提交/推送 Worktree 变更，并回填主提交 SHA 与各仓结果。
 func deliverWorktreeOutcome(ctx context.Context, ws *workspaceSet, opts ExecuteOptions, c domain.RunContract, stepPolicy string, outcome *ExecuteOutcome) (string, error) {
 	policy := strings.TrimSpace(stepPolicy)
 	if policy == "" {
@@ -41,7 +46,7 @@ func deliverWorktreeOutcome(ctx context.Context, ws *workspaceSet, opts ExecuteO
 	return deliverLog, nil
 }
 
-// syncWorktreeOutcome refreshes final branch, commit SHA, and diff summary from worktrees.
+// syncWorktreeOutcome 在收尾阶段从各隔离 Worktree 同步 AI 直接产生的分支、提交 SHA 与 Diff 摘要。
 func syncWorktreeOutcome(ctx context.Context, ws *workspaceSet, outcome *ExecuteOutcome) {
 	syncBr, syncSHA, syncDiff := ws.syncRepoStates(ctx)
 	if syncBr != "" {
@@ -56,8 +61,8 @@ func syncWorktreeOutcome(ctx context.Context, ws *workspaceSet, outcome *Execute
 	outcome.RepoResults = ws.toRepoTargets()
 }
 
-// CustomStepStageKeys returns deterministic, unique stage names for a custom
-// composable step list so storage upserts and UI display align 1-to-1.
+// CustomStepStageKeys 为自定义步骤列表生成确定且唯一的阶段标识（"1. 步骤名"），
+// 确保数据库阶段表 upsert 与前端进度视图 1 对 1 对齐。
 func CustomStepStageKeys(steps []domain.WorkflowStep) []string {
 	out := make([]string, 0, len(steps))
 	for i, st := range steps {
@@ -73,10 +78,8 @@ func CustomStepStageKeys(steps []domain.WorkflowStep) []string {
 	return out
 }
 
-// CustomStepStageKeysForMode returns deterministic stage keys matching the
-// selected custom-step execution mode ("per_step" or "single_session").
-// Both modes expose each real enabled workflow step so users can track live
-// progress and inspect per-step outcomes directly.
+// CustomStepStageKeysForMode 根据执行模式（"per_step" 或 "single_session"）生成确定性阶段键列表。
+// 两种模式均暴露真实启用的业务步骤，便于实时追踪单步进度与独立查看每步结论。
 func CustomStepStageKeysForMode(steps []domain.WorkflowStep, mode string) []string {
 	if !strings.EqualFold(strings.TrimSpace(mode), "single_session") {
 		return CustomStepStageKeys(steps)
@@ -569,11 +572,9 @@ func executeCustomSteps(parentCtx context.Context, budget *execBudget, timeoutSe
 	return outcome
 }
 
-// executeCustomSingleSession compiles enabled custom workflow steps into a
-// continuous AI session (or contiguous segments split at step-level environment
-// lock boundaries so unlocked prefix/suffix steps run concurrently while locked
-// steps acquire/release their environment lock strictly), then runs any
-// explicit post-session gates (scope_guard / llm_review / deliver).
+// executeCustomSingleSession 将已启用的业务步骤编译为连续 AI 会话执行：
+// 若无环境锁则单次会话零开销直跑；若步骤配置了环境互斥锁则严格按锁边界切分为多个连续分段，
+// 确保无锁前后置步骤自由并发、有锁分段严格独占并在退出时释放锁；最后独立执行 scope_guard / llm_review / deliver 后置门禁。
 func executeCustomSingleSession(parentCtx context.Context, budget *execBudget, timeoutSec int, c domain.RunContract, opts ExecuteOptions) ExecuteOutcome {
 	stageKeys := CustomStepStageKeysForMode(c.Steps, "single_session")
 	outcome := ExecuteOutcome{

@@ -1,4 +1,12 @@
 <script setup lang="ts">
+/**
+ * KnowledgeGraphView — 知识库双链关系图谱视图（Canvas 2D + 自定义力导向物理布局）
+ *
+ * 契约边界：
+ * - Props：`graph` 图谱节点与双链边数据、`activeDocPath` 当前打开文档路径（用于高亮锚定）、`loading` 加载态。
+ * - Emits：`open-doc` 点击节点请求打开对应文档；`refresh` 请求父级重新解析知识库图谱。
+ * - 核心设计：物理仿真与相机状态脱离 Vue 响应式以保障 60fps 渲染；支持预热收敛、光标锚点缩放、邻域高亮与多维实时筛选。
+ */
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import type { KnowledgeGraph, KnowledgeGraphNode } from '../types/models'
 import { useTheme } from '../utils/theme'
@@ -79,7 +87,7 @@ const tooltipPos = reactive({ x: 0, y: 0 })
 const visibleNodeCount = ref(0)
 const visibleEdgeCount = ref(0)
 
-// Internal simulation & camera state (non-reactive for 60fps Canvas loop)
+// 物理仿真与相机状态刻意保持为非响应式普通变量：避免 60fps 帧循环触发 Vue Proxy 依赖追踪开销
 let simNodes: SimNode[] = []
 let simEdges: SimEdge[] = []
 let neighborMap: Map<number, Set<number>> = new Map()
@@ -151,7 +159,7 @@ function rebuildSimulation() {
     return true
   })
 
-  // Seed deterministic group-clustered initial positions on well-separated islands
+  // 按顶层目录做确定性簇岛初始化：孤立文档排布到外环，组内节点按黄金角螺旋散开，避免随机落点导致每次打开布局跳变
   const groupIdxMap = new Map<string, number>()
   g.groups.forEach((grp, i) => groupIdxMap.set(grp, i))
   const totalGroups = Math.max(g.groups.length, 1)
@@ -213,7 +221,7 @@ function rebuildSimulation() {
   hoveredNode.value = null
   draggedIdx = -1
 
-  // Pre-warm physics synchronously so clusters immediately settle cleanly without chaos
+  // 同步预热物理迭代：在首帧绘制前先让各目录簇完成初步收敛，避免开屏时节点剧烈炸开抖动
   alpha = 1.0
   const warmSteps = simNodes.length > 250 ? 90 : 120
   for (let s = 0; s < warmSteps; s++) {
@@ -269,7 +277,7 @@ function stepPhysics() {
   const linkDist = forces.linkDist
   const linkK = forces.linkStrength
 
-  // 1. Pairwise repulsion (stronger separation so dense graphs stay airy and readable)
+  // 1. 节点两两排斥力：对超远距离（distSq > 900000）做截断以减轻 O(n^2) 计算压力并防止外围孤立点被无限推远
   for (let i = 0; i < n; i++) {
     const a = simNodes[i]
     for (let j = i + 1; j < n; j++) {
@@ -289,7 +297,7 @@ function stepPhysics() {
     }
   }
 
-  // 2. Spring attraction along edges (cross-cluster links are looser so clusters stay distinct)
+  // 2. 双链弹簧引力：跨目录连线的理想距离放大、劲度系数调弱，避免不同目录簇被拉成一团
   for (let i = 0; i < simEdges.length; i++) {
     const e = simEdges[i]
     const a = simNodes[e.sourceIdx]
@@ -308,7 +316,7 @@ function stepPhysics() {
     b.vy -= fy
   }
 
-  // 3. Gentle centering gravity + velocity damping
+  // 3. 中心引力 + 速度阻尼 + 单帧最大步长钳位（speed <= 20），防止局部过近节点产生数值爆炸
   const damping = 0.8
   for (let i = 0; i < n; i++) {
     const node = simNodes[i]
@@ -445,7 +453,7 @@ function drawFrame() {
     }
   }
 
-  // 3. Draw labels cleanly: never flood overview; show on hover+neighbors, zoomed in (>= 1.45), or explicit toggle
+  // 3. 分级标签绘制：全景下隐藏多数标题避免文字重叠，仅在悬停焦点/当前文档、邻域前 14 项、高倍放大(>=1.55)或显式全显时展示
   ctx.globalAlpha = 1
   const screenFontPx = 11
   const worldFontPx = screenFontPx / cam.scale
@@ -578,6 +586,7 @@ function onMouseUp() {
     const idx = draggedIdx
     simNodes[idx].pinned = false
     draggedIdx = -1
+    // 以 5px 累计位移区分「点击打开文档」与「拖拽调整位置」，避免拖拽松手误跳转文档
     if (movedDist < 5) {
       emit('open-doc', simNodes[idx].id)
     }
@@ -600,6 +609,7 @@ function onMouseLeave() {
 function onWheel(ev: WheelEvent) {
   if (!canvasEl.value) return
   ev.preventDefault()
+  // 以鼠标光标为缩放锚点：缩放前后反算同一屏幕点的世界坐标差值并回补相机平移，消除缩放漂移
   const { sx, sy } = getLocalCoords(ev)
   const before = screenToWorld(sx, sy)
   const factor = ev.deltaY < 0 ? 1.14 : 0.88
@@ -641,6 +651,7 @@ onBeforeUnmount(() => {
   if (resizeObs) resizeObs.disconnect()
 })
 
+// 三类依赖分层响应：拓扑/筛选变更重建仿真；外观/主题变更仅重绘当前帧；力学参数变更原地重新加热 alpha 保留节点位置
 watch(() => props.graph, rebuildSimulation)
 watch([filterQuery, showOrphans, activeGroupFilter], rebuildSimulation)
 watch([colorByGroup, nodeSizeScale, edgeOpacity, showAllLabels, () => props.activeDocPath, isDark], drawFrame)

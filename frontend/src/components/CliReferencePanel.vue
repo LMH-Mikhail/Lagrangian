@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * CliReferencePanel — CLI 命令与运维速查面板（纯展示组件）
+ *
+ * 契约边界：
+ * - Props：接收当前服务端 Origin、数据库路径、监听端口与鉴权开关，动态代入命令示例，免去用户手动替换参数。
+ * - Emits：无（复制反馈与错误提示由内部 FloatingToast 自闭环处理）。
+ */
 import { computed, ref } from 'vue'
 import FloatingToast from './FloatingToast.vue'
 
@@ -48,6 +55,7 @@ const CATEGORIES: { key: CategoryKey; label: string }[] = [
 const origin = computed(() => props.serverOrigin || `http://127.0.0.1:${props.port || 19000}`)
 const resolvedDbPath = computed(() => (props.dbPath || '').trim() || '~/.lagrangian/data/lagrangian.sqlite')
 const resolvedPort = computed(() => props.port || 19000)
+// 仅在服务端开启鉴权时拼入 --token 占位参数，避免单机免鉴权模式下生成多余参数造成困惑
 const tokenFlagSnippet = computed(() => (props.authEnabled ? ' \\\n  --token "<你的访问令牌>"' : ''))
 
 const ENV_VARS = [
@@ -304,6 +312,7 @@ const filteredEnvVars = computed(() => {
 async function copyCommand(id: string, text: string) {
   errMsg.value = ''
   let ok = false
+  // 优先走标准 Clipboard API；局域网 HTTP 等非安全上下文下自动降级为隐藏 textarea + execCommand
   if (typeof navigator !== 'undefined' && navigator.clipboard && window.isSecureContext) {
     try {
       await navigator.clipboard.writeText(text)
@@ -334,6 +343,7 @@ async function copyCommand(id: string, text: string) {
     copiedId.value = id
     toastMsg.value = '命令已复制到剪贴板。'
     window.setTimeout(() => {
+      // 仅当仍停留在同一条目时复位，防止快速连续复制多条命令时旧定时器误清当前高亮
       if (copiedId.value === id) copiedId.value = ''
     }, 1800)
   } else {

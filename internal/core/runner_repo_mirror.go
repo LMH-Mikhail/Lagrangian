@@ -1,3 +1,7 @@
+// 文件职责：为本机自主执行（local_runner）将远端/非本机目标仓库解析并同步为可用的本地 Git 镜像。
+// 关键不变量：按镜像目录粒度加互斥锁防止并发 clone/fetch 破坏 Git 对象库；
+// 鉴权凭据仅通过临时 0700 权限的 GIT_ASKPASS 脚本注入并在命令结束后立即删除，严禁写入 remote URL 或日志。
+
 package core
 
 import (
@@ -22,6 +26,7 @@ var (
 	repoMirrorLocks = map[string]*sync.Mutex{}
 )
 
+// lockRepoMirror 按镜像目录路径提供细粒度互斥锁，避免并发任务同时 clone/fetch 同一托管镜像产生 Git 锁冲突。
 func lockRepoMirror(key string) func() {
 	repoMirrorMu.Lock()
 	m, ok := repoMirrorLocks[key]
@@ -115,6 +120,8 @@ func (s *Service) resolveCodeHostGitCredentials(ctx context.Context, conn domain
 	return "oauth2", sec, nil
 }
 
+// writeGitAskPass 生成仅限当前用户可读执行的临时 GIT_ASKPASS 脚本向 git 提供凭据；
+// 相比将密钥拼接进克隆 URL，可避免明文 Token 落入 .git/config、进程参数列表或错误日志。
 func writeGitAskPass(username, secret string) (string, func(), error) {
 	f, err := os.CreateTemp("", "lg-repo-askpass-*.sh")
 	if err != nil {
@@ -153,6 +160,8 @@ func runGitWithEnv(ctx context.Context, env []string, args ...string) (string, e
 	return strings.TrimSpace(stdout.String()), nil
 }
 
+// ensureManagedRepoMirror 在 <data_dir>/repo-mirrors/ 下维护目标远端仓库的托管本地副本；
+// 离线场景下若本地镜像已缓存目标基线分支，fetch 失败仍允许降级继续执行。
 func (s *Service) ensureManagedRepoMirror(ctx context.Context, cfg config.Config, store *storage.Store, remoteURL, connID, slug, baseBranch string) (string, error) {
 	cloneURL := normalizeCloneURL(remoteURL)
 	if cloneURL == "" {
@@ -190,7 +199,7 @@ func (s *Service) ensureManagedRepoMirror(ctx context.Context, cfg config.Config
 	} else {
 		_, _ = runGitWithEnv(ctx, env, "-C", mirrorDir, "worktree", "prune")
 		if _, err := runGitWithEnv(ctx, env, "-C", mirrorDir, "fetch", "origin", "--prune"); err != nil {
-			// Best-effort fetch; if offline but local mirror already has the branch, still allow continuing
+			// 尽力同步远端；若网络离线但本地镜像已存在目标基线分支，仍允许继续基于本地副本创建 Worktree。
 			if baseBranch != "" {
 				if _, vErr := runGitWithEnv(ctx, env, "-C", mirrorDir, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+baseBranch); vErr != nil {
 					return "", fmt.Errorf("同步远端仓库 %s 最新分支失败: %w", slug, err)
@@ -204,10 +213,8 @@ func (s *Service) ensureManagedRepoMirror(ctx context.Context, cfg config.Config
 	return mirrorDir, nil
 }
 
-// resolveRunReposForLocalExecution resolves any non-local / remote_host repo
-// targets in an AutoRun to real local git repositories on the executing host,
-// preferring an existing local clone and automatically cloning/fetching into
-// <data_dir>/repo-mirrors/ when the repo originates from a remote code host.
+// resolveRunReposForLocalExecution 按优先级将 AutoRun 中的目标仓库解析为本机真实 Git 目录：
+// 优先复用本机已有本地仓库 -> 其次自动镜像克隆/同步已登记的 remote_host 仓库 -> 最后兜底支持裸 Git URL。
 func (s *Service) resolveRunReposForLocalExecution(ctx context.Context, store *storage.Store, cfg config.Config, run domain.AutoRun) (domain.AutoRun, error) {
 	if len(run.Contract.Repos) == 0 && strings.TrimSpace(run.RepoPath) == "" {
 		return run, nil

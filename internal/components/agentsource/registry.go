@@ -1,3 +1,6 @@
+// 文件职责：实现 L2 AgentSource 驱动注册表与统一调度入口。
+// 各本地编码 Agent 适配器（如 codex、antigravity）在 init() 中自注册扫描函数与噪声会话判定钩子，
+// 使工作节点采集器与服务端同步逻辑无需硬编码具体 Agent 类型即可动态发现与过滤会话。
 package agentsource
 
 import (
@@ -10,7 +13,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
-// DriverSpec describes a pluggable L2 AgentSource driver implementation.
+// DriverSpec 描述一个可插拔 L2 AgentSource 驱动的元信息、本地扫描入口与噪声会话过滤器。
 type DriverSpec struct {
 	Driver      string
 	DisplayName string
@@ -24,7 +27,7 @@ var (
 	order     []string
 )
 
-// RegisterDriver registers a built-in or external L2 AgentSource driver.
+// RegisterDriver 注册内置或扩展的 L2 AgentSource 驱动，并按首次注册顺序维护稳定遍历序列。
 func RegisterDriver(spec DriverSpec) {
 	key := strings.ToLower(strings.TrimSpace(spec.Driver))
 	if key == "" {
@@ -42,7 +45,7 @@ func RegisterDriver(spec DriverSpec) {
 	drivers[key] = spec
 }
 
-// LookupDriver resolves a registered AgentSource driver by canonical key.
+// LookupDriver 按规范化（小写去空白）驱动键查找已注册的 AgentSource 驱动定义。
 func LookupDriver(driver string) (DriverSpec, bool) {
 	key := strings.ToLower(strings.TrimSpace(driver))
 	driversMu.RLock()
@@ -51,7 +54,7 @@ func LookupDriver(driver string) (DriverSpec, bool) {
 	return spec, ok
 }
 
-// SupportedDrivers returns all registered AgentSource driver keys in stable order.
+// SupportedDrivers 按注册顺序返回全部已注册的 AgentSource 驱动键列表。
 func SupportedDrivers() []string {
 	driversMu.RLock()
 	defer driversMu.RUnlock()
@@ -63,8 +66,8 @@ func SupportedDrivers() []string {
 	return out
 }
 
-// DefaultWorkstationSources builds initial enabled WorkstationAgentSource rows
-// for all registered L2 AgentSource drivers.
+// DefaultWorkstationSources 为新接入的工作节点生成所有已注册 AgentSource 驱动的默认采集配置。
+// 默认 BaseDir 留空（由各驱动自动探测环境变量或用户主目录），MaxThreads 默认 60。
 func DefaultWorkstationSources(wsID string) []domain.WorkstationAgentSource {
 	driversMu.RLock()
 	defer driversMu.RUnlock()
@@ -87,7 +90,7 @@ func DefaultWorkstationSources(wsID string) []domain.WorkstationAgentSource {
 	return out
 }
 
-// ScanByDriver dispatches thread scanning to the registered L2 AgentSource driver.
+// ScanByDriver 将指定驱动的本地会话扫描请求路由到对应的 L2 AgentSource 实现。
 func ScanByDriver(ctx context.Context, driver string, opts ScanOptions) ([]domain.PushedAgentThread, error) {
 	spec, ok := LookupDriver(driver)
 	if !ok || spec.Scan == nil {
@@ -96,7 +99,8 @@ func ScanByDriver(ctx context.Context, driver string, opts ScanOptions) ([]domai
 	return spec.Scan(ctx, opts)
 }
 
-// IsNoiseThread delegates noise/subagent thread detection to the registered L2 driver.
+// IsNoiseThread 委托对应 L2 驱动判断上报会话是否属于无显式用户诉求的内部子 Agent/噪声会话，
+// 用于服务端入库前防御旧版本工作节点推入冗余记录。
 func IsNoiseThread(driver string, pt domain.PushedAgentThread) bool {
 	spec, ok := LookupDriver(driver)
 	if !ok || spec.IsNoise == nil {
