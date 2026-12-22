@@ -3651,8 +3651,10 @@ async function copySnippet(text: string, label: string) {
 <style scoped>
 .settings-layout {
   display: grid;
-  grid-template-columns: 224px minmax(0, 1fr);
-  gap: 16px;
+  grid-template-columns: 204px minmax(0, 1fr);
+  gap: 24px;
+  max-width: 1080px;
+  margin: 0 auto;
   height: calc(100vh - 98px);
   min-height: 0;
   align-items: stretch;
@@ -3661,8 +3663,10 @@ async function copySnippet(text: string, label: string) {
   height: 100%;
   overflow-y: auto;
   gap: 10px;
-  padding: 14px 10px;
-  border: 1px solid var(--hairline);
+  padding: 4px 2px;
+  background: transparent;
+  border: none;
+  box-shadow: none;
 }
 .panel-col {
   height: 100%;
@@ -3811,8 +3815,8 @@ async function copySnippet(text: string, label: string) {
   flex-wrap: wrap;
   gap: 6px;
   padding: 10px 16px;
-  background: var(--bg-panel);
-  border-bottom: 1px solid var(--hairline);
+  background: var(--bg-surface);
+  border-bottom: 1px solid rgba(128, 128, 128, 0.08);
 }
 .sys-status-chip {
   display: inline-flex;
@@ -3821,8 +3825,8 @@ async function copySnippet(text: string, label: string) {
   padding: 3px 9px;
   border-radius: 999px;
   font-size: 12px;
-  background: var(--bg-surface);
-  border: 1px solid var(--hairline);
+  background: var(--bg-panel);
+  border: none;
   color: var(--text-primary);
 }
 .sys-status-arrow {
@@ -3832,39 +3836,40 @@ async function copySnippet(text: string, label: string) {
 .sys-status-head,
 .sys-status-item {
   display: grid;
-  grid-template-columns: 44px 140px 1fr 156px 96px;
+  grid-template-columns: 40px 130px 1fr 148px 92px;
   gap: 10px;
   align-items: center;
-  padding: 8px 16px;
-  border-bottom: 1px solid var(--hairline);
+  padding: 7px 16px;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.08);
 }
 .sys-status-head {
   font-size: 11.5px;
   font-weight: 600;
   color: var(--text-secondary);
-  background: var(--bg-surface);
+  background: transparent;
   padding-top: 8px;
-  padding-bottom: 8px;
+  padding-bottom: 6px;
 }
 .sys-status-item:last-child {
   border-bottom: none;
 }
 .sys-status-item input,
 .sys-status-item select {
-  height: 32px;
-  padding-top: 4px;
-  padding-bottom: 4px;
+  height: 30px;
+  padding-top: 3px;
+  padding-bottom: 3px;
+  font-size: 13px;
 }
 .sys-color-swatch {
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   padding: 2px;
   border-radius: 6px;
   cursor: pointer;
 }
 .sys-icon-btn {
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
   padding: 0;
   display: inline-flex;
   align-items: center;
@@ -3876,7 +3881,7 @@ async function copySnippet(text: string, label: string) {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
 }
 .sys-time-chip {
   display: inline-flex;
@@ -3884,8 +3889,8 @@ async function copySnippet(text: string, label: string) {
   gap: 2px;
   padding: 2px 6px 2px 8px;
   border-radius: 7px;
-  background: var(--bg-panel);
-  border: 1px solid var(--hairline);
+  background: var(--bg-surface);
+  border: none;
 }
 .sys-time-input {
   width: 96px;
