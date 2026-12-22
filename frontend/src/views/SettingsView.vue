@@ -181,6 +181,9 @@ const navGroups: { key: SectionMeta['group']; label: string }[] = [
   { key: 'stage3', label: '第 3 步 · 进阶与系统' },
 ]
 
+type SystemSubTab = 'runtime' | 'workflow' | 'automation' | 'templates'
+const systemSubTab = ref<SystemSubTab>('runtime')
+
 function sectionsInGroup(group: SectionMeta['group']): SectionMeta[] {
   return sections.filter((s) => s.group === group)
 }
@@ -1919,291 +1922,450 @@ async function copySnippet(text: string, label: string) {
       </div>
 
       <!-- 1. Base System Panel -->
-      <div v-else-if="activeSection === 'system'" class="card stack">
-        <div class="row" style="justify-content: space-between">
-          <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
-          <button class="primary" :disabled="saving" @click="saveSystem">
-            {{ saving ? '保存中…' : '保存基础设置' }}
-          </button>
-        </div>
-
-        <div class="grid-2">
-          <label class="field">
-            <span>部署方式</span>
-            <select v-model="draft.server.mode">
-              <option value="standalone">单机自用（仅本机访问 127.0.0.1）</option>
-              <option value="server">服务端常驻（局域网可访问 0.0.0.0）</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>服务端口</span>
-            <input v-model.number="draft.server.port" type="number" />
-          </label>
-        </div>
-
-        <label class="field">
-          <span>本地数据存储目录（数据库与附件）</span>
-          <input v-model="draft.storage.data_dir" />
-        </label>
-
-        <div class="sub-card stack">
-          <div class="row" style="justify-content: space-between; flex-wrap: wrap">
-            <strong>任务状态流设置</strong>
-            <div class="row">
-              <button type="button" @click="addStatusRow">+ 新增状态</button>
-              <button type="button" class="ghost" @click="resetDefaultStatuses">恢复默认</button>
-            </div>
-          </div>
-
-          <div
-            v-for="(st, idx) in draft.workflow.task_statuses"
-            :key="idx"
-            class="status-row"
-          >
-            <input v-model="st.key" placeholder="内部标识 (如 in_progress)" />
-            <input v-model="st.label" placeholder="显示名称" />
-            <select v-model="st.category">
-              <option value="todo">待办</option>
-              <option value="active">进行中</option>
-              <option value="blocked">阻塞</option>
-              <option value="paused">已搁置（静默巡检与报告）</option>
-              <option value="done">已结束</option>
-            </select>
-            <input v-model="st.color" type="color" class="color-input" title="状态颜色" />
-            <div class="row" style="gap: 4px">
-              <button type="button" class="ghost" :disabled="idx === 0" @click="moveStatusRow(idx, -1)">↑</button>
-              <button
-                type="button"
-                class="ghost"
-                :disabled="idx === draft.workflow.task_statuses.length - 1"
-                @click="moveStatusRow(idx, 1)"
-              >↓</button>
-              <button
-                type="button"
-                class="ghost danger"
-                :disabled="draft.workflow.task_statuses.length <= 1"
-                @click="removeStatusRow(idx)"
-              >删</button>
-            </div>
-          </div>
-        </div>
-
-        <div v-if="draft.progress_digest" class="sub-card stack">
-          <div class="row" style="gap: 4px">
-            <strong>自动任务进展提炼</strong>
-            <span
-              class="help-tip"
-              title="每日定点及切换任务状态时由「摘要（digest）」大模型提炼为可读阶段进展（同任务同日仅维护 1 条）；白天同步时的规则草稿可独立开关。"
-            >?</span>
-          </div>
-          <div class="row" style="gap: 20px; flex-wrap: wrap">
-            <label class="row" style="gap: 8px; cursor: pointer">
-              <input v-model="draft.progress_digest.enabled" type="checkbox" style="width: auto" />
-              <span>启用自动 AI 阶段进展提炼</span>
-            </label>
-            <label class="row" style="gap: 8px; cursor: pointer">
-              <input
-                v-model="draft.progress_digest.auto_draft"
-                type="checkbox"
-                style="width: auto"
-                :disabled="!draft.progress_digest.enabled"
-              />
-              <span>白天同步时自动生成规则草稿</span>
-            </label>
-          </div>
-          <div class="stack" style="gap: 8px">
-            <div class="row-between" style="flex-wrap: wrap; gap: 8px">
-              <span style="font-size: 13px; color: var(--text-secondary)">
-                每日定时 AI 提炼时间（本机时间 HH:MM，支持多个时间点，同日有新活动则原地更新）
-              </span>
-              <button
-                class="btn btn-sm"
-                type="button"
-                :disabled="!draft.progress_digest.enabled"
-                @click="addDigestTime"
-              >
-                + 添加时间点
-              </button>
-            </div>
-            <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
-              <div
-                v-for="(_, idx) in draft.progress_digest.daily_times"
-                :key="idx"
-                class="row"
-                style="gap: 6px; align-items: center"
-              >
-                <input
-                  v-model="draft.progress_digest.daily_times[idx]"
-                  type="time"
-                  style="width: 126px"
-                  :disabled="!draft.progress_digest.enabled"
-                />
-                <button
-                  class="btn btn-sm btn-danger"
-                  type="button"
-                  :disabled="!draft.progress_digest.enabled || draft.progress_digest.daily_times.length <= 1"
-                  @click="removeDigestTime(idx)"
-                >
-                  删
-                </button>
-              </div>
-              <label class="row" style="gap: 8px; cursor: pointer; margin-left: 8px">
-                <input
-                  v-model="draft.progress_digest.on_status_change"
-                  type="checkbox"
-                  style="width: auto"
-                  :disabled="!draft.progress_digest.enabled"
-                />
-                <span>任务切换状态时自动触发 AI 提炼</span>
-              </label>
-            </div>
-          </div>
-          <label class="field">
-            <span>自定义 AI 提炼模板（可选，留空使用内置 4 段结构）</span>
-            <textarea
-              v-model="draft.progress_digest.template"
-              rows="4"
-              :disabled="!draft.progress_digest.enabled"
-              placeholder="留空则按默认「阶段进展 / 关键改动与设计决策 / 当前状态与下一步 / 溯源索引」输出；可自定义章节结构与语言要求"
-            />
-          </label>
-        </div>
-
-        <div v-if="draft.auto_triage" class="sub-card stack">
-          <div class="row" style="gap: 4px">
-            <strong>后台自动整理与任务状态更新</strong>
-            <span
-              class="help-tip"
-              title="后台自动把未归属的 AI 对话、MR、分支和执行记录归类到对应任务，并按冷却间隔用 AI 刷新任务顶部的「实时全景态」；人工修改的状态与内容会自动锁定不被覆盖。"
-            >?</span>
-          </div>
-          <div class="row" style="gap: 20px; flex-wrap: wrap">
-            <label class="row" style="gap: 8px; cursor: pointer">
-              <input v-model="draft.auto_triage.enabled" type="checkbox" style="width: auto" />
-              <span>开启后台 AI 自动归类与全景态刷新</span>
-            </label>
-            <label class="row" style="gap: 8px; cursor: pointer">
-              <input
-                v-model="draft.auto_triage.auto_ignore_noise"
-                type="checkbox"
-                style="width: auto"
-                :disabled="!draft.auto_triage.enabled"
-              />
-              <span>自动忽略无关闲聊与杂项记录</span>
-            </label>
-            <label class="row" style="gap: 8px; cursor: pointer">
-              <input
-                v-model="draft.auto_triage.auto_update_task_status"
-                type="checkbox"
-                style="width: auto"
-                :disabled="!draft.auto_triage.enabled"
-              />
-              <span>允许 AI 自动更新任务状态（不覆盖人工修改与已搁置任务）</span>
-            </label>
-          </div>
-          <div class="row" style="gap: 16px; flex-wrap: wrap; align-items: flex-end">
-            <label class="field" style="min-width: 240px">
-              <span>发现未归属的新工作时</span>
-              <select
-                v-model="draft.auto_triage.new_task_policy"
-                :disabled="!draft.auto_triage.enabled"
-                @change="draft.auto_triage.auto_create_deliverable_task = draft.auto_triage.new_task_policy === 'auto'"
-              >
-                <option value="notify_confirm">通过机器人通知确认后再建任务（推荐）</option>
-                <option value="auto">直接自动新建任务</option>
-                <option value="off">仅关联已有任务（不新建也不通知）</option>
-              </select>
-            </label>
-            <label
-              class="field"
-              style="width: 180px"
-              title="同一任务在此时间间隔内最多调用 1 次 AI 刷新实时全景态，避免频繁消耗 Token"
-            >
-              <span>AI 刷新冷却间隔（分钟）</span>
-              <input
-                v-model.number="draft.auto_triage.debounce_minutes"
-                type="number"
-                min="1"
-                max="1440"
-                :disabled="!draft.auto_triage.enabled"
-              />
-            </label>
-            <label class="row" style="gap: 8px; cursor: pointer; padding-bottom: 8px">
-              <input
-                v-model="draft.auto_triage.support_bucket_enabled"
-                type="checkbox"
-                style="width: auto"
-                :disabled="!draft.auto_triage.enabled"
-              />
-              <span>临时排查与零碎协助归入固定汇总任务</span>
-            </label>
-            <label class="field" style="flex: 1; min-width: 200px">
-              <span>临时排查汇总任务名称</span>
-              <input
-                v-model="draft.auto_triage.support_bucket_title"
-                type="text"
-                placeholder="Support & Triage"
-                :disabled="!draft.auto_triage.enabled || !draft.auto_triage.support_bucket_enabled"
-              />
-            </label>
-          </div>
-        </div>
-
-        <div v-if="draft.workflow_template_sync" class="sub-card stack">
-          <div class="row" style="justify-content: space-between; align-items: center; gap: 12px">
-            <div class="row" style="gap: 4px">
-              <strong>知识库自动执行模板真源</strong>
-              <span
-                class="help-tip"
-                title="从指定知识库目录单向同步 YAML Frontmatter + Markdown 执行模板，供 Agent 直跑、外部编排与自动执行统一校验复用。"
-              >?</span>
-            </div>
-            <button
-              class="ghost"
-              :disabled="syncingKBTemplates || !draft.workflow_template_sync.knowledge_base_id"
-              @click="syncKBWorkflowTemplatesNow"
-            >
-              {{ syncingKBTemplates ? '同步中...' : '立即同步模板' }}
+      <div v-else-if="activeSection === 'system'" class="card sys-shell">
+        <div class="sys-sticky-head">
+          <div class="row" style="justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
+            <h2 style="margin: 0; font-size: 16px">{{ currentMeta.title }}</h2>
+            <button class="primary" :disabled="saving" @click="saveSystem">
+              {{ saving ? '保存中…' : '保存基础设置' }}
             </button>
           </div>
-          <div class="row" style="gap: 16px; flex-wrap: wrap; align-items: flex-end">
-            <label class="row" style="gap: 8px; cursor: pointer; padding-bottom: 8px">
-              <input v-model="draft.workflow_template_sync.enabled" type="checkbox" style="width: auto" />
-              <span>启用知识库模板自动同步</span>
-            </label>
-            <label class="field" style="flex: 1; min-width: 220px">
-              <span>模板来源知识库</span>
-              <select v-model="draft.workflow_template_sync.knowledge_base_id">
-                <option value="">（未选择）</option>
-                <option v-for="kb in knowledgeBases" :key="kb.id" :value="kb.id">
-                  {{ kb.name }}（{{ kb.doc_count }} 篇）
-                </option>
-              </select>
-            </label>
-            <label class="field" style="width: 200px">
-              <span>目录前缀</span>
-              <input
-                v-model="draft.workflow_template_sync.path_prefix"
-                type="text"
-                placeholder="Workflows/"
-              />
-            </label>
+          <div class="sys-seg-tabs" role="tablist" aria-label="系统基础设置分区">
+            <button
+              type="button"
+              role="tab"
+              class="sys-seg-btn"
+              :class="{ active: systemSubTab === 'runtime' }"
+              @click="systemSubTab = 'runtime'"
+            >
+              <span>运行与存储</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="sys-seg-btn"
+              :class="{ active: systemSubTab === 'workflow' }"
+              @click="systemSubTab = 'workflow'"
+            >
+              <span>任务状态流</span>
+              <span class="sys-seg-count">{{ draft.workflow.task_statuses.length }}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="sys-seg-btn"
+              :class="{ active: systemSubTab === 'automation' }"
+              @click="systemSubTab = 'automation'"
+            >
+              <span>AI 自动整理</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="sys-seg-btn"
+              :class="{ active: systemSubTab === 'templates' }"
+              @click="systemSubTab = 'templates'"
+            >
+              <span>模板真源</span>
+            </button>
           </div>
-          <div class="row" style="gap: 20px; flex-wrap: wrap">
-            <label class="row" style="gap: 8px; cursor: pointer">
-              <input v-model="draft.workflow_template_sync.require_verified_status" type="checkbox" style="width: auto" />
-              <span>核验门禁：仅允许 <code>status: verified</code> 模板对外下发</span>
-            </label>
-            <label class="row" style="gap: 8px; cursor: pointer">
-              <input v-model="draft.workflow_template_sync.hide_builtin_templates" type="checkbox" style="width: auto" />
-              <span>隐藏 Lagrangian 默认内置模板（优先展示知识库模板）</span>
-            </label>
-          </div>
-          <div v-if="kbTemplateSyncMsg" class="muted" style="font-size: 12px">{{ kbTemplateSyncMsg }}</div>
         </div>
 
-        <div class="muted" style="font-size: 12px">
-          修改部署方式或端口后，重启服务生效。
+        <!-- Sub-Tab 1: Runtime & Storage -->
+        <div v-if="systemSubTab === 'runtime'" class="sys-tab-body stack">
+          <div class="sys-group">
+            <div class="sys-group-head">
+              <strong>服务与存储配置</strong>
+              <span class="muted" style="font-size: 12px">修改部署方式或端口后需重启服务生效</span>
+            </div>
+            <div class="sys-row">
+              <div class="sys-row-label">
+                <span>部署方式</span>
+              </div>
+              <div class="sys-row-control">
+                <select v-model="draft.server.mode" class="sys-ctrl-md">
+                  <option value="standalone">单机自用（127.0.0.1）</option>
+                  <option value="server">服务端常驻（0.0.0.0）</option>
+                </select>
+              </div>
+            </div>
+            <div class="sys-row">
+              <div class="sys-row-label">
+                <span>服务端口</span>
+              </div>
+              <div class="sys-row-control">
+                <input v-model.number="draft.server.port" type="number" class="sys-ctrl-xs tabular" />
+              </div>
+            </div>
+            <div class="sys-row">
+              <div class="sys-row-label">
+                <span>数据存储目录</span>
+                <span class="help-tip" title="SQLite 数据库、上传附件与运行归档产物所在本地目录。">?</span>
+              </div>
+              <div class="sys-row-control">
+                <input v-model="draft.storage.data_dir" class="sys-ctrl-lg sys-mono" />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sub-Tab 2: Workflow Statuses -->
+        <div v-else-if="systemSubTab === 'workflow'" class="sys-tab-body stack">
+          <div class="sys-group">
+            <div class="sys-group-head">
+              <div class="row" style="gap: 4px">
+                <strong>任务状态流（{{ draft.workflow.task_statuses.length }}）</strong>
+                <span class="help-tip" title="按实际习惯调整状态名称、阶段归类与颜色，保存后全局同步生效；「已搁置」类别自动静默巡检、工作报告与后台同步。">?</span>
+              </div>
+              <div class="row" style="gap: 8px">
+                <button type="button" class="ghost" @click="resetDefaultStatuses">恢复默认</button>
+                <button type="button" @click="addStatusRow">+ 新增状态</button>
+              </div>
+            </div>
+
+            <div class="sys-status-preview">
+              <template v-for="(st, idx) in draft.workflow.task_statuses" :key="`pv-${idx}`">
+                <span class="sys-status-chip">
+                  <span class="dot" :style="{ background: st.color || '#64748b' }"></span>
+                  <span>{{ st.label || st.key || '未命名' }}</span>
+                </span>
+                <span v-if="idx < draft.workflow.task_statuses.length - 1" class="sys-status-arrow">→</span>
+              </template>
+            </div>
+
+            <div class="sys-status-head">
+              <span>颜色</span>
+              <span>内部标识</span>
+              <span>显示名称</span>
+              <span>阶段归类</span>
+              <span style="text-align: right">排序 / 删除</span>
+            </div>
+
+            <div
+              v-for="(st, idx) in draft.workflow.task_statuses"
+              :key="idx"
+              class="sys-status-item"
+            >
+              <input v-model="st.color" type="color" class="sys-color-swatch" title="状态颜色" />
+              <input v-model="st.key" class="sys-mono" placeholder="如 in_progress" />
+              <input v-model="st.label" placeholder="显示名称" />
+              <select v-model="st.category">
+                <option value="todo">待办</option>
+                <option value="active">进行中</option>
+                <option value="blocked">阻塞</option>
+                <option value="paused">已搁置（静默）</option>
+                <option value="done">已结束</option>
+              </select>
+              <div class="row" style="gap: 4px; justify-content: flex-end">
+                <button type="button" class="ghost sys-icon-btn" :disabled="idx === 0" title="上移" @click="moveStatusRow(idx, -1)">↑</button>
+                <button
+                  type="button"
+                  class="ghost sys-icon-btn"
+                  :disabled="idx === draft.workflow.task_statuses.length - 1"
+                  title="下移"
+                  @click="moveStatusRow(idx, 1)"
+                >↓</button>
+                <button
+                  type="button"
+                  class="ghost danger sys-icon-btn"
+                  :disabled="draft.workflow.task_statuses.length <= 1"
+                  title="删除"
+                  @click="removeStatusRow(idx)"
+                >×</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sub-Tab 3: AI Automation (Auto-Triage + Progress Digest) -->
+        <div v-else-if="systemSubTab === 'automation'" class="sys-tab-body stack">
+          <div v-if="draft.auto_triage" class="sys-group">
+            <div class="sys-group-head">
+              <div class="row" style="gap: 4px">
+                <strong>后台自动整理与任务状态更新</strong>
+                <span
+                  class="help-tip"
+                  title="后台自动将未归属的 AI 对话、MR、分支和执行记录归类到对应任务，并按冷却间隔用 AI 刷新任务顶部的「实时全景态」；人工修改的状态与内容会自动锁定不被覆盖。"
+                >?</span>
+              </div>
+              <label class="sys-toggle" aria-label="开启后台 AI 自动归类与全景态刷新">
+                <input v-model="draft.auto_triage.enabled" type="checkbox" />
+                <span class="sys-toggle-track"></span>
+              </label>
+            </div>
+
+            <div class="sys-group-rows" :class="{ 'is-disabled': !draft.auto_triage.enabled }">
+              <div class="sys-row">
+                <div class="sys-row-label">
+                  <span>发现未归属的新工作时</span>
+                  <span class="help-tip" title="仅控制无法归属到现有任务的新工作；已有任务的自动关联始终保留。">?</span>
+                </div>
+                <div class="sys-row-control">
+                  <select
+                    v-model="draft.auto_triage.new_task_policy"
+                    class="sys-ctrl-md"
+                    :disabled="!draft.auto_triage.enabled"
+                    @change="draft.auto_triage.auto_create_deliverable_task = draft.auto_triage.new_task_policy === 'auto'"
+                  >
+                    <option value="notify_confirm">通过机器人通知确认后再建任务（推荐）</option>
+                    <option value="auto">直接自动新建任务</option>
+                    <option value="off">仅关联已有任务（不新建也不通知）</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="sys-row">
+                <div class="sys-row-label">
+                  <span>AI 刷新冷却间隔</span>
+                  <span class="help-tip" title="同一任务在此时间间隔内最多调用 1 次 AI 刷新实时全景态，避免频繁消耗 Token。">?</span>
+                </div>
+                <div class="sys-row-control row" style="gap: 8px">
+                  <input
+                    v-model.number="draft.auto_triage.debounce_minutes"
+                    type="number"
+                    min="1"
+                    max="1440"
+                    class="sys-ctrl-xs tabular"
+                    :disabled="!draft.auto_triage.enabled"
+                  />
+                  <span class="muted" style="font-size: 12.5px">分钟</span>
+                </div>
+              </div>
+
+              <div class="sys-row">
+                <div class="sys-row-label">
+                  <span>自动忽略无关闲聊与杂项记录</span>
+                </div>
+                <div class="sys-row-control">
+                  <label class="sys-toggle">
+                    <input v-model="draft.auto_triage.auto_ignore_noise" type="checkbox" :disabled="!draft.auto_triage.enabled" />
+                    <span class="sys-toggle-track"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="sys-row">
+                <div class="sys-row-label">
+                  <span>允许 AI 自动更新任务状态</span>
+                  <span class="help-tip" title="不会覆盖人工刚改过的状态、存在未合入 MR 或未完子项时不自动改为已完成、已搁置任务绝不改写。">?</span>
+                </div>
+                <div class="sys-row-control">
+                  <label class="sys-toggle">
+                    <input v-model="draft.auto_triage.auto_update_task_status" type="checkbox" :disabled="!draft.auto_triage.enabled" />
+                    <span class="sys-toggle-track"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="sys-row">
+                <div class="sys-row-label">
+                  <span>临时排查与零碎协助归入固定汇总任务</span>
+                </div>
+                <div class="sys-row-control">
+                  <label class="sys-toggle">
+                    <input v-model="draft.auto_triage.support_bucket_enabled" type="checkbox" :disabled="!draft.auto_triage.enabled" />
+                    <span class="sys-toggle-track"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div v-if="draft.auto_triage.support_bucket_enabled" class="sys-row">
+                <div class="sys-row-label">
+                  <span>临时排查汇总任务名称</span>
+                </div>
+                <div class="sys-row-control">
+                  <input
+                    v-model="draft.auto_triage.support_bucket_title"
+                    type="text"
+                    class="sys-ctrl-md"
+                    placeholder="Support & Triage"
+                    :disabled="!draft.auto_triage.enabled"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="draft.progress_digest" class="sys-group">
+            <div class="sys-group-head">
+              <div class="row" style="gap: 4px">
+                <strong>自动任务进展提炼</strong>
+                <span
+                  class="help-tip"
+                  title="每日定点及切换任务状态时由「摘要（digest）」大模型提炼为可读阶段进展（同任务同日仅维护 1 条）；白天同步时的规则草稿可独立开关。"
+                >?</span>
+              </div>
+              <label class="sys-toggle" aria-label="启用自动 AI 阶段进展提炼">
+                <input v-model="draft.progress_digest.enabled" type="checkbox" />
+                <span class="sys-toggle-track"></span>
+              </label>
+            </div>
+
+            <div class="sys-group-rows" :class="{ 'is-disabled': !draft.progress_digest.enabled }">
+              <div class="sys-row">
+                <div class="sys-row-label">
+                  <span>白天同步时自动生成规则草稿</span>
+                </div>
+                <div class="sys-row-control">
+                  <label class="sys-toggle">
+                    <input v-model="draft.progress_digest.auto_draft" type="checkbox" :disabled="!draft.progress_digest.enabled" />
+                    <span class="sys-toggle-track"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="sys-row">
+                <div class="sys-row-label">
+                  <span>任务切换状态时自动触发 AI 提炼</span>
+                </div>
+                <div class="sys-row-control">
+                  <label class="sys-toggle">
+                    <input v-model="draft.progress_digest.on_status_change" type="checkbox" :disabled="!draft.progress_digest.enabled" />
+                    <span class="sys-toggle-track"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="sys-row sys-row-wrap">
+                <div class="sys-row-label">
+                  <span>每日定时提炼时间</span>
+                  <span class="help-tip" title="按本机时间 HH:MM 执行，支持配置多个时间点，同日有新活动则原地更新。">?</span>
+                </div>
+                <div class="sys-row-control sys-time-chips">
+                  <div
+                    v-for="(_, idx) in draft.progress_digest.daily_times"
+                    :key="idx"
+                    class="sys-time-chip"
+                  >
+                    <input
+                      v-model="draft.progress_digest.daily_times[idx]"
+                      type="time"
+                      class="sys-time-input"
+                      :disabled="!draft.progress_digest.enabled"
+                    />
+                    <button
+                      type="button"
+                      class="sys-time-del"
+                      title="移除时间点"
+                      :disabled="!draft.progress_digest.enabled || draft.progress_digest.daily_times.length <= 1"
+                      @click="removeDigestTime(idx)"
+                    >×</button>
+                  </div>
+                  <button
+                    type="button"
+                    class="ghost sys-add-chip-btn"
+                    :disabled="!draft.progress_digest.enabled"
+                    @click="addDigestTime"
+                  >
+                    + 添加时间
+                  </button>
+                </div>
+              </div>
+
+              <details class="sys-disclosure">
+                <summary class="sys-disclosure-summary">
+                  <span>自定义 AI 提炼模板（可选）</span>
+                  <span v-if="draft.progress_digest.template?.trim()" class="badge">已自定义</span>
+                  <span v-else class="muted" style="font-size: 12px">默认 4 段结构</span>
+                </summary>
+                <div class="sys-disclosure-body">
+                  <textarea
+                    v-model="draft.progress_digest.template"
+                    rows="4"
+                    :disabled="!draft.progress_digest.enabled"
+                    placeholder="留空则按默认「阶段进展 / 关键改动与设计决策 / 当前状态与下一步 / 溯源索引」输出；可自定义章节结构与语言要求"
+                  />
+                </div>
+              </details>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sub-Tab 4: KB Workflow Template SSOT -->
+        <div v-else class="sys-tab-body stack">
+          <div v-if="draft.workflow_template_sync" class="sys-group">
+            <div class="sys-group-head">
+              <div class="row" style="gap: 4px">
+                <strong>知识库自动执行模板真源</strong>
+                <span
+                  class="help-tip"
+                  title="从指定知识库目录单向同步 YAML Frontmatter + Markdown 执行模板，供 Agent 直跑、外部编排与自动执行统一校验复用。"
+                >?</span>
+              </div>
+              <div class="row" style="gap: 10px">
+                <button
+                  type="button"
+                  class="ghost"
+                  :disabled="syncingKBTemplates || !draft.workflow_template_sync.knowledge_base_id"
+                  @click="syncKBWorkflowTemplatesNow"
+                >
+                  {{ syncingKBTemplates ? '同步中…' : '立即同步模板' }}
+                </button>
+                <label class="sys-toggle" aria-label="启用知识库模板自动同步">
+                  <input v-model="draft.workflow_template_sync.enabled" type="checkbox" />
+                  <span class="sys-toggle-track"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="sys-group-rows" :class="{ 'is-disabled': !draft.workflow_template_sync.enabled }">
+              <div class="sys-row">
+                <div class="sys-row-label">
+                  <span>模板来源知识库</span>
+                </div>
+                <div class="sys-row-control">
+                  <select v-model="draft.workflow_template_sync.knowledge_base_id" class="sys-ctrl-md">
+                    <option value="">（未选择）</option>
+                    <option v-for="kb in knowledgeBases" :key="kb.id" :value="kb.id">
+                      {{ kb.name }}（{{ kb.doc_count }} 篇）
+                    </option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="sys-row">
+                <div class="sys-row-label">
+                  <span>目录前缀</span>
+                </div>
+                <div class="sys-row-control">
+                  <input
+                    v-model="draft.workflow_template_sync.path_prefix"
+                    type="text"
+                    class="sys-ctrl-md sys-mono"
+                    placeholder="Workflows/"
+                  />
+                </div>
+              </div>
+
+              <div class="sys-row">
+                <div class="sys-row-label">
+                  <span>核验门禁</span>
+                  <span class="help-tip" title="开启后仅允许 Frontmatter 中 status: verified 的模板对外下发执行。">?</span>
+                </div>
+                <div class="sys-row-control">
+                  <label class="sys-toggle">
+                    <input v-model="draft.workflow_template_sync.require_verified_status" type="checkbox" />
+                    <span class="sys-toggle-track"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="sys-row">
+                <div class="sys-row-label">
+                  <span>隐藏默认内置模板</span>
+                  <span class="help-tip" title="开启后工作流模板列表隐藏系统内置模板，优先展示知识库真源模板。">?</span>
+                </div>
+                <div class="sys-row-control">
+                  <label class="sys-toggle">
+                    <input v-model="draft.workflow_template_sync.hide_builtin_templates" type="checkbox" />
+                    <span class="sys-toggle-track"></span>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="kbTemplateSyncMsg" class="sys-sync-msg">{{ kbTemplateSyncMsg }}</div>
+          </div>
         </div>
       </div>
 
@@ -3578,13 +3740,356 @@ async function copySnippet(text: string, label: string) {
   color: var(--accent-cyan);
   font-size: 12px;
 }
+
+/* ==================== Redesigned System Settings ==================== */
+.sys-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 0;
+  overflow: visible;
+}
+.sys-sticky-head {
+  position: sticky;
+  top: 0;
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 20px 14px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--hairline);
+  border-top-left-radius: var(--radius-lg, 12px);
+  border-top-right-radius: var(--radius-lg, 12px);
+}
+.sys-seg-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  width: fit-content;
+  flex-wrap: wrap;
+}
+.sys-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 13px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.sys-seg-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+.sys-seg-btn.active {
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+}
+.sys-seg-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+.sys-tab-body {
+  padding: 0 20px 20px;
+  gap: 16px;
+}
+.sys-group {
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.sys-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--hairline);
+  font-size: 13.5px;
+}
+.sys-group-rows {
+  transition: opacity 0.15s ease;
+}
+.sys-group-rows.is-disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+.sys-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 16px;
+  min-height: 48px;
+  border-bottom: 1px solid var(--hairline);
+}
+.sys-row:last-child {
+  border-bottom: none;
+}
+.sys-row-wrap {
+  flex-wrap: wrap;
+}
+.sys-row-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 13.5px;
+  color: var(--text-primary);
+  min-width: 160px;
+}
+.sys-row-control {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+.sys-ctrl-xs {
+  width: 108px;
+}
+.sys-ctrl-md {
+  width: 280px;
+  max-width: 100%;
+}
+.sys-ctrl-lg {
+  width: 400px;
+  max-width: 100%;
+}
+.sys-mono {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+/* Modern Toggle Switch */
+.sys-toggle {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.sys-toggle input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+.sys-toggle-track {
+  position: relative;
+  width: 36px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--hairline-strong, rgba(148, 163, 184, 0.35));
+  transition: background 0.18s ease;
+}
+.sys-toggle-track::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+  transition: transform 0.18s ease;
+}
+.sys-toggle input:checked + .sys-toggle-track {
+  background: var(--accent-primary);
+}
+.sys-toggle input:checked + .sys-toggle-track::after {
+  transform: translateX(16px);
+}
+/* Status Flow Preview & Table */
+.sys-status-preview {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 16px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--hairline);
+}
+.sys-status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  color: var(--text-primary);
+}
+.sys-status-arrow {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.sys-status-head,
+.sys-status-item {
+  display: grid;
+  grid-template-columns: 44px 140px 1fr 156px 96px;
+  gap: 10px;
+  align-items: center;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--hairline);
+}
+.sys-status-head {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+.sys-status-item:last-child {
+  border-bottom: none;
+}
+.sys-status-item input,
+.sys-status-item select {
+  height: 32px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+.sys-color-swatch {
+  width: 32px;
+  height: 32px;
+  padding: 2px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.sys-icon-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+}
+/* Time Chips */
+.sys-time-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.sys-time-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 6px 2px 8px;
+  border-radius: 7px;
+  background: var(--bg-panel);
+  border: 1px solid var(--hairline);
+}
+.sys-time-input {
+  width: 96px;
+  height: 26px;
+  border: none !important;
+  background: transparent !important;
+  padding: 0 !important;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+.sys-time-del {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+}
+.sys-time-del:hover:not(:disabled) {
+  color: var(--accent-rose);
+  background: var(--bg-hover);
+}
+.sys-add-chip-btn {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+/* Collapsible Template Editor */
+.sys-disclosure {
+  border-top: 1px solid var(--hairline);
+}
+.sys-disclosure-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 16px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.sys-disclosure-summary::-webkit-details-marker {
+  display: none;
+}
+.sys-disclosure-summary:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+.sys-disclosure-body {
+  padding: 0 16px 14px;
+}
+.sys-sync-msg {
+  padding: 10px 16px;
+  border-top: 1px solid var(--hairline);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
 @media (max-width: 900px) {
   .settings-layout,
   .grid-2,
   .grid-even,
   .grid-3-even,
-  .status-row {
+  .status-row,
+  .sys-status-head,
+  .sys-status-item {
     grid-template-columns: 1fr;
+  }
+  .sys-status-head {
+    display: none;
+  }
+  .sys-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .sys-row-control,
+  .sys-ctrl-md,
+  .sys-ctrl-lg {
+    width: 100%;
+    justify-content: flex-start;
   }
 }
 </style>
