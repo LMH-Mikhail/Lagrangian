@@ -228,12 +228,16 @@ func (c *Client) QueryPullRequests(ctx context.Context, repo, scope, state, sear
 		q.Set("per_page", strconv.Itoa(perPage))
 
 		var raw []struct {
-			Number   int    `json:"number"`
-			Title    string `json:"title"`
-			State    string `json:"state"`
-			MergedAt string `json:"merged_at"`
-			HTMLURL  string `json:"html_url"`
-			Head     struct {
+			Number    int    `json:"number"`
+			Title     string `json:"title"`
+			State     string `json:"state"`
+			MergedAt  string `json:"merged_at"`
+			UpdatedAt string `json:"updated_at"`
+			HTMLURL   string `json:"html_url"`
+			User      struct {
+				Login string `json:"login"`
+			} `json:"user"`
+			Head struct {
 				Ref string `json:"ref"`
 			} `json:"head"`
 			Base struct {
@@ -261,12 +265,14 @@ func (c *Client) QueryPullRequests(ctx context.Context, repo, scope, state, sear
 				continue
 			}
 			out = append(out, components.MergeRequest{
-				ID:           fmt.Sprintf("%s#%d", repo, pr.Number),
-				Title:        pr.Title,
-				State:        effectiveState,
-				SourceBranch: pr.Head.Ref,
-				TargetBranch: pr.Base.Ref,
-				WebURL:       pr.HTMLURL,
+				ID:             fmt.Sprintf("%s#%d", repo, pr.Number),
+				Title:          pr.Title,
+				State:          effectiveState,
+				SourceBranch:   pr.Head.Ref,
+				TargetBranch:   pr.Base.Ref,
+				WebURL:         pr.HTMLURL,
+				UpdatedAt:      pr.UpdatedAt,
+				AuthorUsername: pr.User.Login,
 			})
 		}
 		return out, nil
@@ -301,10 +307,14 @@ func (c *Client) QueryPullRequests(ctx context.Context, repo, scope, state, sear
 
 	var resp struct {
 		Items []struct {
-			Number      int    `json:"number"`
-			Title       string `json:"title"`
-			State       string `json:"state"`
-			HTMLURL     string `json:"html_url"`
+			Number    int    `json:"number"`
+			Title     string `json:"title"`
+			State     string `json:"state"`
+			UpdatedAt string `json:"updated_at"`
+			HTMLURL   string `json:"html_url"`
+			User      struct {
+				Login string `json:"login"`
+			} `json:"user"`
 			PullRequest *struct {
 				MergedAt string `json:"merged_at"`
 			} `json:"pull_request"`
@@ -326,10 +336,12 @@ func (c *Client) QueryPullRequests(ctx context.Context, repo, scope, state, sear
 			id = fmt.Sprintf("%s#%d", prefix, it.Number)
 		}
 		out = append(out, components.MergeRequest{
-			ID:      id,
-			Title:   it.Title,
-			State:   st,
-			WebURL:  it.HTMLURL,
+			ID:             id,
+			Title:          it.Title,
+			State:          st,
+			WebURL:         it.HTMLURL,
+			UpdatedAt:      it.UpdatedAt,
+			AuthorUsername: it.User.Login,
 		})
 	}
 	return out, nil

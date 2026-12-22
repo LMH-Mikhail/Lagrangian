@@ -1228,6 +1228,104 @@ func (s *Service) syncTaskRemoteCommits(
 		}
 	}
 
+	// Priority C: Backfill commits directly from linked MRs/PRs (covers merged MRs whose source branch was deleted upon merge).
+	if remoteLinks, lerr := store.ListRemoteLinks(ctx, task.ID); lerr == nil {
+		for _, rl := range remoteLinks {
+			if !isMergeRequestKind(rl.RemoteKind) {
+				continue
+			}
+			projSlug, mrRef := parseMRProjectAndRef(rl.RemoteKey)
+			iid := extractMRIID(mrRef)
+			if iid <= 0 {
+				continue
+			}
+			var matchedRepo domain.WorkspaceRepo
+			foundRepo := false
+			if projSlug != "" {
+				if w, ok := wrBySlug[strings.ToLower(projSlug)]; ok {
+					matchedRepo, foundRepo = w, true
+				} else if w, ok := wrByName[strings.ToLower(filepath.Base(projSlug))]; ok {
+					matchedRepo, foundRepo = w, true
+					if s2 := remoteRepoProjectSlug(w); s2 != "" {
+						projSlug = s2
+					}
+				}
+			}
+			conn, ok := connByID[rl.ConnectionID]
+			if (!ok || !conn.Enabled) && foundRepo {
+				conn, ok = connByID[matchedRepo.ConnectionID]
+			}
+			if !ok || !conn.Enabled || projSlug == "" {
+				continue
+			}
+			mrSettledKey := fmt.Sprintf("loop5mr|%s|%s|%s|%d", task.ID, strings.ToLower(conn.ID), strings.ToLower(projSlug), iid)
+			if periodic && s.isAutoLinkSettled(mrSettledKey, terminalBranchCommitCooldownTTL) {
+				continue
+			}
+			curUser, hasUser := s.resolveCodeHostCurrentUser(ctx, conn)
+			if !hasUser {
+				continue
+			}
+			mCtx, mCancel := context.WithTimeout(ctx, 10*time.Second)
+			client, cerr := getCodeHostClient(mCtx, conn)
+			var mrCommits []components.RemoteCommit
+			if cerr == nil {
+				if mrCommitLister, ok := client.(components.MergeRequestCommitLister); ok {
+					if list, cmErr := mrCommitLister.ListMergeRequestCommits(mCtx, projSlug, iid); cmErr == nil {
+						mrCommits = list
+					}
+				}
+			}
+			mCancel()
+			repoName := matchedRepo.Name
+			if repoName == "" {
+				repoName = filepath.Base(projSlug)
+			}
+			sourceTag := conn.Driver + "_remote"
+			for _, cm := range mrCommits {
+				if !matchesCodeHostIdentity(curUser, conn.Username, authorAliases, cm.Author, cm.AuthorEmail) {
+					continue
+				}
+				shaKey := strings.ToLower(strings.TrimSpace(cm.SHA))
+				if shaKey == "" {
+					continue
+				}
+				if existing, exists := existingBySHA[shaKey]; exists {
+					if existing.Source == "auto_runner" && strings.TrimSpace(cm.Title) != "" {
+						if uerr := store.UpdateCommitLinkMetadata(ctx, existing.ID, existing.BranchName, strings.TrimSpace(cm.Title), strings.TrimSpace(cm.Author), cm.CommittedAt, sourceTag); uerr == nil {
+							existing.Title = strings.TrimSpace(cm.Title)
+							existing.Author = strings.TrimSpace(cm.Author)
+							existing.Source = sourceTag
+							existingBySHA[shaKey] = existing
+							upgradedCount++
+						}
+					}
+					continue
+				}
+				created, cerr := store.CreateCommitLink(ctx, domain.CommitLink{
+					ID:          uuid.NewString(),
+					TaskID:      task.ID,
+					RepoName:    repoName,
+					BranchName:  rl.RemoteKey,
+					SHA:         strings.TrimSpace(cm.SHA),
+					Title:       strings.TrimSpace(cm.Title),
+					Author:      strings.TrimSpace(cm.Author),
+					CommittedAt: cm.CommittedAt,
+					Source:      sourceTag,
+					CreatedAt:   now,
+				})
+				if cerr == nil {
+					existingBySHA[shaKey] = created
+					boundCount++
+				}
+			}
+			stLow := strings.ToLower(strings.TrimSpace(rl.RemoteState))
+			if stLow == "merged" || stLow == "closed" {
+				s.markAutoLinkSettled(mrSettledKey)
+			}
+		}
+	}
+
 	return boundCount, upgradedCount
 }
 

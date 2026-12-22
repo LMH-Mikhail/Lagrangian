@@ -230,6 +230,9 @@ func (s *Store) ListWorkspaceRepos(ctx context.Context, f WorkspaceRepoFilter) (
 		defer bindRows.Close()
 		byPath := map[string][]domain.BoundTaskRef{}
 		byName := map[string][]domain.BoundTaskRef{}
+		isLocalFSPath := func(p string) bool {
+			return strings.HasPrefix(p, "/") || (len(p) >= 2 && p[1] == ':')
+		}
 		for bindRows.Next() {
 			var wsID, rpath, rname, bname, tid, ttitle, tstatus string
 			if err := bindRows.Scan(&wsID, &rpath, &rname, &bname, &tid, &ttitle, &tstatus); err != nil {
@@ -241,19 +244,22 @@ func (s *Store) ListWorkspaceRepos(ctx context.Context, f WorkspaceRepoFilter) (
 				TaskStatus: tstatus,
 				BranchName: bname,
 			}
-			if rpath != "" {
-				byPath[rpath] = append(byPath[rpath], ref)
-			} else if rname != "" {
-				byName[strings.ToLower(rname)] = append(byName[strings.ToLower(rname)], ref)
+			cleanPath := strings.TrimSpace(rpath)
+			cleanName := strings.ToLower(strings.TrimSpace(rname))
+			if cleanPath != "" {
+				byPath[strings.ToLower(cleanPath)] = append(byPath[strings.ToLower(cleanPath)], ref)
+			}
+			if cleanName != "" && (cleanPath == "" || isLocalFSPath(cleanPath)) {
+				byName[cleanName] = append(byName[cleanName], ref)
 			}
 		}
 		for i := range out {
-			refs := append([]domain.BoundTaskRef{}, byPath[out[i].RepoPath]...)
+			refs := append([]domain.BoundTaskRef{}, byPath[strings.ToLower(strings.TrimSpace(out[i].RepoPath))]...)
 			seen := map[string]bool{}
 			for _, ref := range refs {
 				seen[ref.TaskID+"|"+ref.BranchName] = true
 			}
-			for _, ref := range byName[strings.ToLower(out[i].Name)] {
+			for _, ref := range byName[strings.ToLower(strings.TrimSpace(out[i].Name))] {
 				k := ref.TaskID + "|" + ref.BranchName
 				if !seen[k] {
 					refs = append(refs, ref)

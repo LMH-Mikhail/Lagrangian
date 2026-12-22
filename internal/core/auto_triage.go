@@ -7,7 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,31 +19,50 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
+const orphanCodeLookbackDays = 14
+const triageIgnoreCooldownTTL = 24 * time.Hour
+
 type AutoTriageCycleResult struct {
-	ThreadsEvaluated      int      `json:"threads_evaluated"`
-	OrphanMRsEvaluated    int      `json:"orphan_mrs_evaluated"`
-	ExternalRunsEvaluated int      `json:"external_runs_evaluated"`
-	ThreadsLinked         int      `json:"threads_linked"`
-	MRsLinked             int      `json:"mrs_linked"`
-	ExternalRunsLinked    int      `json:"external_runs_linked"`
-	TasksCreated          int      `json:"tasks_created"`
-	SupportItemsRouted    int      `json:"support_items_routed"`
-	NoiseIgnored          int      `json:"noise_ignored"`
-	TasksRefreshed        int      `json:"tasks_refreshed"`
-	Warnings              []string `json:"warnings,omitempty"`
+	ThreadsEvaluated        int      `json:"threads_evaluated"`
+	OrphanMRsEvaluated      int      `json:"orphan_mrs_evaluated"`
+	OrphanBranchesEvaluated int      `json:"orphan_branches_evaluated"`
+	ExternalRunsEvaluated   int      `json:"external_runs_evaluated"`
+	ThreadsLinked           int      `json:"threads_linked"`
+	MRsLinked               int      `json:"mrs_linked"`
+	BranchesLinked          int      `json:"branches_linked"`
+	ExternalRunsLinked      int      `json:"external_runs_linked"`
+	TasksCreated            int      `json:"tasks_created"`
+	SupportItemsRouted      int      `json:"support_items_routed"`
+	NoiseIgnored            int      `json:"noise_ignored"`
+	TasksRefreshed          int      `json:"tasks_refreshed"`
+	Warnings                []string `json:"warnings,omitempty"`
 }
 
 type orphanMRCandidate struct {
-	ID           string
-	ConnectionID string
-	RepoName     string
-	RepoPath     string
-	BranchName   string
-	RemoteURL    string
-	MRKey        string
-	Title        string
-	State        string
-	WebURL       string
+	ID                 string
+	ConnectionID       string
+	RepoName           string
+	RepoPath           string
+	BranchName         string
+	SourceBranchExists bool
+	RemoteURL          string
+	MRKey              string
+	Title              string
+	State              string
+	WebURL             string
+	UpdatedAt          string
+}
+
+type orphanBranchCandidate struct {
+	ID            string
+	ConnectionID  string
+	RepoName      string
+	RepoPath      string
+	BranchName    string
+	RemoteURL     string
+	CommitSHA     string
+	CommitSubject string
+	CommitDate    string
 }
 
 type llmTriageDecision struct {
@@ -162,15 +184,77 @@ func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriag
 	}
 	res.ExternalRunsEvaluated = len(candExtRuns)
 
-	// 3. Collect self-authored open MRs whose repo+branch is not yet bound to any active task
-	candMRs := s.collectOrphanOpenMRs(ctx, store, activeTasks, 15)
-	res.OrphanMRsEvaluated = len(candMRs)
+	// 3. Collect self-authored open/recent-merged MRs and recent unbound feature branches
+	allTasksForDedup, _ := store.ListTasks(ctx, storage.TaskFilter{IncludeArchived: true})
+	if len(allTasksForDedup) == 0 {
+		allTasksForDedup = activeTasks
+	}
+	rawCandMRs, rawCandBranches := s.collectOrphanCodeActivities(ctx, store, allTasksForDedup, 15, 20, force)
 
 	affectedTaskIDs := map[string]bool{}
+	codeChangedTaskIDs := map[string]bool{}
+
+	// 3b. Deterministic fast-path: if an orphan MR or branch contains a real (non-placeholder)
+	// issue key already linked to an active task, bind it directly without spending LLM tokens.
+	issueKeyToTaskID := map[string]string{}
+	for _, t := range activeTasks {
+		if rls, err := store.ListRemoteLinks(ctx, t.ID); err == nil {
+			for _, rl := range rls {
+				if rl.RemoteKind != "issue" {
+					continue
+				}
+				k := strings.ToUpper(strings.TrimSpace(rl.RemoteKey))
+				if k != "" && !isPlaceholderIssueKey(k) {
+					if _, exists := issueKeyToTaskID[k]; !exists {
+						issueKeyToTaskID[k] = t.ID
+					}
+				}
+			}
+		}
+	}
+	matchTaskByIssueKey := func(texts ...string) string {
+		if len(issueKeyToTaskID) == 0 {
+			return ""
+		}
+		for k, tid := range issueKeyToTaskID {
+			for _, txt := range texts {
+				if branchContainsIssueKey(txt, k) {
+					return tid
+				}
+			}
+		}
+		return ""
+	}
+
+	candMRs := make([]orphanMRCandidate, 0, len(rawCandMRs))
+	for _, mr := range rawCandMRs {
+		if tid := matchTaskByIssueKey(mr.BranchName, mr.Title); tid != "" {
+			s.attachOrphanMRToTask(ctx, store, tid, mr)
+			affectedTaskIDs[tid] = true
+			codeChangedTaskIDs[tid] = true
+			res.MRsLinked++
+			continue
+		}
+		candMRs = append(candMRs, mr)
+	}
+	candBranches := make([]orphanBranchCandidate, 0, len(rawCandBranches))
+	for _, br := range rawCandBranches {
+		if tid := matchTaskByIssueKey(br.BranchName, br.CommitSubject); tid != "" {
+			if s.attachOrphanBranchToTask(ctx, store, tid, br) {
+				affectedTaskIDs[tid] = true
+				codeChangedTaskIDs[tid] = true
+				res.BranchesLinked++
+			}
+			continue
+		}
+		candBranches = append(candBranches, br)
+	}
+	res.OrphanMRsEvaluated = len(rawCandMRs)
+	res.OrphanBranchesEvaluated = len(rawCandBranches)
 
 	// 4. Semantic Triage via LLM when there are any pending candidates
-	if len(candThreads) > 0 || len(candExtRuns) > 0 || len(candMRs) > 0 {
-		decisions, triageErr := s.classifyCandidatesWithLLM(ctx, store, activeTasks, candThreads, candExtRuns, candMRs)
+	if len(candThreads) > 0 || len(candExtRuns) > 0 || len(candMRs) > 0 || len(candBranches) > 0 {
+		decisions, triageErr := s.classifyCandidatesWithLLM(ctx, store, activeTasks, candThreads, candExtRuns, candMRs, candBranches)
 		if triageErr != nil {
 			res.Warnings = append(res.Warnings, "语义归类暂不可用: "+triageErr.Error())
 		} else {
@@ -185,6 +269,10 @@ func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriag
 			mrByCand := map[string]orphanMRCandidate{}
 			for _, mr := range candMRs {
 				mrByCand[mr.ID] = mr
+			}
+			brByCand := map[string]orphanBranchCandidate{}
+			for _, br := range candBranches {
+				brByCand[br.ID] = br
 			}
 
 			ensureSupportTask := func() (string, error) {
@@ -282,6 +370,13 @@ func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriag
 					if !ok {
 						continue
 					}
+					if action == "ignore_noise" {
+						if cfg.AutoTriage.AutoIgnoreNoise {
+							s.markAutoLinkSettled("triage_ignore:" + cid)
+							res.NoiseIgnored++
+						}
+						continue
+					}
 					var targetIDs []string
 					switch action {
 					case "link_existing":
@@ -307,7 +402,50 @@ func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriag
 					for _, tid := range targetIDs {
 						s.attachOrphanMRToTask(ctx, store, tid, mr)
 						affectedTaskIDs[tid] = true
+						codeChangedTaskIDs[tid] = true
 						res.MRsLinked++
+					}
+
+				case strings.HasPrefix(cid, "branch:"):
+					br, ok := brByCand[cid]
+					if !ok {
+						continue
+					}
+					if action == "ignore_noise" {
+						if cfg.AutoTriage.AutoIgnoreNoise {
+							s.markAutoLinkSettled("triage_ignore:" + cid)
+							res.NoiseIgnored++
+						}
+						continue
+					}
+					var targetIDs []string
+					switch action {
+					case "link_existing":
+						for _, tid := range dec.TaskIDs {
+							if _, exists := taskByID[tid]; exists {
+								targetIDs = append(targetIDs, tid)
+							}
+						}
+					case "create_deliverable":
+						if cfg.AutoTriage.AutoCreateDeliverableTask {
+							title := strings.TrimSpace(dec.NewTaskTitle)
+							if title == "" {
+								title = truncateRunes(nonEmpty(br.CommitSubject, br.RepoName+":"+br.BranchName), 80)
+							}
+							if tid, created, cerr := s.findOrCreateAutoTask(ctx, store, title, dec.NewProductLine, &activeTasks, taskByID); cerr == nil && tid != "" {
+								if created {
+									res.TasksCreated++
+								}
+								targetIDs = append(targetIDs, tid)
+							}
+						}
+					}
+					for _, tid := range targetIDs {
+						if s.attachOrphanBranchToTask(ctx, store, tid, br) {
+							affectedTaskIDs[tid] = true
+							codeChangedTaskIDs[tid] = true
+							res.BranchesLinked++
+						}
 					}
 
 				case strings.HasPrefix(cid, "extrun:"):
@@ -340,6 +478,14 @@ func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriag
 				}
 			}
 		}
+	}
+
+	// 4b. Immediately backfill remote commits/MRs for tasks that just gained newly bound MRs or branches
+	for tid := range codeChangedTaskIDs {
+		if ctx.Err() != nil {
+			break
+		}
+		_, _ = s.autoLinkTask(ctx, tid, true)
 	}
 
 	// 5. Refresh deterministic subtasks (always) + debounced live state across active tasks
@@ -381,17 +527,58 @@ func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriag
 		}
 	}
 
-	if res.ThreadsLinked > 0 || res.MRsLinked > 0 || res.TasksCreated > 0 || res.TasksRefreshed > 0 {
-		log.Printf("[auto_triage] threads_linked=%d mrs_linked=%d ext_linked=%d tasks_created=%d support=%d noise=%d refreshed=%d",
-			res.ThreadsLinked, res.MRsLinked, res.ExternalRunsLinked, res.TasksCreated, res.SupportItemsRouted, res.NoiseIgnored, res.TasksRefreshed)
+	if res.ThreadsLinked > 0 || res.MRsLinked > 0 || res.BranchesLinked > 0 || res.TasksCreated > 0 || res.TasksRefreshed > 0 {
+		log.Printf("[auto_triage] threads_linked=%d mrs_linked=%d branches_linked=%d ext_linked=%d tasks_created=%d support=%d noise=%d refreshed=%d",
+			res.ThreadsLinked, res.MRsLinked, res.BranchesLinked, res.ExternalRunsLinked, res.TasksCreated, res.SupportItemsRouted, res.NoiseIgnored, res.TasksRefreshed)
 	}
 	return res, nil
 }
 
-func (s *Service) collectOrphanOpenMRs(ctx context.Context, store *storage.Store, activeTasks []domain.Task, maxItems int) []orphanMRCandidate {
+func parseFlexibleTimestamp(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05", "2006-01-02"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func parseMRProjectAndRef(rawID string) (projSlug, mrRef string) {
+	s := strings.TrimSpace(rawID)
+	if s == "" {
+		return "", ""
+	}
+	idx := strings.LastIndexAny(s, "!#")
+	if idx < 0 {
+		return "", "!" + s
+	}
+	return strings.Trim(strings.TrimSpace(s[:idx]), "/"), strings.TrimSpace(s[idx:])
+}
+
+func isMergeRequestKind(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "merge_request", "mr", "pr":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Service) collectOrphanCodeActivities(
+	ctx context.Context,
+	store *storage.Store,
+	allTasks []domain.Task,
+	maxMRs int,
+	maxBranches int,
+	force bool,
+) ([]orphanMRCandidate, []orphanBranchCandidate) {
 	conns, err := store.ListConnections(ctx, "code_host")
 	if err != nil || len(conns) == 0 {
-		return nil
+		return nil, nil
 	}
 	allWRs, _ := store.ListWorkspaceRepos(ctx, storage.WorkspaceRepoFilter{})
 	reposByConn := map[string][]domain.WorkspaceRepo{}
@@ -401,30 +588,54 @@ func (s *Service) collectOrphanOpenMRs(ctx context.Context, store *storage.Store
 		}
 	}
 
-	// Build set of already bound (repo, branch) and already linked MR keys across active tasks
+	// Build set of already bound (repo, branch) and already linked MR keys across ALL tasks (active + archived)
 	boundBranches := map[string]bool{}
 	linkedMRKeys := map[string]bool{}
-	for _, t := range activeTasks {
+	for _, t := range allTasks {
 		if rbs, err := store.ListRepoBindings(ctx, t.ID); err == nil {
 			for _, rb := range rbs {
-				boundBranches[strings.ToLower(strings.TrimSpace(rb.RepoName))+"|"+strings.TrimSpace(rb.BranchName)] = true
-				boundBranches[strings.ToLower(strings.TrimSpace(rb.RepoPath))+"|"+strings.TrimSpace(rb.BranchName)] = true
+				br := strings.TrimSpace(rb.BranchName)
+				if br == "" {
+					continue
+				}
+				if rn := strings.ToLower(strings.TrimSpace(rb.RepoName)); rn != "" {
+					boundBranches[rn+"|"+br] = true
+				}
+				if rp := strings.ToLower(strings.TrimSpace(rb.RepoPath)); rp != "" {
+					boundBranches[rp+"|"+br] = true
+				}
 			}
 		}
 		if rls, err := store.ListRemoteLinks(ctx, t.ID); err == nil {
 			for _, rl := range rls {
-				if rl.RemoteKind == "mr" || rl.RemoteKind == "pr" {
-					linkedMRKeys[strings.ToLower(strings.TrimSpace(rl.RemoteKey))] = true
+				if !isMergeRequestKind(rl.RemoteKind) {
+					continue
+				}
+				if k := strings.ToLower(strings.TrimSpace(rl.RemoteKey)); k != "" {
+					linkedMRKeys[k] = true
+					if slug, ref := parseMRProjectAndRef(k); slug != "" && ref != "" {
+						linkedMRKeys[strings.ToLower(filepath.Base(slug))+ref] = true
+					}
+				}
+				if u := strings.ToLower(strings.TrimSpace(rl.WebURL)); u != "" {
+					linkedMRKeys[u] = true
 				}
 			}
 		}
 	}
 
 	cfg := s.Config()
-	out := make([]orphanMRCandidate, 0, maxItems)
-	seen := map[string]bool{}
+	cutoff := time.Now().AddDate(0, 0, -orphanCodeLookbackDays)
+
+	mrOut := make([]orphanMRCandidate, 0, maxMRs)
+	seenMR := map[string]bool{}
+	mrCoveredBranches := map[string]bool{}
+
+	branchCandidates := make([]orphanBranchCandidate, 0, maxBranches*2)
+	var branchMu sync.Mutex
+
 	for _, conn := range conns {
-		if !conn.Enabled || len(out) >= maxItems {
+		if !conn.Enabled || ctx.Err() != nil {
 			continue
 		}
 		curUser, ok := s.resolveCodeHostCurrentUser(ctx, conn)
@@ -432,83 +643,275 @@ func (s *Service) collectOrphanOpenMRs(ctx context.Context, store *storage.Store
 			continue
 		}
 		repos := reposByConn[conn.ID]
-		if len(repos) == 0 {
-			continue
-		}
-		qCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-		client, cerr := s.openCodeHost(qCtx, conn)
-		if cerr != nil {
-			cancel()
-			continue
-		}
+		repoBySlug := map[string]domain.WorkspaceRepo{}
+		repoByName := map[string]domain.WorkspaceRepo{}
+		remoteBranchSet := map[string]map[string]bool{}
 		for _, w := range repos {
-			if len(out) >= maxItems || ctx.Err() != nil {
+			slug := remoteRepoProjectSlug(w)
+			if slug != "" {
+				lowSlug := strings.ToLower(slug)
+				repoBySlug[lowSlug] = w
+				bs := map[string]bool{}
+				for _, b := range w.RemoteBranches {
+					if clean := strings.TrimSpace(b); clean != "" {
+						bs[clean] = true
+					}
+				}
+				remoteBranchSet[lowSlug] = bs
+			}
+			if rn := strings.ToLower(strings.TrimSpace(w.Name)); rn != "" {
+				repoByName[rn] = w
+			}
+		}
+
+		client, cerr := s.openCodeHost(ctx, conn)
+		if cerr != nil {
+			continue
+		}
+
+		// Part A: Fast global self-authored MR query (opened + recent merged within 14d).
+		// Handles merged MRs whose source branch was already deleted on merge without creating dead branch bindings.
+		for _, mrState := range []string{"opened", "merged"} {
+			if len(mrOut) >= maxMRs || ctx.Err() != nil {
 				break
 			}
-			slug := remoteRepoProjectSlug(w)
-			if slug == "" {
-				continue
-			}
-			mrs, merr := client.ListMergeRequests(qCtx, slug, "opened")
+			qCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+			mrs, merr := client.QueryMergeRequests(qCtx, "", "created_by_me", mrState, "", 30)
+			cancel()
 			if merr != nil {
 				continue
 			}
 			for _, mr := range mrs {
-				if len(out) >= maxItems {
+				if len(mrOut) >= maxMRs {
 					break
 				}
-				if !matchesCodeHostIdentity(curUser, conn.Username, cfg.Git.AuthorAliases, mr.AuthorUsername, mr.AuthorName) {
-					continue
+				if strings.TrimSpace(mr.AuthorUsername) != "" || strings.TrimSpace(mr.AuthorName) != "" {
+					if !matchesCodeHostIdentity(curUser, conn.Username, cfg.Git.AuthorAliases, mr.AuthorUsername, mr.AuthorName) {
+						continue
+					}
 				}
-				if isPublicOrBaseBranch(mr.SourceBranch, w.Branch, cfg.Git.BaseBranchPatterns...) {
-					continue
+				stateLow := strings.ToLower(strings.TrimSpace(mr.State))
+				if stateLow == "" {
+					stateLow = mrState
 				}
-				mrRef := strings.TrimSpace(mr.ID)
+				if stateLow == "merged" {
+					if ut, ok := parseFlexibleTimestamp(mr.UpdatedAt); ok && ut.Before(cutoff) {
+						continue
+					}
+				}
+
+				slug, mrRef := parseMRProjectAndRef(mr.ID)
 				if mrRef == "" {
 					continue
 				}
-				if !strings.HasPrefix(mrRef, "!") && !strings.HasPrefix(mrRef, "#") {
-					mrRef = "!" + mrRef
+				var matchedRepo domain.WorkspaceRepo
+				hasRepo := false
+				if slug != "" {
+					if w, exists := repoBySlug[strings.ToLower(slug)]; exists {
+						matchedRepo, hasRepo = w, true
+					}
 				}
-				mrKey := w.Name + mrRef
-				mrKeySlug := slug + mrRef
-				if linkedMRKeys[strings.ToLower(mrKey)] || linkedMRKeys[strings.ToLower(mrKeySlug)] {
+				if !hasRepo && slug != "" {
+					if w, exists := repoByName[strings.ToLower(filepath.Base(slug))]; exists {
+						matchedRepo, hasRepo = w, true
+					}
+				}
+				repoName := strings.TrimSpace(matchedRepo.Name)
+				repoSlug := slug
+				if hasRepo {
+					if s2 := remoteRepoProjectSlug(matchedRepo); s2 != "" {
+						repoSlug = s2
+					}
+				}
+				if repoName == "" && repoSlug != "" {
+					repoName = filepath.Base(repoSlug)
+				}
+				if repoName == "" {
 					continue
 				}
-				if boundBranches[strings.ToLower(w.Name)+"|"+mr.SourceBranch] || boundBranches[strings.ToLower(slug)+"|"+mr.SourceBranch] {
+
+				canonicalKey := repoName + mrRef
+				if repoSlug != "" {
+					canonicalKey = repoSlug + mrRef
+				}
+				shortKey := repoName + mrRef
+				if linkedMRKeys[strings.ToLower(canonicalKey)] || linkedMRKeys[strings.ToLower(shortKey)] {
 					continue
 				}
-				candID := "mr:" + strings.ToLower(mrKey)
-				if seen[candID] {
+				if u := strings.ToLower(strings.TrimSpace(mr.WebURL)); u != "" && linkedMRKeys[u] {
 					continue
 				}
-				seen[candID] = true
-				out = append(out, orphanMRCandidate{
-					ID:           candID,
-					ConnectionID: conn.ID,
-					RepoName:     w.Name,
-					RepoPath:     slug,
-					BranchName:   mr.SourceBranch,
-					RemoteURL:    w.RemoteURL,
-					MRKey:        mrKey,
-					Title:        mr.Title,
-					State:        mr.State,
-					WebURL:       mr.WebURL,
+
+				sb := strings.TrimSpace(mr.SourceBranch)
+				defaultBr := matchedRepo.Branch
+				if sb != "" && isPublicOrBaseBranch(sb, defaultBr, cfg.Git.BaseBranchPatterns...) {
+					sb = ""
+				}
+				// If an open MR's source branch is already bound to a task, AutoLink will discover it without LLM triage.
+				if stateLow == "opened" && sb != "" {
+					if boundBranches[strings.ToLower(repoName)+"|"+sb] || (repoSlug != "" && boundBranches[strings.ToLower(repoSlug)+"|"+sb]) {
+						continue
+					}
+				}
+
+				candID := "mr:" + strings.ToLower(canonicalKey)
+				if seenMR[candID] {
+					continue
+				}
+				if !force && s.isAutoLinkSettled("triage_ignore:"+candID, triageIgnoreCooldownTTL) {
+					continue
+				}
+				seenMR[candID] = true
+
+				// Only bind a RepoBinding for merged MRs if the source branch still exists on remote.
+				sourceExists := false
+				if sb != "" {
+					if stateLow == "opened" || stateLow == "open" {
+						sourceExists = true
+					} else if repoSlug != "" {
+						sourceExists = remoteBranchSet[strings.ToLower(repoSlug)][sb]
+					}
+					mrCoveredBranches[strings.ToLower(repoName)+"|"+sb] = true
+					if repoSlug != "" {
+						mrCoveredBranches[strings.ToLower(repoSlug)+"|"+sb] = true
+					}
+				}
+
+				mrOut = append(mrOut, orphanMRCandidate{
+					ID:                 candID,
+					ConnectionID:       conn.ID,
+					RepoName:           repoName,
+					RepoPath:           repoSlug,
+					BranchName:         sb,
+					SourceBranchExists: sourceExists,
+					RemoteURL:          matchedRepo.RemoteURL,
+					MRKey:              canonicalKey,
+					Title:              mr.Title,
+					State:              stateLow,
+					WebURL:             mr.WebURL,
+					UpdatedAt:          mr.UpdatedAt,
 				})
 			}
 		}
-		cancel()
+
+		// Part B: Discover recent self-authored feature branches across remote_host repos (even without any MR yet).
+		if maxBranches > 0 && len(repos) > 0 && ctx.Err() == nil {
+			sem := make(chan struct{}, 6)
+			var wg sync.WaitGroup
+			for _, w := range repos {
+				if ctx.Err() != nil {
+					break
+				}
+				slug := remoteRepoProjectSlug(w)
+				if slug == "" {
+					continue
+				}
+				wCopy, slugCopy := w, slug
+				wg.Add(1)
+				sem <- struct{}{}
+				go func() {
+					defer wg.Done()
+					defer func() { <-sem }()
+					if ctx.Err() != nil {
+						return
+					}
+					bCtx, bCancel := context.WithTimeout(ctx, 6*time.Second)
+					defer bCancel()
+					branches, berr := client.QueryBranches(bCtx, slugCopy, components.BranchQueryOptions{
+						Limit: 25,
+						Sort:  "updated_desc",
+					})
+					if berr != nil {
+						return
+					}
+					rnLow := strings.ToLower(strings.TrimSpace(wCopy.Name))
+					slugLow := strings.ToLower(slugCopy)
+					localHits := make([]orphanBranchCandidate, 0)
+					for _, b := range branches {
+						brName := strings.TrimSpace(b.Name)
+						if brName == "" || b.Default || isPublicOrBaseBranch(brName, wCopy.Branch, cfg.Git.BaseBranchPatterns...) {
+							continue
+						}
+						if !matchesCodeHostIdentity(curUser, conn.Username, cfg.Git.AuthorAliases, b.AuthorEmail, b.AuthorName, b.CommitterEmail, b.CommitterName) {
+							continue
+						}
+						if dt, ok := parseFlexibleTimestamp(b.CommitDate); ok && dt.Before(cutoff) {
+							continue
+						}
+						if boundBranches[rnLow+"|"+brName] || boundBranches[slugLow+"|"+brName] {
+							continue
+						}
+						if mrCoveredBranches[rnLow+"|"+brName] || mrCoveredBranches[slugLow+"|"+brName] {
+							continue
+						}
+						candID := "branch:" + slugLow + "|" + brName
+						if !force && s.isAutoLinkSettled("triage_ignore:"+candID, triageIgnoreCooldownTTL) {
+							continue
+						}
+						localHits = append(localHits, orphanBranchCandidate{
+							ID:            candID,
+							ConnectionID:  conn.ID,
+							RepoName:      wCopy.Name,
+							RepoPath:      slugCopy,
+							BranchName:    brName,
+							RemoteURL:     wCopy.RemoteURL,
+							CommitSHA:     b.CommitSHA,
+							CommitSubject: b.CommitSubject,
+							CommitDate:    b.CommitDate,
+						})
+					}
+					if len(localHits) > 0 {
+						branchMu.Lock()
+						branchCandidates = append(branchCandidates, localHits...)
+						branchMu.Unlock()
+					}
+				}()
+			}
+			wg.Wait()
+		}
 	}
-	return out
+
+	sort.Slice(branchCandidates, func(i, j int) bool {
+		return branchCandidates[i].CommitDate > branchCandidates[j].CommitDate
+	})
+	if maxBranches > 0 && len(branchCandidates) > maxBranches {
+		branchCandidates = branchCandidates[:maxBranches]
+	}
+
+	return mrOut, branchCandidates
+}
+
+func (s *Service) attachOrphanBranchToTask(ctx context.Context, store *storage.Store, taskID string, br orphanBranchCandidate) bool {
+	if strings.TrimSpace(br.BranchName) == "" {
+		return false
+	}
+	existing, _ := store.ListRepoBindings(ctx, taskID)
+	for _, rb := range existing {
+		if (strings.EqualFold(rb.RepoName, br.RepoName) || (br.RepoPath != "" && strings.EqualFold(rb.RepoPath, br.RepoPath))) &&
+			rb.BranchName == br.BranchName {
+			return false
+		}
+	}
+	_, err := store.CreateRepoBinding(ctx, domain.RepoBinding{
+		ID:         uuid.NewString(),
+		TaskID:     taskID,
+		RepoName:   br.RepoName,
+		RepoPath:   br.RepoPath,
+		BranchName: br.BranchName,
+		RemoteURL:  br.RemoteURL,
+		CreatedAt:  time.Now().UTC(),
+	})
+	return err == nil
 }
 
 func (s *Service) attachOrphanMRToTask(ctx context.Context, store *storage.Store, taskID string, mr orphanMRCandidate) {
 	now := time.Now().UTC()
-	if mr.BranchName != "" {
+	if mr.BranchName != "" && mr.SourceBranchExists {
 		existing, _ := store.ListRepoBindings(ctx, taskID)
 		found := false
 		for _, rb := range existing {
-			if strings.EqualFold(rb.RepoName, mr.RepoName) && rb.BranchName == mr.BranchName {
+			if (strings.EqualFold(rb.RepoName, mr.RepoName) || (mr.RepoPath != "" && strings.EqualFold(rb.RepoPath, mr.RepoPath))) &&
+				rb.BranchName == mr.BranchName {
 				found = true
 				break
 			}
@@ -529,13 +932,14 @@ func (s *Service) attachOrphanMRToTask(ctx context.Context, store *storage.Store
 		ID:             uuid.NewString(),
 		TaskID:         taskID,
 		ConnectionID:   mr.ConnectionID,
-		RemoteKind:     "mr",
+		RemoteKind:     "merge_request",
 		RemoteKey:      mr.MRKey,
 		Title:          mr.Title,
 		RemoteState:    mr.State,
 		StateCategory:  normalizeMRStateCategory(mr.State),
 		StateChangedAt: now,
 		WebURL:         mr.WebURL,
+		SyncedAt:       now,
 		CreatedAt:      now,
 	})
 }
@@ -628,6 +1032,7 @@ func (s *Service) classifyCandidatesWithLLM(
 	threads []domain.AgentThread,
 	extRuns []domain.ExternalRun,
 	mrs []orphanMRCandidate,
+	branches []orphanBranchCandidate,
 ) ([]llmTriageDecision, error) {
 	var sb strings.Builder
 	sb.WriteString("## 当前活跃主任务清单\n")
@@ -659,8 +1064,16 @@ func (s *Service) classifyCandidatesWithLLM(
 			th.ID, th.Source, truncateRunes(th.Title, 90), truncateRunes(th.Workspace, 100), sn))
 	}
 	for _, mr := range mrs {
-		sb.WriteString(fmt.Sprintf("- candidate_id=%s | type=open_mr | repo=%s | branch=%s | key=%s | title=%s\n",
-			mr.ID, mr.RepoName, mr.BranchName, mr.MRKey, truncateRunes(mr.Title, 110)))
+		sbNote := mr.BranchName
+		if !mr.SourceBranchExists && sbNote != "" {
+			sbNote += " (已合入删除)"
+		}
+		sb.WriteString(fmt.Sprintf("- candidate_id=%s | type=merge_request | state=%s | repo=%s | branch=%s | key=%s | title=%s\n",
+			mr.ID, mr.State, mr.RepoName, sbNote, mr.MRKey, truncateRunes(mr.Title, 110)))
+	}
+	for _, br := range branches {
+		sb.WriteString(fmt.Sprintf("- candidate_id=%s | type=feature_branch | repo=%s | branch=%s | commit_date=%s | commit_subject=%s\n",
+			br.ID, br.RepoName, br.BranchName, truncateRunes(br.CommitDate, 19), truncateRunes(br.CommitSubject, 110)))
 	}
 	for _, er := range extRuns {
 		sb.WriteString(fmt.Sprintf("- candidate_id=extrun:%s | type=external_run | provider=%s | key=%s | status=%s | title=%s | summary=%s\n",

@@ -328,7 +328,12 @@ func (c *Client) QueryMergeRequests(ctx context.Context, project, scope, state, 
 		SourceBranch string `json:"source_branch"`
 		TargetBranch string `json:"target_branch"`
 		WebURL       string `json:"web_url"`
-		References   struct {
+		UpdatedAt    string `json:"updated_at"`
+		Author       struct {
+			Username string `json:"username"`
+			Name     string `json:"name"`
+		} `json:"author"`
+		References struct {
 			Full string `json:"full"`
 		} `json:"references"`
 	}
@@ -347,12 +352,15 @@ func (c *Client) QueryMergeRequests(ctx context.Context, project, scope, state, 
 			}
 		}
 		out = append(out, components.MergeRequest{
-			ID:           id,
-			Title:        mr.Title,
-			State:        mr.State,
-			SourceBranch: mr.SourceBranch,
-			TargetBranch: mr.TargetBranch,
-			WebURL:       mr.WebURL,
+			ID:             id,
+			Title:          mr.Title,
+			State:          mr.State,
+			SourceBranch:   mr.SourceBranch,
+			TargetBranch:   mr.TargetBranch,
+			WebURL:         mr.WebURL,
+			UpdatedAt:      mr.UpdatedAt,
+			AuthorUsername: mr.Author.Username,
+			AuthorName:     mr.Author.Name,
 		})
 	}
 	return out, nil

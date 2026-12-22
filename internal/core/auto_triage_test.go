@@ -374,3 +374,267 @@ func TestLiveStateTimelinePreservesLatestTopicConclusions(t *testing.T) {
 		t.Fatalf("expected live-state prompt to include temporal override instruction")
 	}
 }
+
+
+func TestAutoTriageMergedMRDeletedBranchAndOrphanFeatureBranch(t *testing.T) {
+	svc := setupAutoLinkTestService(t)
+	ctx := context.Background()
+	store, _, _ := svc.requireStore()
+
+	now := time.Now().UTC()
+	recentTS := now.Add(-2 * time.Hour).Format(time.RFC3339)
+	oldTS := now.AddDate(0, 0, -40).Format(time.RFC3339)
+
+	// Mock GitLab server returning:
+	// - current user: alice
+	// - 1 recent merged MR whose source branch was deleted on merge (not in RemoteBranches)
+	// - 1 old merged MR (>14d, must be skipped)
+	// - MR commits for !42
+	// - branches: main, feat/new-unmerged-work (alice, recent), feat/other-user (bob, recent), feat/ancient (alice, 40d old)
+	glSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/v4/user":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"username": "alice",
+				"name":     "Alice Dev",
+				"email":    "alice@example.com",
+			})
+		case r.URL.Path == "/api/v4/merge_requests":
+			st := r.URL.Query().Get("state")
+			if st == "opened" {
+				_ = json.NewEncoder(w).Encode([]any{})
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"iid":           42,
+					"title":         "fix: align widget state after merge",
+					"state":         "merged",
+					"source_branch": "fix/deleted-after-merge",
+					"target_branch": "main",
+					"web_url":       "https://git.example.com/acme/demo-app/-/merge_requests/42",
+					"updated_at":    recentTS,
+					"author":        map[string]any{"username": "alice", "name": "Alice Dev"},
+					"references":    map[string]any{"full": "acme/demo-app!42"},
+				},
+				{
+					"iid":           11,
+					"title":         "chore: ancient merged mr",
+					"state":         "merged",
+					"source_branch": "chore/ancient-mr",
+					"target_branch": "main",
+					"web_url":       "https://git.example.com/acme/demo-app/-/merge_requests/11",
+					"updated_at":    oldTS,
+					"author":        map[string]any{"username": "alice", "name": "Alice Dev"},
+					"references":    map[string]any{"full": "acme/demo-app!11"},
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, "/merge_requests/42/commits"):
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"id":           "abc1234567890",
+					"title":        "fix: align widget state after merge",
+					"author_name":  "Alice Dev",
+					"author_email": "alice@example.com",
+					"committed_date": recentTS,
+					"web_url":      "https://git.example.com/acme/demo-app/-/commit/abc1234567890",
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, "/repository/branches"):
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"name":    "main",
+					"default": true,
+					"commit": map[string]any{
+						"id":             "0000001",
+						"title":          "init",
+						"committed_date": recentTS,
+						"author_name":    "Alice Dev",
+						"author_email":   "alice@example.com",
+					},
+				},
+				{
+					"name":    "feat/new-unmerged-work",
+					"default": false,
+					"commit": map[string]any{
+						"id":             "def9876543210",
+						"title":          "feat: add widget export preview",
+						"committed_date": recentTS,
+						"author_name":    "Alice Dev",
+						"author_email":   "alice@example.com",
+					},
+				},
+				{
+					"name":    "feat/other-user",
+					"default": false,
+					"commit": map[string]any{
+						"id":             "1111111",
+						"title":          "feat: someone else work",
+						"committed_date": recentTS,
+						"author_name":    "Bob Other",
+						"author_email":   "bob@example.com",
+					},
+				},
+				{
+					"name":    "feat/ancient-branch",
+					"default": false,
+					"commit": map[string]any{
+						"id":             "2222222",
+						"title":          "feat: too old",
+						"committed_date": oldTS,
+						"author_name":    "Alice Dev",
+						"author_email":   "alice@example.com",
+					},
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, "/repository/compare"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"commits": []map[string]any{
+					{
+						"id":             "def9876543210",
+						"title":          "feat: add widget export preview",
+						"author_name":    "Alice Dev",
+						"author_email":   "alice@example.com",
+						"committed_date": recentTS,
+					},
+				},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode([]any{})
+		}
+	}))
+	defer glSrv.Close()
+
+	if err := svc.secretStore.Set("conn_test_gl_triage", "gl-tok"); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := store.CreateConnection(ctx, domain.IntegrationConnection{
+		ID:        "conn-gl-triage",
+		Kind:      "code_host",
+		Driver:    "gitlab",
+		Name:      "MockGitLab",
+		BaseURL:   glSrv.URL,
+		AuthType:  "pat",
+		Username:  "alice",
+		SecretRef: "conn_test_gl_triage",
+		Enabled:   true,
+	})
+	if err != nil {
+		t.Fatalf("CreateConnection: %v", err)
+	}
+
+	// Register remote_host WorkspaceRepo where fix/deleted-after-merge is NOT in RemoteBranches (deleted on merge)
+	if err := store.UpsertWorkspaceRepo(ctx, domain.WorkspaceRepo{
+		ID:             "wrepo-demo-app",
+		SourceMode:     "remote_host",
+		ConnectionID:   conn.ID,
+		WorkstationID:  "remote:" + conn.ID,
+		Name:           "demo-app",
+		RepoPath:       "acme/demo-app",
+		RelPath:        "acme/demo-app",
+		Branch:         "main",
+		RemoteURL:      "https://git.example.com/acme/demo-app",
+		RemoteBranches: []string{"main", "feat/new-unmerged-work"},
+		SyncedAt:       now,
+		UpdatedAt:      now,
+	}); err != nil {
+		t.Fatalf("UpsertWorkspaceRepo: %v", err)
+	}
+
+	task, err := svc.CreateTask(ctx, CreateTaskInput{
+		Title:  "Widget 模块优化",
+		Status: "in_progress",
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	// Also seed a local-path binding on the same repo to verify storage.ListWorkspaceRepos bound_tasks enrichment fix
+	if _, err := store.CreateRepoBinding(ctx, domain.RepoBinding{
+		ID:         uuid.NewString(),
+		TaskID:     task.ID,
+		RepoName:   "demo-app",
+		RepoPath:   "/tmp/local/acme/demo-app",
+		BranchName: "feat/local-bound-branch",
+		CreatedAt:  now,
+	}); err != nil {
+		t.Fatalf("CreateRepoBinding: %v", err)
+	}
+
+	wrs, err := store.ListWorkspaceRepos(ctx, storage.WorkspaceRepoFilter{})
+	if err != nil || len(wrs) != 1 || len(wrs[0].BoundTasks) != 1 || wrs[0].BoundTasks[0].BranchName != "feat/local-bound-branch" {
+		t.Fatalf("expected local-path binding matched onto remote_host repo by name, got %+v err=%v", wrs, err)
+	}
+
+	var capturedPrompt string
+	setupMockDigestLLM(t, svc, func(prompt string) string {
+		if strings.Contains(prompt, "待归类的新增/活跃活动") {
+			capturedPrompt = prompt
+			resp := llmTriageResponse{
+				Decisions: []llmTriageDecision{
+					{CandidateID: "mr:acme/demo-app!42", Action: "link_existing", TaskIDs: []string{task.ID}, Reason: "Widget 修复已合并 MR"},
+					{CandidateID: "branch:acme/demo-app|feat/new-unmerged-work", Action: "link_existing", TaskIDs: []string{task.ID}, Reason: "Widget 新特性分支"},
+				},
+			}
+			b, _ := json.Marshal(resp)
+			return string(b)
+		}
+		return `{"summary":"Widget 进展正常","completed_items":[],"pending_items":[],"blockers":[],"next_actions":[],"suggested_status":"in_progress","subtask_upserts":[]}`
+	})
+
+	res, err := svc.RunAutoTriageCycle(ctx, false)
+	if err != nil {
+		t.Fatalf("RunAutoTriageCycle: %v", err)
+	}
+	if res.OrphanMRsEvaluated != 1 || res.MRsLinked != 1 {
+		t.Fatalf("expected 1 recent merged MR evaluated and linked (ancient skipped), got %+v", res)
+	}
+	if res.OrphanBranchesEvaluated != 1 || res.BranchesLinked != 1 {
+		t.Fatalf("expected 1 self-authored recent branch evaluated and linked (other-user/ancient skipped), got %+v", res)
+	}
+	if strings.Contains(capturedPrompt, "feat/other-user") || strings.Contains(capturedPrompt, "feat/ancient-branch") || strings.Contains(capturedPrompt, "acme/demo-app!11") {
+		t.Fatalf("filtered-out candidates leaked into LLM prompt:\n%s", capturedPrompt)
+	}
+
+	detail, err := svc.GetTaskDetail(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("GetTaskDetail: %v", err)
+	}
+
+	// Verify merged MR linked with canonical remote_kind="merge_request" and NO phantom RepoBinding for deleted source branch
+	foundMR := false
+	for _, rl := range detail.RemoteLinks {
+		if rl.RemoteKey == "acme/demo-app!42" && rl.RemoteKind == "merge_request" && rl.RemoteState == "merged" {
+			foundMR = true
+		}
+	}
+	if !foundMR {
+		t.Fatalf("expected canonical merge_request RemoteLink acme/demo-app!42, got %+v", detail.RemoteLinks)
+	}
+
+	foundUnmergedBranch := false
+	for _, rb := range detail.Repos {
+		if rb.BranchName == "fix/deleted-after-merge" {
+			t.Fatalf("deleted source branch of merged MR must NOT create a RepoBinding: %+v", rb)
+		}
+		if rb.BranchName == "feat/new-unmerged-work" {
+			foundUnmergedBranch = true
+		}
+	}
+	if !foundUnmergedBranch {
+		t.Fatalf("expected orphan self-authored branch feat/new-unmerged-work bound, got %+v", detail.Repos)
+	}
+
+	// Verify commits were backfilled BOTH from the deleted-branch merged MR (!42) AND the new feature branch
+	shas := map[string]bool{}
+	for _, cm := range detail.Commits {
+		shas[cm.SHA] = true
+	}
+	if !shas["abc1234567890"] {
+		t.Fatalf("expected commit abc1234567890 backfilled directly from merged MR !42, got %+v", detail.Commits)
+	}
+	if !shas["def9876543210"] {
+		t.Fatalf("expected commit def9876543210 backfilled from unbound feature branch, got %+v", detail.Commits)
+	}
+}

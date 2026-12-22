@@ -128,6 +128,7 @@ type MergeRequest struct {
 	SourceBranch   string `json:"source_branch"`
 	TargetBranch   string `json:"target_branch"`
 	WebURL         string `json:"web_url"`
+	UpdatedAt      string `json:"updated_at,omitempty"`
 	AuthorUsername string `json:"author_username,omitempty"`
 	AuthorName     string `json:"author_name,omitempty"`
 }
