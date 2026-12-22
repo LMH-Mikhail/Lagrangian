@@ -5,8 +5,8 @@ import FloatingToast from '../components/FloatingToast.vue'
 import { askConfirm } from '../utils/confirm'
 import CliReferencePanel from '../components/CliReferencePanel.vue'
 import OrbitSettingsPanel from '../components/OrbitSettingsPanel.vue'
-import Phase4SettingsPanels from '../components/Phase4SettingsPanels.vue'
-import Phase45RunnerSettingsPanel from '../components/Phase45RunnerSettingsPanel.vue'
+import LLMReportBotSettingsPanel from '../components/LLMReportBotSettingsPanel.vue'
+import RunnerSettingsPanel from '../components/RunnerSettingsPanel.vue'
 import WorkspaceRepoSettingsPanel from '../components/WorkspaceRepoSettingsPanel.vue'
 import type {
   AppConfig,
@@ -3333,7 +3333,7 @@ async function copySnippet(text: string, label: string) {
           <span class="muted">{{ currentMeta.description }}</span>
         </div>
 
-        <Phase4SettingsPanels
+        <LLMReportBotSettingsPanel
           :section="activeSection === 'llm_provider' ? 'llm_provider' : 'bot_channel'"
           @changed="() => { loadComponentStatuses(); emit('changed') }"
         />
@@ -3376,7 +3376,7 @@ async function copySnippet(text: string, label: string) {
           <span class="muted">{{ currentMeta.description }}</span>
         </div>
 
-        <Phase45RunnerSettingsPanel
+        <RunnerSettingsPanel
           :config="draft"
           @updated="(cfg) => { draft = cloneConfig(cfg); emit('updated', cfg); loadComponentStatuses() }"
           @changed="() => { loadComponentStatuses(); emit('changed') }"

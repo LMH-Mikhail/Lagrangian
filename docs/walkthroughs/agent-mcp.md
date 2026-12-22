@@ -19,7 +19,7 @@ Phase 3 在保持 Phase 1 核心台账与 Phase 2 集成/知识库稳定的基�
   - 新增 `agent_messages` 存储完整人机问答正文（`role`、`seq`、`content`、`tool_summary`、`occurred_at`）；为 `agent_threads` 新增 `ignored` 墓碑列，被屏蔽的会话在后续同步时自动跳过不回流。
 - `internal/storage/migrations/006_mcp_clients.sql`
   - 新增 `mcp_clients` 表，按客户端保存独立 MCP API Token 的 SHA-256 哈希、前缀（`lgm_...`）、`allow_write`、`enabled` 与最近调用时间。
-- `internal/domain/phase3.go`、`internal/domain/models.go`、`internal/storage/phase3.go`
+- `internal/domain/agents_mcp.go`、`internal/domain/models.go`、`internal/storage/agents_mcp.go`
   - 定义并实现工作节点摘要、节点对话源 CRUD、事务化 `UpsertAgentThreadWithEvidence`（含 `ignored` 跳过）、`IgnoreAgentThread` / `RestoreAgentThread`、任务-对话绑定以及 `MCPClient` 完整持久化方法。
 
 ## 2. Pluggable AgentSource 适配器与标题/正文清洗
@@ -33,7 +33,7 @@ Phase 3 在保持 Phase 1 核心台账与 Phase 2 集成/知识库稳定的基�
 
 ## 3. 核心编排、工作节点代理与 CLI 令牌管理
 
-- `internal/core/phase3.go` & `internal/core/service.go`
+- `internal/core/agents_sync.go` & `internal/core/service.go`
   - `CreateWorkstation`：新建 `local_direct` / `remote_push` 节点初始均包含 0 个对话源；`UpdateWorkstationSource` 使用 `BaseDir *string` 支持局部 `PATCH` 保留已有目录或显式传空重置。
   - `IngestWorkstationSync`：注册/续期工作节点心跳，执行服务端权威源配置优先级（仅首次注册或 `override_sources=true` 写入初始源），按源决定是否脱敏，落盘完整问答与证据；对上报的本地 Git 提交先按 `patch-id` 执行 Rebase 归并，再将符合 `git.author_aliases` 的新提交自动归属至匹配分支任务（`source = "agent_push"`）。
   - `AuthenticateMCPToken` 与 `List/Create/Update/Rotate/DeleteMCPClient`：实现独立 MCP 客户端令牌签发、哈希校验、按客户端读写范围收窄（受全局 `allow_write` 上限约束）与停用/轮换立即失效。
@@ -55,7 +55,7 @@ Phase 3 在保持 Phase 1 核心台账与 Phase 2 集成/知识库稳定的基�
 
 ## 5. HTTP API 与 Vue 3 前端界面
 
-- `internal/transport/httpapi/phase3.go` & `internal/transport/httpapi/server.go`
+- `internal/transport/httpapi/agents_mcp.go` & `internal/transport/httpapi/server.go`
   - 提供工作节点、单节点源、对话列表/详情/屏蔽/恢复、任务-对话绑定、`/api/v1/mcp/tools`、`/api/v1/mcp/clients` CRUD/轮换以及使用 `mcpAuth` 鉴权的 `/mcp` 与 `/api/v1/mcp` 端点。
 - `frontend/src/views/AgentsView.vue`
   - 「Agent 对话」页签：默认展示 Markdown 渲染的完整人机问答正文与工具标签，支持对话内关键词过滤、摘要与证据切换、任务绑定解绑、「移除并屏蔽会话」及「查看已屏蔽会话 / 恢复显示」。
@@ -68,5 +68,5 @@ Phase 3 在保持 Phase 1 核心台账与 Phase 2 集成/知识库稳定的基�
 
 ## 6. 自动化测试覆盖
 
-- `internal/transport/httpapi/phase3_test.go`、`internal/agentclient/runner_test.go`、`internal/components/agentsource/source_test.go`、`internal/cli/token_test.go`
+- `internal/transport/httpapi/agents_mcp_test.go`、`internal/agentclient/runner_test.go`、`internal/components/agentsource/source_test.go`、`internal/cli/token_test.go`
   - 覆盖本机与跨机 Agent 同步、重命名标题与噪声过滤、服务端权威配置优先级、屏蔽墓碑与恢复、跨机 Git 新提交自动归属与 Rebase `patch-id` 归并、对话源局部 `PATCH` 保留目录、MCP HTTP/SSE/`stdio` 只读/读写/停用守卫、独立客户端 Token 隔离/轮换/停用以及 CLI Token 管理校验。

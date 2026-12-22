@@ -32,13 +32,13 @@ Phase 4.5 在 Lagrangian 既有任务台账、多机节点、多 LLM 路由与�
 |---|---|---|
 | 设计规范 | `DESIGN.md` | 第 9 节完整记录 Phase 4.5 架构、数据模型、门禁流水线与 API |
 | 配置与迁移 | `internal/config/config.go`, `internal/storage/migrations/008_autonomous_runner.sql` | `RunnerConfig`（含 `enable_auto_pickup` 默认 `false`）与 5 张核心表 |
-| 领域与存储 | `internal/domain/phase45.go`, `internal/storage/phase45.go`, `internal/storage/sqlite.go` | 6 套默认内置模板自动初始化与全量 CRUD |
-| 共享执行引擎 | `internal/runner/executor.go` | 8 阶段流水线、隔离 `git worktree`、只读/白名单/Diff 守卫、TDD 复现、命令门禁有限自修复与受保护分支校验 |
-| 核心编排 | `internal/core/phase45_runner.go`, `internal/core/phase4_bots.go`, `internal/core/service.go` | 显式入队、5 秒本地调度轮询、独立 LLM 审校、任务进展/提交回写、Outbox 推送、企微 `自主执行` 指令、隐藏自动拾取 |
-| HTTP API | `internal/transport/httpapi/phase45.go`, `internal/transport/httpapi/server.go` | 模板/执行器/队列/认领回传/清理/隐藏拾取接口及 `403` 映射 |
+| 领域与存储 | `internal/domain/runner.go`, `internal/storage/runner.go`, `internal/storage/sqlite.go` | 6 套默认内置模板自动初始化与全量 CRUD |
+| 共享执行引擎 | `internal/runner/executor.go`, `custom_steps.go`, `cli_process.go`, `scope_guard.go`, `decision.go` | 8 阶段流水线、隔离 `git worktree`、只读/白名单/Diff 守卫、TDD 复现、命令门禁有限自修复与受保护分支校验 |
+| 核心编排 | `internal/core/runner_service.go`, `internal/core/bots.go`, `internal/core/service.go` | 显式入队、5 秒本地调度轮询、独立 LLM 审校、任务进展/提交回写、Outbox 推送、机器人 `/run` 指令、隐藏自动拾取 |
+| HTTP API | `internal/transport/httpapi/runner.go`, `internal/transport/httpapi/server.go` | 模板/执行器/队列/认领回传/清理/隐藏拾取接口及 `403` 映射 |
 | 远端工作节点 | `internal/agentclient/worker.go`, `cmd/lagrangian-agent/main.go` | `lagrangian-agent --worker` 轮询认领、复用共享引擎执行并回传结果 |
-| 前端界面 | `frontend/src/views/RunnerView.vue`, `frontend/src/components/Phase45RunnerSettingsPanel.vue`, `frontend/src/views/SettingsView.vue`, `frontend/src/api/client.ts`, `frontend/src/types/models.ts`, `frontend/src/App.vue` | 顶部「自主执行」页签（执行队列与显式入队 / 6 套可定制模板）+「配置与组件 → 自主执行引擎」（全局参数与双模式执行器管理） |
-| 自动化测试 | `internal/transport/httpapi/phase45_test.go` | 端到端覆盖模板定制恢复、只读拦截、Bugfix TDD 自修复、白名单拦截、远端 Worker 认领、受保护分支、时间窗口与隐藏开关 |
+| 前端界面 | `frontend/src/views/RunnerView.vue`, `frontend/src/components/RunnerSettingsPanel.vue`, `frontend/src/views/SettingsView.vue`, `frontend/src/api/client.ts`, `frontend/src/types/models.ts`, `frontend/src/App.vue` | 顶部「自主执行」页签（执行队列与显式入队 / 6 套可定制模板）+「配置与组件 → 自主执行引擎」（全局参数与双模式执行器管理） |
+| 自动化测试 | `internal/transport/httpapi/runner_test.go` | 端到端覆盖模板定制恢复、只读拦截、Bugfix TDD 自修复、白名单拦截、远端 Worker 认领、受保护分支、时间窗口与隐藏开关 |
 
 ## 3. 验证结果
 

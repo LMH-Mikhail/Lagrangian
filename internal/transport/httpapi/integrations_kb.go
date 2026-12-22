@@ -9,7 +9,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/core"
 )
 
-func (s *Server) registerPhase2Routes() {
+func (s *Server) registerIntegrationKBRoutes() {
 	// External integration connections (GitLab / Jira)
 	s.mux.HandleFunc("GET /api/v1/integrations/connections", s.auth(s.handleListConnections))
 	s.mux.HandleFunc("POST /api/v1/integrations/connections", s.auth(s.handleCreateConnection))

@@ -14,7 +14,7 @@
 - `knowledge_bases`：通用多知识库注册表（`source_type` 为 `local_dir` 或 `remote_git`，包含 `mirror_dir`、`last_commit_sha`、`last_synced_at`、`last_error`）。
 - `knowledge_docs` + `knowledge_fts`（FTS5 虚拟表）：文档元数据（含内容 SHA-256 与体积）与全文检索倒排索引（使用 `unicode61` 分词器）。
 
-### `internal/domain/phase2.go` & `internal/domain/models.go`
+### `internal/domain/integrations_kb.go` & `internal/domain/models.go`
 - 定义 `IntegrationConnection`、`RemoteLink`、`IssueFollowup`、`KnowledgeBase`、`KnowledgeDoc`、`KnowledgeDocContent`、`KnowledgeSearchHit`。
 - 所有包含 `SecretRef` 的结构体字段均标记 `json:"-"`，接口仅返回布尔标志 `has_secret`，确保凭据键名和密文不会泄露到前端。
 - `TaskDetail` 扩展 `RemoteLinks []RemoteLink`。
@@ -63,7 +63,7 @@
   - `safeJoin` 严格校验路径边界，拦截 `../` 目录穿越；
   - `WriteDoc` 仅允许非只读的 `local_dir` 知识库写入，写入后即时返回索引记录用于单文档增量更新 FTS5。
 
-### `internal/storage/phase2.go`
+### `internal/storage/integrations_kb.go`
 - **`ReplaceKnowledgeDocs`**：在单个事务内原子替换某知识库的 `knowledge_docs` 与 `knowledge_fts` 记录。
 - **`UpsertKnowledgeDoc`**：单文档保存后原子更新元数据与 FTS5 条目。
 - **`SearchKnowledge`**：优先执行 `knowledge_fts MATCH ?` 并调用 `snippet(...)` 生成上下文摘要；针对中文/CJK 无空格连续短语自动触发 `LIKE` 子串补检，确保中英文关键词均可稳定命中。
@@ -72,15 +72,15 @@
 
 ## 4. 业务编排与 REST API 路由
 
-### `internal/core/phase2.go` & `internal/core/service.go`
+### `internal/core/integrations_kb.go` & `internal/core/service.go`
 - 连接创建/更新时将 `Secret` 写入平台安全存储（macOS Keychain / Linux AES-256-GCM 加密文件），删除连接或知识库时同步清理对应凭据与 `kb-mirrors/<id>` 目录。
 - `JiraSearchIssues` 将远端实时查询结果与本地 `issue_followups` 按 `issue_key` 合并返回。
 - `livePhase2Statuses` 将已配置的真实 GitLab/Jira 连接和知识库动态注入 `GET /api/v1/components` 与 `GET /api/v1/system/orbit`（Ring 2 展示任务关联的远端工单/MR，Ring 3 展示各外部连接与知识库实时健康态）。
 
-### `internal/transport/httpapi/phase2.go`
+### `internal/transport/httpapi/integrations_kb.go`
 全部挂载在 Bearer Token 鉴权中间件 `s.auth(...)` 下：
 - 外部连接：`GET/POST /api/v1/integrations/connections`、`PATCH/DELETE /api/v1/integrations/connections/{id}`、`POST /api/v1/integrations/connections/{id}/test`
-- 远端实时查询：`GET /api/v1/integrations/connections/{id}/gitlab/{projects|mrs|commits}`、`GET /api/v1/integrations/connections/{id}/jira/issues`
+- 远端实时查询：`GET /api/v1/integrations/connections/{id}/codehost/{projects|branches|mrs|commits}`、`GET /api/v1/integrations/connections/{id}/jira/issues`
 - 本地跟踪与关联：`GET/PUT /api/v1/integrations/followups`、`POST/DELETE /api/v1/tasks/{id}/remote-links[/{lid}]`
 - 知识库与检索：`GET/POST/DELETE /api/v1/knowledge/bases[/{id}]`、`POST /api/v1/knowledge/bases/{id}/sync`、`GET /api/v1/knowledge/bases/{id}/docs`、`GET/PUT /api/v1/knowledge/bases/{id}/doc`、`GET /api/v1/knowledge/search`
 
@@ -99,6 +99,6 @@
 
 ## 6. 自动化测试覆盖
 
-### `internal/transport/httpapi/phase2_test.go`
+### `internal/transport/httpapi/integrations_kb_test.go`
 - `TestPhase2GitLabJiraAndRemoteLinks`：使用 `httptest.NewServer` 仿真 GitLab REST v4 与 Jira REST v2，端到端验证连接凭据零明文落盘、连通性检测、已删分支 MR 提交回退查询、Jira JQL 构造与本地搁置状态合并、任务关联远端工单/MR 与星轨快照反射。
 - `TestPhase2KnowledgeBasesLocalRemoteGitAndFTS5Search`：端到端验证本地目录知识库索引、在线编辑与实时索引更新、路径穿越（`../`）拦截、真实本地 Git 仓库作为 `remote_git` 镜像克隆/增量拉取同步、只读写入拦截、跨知识库中英文 FTS5 全文检索。

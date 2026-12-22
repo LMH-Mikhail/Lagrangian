@@ -11,7 +11,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/transport/mcp"
 )
 
-func (s *Server) registerPhase3Routes() {
+func (s *Server) registerAgentMCPRoutes() {
 	// Workstations management, per-node sources & sync
 	s.mux.HandleFunc("POST /api/v1/workstations", s.auth(s.handleCreateWorkstation))
 	s.mux.HandleFunc("POST /api/v1/workstations/sync", s.auth(s.handleWorkstationSync))

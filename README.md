@@ -349,13 +349,13 @@ make build-windows
 
 ---
 
-## 分阶段进度与代码导读
+## 模块演进与代码导读
 
-| 阶段 | 核心范围 | 状态 | 代码导读 |
+| 模块 | 核心范围 | 状态 | 代码导读 |
 |---|---|---|---|
-| **Phase 1** | 工程骨架、Linux/macOS/Windows 路径与凭据抽象、Setup Wizard、组件注册表、核心任务台账（进展/附件/多分支/提交/Rebase 归并）、Vue 3 轨道总览与台账界面、Linux `systemd`/Dockerfile 模板 | 已完成 | [phase-1-core.md](docs/walkthroughs/phase-1-core.md) |
-| **Phase 2** | GitLab / GitHub / Jira 可插拔组件（工单搁置/验收、远端分支与已删分支 MR 提交筛选、任务外链关联）、通用多知识库（本地目录 + 远端 Git `GIT_ASKPASS` 镜像 + Confluence Wiki + SQLite FTS5 全文检索） | 已完成 | [phase-2-integrations-kb.md](docs/walkthroughs/phase-2-integrations-kb.md) |
-| **Phase 3** | 跨平台工作节点代理 `lagrangian-agent`（macOS/Windows/Linux）、多源 Agent 对话同步（Codex / Antigravity 脱敏索引与结构化证据）、通用跨主机 MCP 网关（Streamable HTTP/SSE + `lagrangian-mcp` stdio） | 已完成 | [phase-3-agent-mcp.md](docs/walkthroughs/phase-3-agent-mcp.md) |
-| **Phase 4** | 统一多 LLM 路由、可配置报告引擎与事实核验、多 IM 机器人编排与 Outbox、全 9 大模块「对话即操作」与两阶段高风险操作确认 | 已完成 | [phase-4-llm-reports-bots.md](docs/walkthroughs/phase-4-llm-reports-bots.md) |
-| **Phase 4.5** | 自主执行引擎 V2（Worktree 隔离、可视化 DAG 编排、步骤级环境锁、CPU 活跃感知静默看门狗、主备切换与断点重试、逐节点会话隔离、产物暂存、实时干预、契约四模式调度、外部编排回流与双向机器人反馈）、自动关联/语义归类与实时全景态 | 已完成 | [phase-4.5-autonomous-runner.md](docs/walkthroughs/phase-4.5-autonomous-runner.md) |
-| **Phase 5** | Wails 跨平台桌面轻壳（本机/远端常驻节点切换）与多平台发行包 | 计划中 | — |
+| **任务台账与星轨内核** | 工程骨架、Linux/macOS/Windows 路径与凭据抽象、Setup Wizard、组件注册表、核心任务台账（进展/附件/多分支/提交/Rebase 归并）、Vue 3 轨道总览与台账界面、Linux `systemd`/Dockerfile 模板 | 已完成 | [core-ledger.md](docs/walkthroughs/core-ledger.md) |
+| **外部集成与多知识库** | GitLab / GitHub / Jira 可插拔组件（工单搁置/验收、远端分支与已删分支 MR 提交筛选、任务外链关联）、通用多知识库（本地目录 + 远端 Git `GIT_ASKPASS` 镜像 + Confluence Wiki + SQLite FTS5 全文检索） | 已完成 | [integrations-kb.md](docs/walkthroughs/integrations-kb.md) |
+| **跨机节点与 MCP 网关** | 跨平台工作节点代理 `lagrangian-agent`（macOS/Windows/Linux）、多源 Agent 对话同步（Codex / Antigravity 脱敏索引与结构化证据）、通用跨主机 MCP 网关（Streamable HTTP/SSE + `lagrangian-mcp` stdio） | 已完成 | [agent-mcp.md](docs/walkthroughs/agent-mcp.md) |
+| **多 LLM 路由、报告与机器人** | 统一多 LLM 路由、可配置报告引擎与事实核验、多 IM 机器人编排与 Outbox、全 9 大模块「对话即操作」与两阶段高风险操作确认 | 已完成 | [llm-reports-bots.md](docs/walkthroughs/llm-reports-bots.md) |
+| **自主执行引擎与自动化治理** | 自主执行引擎 V2（Worktree 隔离、可视化 DAG 编排、步骤级环境锁、CPU 活跃感知静默看门狗、主备切换与断点重试、逐节点会话隔离、产物暂存、实时干预、契约四模式调度、外部编排回流与双向机器人反馈）、自动关联/语义归类与实时全景态 | 已完成 | [autonomous-runner.md](docs/walkthroughs/autonomous-runner.md) |
+| **桌面轻壳与发行包** | Wails 跨平台桌面轻壳（本机/远端常驻节点切换）与多平台发行包 | 计划中 | — |

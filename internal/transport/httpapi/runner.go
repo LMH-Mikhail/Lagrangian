@@ -14,7 +14,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
 )
 
-func (s *Server) registerPhase45Routes() {
+func (s *Server) registerRunnerRoutes() {
 	// Workflow Templates (KB-synced SSOT + customizable built-ins + custom user templates)
 	s.mux.HandleFunc("GET /api/v1/runner/templates", s.auth(s.handleListWorkflowTemplates))
 	s.mux.HandleFunc("POST /api/v1/runner/templates", s.auth(s.handleCreateWorkflowTemplate))

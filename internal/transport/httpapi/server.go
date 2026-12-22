@@ -93,17 +93,17 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/tasks/{id}/commits/{cid}", s.auth(s.handleUnbindCommit))
 	s.mux.HandleFunc("POST /api/v1/tasks/{id}/commits/reconcile", s.auth(s.handleReconcileRebases))
 
-	// Phase 2: External integrations (GitLab/Jira) & generic multi-knowledge-base
-	s.registerPhase2Routes()
+	// External integrations (CodeHost / IssueTracker / Wiki) & generic multi-knowledge-base
+	s.registerIntegrationKBRoutes()
 
-	// Phase 3: Multi-Agent conversation sync, workstations & universal MCP gateway
-	s.registerPhase3Routes()
+	// Multi-Agent conversation sync, workstations & universal MCP gateway
+	s.registerAgentMCPRoutes()
 
-	// Phase 4: Unified Multi-LLM Router, Report Engine & Multi-Bot WeCom + Outbox
-	s.registerPhase4Routes()
+	// Unified Multi-LLM Router, Report Engine & Multi-Bot + Outbox
+	s.registerLLMReportBotRoutes()
 
-	// Phase 4.5: 7x24 Autonomous Task Runner & Customizable Workflow Templates
-	s.registerPhase45Routes()
+	// 7x24 Autonomous Task Runner & Customizable Workflow Templates
+	s.registerRunnerRoutes()
 
 	// Workspace Git Repository Catalog & Branch Management
 	s.registerRepoRoutes()

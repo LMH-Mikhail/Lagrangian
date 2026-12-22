@@ -9,7 +9,7 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
-func (s *Server) registerPhase4Routes() {
+func (s *Server) registerLLMReportBotRoutes() {
 	// Unified Multi-LLM Router
 	s.mux.HandleFunc("GET /api/v1/llm/profiles", s.auth(s.handleListLLMProfiles))
 	s.mux.HandleFunc("POST /api/v1/llm/profiles", s.auth(s.handleCreateLLMProfile))
