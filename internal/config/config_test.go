@@ -153,3 +153,49 @@ workflow:
 		t.Fatalf("unexpected custom paused statuses: %+v", customLoaded.Workflow.TaskStatuses)
 	}
 }
+
+func TestAutoTriageNewTaskPolicyNormalization(t *testing.T) {
+	home := t.TempDir()
+	layout, err := paths.Resolve(home)
+	if err != nil {
+		t.Fatalf("paths.Resolve: %v", err)
+	}
+
+	// 1. Default policy is notify_confirm and AutoCreateDeliverableTask is false
+	def := Default(layout)
+	if def.AutoTriage.EffectiveNewTaskPolicy() != "notify_confirm" || def.AutoTriage.AutoCreateDeliverableTask {
+		t.Fatalf("unexpected default AutoTriage policy: %+v", def.AutoTriage)
+	}
+
+	// 2. Legacy YAML with auto_create_deliverable_task=true and no new_task_policy migrates to notify_confirm
+	legacyPath := filepath.Join(home, "legacy_triage.yaml")
+	if err := os.WriteFile(legacyPath, []byte("version: 1\nauto_triage:\n  enabled: true\n  auto_create_deliverable_task: true\n"), 0o600); err != nil {
+		t.Fatalf("write legacy yaml: %v", err)
+	}
+	loaded, _, err := Load(legacyPath, layout)
+	if err != nil {
+		t.Fatalf("Load legacy: %v", err)
+	}
+	if loaded.AutoTriage.EffectiveNewTaskPolicy() != "notify_confirm" || loaded.AutoTriage.AutoCreateDeliverableTask {
+		t.Fatalf("expected legacy config normalized to notify_confirm, got %+v", loaded.AutoTriage)
+	}
+
+	// 3. Explicit auto and off policies are preserved and sync AutoCreateDeliverableTask
+	loaded.AutoTriage.NewTaskPolicy = "auto"
+	if err := Save(legacyPath, loaded, layout); err != nil {
+		t.Fatalf("Save auto: %v", err)
+	}
+	reloadedAuto, _, err := Load(legacyPath, layout)
+	if err != nil || reloadedAuto.AutoTriage.EffectiveNewTaskPolicy() != "auto" || !reloadedAuto.AutoTriage.AutoCreateDeliverableTask {
+		t.Fatalf("expected auto policy preserved, got %+v err=%v", reloadedAuto.AutoTriage, err)
+	}
+
+	reloadedAuto.AutoTriage.NewTaskPolicy = "off"
+	if err := Save(legacyPath, reloadedAuto, layout); err != nil {
+		t.Fatalf("Save off: %v", err)
+	}
+	reloadedOff, _, err := Load(legacyPath, layout)
+	if err != nil || reloadedOff.AutoTriage.EffectiveNewTaskPolicy() != "off" || reloadedOff.AutoTriage.AutoCreateDeliverableTask {
+		t.Fatalf("expected off policy preserved, got %+v err=%v", reloadedOff.AutoTriage, err)
+	}
+}

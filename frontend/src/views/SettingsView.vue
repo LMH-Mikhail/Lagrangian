@@ -247,13 +247,16 @@ function cloneConfig(cfg: AppConfig): AppConfig {
     copy.auto_triage = {
       enabled: true,
       debounce_minutes: 15,
-      auto_create_deliverable_task: true,
+      auto_create_deliverable_task: false,
+      new_task_policy: 'notify_confirm',
       support_bucket_enabled: true,
       support_bucket_title: 'Support & Triage',
       auto_ignore_noise: true,
       auto_update_task_status: true,
       llm_route: 'digest',
     }
+  } else if (!copy.auto_triage.new_task_policy) {
+    copy.auto_triage.new_task_policy = copy.auto_triage.auto_create_deliverable_task ? 'auto' : 'notify_confirm'
   }
   if (!copy.workflow_template_sync) {
     copy.workflow_template_sync = {
@@ -2089,15 +2092,6 @@ async function copySnippet(text: string, label: string) {
             </label>
             <label class="row" style="gap: 8px; cursor: pointer">
               <input
-                v-model="draft.auto_triage.auto_create_deliverable_task"
-                type="checkbox"
-                style="width: auto"
-                :disabled="!draft.auto_triage.enabled"
-              />
-              <span>有代码/工单/MR 交付的新事项自动新建主任务</span>
-            </label>
-            <label class="row" style="gap: 8px; cursor: pointer">
-              <input
                 v-model="draft.auto_triage.auto_ignore_noise"
                 type="checkbox"
                 style="width: auto"
@@ -2116,6 +2110,18 @@ async function copySnippet(text: string, label: string) {
             </label>
           </div>
           <div class="row" style="gap: 16px; flex-wrap: wrap; align-items: flex-end">
+            <label class="field" style="min-width: 240px">
+              <span>发现疑似新事项时</span>
+              <select
+                v-model="draft.auto_triage.new_task_policy"
+                :disabled="!draft.auto_triage.enabled"
+                @change="draft.auto_triage.auto_create_deliverable_task = draft.auto_triage.new_task_policy === 'auto'"
+              >
+                <option value="notify_confirm">先通过机器人通知确认后再建任务（推荐）</option>
+                <option value="auto">直接自动新建主任务</option>
+                <option value="off">仅自动关联已有任务（不新建也不通知）</option>
+              </select>
+            </label>
             <label class="field" style="width: 170px">
               <span>语义层防抖间隔（分钟）</span>
               <input

@@ -486,6 +486,20 @@ type deleteWorkstationSourcePayload struct {
 	Name          string `json:"name"`
 }
 
+type autoTriageCreateTaskPayload struct {
+	CandidateID       string                 `json:"candidate_id"`
+	SourceKind        string                 `json:"source_kind"` // "thread" | "mr" | "branch"
+	Title             string                 `json:"title"`
+	ProductLine       string                 `json:"product_line,omitempty"`
+	Reason            string                 `json:"reason,omitempty"`
+	ThreadID          string                 `json:"thread_id,omitempty"`
+	ThreadTitle       string                 `json:"thread_title,omitempty"`
+	ThreadSource      string                 `json:"thread_source,omitempty"`
+	ThreadFingerprint string                 `json:"thread_fingerprint,omitempty"`
+	MR                *orphanMRCandidate     `json:"mr,omitempty"`
+	Branch            *orphanBranchCandidate `json:"branch,omitempty"`
+}
+
 // stageBotPendingAction 将高风险写操作的参数载荷与 Markdown 预览持久化为待确认记录（状态 pending，分配短码 C#）。
 // 调用方应将 formatPendingActionPreview 返回给模型，等待用户二次确认后再执行。
 func (s *Service) stageBotPendingAction(
@@ -620,12 +634,77 @@ func (s *Service) CancelBotPendingAction(ctx context.Context, b domain.BotInstan
 	if err != nil {
 		return act, "", err
 	}
+	if act.ActionType == "auto_triage_create_task" {
+		var p autoTriageCreateTaskPayload
+		if json.Unmarshal([]byte(act.PayloadJSON), &p) == nil {
+			if p.SourceKind == "thread" && strings.TrimSpace(p.ThreadID) != "" {
+				lockTrue := true
+				_ = store.UpdateAgentThreadTriage(ctx, p.ThreadID, "ignored", p.ThreadFingerprint, &lockTrue)
+			}
+			if cid := strings.TrimSpace(p.CandidateID); cid != "" {
+				s.markAutoLinkSettled("triage_ignore:" + cid)
+			}
+		}
+		return resolved, fmt.Sprintf("已取消待确认操作 **`%s`**（%s），该线索已标记忽略不再重复提醒。", resolved.ShortCode, resolved.TargetSummary), nil
+	}
 	return resolved, fmt.Sprintf("已取消待确认操作 **`%s`**（%s）。", resolved.ShortCode, resolved.TargetSummary), nil
 }
 
 // executeConfirmedBotAction 按 ActionType 反序列化持久化载荷并调用对应的领域写方法完成真正落地。
 func (s *Service) executeConfirmedBotAction(ctx context.Context, act domain.BotPendingAction) (string, error) {
 	switch act.ActionType {
+	case "auto_triage_create_task":
+		var p autoTriageCreateTaskPayload
+		if err := json.Unmarshal([]byte(act.PayloadJSON), &p); err != nil {
+			return "", fmt.Errorf("解析待确认载荷失败: %w", err)
+		}
+		store, _, err := s.requireStore()
+		if err != nil {
+			return "", err
+		}
+		openTasks, _ := store.ListTasks(ctx, storage.TaskFilter{IncludeArchived: false})
+		taskByID := make(map[string]domain.Task, len(openTasks))
+		for _, tk := range openTasks {
+			taskByID[tk.ID] = tk
+		}
+		tid, created, cerr := s.findOrCreateAutoTask(ctx, store, p.Title, p.ProductLine, &openTasks, taskByID)
+		if cerr != nil {
+			return "", fmt.Errorf("创建任务失败: %w", cerr)
+		}
+		var attachedNotes []string
+		switch p.SourceKind {
+		case "thread":
+			if strings.TrimSpace(p.ThreadID) != "" {
+				if err := store.LinkTaskAgentThread(ctx, tid, p.ThreadID); err == nil {
+					_ = store.UpdateAgentThreadTriage(ctx, p.ThreadID, "linked", p.ThreadFingerprint, nil)
+					attachedNotes = append(attachedNotes, fmt.Sprintf("已挂载对话「%s」", nonEmpty(p.ThreadTitle, p.ThreadID)))
+				}
+			}
+		case "mr":
+			if p.MR != nil {
+				s.attachOrphanMRToTask(ctx, store, tid, *p.MR)
+				attachedNotes = append(attachedNotes, fmt.Sprintf("已挂载 MR `%s`", p.MR.MRKey))
+				_, _ = s.autoLinkTask(ctx, tid, true)
+			}
+		case "branch":
+			if p.Branch != nil {
+				if s.attachOrphanBranchToTask(ctx, store, tid, *p.Branch) {
+					attachedNotes = append(attachedNotes, fmt.Sprintf("已绑定分支 `%s@%s`", p.Branch.RepoName, p.Branch.BranchName))
+				}
+				_, _ = s.autoLinkTask(ctx, tid, true)
+			}
+		}
+		_, _ = s.SyncTaskDeterministicSubtasks(ctx, tid)
+		verb := "已创建主任务"
+		if !created {
+			verb = "已复用同名活跃任务"
+		}
+		extra := ""
+		if len(attachedNotes) > 0 {
+			extra = "，" + strings.Join(attachedNotes, "、")
+		}
+		return fmt.Sprintf("已确认执行 **`%s`**：%s **%s**（`%s`）%s。", act.ShortCode, verb, p.Title, tid, extra), nil
+
 	case "auto_enqueue_issue":
 		var p autoEnqueueIssuePayload
 		if err := json.Unmarshal([]byte(act.PayloadJSON), &p); err != nil {

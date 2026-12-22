@@ -134,6 +134,7 @@ type AutoTriageConfig struct {
 	Enabled                   bool   `yaml:"enabled" json:"enabled"`
 	DebounceMinutes           int    `yaml:"debounce_minutes" json:"debounce_minutes"`
 	AutoCreateDeliverableTask bool   `yaml:"auto_create_deliverable_task" json:"auto_create_deliverable_task"`
+	NewTaskPolicy             string `yaml:"new_task_policy,omitempty" json:"new_task_policy,omitempty"` // "notify_confirm" | "auto" | "off"
 	SupportBucketEnabled      bool   `yaml:"support_bucket_enabled" json:"support_bucket_enabled"`
 	SupportBucketTaskID       string `yaml:"support_bucket_task_id,omitempty" json:"support_bucket_task_id,omitempty"`
 	SupportBucketTitle        string `yaml:"support_bucket_title,omitempty" json:"support_bucket_title,omitempty"`
@@ -142,17 +143,35 @@ type AutoTriageConfig struct {
 	LLMRoute                  string `yaml:"llm_route,omitempty" json:"llm_route,omitempty"`
 }
 
-// DefaultAutoTriageConfig 返回中性的默认活动归类与防抖刷新策略。
+// DefaultAutoTriageConfig 返回中性的默认活动归类与防抖刷新策略（新事项默认走机器人通知确认，不直接自动建任务）。
 func DefaultAutoTriageConfig() AutoTriageConfig {
 	return AutoTriageConfig{
 		Enabled:                   true,
 		DebounceMinutes:           15,
-		AutoCreateDeliverableTask: true,
+		AutoCreateDeliverableTask: false,
+		NewTaskPolicy:             "notify_confirm",
 		SupportBucketEnabled:      true,
 		SupportBucketTitle:        "Support & Triage",
 		AutoIgnoreNoise:           true,
 		AutoUpdateTaskStatus:      true,
 		LLMRoute:                  "digest",
+	}
+}
+
+// EffectiveNewTaskPolicy 返回归一化后的新事项建任务策略："notify_confirm"（默认）、"auto" 或 "off"。
+func (a AutoTriageConfig) EffectiveNewTaskPolicy() string {
+	switch strings.ToLower(strings.TrimSpace(a.NewTaskPolicy)) {
+	case "auto":
+		return "auto"
+	case "off":
+		return "off"
+	case "notify_confirm":
+		return "notify_confirm"
+	default:
+		if a.AutoCreateDeliverableTask {
+			return "auto"
+		}
+		return "notify_confirm"
 	}
 }
 
@@ -162,6 +181,20 @@ func (a *AutoTriageConfig) normalize() {
 	}
 	if a.DebounceMinutes > 1440 {
 		a.DebounceMinutes = 1440
+	}
+	switch strings.ToLower(strings.TrimSpace(a.NewTaskPolicy)) {
+	case "auto":
+		a.NewTaskPolicy = "auto"
+		a.AutoCreateDeliverableTask = true
+	case "off":
+		a.NewTaskPolicy = "off"
+		a.AutoCreateDeliverableTask = false
+	case "notify_confirm":
+		a.NewTaskPolicy = "notify_confirm"
+		a.AutoCreateDeliverableTask = false
+	default:
+		a.NewTaskPolicy = "notify_confirm"
+		a.AutoCreateDeliverableTask = false
 	}
 	a.SupportBucketTaskID = strings.TrimSpace(a.SupportBucketTaskID)
 	a.SupportBucketTitle = strings.TrimSpace(a.SupportBucketTitle)

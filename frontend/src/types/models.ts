@@ -175,6 +175,7 @@ export interface AutoTriageConfig {
   enabled: boolean
   debounce_minutes: number
   auto_create_deliverable_task: boolean
+  new_task_policy?: 'notify_confirm' | 'auto' | 'off' | string
   support_bucket_enabled: boolean
   support_bucket_task_id?: string
   support_bucket_title?: string

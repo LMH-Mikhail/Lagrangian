@@ -20,6 +20,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/lagrangian-dev/lagrangian/internal/components"
+	"github.com/lagrangian-dev/lagrangian/internal/config"
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 	"github.com/lagrangian-dev/lagrangian/internal/platform/textutil"
 	"github.com/lagrangian-dev/lagrangian/internal/storage"
@@ -39,6 +40,7 @@ type AutoTriageCycleResult struct {
 	BranchesLinked          int      `json:"branches_linked"`
 	ExternalRunsLinked      int      `json:"external_runs_linked"`
 	TasksCreated            int      `json:"tasks_created"`
+	TaskSuggestionsSent     int      `json:"task_suggestions_sent"`
 	SupportItemsRouted      int      `json:"support_items_routed"`
 	NoiseIgnored            int      `json:"noise_ignored"`
 	TasksRefreshed          int      `json:"tasks_refreshed"`
@@ -295,6 +297,7 @@ func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriag
 			ensureSupportTask := func() (string, error) {
 				return s.resolveOrCreateSupportBucketTask(ctx, store, &activeTasks, taskByID)
 			}
+			newTaskPolicy := cfg.AutoTriage.EffectiveNewTaskPolicy()
 
 			for _, dec := range decisions {
 				cid := strings.TrimSpace(dec.CandidateID)
@@ -327,22 +330,42 @@ func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriag
 							res.ThreadsLinked++
 						}
 					case "create_deliverable":
-						if !cfg.AutoTriage.AutoCreateDeliverableTask {
-							continue
-						}
 						title := strings.TrimSpace(dec.NewTaskTitle)
 						if title == "" {
 							title = truncateRunes(th.Title, 80)
 						}
-						tid, created, cerr := s.findOrCreateAutoTask(ctx, store, title, dec.NewProductLine, &activeTasks, taskByID)
-						if cerr == nil && tid != "" {
-							if created {
-								res.TasksCreated++
+						switch newTaskPolicy {
+						case "auto":
+							tid, created, cerr := s.findOrCreateAutoTask(ctx, store, title, dec.NewProductLine, &activeTasks, taskByID)
+							if cerr == nil && tid != "" {
+								if created {
+									res.TasksCreated++
+								}
+								if err := store.LinkTaskAgentThread(ctx, tid, th.ID); err == nil {
+									_ = store.UpdateAgentThreadTriage(ctx, th.ID, "linked", fp, nil)
+									res.ThreadsLinked++
+									affectedTaskIDs[tid] = true
+								}
 							}
-							if err := store.LinkTaskAgentThread(ctx, tid, th.ID); err == nil {
-								_ = store.UpdateAgentThreadTriage(ctx, th.ID, "linked", fp, nil)
-								res.ThreadsLinked++
-								affectedTaskIDs[tid] = true
+						case "notify_confirm":
+							staged, serr := s.stageAutoTriageCreateTaskConfirmation(ctx, store, cfg, autoTriageCreateTaskPayload{
+								CandidateID:       cid,
+								SourceKind:        "thread",
+								Title:             title,
+								ProductLine:       strings.TrimSpace(dec.NewProductLine),
+								Reason:            strings.TrimSpace(dec.Reason),
+								ThreadID:          th.ID,
+								ThreadTitle:       strings.TrimSpace(th.Title),
+								ThreadSource:      strings.TrimSpace(th.Source),
+								ThreadFingerprint: fp,
+							})
+							if serr != nil {
+								res.Warnings = append(res.Warnings, fmt.Sprintf("新建任务建议通知失败（%s）: %v", title, serr))
+							} else {
+								if staged {
+									res.TaskSuggestionsSent++
+								}
+								_ = store.UpdateAgentThreadTriage(ctx, th.ID, "pending_confirm", fp, nil)
 							}
 						}
 					case "route_support_bucket":
@@ -409,16 +432,32 @@ func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriag
 							res.NoiseIgnored++
 							continue
 						}
-						if cfg.AutoTriage.AutoCreateDeliverableTask {
-							title := strings.TrimSpace(dec.NewTaskTitle)
-							if title == "" {
-								title = truncateRunes(mr.Title, 80)
-							}
+						title := strings.TrimSpace(dec.NewTaskTitle)
+						if title == "" {
+							title = truncateRunes(mr.Title, 80)
+						}
+						switch newTaskPolicy {
+						case "auto":
 							if tid, created, cerr := s.findOrCreateAutoTask(ctx, store, title, dec.NewProductLine, &activeTasks, taskByID); cerr == nil && tid != "" {
 								if created {
 									res.TasksCreated++
 								}
 								targetIDs = append(targetIDs, tid)
+							}
+						case "notify_confirm":
+							mrCopy := mr
+							staged, serr := s.stageAutoTriageCreateTaskConfirmation(ctx, store, cfg, autoTriageCreateTaskPayload{
+								CandidateID: cid,
+								SourceKind:  "mr",
+								Title:       title,
+								ProductLine: strings.TrimSpace(dec.NewProductLine),
+								Reason:      strings.TrimSpace(dec.Reason),
+								MR:          &mrCopy,
+							})
+							if serr != nil {
+								res.Warnings = append(res.Warnings, fmt.Sprintf("新建任务建议通知失败（%s）: %v", title, serr))
+							} else if staged {
+								res.TaskSuggestionsSent++
 							}
 						}
 					}
@@ -450,16 +489,32 @@ func (s *Service) RunAutoTriageCycle(ctx context.Context, force bool) (AutoTriag
 							}
 						}
 					case "create_deliverable":
-						if cfg.AutoTriage.AutoCreateDeliverableTask {
-							title := strings.TrimSpace(dec.NewTaskTitle)
-							if title == "" {
-								title = truncateRunes(nonEmpty(br.CommitSubject, br.RepoName+":"+br.BranchName), 80)
-							}
+						title := strings.TrimSpace(dec.NewTaskTitle)
+						if title == "" {
+							title = truncateRunes(nonEmpty(br.CommitSubject, br.RepoName+":"+br.BranchName), 80)
+						}
+						switch newTaskPolicy {
+						case "auto":
 							if tid, created, cerr := s.findOrCreateAutoTask(ctx, store, title, dec.NewProductLine, &activeTasks, taskByID); cerr == nil && tid != "" {
 								if created {
 									res.TasksCreated++
 								}
 								targetIDs = append(targetIDs, tid)
+							}
+						case "notify_confirm":
+							brCopy := br
+							staged, serr := s.stageAutoTriageCreateTaskConfirmation(ctx, store, cfg, autoTriageCreateTaskPayload{
+								CandidateID: cid,
+								SourceKind:  "branch",
+								Title:       title,
+								ProductLine: strings.TrimSpace(dec.NewProductLine),
+								Reason:      strings.TrimSpace(dec.Reason),
+								Branch:      &brCopy,
+							})
+							if serr != nil {
+								res.Warnings = append(res.Warnings, fmt.Sprintf("新建任务建议通知失败（%s）: %v", title, serr))
+							} else if staged {
+								res.TaskSuggestionsSent++
 							}
 						}
 					}
@@ -773,7 +828,8 @@ func (s *Service) collectOrphanCodeActivities(
 				if seenMR[candID] {
 					continue
 				}
-				if !force && s.isAutoLinkSettled("triage_ignore:"+candID, triageIgnoreCooldownTTL) {
+				if !force && (s.isAutoLinkSettled("triage_ignore:"+candID, triageIgnoreCooldownTTL) ||
+					s.isAutoLinkSettled("triage_notify:"+candID, 6*time.Hour)) {
 					continue
 				}
 				seenMR[candID] = true
@@ -860,7 +916,8 @@ func (s *Service) collectOrphanCodeActivities(
 							continue
 						}
 						candID := "branch:" + slugLow + "|" + brName
-						if !force && s.isAutoLinkSettled("triage_ignore:"+candID, triageIgnoreCooldownTTL) {
+						if !force && (s.isAutoLinkSettled("triage_ignore:"+candID, triageIgnoreCooldownTTL) ||
+							s.isAutoLinkSettled("triage_notify:"+candID, 6*time.Hour)) {
 							continue
 						}
 						localHits = append(localHits, orphanBranchCandidate{
@@ -1001,6 +1058,158 @@ func (s *Service) findOrCreateAutoTask(
 	*activeTasks = append(*activeTasks, created)
 	taskByID[created.ID] = created
 	return created.ID, true, nil
+}
+
+// stageAutoTriageCreateTaskConfirmation 在自动分诊判定某条未归属线索需要新增主任务时，
+// 持久化一条可确认/可取消的 BotPendingAction 并通过机器人主动推送，避免直接落库误建任务。
+func (s *Service) stageAutoTriageCreateTaskConfirmation(
+	ctx context.Context,
+	store *storage.Store,
+	cfg config.Config,
+	payload autoTriageCreateTaskPayload,
+) (bool, error) {
+	cid := strings.TrimSpace(payload.CandidateID)
+	if cid == "" {
+		return false, nil
+	}
+	if s.isAutoLinkSettled("triage_notify:"+cid, 6*time.Hour) {
+		return false, nil
+	}
+	bots, err := store.ListBotInstances(ctx)
+	if err != nil {
+		return false, err
+	}
+	notifyRole := strings.TrimSpace(cfg.Components.Runner.NotifyBotRole)
+	var targetBot *domain.BotInstance
+	for i := range bots {
+		b := bots[i]
+		if !b.Enabled || !canBotWriteTools(b) {
+			continue
+		}
+		if botHasAnyRole(b, "task_entry", "all") {
+			targetBot = &b
+			break
+		}
+		if notifyRole != "" && botHasAnyRole(b, notifyRole) && targetBot == nil {
+			targetBot = &b
+			continue
+		}
+		if targetBot == nil {
+			targetBot = &b
+		}
+	}
+	if targetBot == nil {
+		return false, nil
+	}
+
+	// 数据库级去重：同一线索若处于 pending、已确认、已取消或近 7 天内已过期，均不重复刷屏推送。
+	existing, _ := store.ListBotPendingActions(ctx, targetBot.ID, proactiveBotSenderKey, "", 100)
+	now := time.Now().UTC()
+	for _, pa := range existing {
+		if pa.ActionType != "auto_triage_create_task" {
+			continue
+		}
+		var prev autoTriageCreateTaskPayload
+		if json.Unmarshal([]byte(pa.PayloadJSON), &prev) != nil {
+			continue
+		}
+		if strings.TrimSpace(prev.CandidateID) != cid {
+			continue
+		}
+		switch pa.Status {
+		case "pending", "canceled", "confirmed":
+			return false, nil
+		case "expired":
+			if now.Sub(pa.CreatedAt) < 7*24*time.Hour {
+				return false, nil
+			}
+		}
+	}
+
+	payload.Title = truncateRunes(strings.TrimSpace(payload.Title), 100)
+	if payload.Title == "" {
+		payload.Title = cid
+	}
+	rawPayloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return false, err
+	}
+
+	sourceLabel := "未归属活动"
+	sourceDetail := cid
+	switch payload.SourceKind {
+	case "thread":
+		sourceLabel = "AI 对话"
+		if payload.ThreadSource != "" {
+			sourceDetail = fmt.Sprintf("[%s] %s", payload.ThreadSource, nonEmpty(payload.ThreadTitle, payload.ThreadID))
+		} else {
+			sourceDetail = nonEmpty(payload.ThreadTitle, payload.ThreadID)
+		}
+	case "mr":
+		sourceLabel = "代码合并请求（MR）"
+		if payload.MR != nil {
+			if strings.TrimSpace(payload.MR.WebURL) != "" {
+				sourceDetail = fmt.Sprintf("[%s](%s) %s", payload.MR.MRKey, payload.MR.WebURL, payload.MR.Title)
+			} else {
+				sourceDetail = fmt.Sprintf("`%s` %s", payload.MR.MRKey, payload.MR.Title)
+			}
+		}
+	case "branch":
+		sourceLabel = "代码分支"
+		if payload.Branch != nil {
+			sourceDetail = fmt.Sprintf("`%s@%s` %s", payload.Branch.RepoName, payload.Branch.BranchName, truncateRunes(payload.Branch.CommitSubject, 60))
+		}
+	}
+
+	summary := fmt.Sprintf("新建任务「%s」（来源：%s）", payload.Title, sourceLabel)
+	act, err := store.CreateBotPendingAction(ctx, domain.BotPendingAction{
+		BotID:         targetBot.ID,
+		SenderID:      proactiveBotSenderKey,
+		ActionType:    "auto_triage_create_task",
+		TargetSummary: summary,
+		PayloadJSON:   string(rawPayloadBytes),
+		PreviewMD:     summary,
+		Status:        "pending",
+		ExpiresAt:     now.Add(proactiveActionTTL),
+		CreatedAt:     now,
+	})
+	if err != nil {
+		return false, err
+	}
+
+	var b strings.Builder
+	b.WriteString("### 发现疑似新任务（待确认创建）\n\n")
+	b.WriteString(fmt.Sprintf("- **确认编号**：`%s`（24 小时内有效）\n", act.ShortCode))
+	b.WriteString(fmt.Sprintf("- **建议任务标题**：%s\n", payload.Title))
+	if payload.ProductLine != "" {
+		b.WriteString(fmt.Sprintf("- **建议产品线**：`%s`\n", payload.ProductLine))
+	}
+	b.WriteString(fmt.Sprintf("- **来源线索（%s）**：%s\n", sourceLabel, sourceDetail))
+	if payload.Reason != "" {
+		b.WriteString(fmt.Sprintf("- **判定理由**：%s\n", truncateRunes(payload.Reason, 180)))
+	}
+	b.WriteString(fmt.Sprintf(
+		"\n回复 **`确认 %s`** 自动新建任务并挂载该线索；回复 **`取消 %s`** 忽略并不再提醒；也可直接告诉我改名或挂载到指定已有任务。",
+		act.ShortCode, act.ShortCode,
+	))
+
+	dedupeKey := fmt.Sprintf("auto-triage:create-task:%s:%s", targetBot.ID, cid)
+	if _, qerr := s.EnqueueOutboxForBot(
+		ctx,
+		targetBot.ID,
+		"task_entry",
+		"",
+		fmt.Sprintf("疑似新任务待确认 · %s [%s]", truncateRunes(payload.Title, 32), act.ShortCode),
+		b.String(),
+		dedupeKey,
+	); qerr != nil {
+		return false, qerr
+	}
+	s.markAutoLinkSettled("triage_notify:" + cid)
+	go func() {
+		_, _ = s.FlushOutbox(context.Background())
+	}()
+	return true, nil
 }
 
 func (s *Service) resolveOrCreateSupportBucketTask(

@@ -256,6 +256,13 @@ func TestAutoTriageABCAndLiveSnapshotDebounce(t *testing.T) {
 		}`
 	})
 
+	// Explicitly enable auto policy for this test to verify legacy direct-create mode remains functional.
+	atAuto := svc.Config().AutoTriage
+	atAuto.NewTaskPolicy = "auto"
+	if _, err := svc.UpdateSystemConfig(SystemConfigPatch{AutoTriage: &atAuto}); err != nil {
+		t.Fatalf("UpdateSystemConfig auto: %v", err)
+	}
+
 	cycleRes, err := svc.RunAutoTriageCycle(ctx, false)
 	if err != nil {
 		t.Fatalf("RunAutoTriageCycle: %v", err)
@@ -654,5 +661,163 @@ func TestAutoTriageMergedMRDeletedBranchAndOrphanFeatureBranch(t *testing.T) {
 	}
 	if !foundBranchCommit {
 		t.Fatalf("expected commit def9876543210 backfilled from unbound feature branch, got %+v", detail.Commits)
+	}
+}
+
+func TestAutoTriageNotifyConfirmFlow(t *testing.T) {
+	ctx := context.Background()
+	svc := setupPhase1BotTestService(t)
+	store, _, err := svc.requireStore()
+	if err != nil {
+		t.Fatalf("requireStore: %v", err)
+	}
+
+	// Register an enabled writable bot to receive proactive new-task confirmations
+	enabledTrue := true
+	botInst, err := svc.CreateBotInstance(ctx, BotInstanceInput{
+		Name:    "TriageConfirmBot",
+		Driver:  "generic_webhook",
+		Roles:   []string{"task_entry"},
+		Enabled: &enabledTrue,
+		Options: map[string]string{
+			"webhook_url": "http://127.0.0.1:1/noop",
+			"tool_policy": "allow_write",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateBotInstance: %v", err)
+	}
+
+	now := time.Now().UTC()
+	ws := domain.WorkstationNode{
+		ID:              "ws-notify-1",
+		Name:            "NotifyMac",
+		Mode:            "local_direct",
+		OS:              "darwin",
+		Arch:            "arm64",
+		LastHeartbeatAt: now,
+		CreatedAt:       now,
+	}
+	if err := store.UpsertWorkstation(ctx, ws); err != nil {
+		t.Fatalf("UpsertWorkstation: %v", err)
+	}
+	seedThread := func(extID, title, summary string) domain.AgentThread {
+		th, _, _, err := store.UpsertAgentThreadWithEvidence(ctx, domain.AgentThread{
+			WorkstationID: ws.ID,
+			Source:        "codex",
+			ExternalID:    extID,
+			Title:         title,
+			Workspace:     "/tmp/repo",
+			Summary:       summary,
+			MessageCount:  2,
+			StartedAt:     now.Add(-time.Hour),
+			UpdatedAt:     now,
+			SyncedAt:      now,
+		}, nil, []domain.AgentMessage{
+			{ID: uuid.NewString(), Seq: 1, Role: "user", Content: title, OccurredAt: now.Add(-30 * time.Minute)},
+			{ID: uuid.NewString(), Seq: 2, Role: "assistant", Content: summary, OccurredAt: now},
+		})
+		if err != nil {
+			t.Fatalf("seedThread %s: %v", extID, err)
+		}
+		return th
+	}
+
+	thApprove := seedThread("notify-ext-1", "Beta3.0存储引擎重构", "已完成核心接口设计与初步分支提交")
+	thReject := seedThread("notify-ext-2", "临时脚本调研测试", "写了几个测试脚本验证参数")
+
+	setupMockDigestLLM(t, svc, func(prompt string) string {
+		if strings.Contains(prompt, "待归类的新增/活跃活动") {
+			resp := llmTriageResponse{
+				Decisions: []llmTriageDecision{
+					{CandidateID: "thread:" + thApprove.ID, Action: "create_deliverable", NewTaskTitle: "Beta3.0存储引擎重构", NewProductLine: "Beta", Reason: "存在独立代码重构交付"},
+					{CandidateID: "thread:" + thReject.ID, Action: "create_deliverable", NewTaskTitle: "临时脚本调研测试", Reason: "可能为独立脚本开发"},
+				},
+			}
+			b, _ := json.Marshal(resp)
+			return string(b)
+		}
+		return `{"summary":"ok","completed_items":[],"pending_items":[],"blockers":[],"next_actions":[]}`
+	})
+
+	// 1. Default policy (notify_confirm) must NOT auto-create tasks; it stages 2 pending actions & outbox messages.
+	res1, err := svc.RunAutoTriageCycle(ctx, false)
+	if err != nil {
+		t.Fatalf("RunAutoTriageCycle #1: %v", err)
+	}
+	if res1.TasksCreated != 0 || res1.TaskSuggestionsSent != 2 {
+		t.Fatalf("expected TasksCreated=0 TaskSuggestionsSent=2, got %+v", res1)
+	}
+	allTasks, _ := store.ListTasks(ctx, storage.TaskFilter{IncludeArchived: false})
+	if len(allTasks) != 0 {
+		t.Fatalf("expected zero auto-created tasks under notify_confirm, got %d", len(allTasks))
+	}
+
+	// Visible pending actions must include proactive items for any chatting user.
+	visible := listVisiblePendingActions(ctx, store, botInst.ID, "owner-user-1", 10)
+	if len(visible) != 2 {
+		t.Fatalf("expected 2 visible proactive pending actions, got %d", len(visible))
+	}
+	outbox, _ := store.ListOutboxMessages(ctx, "", 20)
+	if len(outbox) < 2 {
+		t.Fatalf("expected >=2 bot outbox notifications, got %d", len(outbox))
+	}
+
+	// 2. Re-running triage must NOT re-notify or duplicate pending actions.
+	res2, err := svc.RunAutoTriageCycle(ctx, true)
+	if err != nil {
+		t.Fatalf("RunAutoTriageCycle #2: %v", err)
+	}
+	if res2.TasksCreated != 0 || res2.TaskSuggestionsSent != 0 {
+		t.Fatalf("expected deduplicated second cycle (0 created, 0 sent), got %+v", res2)
+	}
+
+	// Identify codes for approve vs reject
+	var approveCode, rejectCode string
+	for _, pa := range visible {
+		if strings.Contains(pa.TargetSummary, "Beta3.0存储引擎重构") {
+			approveCode = pa.ShortCode
+		} else if strings.Contains(pa.TargetSummary, "临时脚本调研测试") {
+			rejectCode = pa.ShortCode
+		}
+	}
+	if approveCode == "" || rejectCode == "" {
+		t.Fatalf("failed to find confirm codes in %+v", visible)
+	}
+
+	// 3. Confirm approveCode -> creates task and attaches thread!
+	confirmedAct, confirmMD, err := svc.ConfirmBotPendingAction(ctx, botInst, "owner-user-1", approveCode)
+	if err != nil {
+		t.Fatalf("ConfirmBotPendingAction: %v", err)
+	}
+	if confirmedAct.Status != "confirmed" || !strings.Contains(confirmMD, "Beta3.0存储引擎重构") {
+		t.Fatalf("unexpected confirm outcome: act=%+v md=%s", confirmedAct, confirmMD)
+	}
+	tasksAfter, _ := store.ListTasks(ctx, storage.TaskFilter{IncludeArchived: false})
+	if len(tasksAfter) != 1 || tasksAfter[0].Title != "Beta3.0存储引擎重构" {
+		t.Fatalf("expected exactly 1 created task after confirm, got %+v", tasksAfter)
+	}
+	det, err := svc.GetTaskDetail(ctx, tasksAfter[0].ID)
+	if err != nil || len(det.AgentThreads) != 1 || det.AgentThreads[0].ID != thApprove.ID {
+		t.Fatalf("expected thread %s attached to created task, got %+v err=%v", thApprove.ID, det.AgentThreads, err)
+	}
+
+	// 4. Cancel rejectCode -> marks canceled AND marks thread ignored so it never re-notifies!
+	canceledAct, cancelMD, err := svc.CancelBotPendingAction(ctx, botInst, "owner-user-1", rejectCode)
+	if err != nil {
+		t.Fatalf("CancelBotPendingAction: %v", err)
+	}
+	if canceledAct.Status != "canceled" || !strings.Contains(cancelMD, "忽略") {
+		t.Fatalf("unexpected cancel outcome: act=%+v md=%s", canceledAct, cancelMD)
+	}
+	// Verify rejected thread is locked out of future ListThreadsForAutoTriage queries.
+	remainingThreads, err := store.ListThreadsForAutoTriage(ctx, now.AddDate(0, 0, -7), 20)
+	if err != nil {
+		t.Fatalf("ListThreadsForAutoTriage: %v", err)
+	}
+	for _, rt := range remainingThreads {
+		if rt.ID == thReject.ID {
+			t.Fatalf("expected rejected thread %s locked/excluded from future auto-triage, got %+v", thReject.ID, rt)
+		}
 	}
 }

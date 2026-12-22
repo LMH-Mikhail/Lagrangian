@@ -462,7 +462,7 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 	allowWrite := canBotWriteTools(b)
 	allowDecisionReply := !strings.EqualFold(strings.TrimSpace(b.Options["tool_policy"]), "read_only")
 	openDecisions, _ := store.ListAutoRunDecisions(ctx, "open", "", 20)
-	pendingActions, _ := store.ListBotPendingActions(ctx, b.ID, normalizeBotSenderKey(sender), "pending", 10)
+	pendingActions := listVisiblePendingActions(ctx, store, b.ID, sender, 10)
 	var pendingExternalRuns []domain.ExternalRun
 	if hasOrchestrator {
 		pendingExternalRuns, _ = s.ListExternalRunsNeedingFeedback(ctx, 10)
@@ -1486,10 +1486,7 @@ func (s *Service) executeBotTool(ctx context.Context, b domain.BotInstance, send
 		})
 
 	case "list_pending_actions":
-		acts, err := store.ListBotPendingActions(ctx, b.ID, normalizeBotSenderKey(sender), "pending", 20)
-		if err != nil {
-			return toolErrJSON(err)
-		}
+		acts := listVisiblePendingActions(ctx, store, b.ID, sender, 20)
 		return mustToolJSON(map[string]any{"count": len(acts), "pending_actions": acts})
 
 	case "confirm_pending_action":
@@ -1568,6 +1565,25 @@ func (s *Service) resolveBotInspectionFilter(ctx context.Context, b domain.BotIn
 		}
 	}
 	return out
+}
+
+func listVisiblePendingActions(ctx context.Context, store *storage.Store, botID, sender string, limit int) []domain.BotPendingAction {
+	senderKey := normalizeBotSenderKey(sender)
+	acts, _ := store.ListBotPendingActions(ctx, botID, senderKey, "pending", limit)
+	if senderKey != proactiveBotSenderKey {
+		if shared, err := store.ListBotPendingActions(ctx, botID, proactiveBotSenderKey, "pending", limit); err == nil && len(shared) > 0 {
+			seen := make(map[string]bool, len(acts))
+			for _, a := range acts {
+				seen[a.ID] = true
+			}
+			for _, a := range shared {
+				if !seen[a.ID] {
+					acts = append(acts, a)
+				}
+			}
+		}
+	}
+	return acts
 }
 
 func mustToolJSON(v any) string {
