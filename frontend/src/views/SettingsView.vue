@@ -2441,16 +2441,14 @@ async function copySnippet(text: string, label: string) {
       <!-- 2. Git & CodeHost Component Panel -->
       <div v-else-if="activeSection === 'code_host'" class="card sys-shell">
         <div class="sys-sticky-head">
-          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-            <h2 style="margin: 0">{{ currentMeta.title }}</h2>
-            <button class="primary" @click="showAddCodeHostModal = true">+ 添加平台连接</button>
-          </div>
+          <h2 style="margin: 0">{{ currentMeta.title }}</h2>
         </div>
 
         <div class="sys-tab-body">
           <div class="sys-group">
             <div class="sys-group-head">
               <strong>代码托管平台连接 ({{ gitlabConnections.length }})</strong>
+              <button class="primary" @click="showAddCodeHostModal = true">+ 添加平台连接</button>
             </div>
 
             <div v-if="gitlabConnections.length === 0" class="sys-empty">
