@@ -35,7 +35,6 @@ const emit = defineEmits<{
 
 const state = reactive(parseCronToSchedule(props.modelValue))
 const rawInput = ref(props.modelValue || '')
-const addHourPick = ref(18)
 
 const MODE_TABS: { key: ScheduleMode; label: string }[] = [
   ...(props.allowManual ? [{ key: 'manual' as const, label: '仅手动' }] : []),
@@ -99,16 +98,32 @@ function toggleWeekday(day: number) {
   emitFromState()
 }
 
-function addHourPoint() {
-  const h = Number(addHourPick.value)
-  if (!state.hours.includes(h)) {
-    state.hours = [...state.hours, h].sort((a, b) => a - b)
-    emitFromState()
-  }
+function formatTimeValue(h: number, m: number): string {
+  return `${pad2(h)}:${pad2(m)}`
 }
 
-function removeHourPoint(h: number) {
-  // 至少保留 1 个触发整点，防止小时字段为空
+function updateTimePoint(idx: number, raw: string) {
+  const m = raw.trim().match(/^(\d{1,2}):(\d{2})$/)
+  if (!m) return
+  const nextHour = Math.min(23, Math.max(0, Number.parseInt(m[1], 10)))
+  const nextMinute = Math.min(59, Math.max(0, Number.parseInt(m[2], 10)))
+  const nextHours = [...state.hours]
+  nextHours[idx] = nextHour
+  state.hours = Array.from(new Set(nextHours)).sort((a, b) => a - b)
+  state.minute = nextMinute
+  emitFromState()
+}
+
+function addTimePoint() {
+  const preferred = [9, 12, 18, 21, 10, 15, 20, ...ALL_HOURS]
+  const nextHour = preferred.find((h) => !state.hours.includes(h))
+  if (nextHour === undefined) return
+  state.hours = [...state.hours, nextHour].sort((a, b) => a - b)
+  emitFromState()
+}
+
+function removeTimePoint(h: number) {
+  // 至少保留 1 个触发时间点，防止小时字段为空
   if (state.hours.length <= 1) return
   state.hours = state.hours.filter((x) => x !== h)
   emitFromState()
@@ -313,33 +328,38 @@ function pad2(n: number): string {
 
       <div class="stack" style="gap: 6px">
         <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
-          <span class="muted" style="font-size: 12.5px">触发时间：</span>
-          <span v-for="h in state.hours" :key="h" class="time-tag">
-            {{ pad2(h) }}:{{ pad2(state.minute) }}
+          <span class="muted" style="font-size: 13px">触发时间：</span>
+          <span v-for="(h, idx) in state.hours" :key="`${idx}-${h}`" class="time-chip">
+            <input
+              type="time"
+              class="time-chip-input"
+              :value="formatTimeValue(h, state.minute)"
+              @change="updateTimePoint(idx, ($event.target as HTMLInputElement).value)"
+            />
             <button
               v-if="state.hours.length > 1"
               type="button"
-              class="time-tag-del"
+              class="time-chip-del"
               title="移除该时间点"
-              @click="removeHourPoint(h)"
+              @click="removeTimePoint(h)"
             >
               ×
             </button>
           </span>
-          <div class="row" style="gap: 4px">
-            <select v-model.number="addHourPick" style="width: auto; padding: 3px 6px; font-size: 12px">
-              <option v-for="h in ALL_HOURS" :key="h" :value="h">{{ pad2(h) }} 时</option>
-            </select>
-            <button type="button" class="ghost" style="padding: 3px 8px; font-size: 12px" @click="addHourPoint">
-              + 加时间点
-            </button>
-          </div>
-          <label class="row" style="gap: 4px; font-size: 12px; margin-left: auto">
-            <span class="muted">分钟</span>
-            <select v-model.number="state.minute" style="width: auto; padding: 3px 6px; font-size: 12px" @change="emitFromState">
-              <option v-for="m in [0, 5, 10, 15, 20, 30, 45]" :key="m" :value="m">:{{ pad2(m) }}</option>
-            </select>
-          </label>
+          <button
+            v-if="state.hours.length < 24"
+            type="button"
+            class="ghost"
+            style="padding: 4px 10px; font-size: 13px"
+            @click="addTimePoint"
+          >
+            + 添加时间点
+          </button>
+          <span
+            v-if="state.hours.length > 1"
+            class="help-tip"
+            title="单条 5 段 Cron 规则下多个时间点共用同一分钟位，修改任一时间点的分钟会同步生效。"
+          >?</span>
         </div>
       </div>
     </div>
@@ -380,7 +400,7 @@ function pad2(n: number): string {
 <style scoped>
 .sched-box {
   background: var(--bg-elevated);
-  border: 1px solid var(--hairline);
+  border: none;
   border-radius: 10px;
   padding: 12px 14px;
 }
@@ -390,12 +410,12 @@ function pad2(n: number): string {
   gap: 6px;
 }
 .sched-tab {
-  padding: 5px 11px;
-  font-size: 12.5px;
+  padding: 5px 12px;
+  font-size: 13px;
   border-radius: 7px;
   background: var(--bg-surface);
   color: var(--text-secondary);
-  border: 1px solid var(--hairline);
+  border: none;
 }
 .sched-tab:hover {
   background: var(--bg-hover);
@@ -405,7 +425,6 @@ function pad2(n: number): string {
 .sched-tab.active:hover {
   background: var(--accent-primary);
   color: var(--accent-primary-ink);
-  border-color: transparent;
   font-weight: 600;
 }
 .sched-presets {
@@ -414,16 +433,15 @@ function pad2(n: number): string {
   align-items: center;
 }
 .preset-chip {
-  padding: 3px 9px;
-  font-size: 11.5px;
+  padding: 3px 10px;
+  font-size: 12px;
   border-radius: 999px;
-  background: transparent;
+  background: var(--bg-surface);
   color: var(--text-secondary);
-  border: 1px solid var(--hairline);
+  border: none;
 }
 .preset-chip:hover,
 .preset-chip.active {
-  border-color: var(--accent-primary);
   color: var(--accent-primary);
   background: var(--bg-active);
 }
@@ -438,12 +456,12 @@ function pad2(n: number): string {
   gap: 10px;
 }
 .day-pill {
-  padding: 4px 10px;
-  font-size: 12px;
+  padding: 5px 11px;
+  font-size: 13px;
   border-radius: 7px;
   background: var(--bg-surface);
   color: var(--text-secondary);
-  border: 1px solid var(--hairline);
+  border: none;
 }
 .day-pill:hover {
   background: var(--bg-hover);
@@ -453,28 +471,42 @@ function pad2(n: number): string {
 .day-pill.active:hover {
   background: var(--bg-active-strong);
   color: var(--accent-primary);
-  border-color: var(--accent-primary);
   font-weight: 600;
 }
-.time-tag {
+.time-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 3px 8px;
-  border-radius: 6px;
-  font-size: 12.5px;
-  font-weight: 600;
-  background: var(--bg-active);
-  color: var(--accent-primary);
+  gap: 2px;
+  padding: 2px 6px 2px 10px;
+  border-radius: 7px;
+  background: var(--bg-surface);
 }
-.time-tag-del {
-  padding: 0 2px;
+.time-chip-input {
+  width: 104px;
+  height: 30px;
+  border: none !important;
+  background: transparent !important;
+  padding: 0 !important;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+.time-chip-del {
+  width: 22px;
+  height: 22px;
+  padding: 0;
   border: none;
+  border-radius: 4px;
   background: transparent;
-  color: inherit;
+  color: var(--text-secondary);
   font-size: 14px;
   line-height: 1;
   cursor: pointer;
+}
+.time-chip-del:hover {
+  color: var(--accent-rose);
+  background: var(--bg-hover);
 }
 .sched-summary {
   padding: 8px 10px;
