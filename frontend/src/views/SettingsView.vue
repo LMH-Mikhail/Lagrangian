@@ -2734,16 +2734,14 @@ async function copySnippet(text: string, label: string) {
       <!-- 3. IssueTracker (Jira) Component Panel -->
       <div v-else-if="activeSection === 'issue_tracker'" class="card sys-shell">
         <div class="sys-sticky-head">
-          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-            <h2 style="margin: 0">{{ currentMeta.title }}</h2>
-            <button class="primary" @click="showAddJiraModal = true">+ 添加 Jira 连接</button>
-          </div>
+          <h2 style="margin: 0">{{ currentMeta.title }}</h2>
         </div>
 
         <div class="sys-tab-body">
         <div class="sys-group">
           <div class="sys-group-head">
             <strong>已连接工单系统 ({{ jiraConnections.length }})</strong>
+            <button class="primary" @click="showAddJiraModal = true">+ 添加 Jira 连接</button>
           </div>
 
           <div v-if="jiraConnections.length === 0" class="sys-empty">
@@ -2986,19 +2984,14 @@ async function copySnippet(text: string, label: string) {
       <!-- 4. KnowledgeBase Component Panel -->
       <div v-else-if="activeSection === 'knowledge_base'" class="card sys-shell">
         <div class="sys-sticky-head">
-          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
-            <h2 style="margin: 0">{{ currentMeta.title }}</h2>
-            <div class="row" style="gap: 8px">
-              <button class="ghost" @click="showAddWikiModal = true">+ 连接外部 Wiki</button>
-              <button class="primary" @click="openAddKBModal">+ 添加知识库</button>
-            </div>
-          </div>
+          <h2 style="margin: 0">{{ currentMeta.title }}</h2>
         </div>
 
         <div class="sys-tab-body">
         <div class="sys-group">
           <div class="sys-group-head">
             <strong>外部 Wiki 平台连接 ({{ wikiConnections.length }})</strong>
+            <button class="primary" @click="showAddWikiModal = true">+ 连接外部 Wiki</button>
           </div>
           <div v-if="wikiConnections.length === 0" class="sys-empty">
             尚未连接外部 Wiki，点击右上角「+ 连接外部 Wiki」接入 Confluence。
@@ -3095,6 +3088,7 @@ async function copySnippet(text: string, label: string) {
         <div class="sys-group">
           <div class="sys-group-head">
             <strong>已挂载知识库 ({{ knowledgeBases.length }})</strong>
+            <button class="primary" @click="openAddKBModal">+ 添加知识库</button>
           </div>
 
           <div v-if="knowledgeBases.length === 0" class="sys-empty">
