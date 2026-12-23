@@ -251,14 +251,7 @@ function guideSectionSummary(key: SectionKey): string {
 }
 
 const setupProgress = computed(() => {
-  const trackable = sections.filter(
-    (s) =>
-      s.key !== 'guide' &&
-      s.key !== 'system' &&
-      s.key !== 'storage_retention' &&
-      s.key !== 'cli_reference' &&
-      s.key !== 'orbit_layout',
-  )
+  const trackable = sections.filter((s) => s.key !== 'guide' && s.key !== 'cli_reference')
   const ready = trackable.filter((s) => isSectionReady(s.key)).length
   return { ready, total: trackable.length }
 })
@@ -1864,9 +1857,8 @@ async function copySnippet(text: string, label: string) {
   <div class="settings-layout">
     <!-- Left Ordered Navigation -->
     <aside class="card stack nav-col">
-      <div class="row" style="justify-content: space-between; padding: 2px 8px 6px">
+      <div class="row" style="padding: 2px 8px 6px">
         <span style="font-size: 13px; font-weight: 600">设置</span>
-        <span class="badge tabular">{{ setupProgress.ready }}/{{ setupProgress.total }}</span>
       </div>
       <div v-for="grp in navGroups" :key="grp.key" class="nav-stage stack" style="gap: 2px">
         <div class="nav-group-label">{{ grp.label }}</div>
