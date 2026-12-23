@@ -7,7 +7,7 @@
  * - Emits：`update:modelValue` 向上游输出归一化后的 Cron 字符串或手写原始值。
  * - 同步机制：可视化控件、快捷预设与高级手写输入框三方双向联动；合法手写值实时反解回可视化模式，非法/复杂值退回 `custom` 模式保留原文。
  */
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
 import {
   SCHEDULE_PRESETS,
   WEEKDAY_OPTIONS,
@@ -35,6 +35,9 @@ const emit = defineEmits<{
 
 const state = reactive(parseCronToSchedule(props.modelValue))
 const rawInput = ref(props.modelValue || '')
+const addingTime = ref(false)
+const pendingTime = ref('')
+const pendingTimeInput = ref<HTMLInputElement | null>(null)
 
 const MODE_TABS: { key: ScheduleMode; label: string }[] = [
   ...(props.allowManual ? [{ key: 'manual' as const, label: '仅手动' }] : []),
@@ -114,11 +117,30 @@ function updateTimePoint(idx: number, raw: string) {
   emitFromState()
 }
 
-function addTimePoint() {
-  const preferred = [9, 12, 18, 21, 10, 15, 20, ...ALL_HOURS]
-  const nextHour = preferred.find((h) => !state.hours.includes(h))
-  if (nextHour === undefined) return
-  state.hours = [...state.hours, nextHour].sort((a, b) => a - b)
+function startAddTimePoint() {
+  pendingTime.value = ''
+  addingTime.value = true
+  nextTick(() => {
+    pendingTimeInput.value?.focus()
+  })
+}
+
+function cancelAddTimePoint() {
+  addingTime.value = false
+  pendingTime.value = ''
+}
+
+function confirmAddTimePoint() {
+  const m = pendingTime.value.trim().match(/^(\d{1,2}):(\d{2})$/)
+  if (!m) return
+  const nextHour = Math.min(23, Math.max(0, Number.parseInt(m[1], 10)))
+  const nextMinute = Math.min(59, Math.max(0, Number.parseInt(m[2], 10)))
+  if (!state.hours.includes(nextHour)) {
+    state.hours = [...state.hours, nextHour].sort((a, b) => a - b)
+  }
+  state.minute = nextMinute
+  addingTime.value = false
+  pendingTime.value = ''
   emitFromState()
 }
 
@@ -346,12 +368,42 @@ function pad2(n: number): string {
               ×
             </button>
           </span>
+          <template v-if="addingTime">
+            <span class="time-chip time-chip-pending">
+              <input
+                ref="pendingTimeInput"
+                v-model="pendingTime"
+                type="time"
+                class="time-chip-input"
+                aria-label="选择新增触发时间"
+                @keydown.enter.prevent="confirmAddTimePoint"
+                @keydown.esc.prevent="cancelAddTimePoint"
+              />
+            </span>
+            <button
+              type="button"
+              class="primary"
+              style="padding: 4px 10px; font-size: 13px"
+              :disabled="!/^\d{1,2}:\d{2}$/.test(pendingTime)"
+              @click="confirmAddTimePoint"
+            >
+              确认
+            </button>
+            <button
+              type="button"
+              class="ghost"
+              style="padding: 4px 10px; font-size: 13px"
+              @click="cancelAddTimePoint"
+            >
+              取消
+            </button>
+          </template>
           <button
-            v-if="state.hours.length < 24"
+            v-else-if="state.hours.length < 24"
             type="button"
             class="ghost"
             style="padding: 4px 10px; font-size: 13px"
-            @click="addTimePoint"
+            @click="startAddTimePoint"
           >
             + 添加时间点
           </button>
@@ -480,6 +532,10 @@ function pad2(n: number): string {
   padding: 2px 6px 2px 10px;
   border-radius: 7px;
   background: var(--bg-surface);
+}
+.time-chip-pending {
+  background: var(--bg-input);
+  box-shadow: inset 0 0 0 1px var(--focus-ring);
 }
 .time-chip-input {
   width: 104px;
