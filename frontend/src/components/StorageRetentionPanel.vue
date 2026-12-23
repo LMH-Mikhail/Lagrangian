@@ -229,56 +229,62 @@ onMounted(() => {
       </div>
 
       <div class="stack" style="gap: 8px">
-        <strong style="font-size: 13px">一、过程数据与终态临时现场（安全优先，默认开启）</strong>
+        <strong style="font-size: 13px">一、过程数据与终态临时现场（单位：天，默认开启）</strong>
         <div class="days-grid">
           <label class="field">
-            <span>机器人已发送/死信发件箱（天）</span>
+            <span title="机器人已发送/死信发件箱（天）">机器人发件箱</span>
             <input v-model.number="draft.outbox_messages_days" type="number" min="0" max="3650" />
           </label>
           <label class="field">
-            <span>机器人已过期/已处理确认记录（天）</span>
+            <span title="机器人已过期/已处理确认记录（天）">机器人确认记录</span>
             <input v-model.number="draft.bot_pending_actions_days" type="number" min="0" max="3650" />
           </label>
           <label class="field">
-            <span>Git 分支历史操作与过期预览（天）</span>
+            <span title="Git 分支历史操作与过期预览（天）">Git 分支操作记录</span>
             <input v-model.number="draft.branch_action_jobs_days" type="number" min="0" max="3650" />
           </label>
           <label class="field">
-            <span>已终态自动执行实时事件流（天）</span>
+            <span title="已终态自动执行实时事件流（天）">自动执行事件流</span>
             <input v-model.number="draft.auto_run_events_days" type="number" min="0" max="3650" />
           </label>
           <label class="field">
-            <span>已通过/已取消 Worktree 现场（天，删前归档截图）</span>
+            <span class="field-label-inline" title="已通过/已取消 Worktree 现场，删除前自动归档截图">
+              已通过/取消 Worktree
+              <span class="help-tip" title="清理前会自动归档截图产物">?</span>
+            </span>
             <input v-model.number="draft.succeeded_worktree_days" type="number" min="0" max="3650" />
           </label>
           <label class="field">
-            <span>已终态运行产物目录与孤儿工作区（天）</span>
+            <span title="已终态运行产物目录与孤儿工作区（天）">运行产物与孤儿工作区</span>
             <input v-model.number="draft.run_artifacts_days" type="number" min="0" max="3650" />
           </label>
         </div>
       </div>
 
       <div class="stack" style="gap: 8px">
-        <strong style="font-size: 13px">二、中长期历史资产（默认 0 = 永久保留，按需填天数启用）</strong>
+        <strong style="font-size: 13px">二、中长期历史资产（单位：天，0 = 永久保留）</strong>
         <div class="days-grid">
           <label class="field">
-            <span>失败/待复核 Worktree 现场（天，0=永不删）</span>
+            <span title="失败/待复核 Worktree 现场（天，0=永不删）">失败/待复核 Worktree</span>
             <input v-model.number="draft.failed_worktree_days" type="number" min="0" max="3650" />
           </label>
           <label class="field">
-            <span>终态自动执行主记录与阶段日志（天，0=永不删）</span>
+            <span title="终态自动执行主记录与阶段日志（天，0=永不删）">自动执行记录与日志</span>
             <input v-model.number="draft.auto_runs_days" type="number" min="0" max="3650" />
           </label>
           <label class="field">
-            <span>终态外部编排同步记录（天，0=永不删）</span>
+            <span title="终态外部编排同步记录（天，0=永不删）">外部编排同步记录</span>
             <input v-model.number="draft.external_runs_days" type="number" min="0" max="3650" />
           </label>
           <label class="field">
-            <span>工作报告历史快照（天，每模板至少留最新 1 条）</span>
+            <span class="field-label-inline" title="工作报告历史快照，每个模板至少保留最新 1 条">
+              工作报告历史快照
+              <span class="help-tip" title="每个模板至少保留最新 1 条快照">?</span>
+            </span>
             <input v-model.number="draft.report_snapshots_days" type="number" min="0" max="3650" />
           </label>
           <label class="field">
-            <span>未关联任何任务的旧 AI 对话（天，0=永不删）</span>
+            <span title="未关联任何任务的旧 AI 对话（天，0=永不删）">未关联任务的 AI 对话</span>
             <input v-model.number="draft.unlinked_agent_threads_days" type="number" min="0" max="3650" />
           </label>
         </div>
@@ -392,6 +398,16 @@ onMounted(() => {
 }
 .field > span {
   line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.field-label-inline {
+  display: inline-flex;
+  align-items: center;
+}
+.field-label-inline .help-tip {
+  flex-shrink: 0;
 }
 .report-list {
   display: flex;
