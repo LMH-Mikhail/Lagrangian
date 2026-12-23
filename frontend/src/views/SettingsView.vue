@@ -194,6 +194,62 @@ function isSectionReady(key: SectionKey): boolean {
   return statusByKind.value.get(key)?.state === 'ready'
 }
 
+/** 生成「接入概览」各模块卡片的单行实时运行状态摘要。 */
+function guideSectionSummary(key: SectionKey): string {
+  const st = statusByKind.value.get(key)
+  switch (key) {
+    case 'code_host': {
+      const wsDetail = statusByKind.value.get('workspace_repo')?.detail
+      const parts: string[] = []
+      if (gitlabConnections.value.length > 0) parts.push(`${gitlabConnections.value.length} 个托管连接`)
+      if (wsDetail) parts.push(wsDetail)
+      return parts.join(' · ') || st?.detail || '尚未接入代码托管或本地仓库'
+    }
+    case 'issue_tracker': {
+      if (jiraConnections.value.length > 0) {
+        return `已接入 ${jiraConnections.value.length} 个工单系统连接`
+      }
+      return st?.detail || '尚未接入工单系统'
+    }
+    case 'knowledge_base': {
+      const parts: string[] = []
+      if (knowledgeBases.value.length > 0) parts.push(`${knowledgeBases.value.length} 个知识库`)
+      if (wikiConnections.value.length > 0) parts.push(`${wikiConnections.value.length} 个 Wiki 连接`)
+      return parts.join(' · ') || st?.detail || '尚未挂载知识库或 Wiki'
+    }
+    case 'agent_source': {
+      if (st?.detail) return st.detail
+      return workstations.value.length > 0 ? `${workstations.value.length} 个工作节点` : '尚未配置工作节点'
+    }
+    case 'mcp_gateway': {
+      const toolsCnt = mcpToolsInfo.value?.tools?.length || 0
+      const clientsCnt = mcpClients.value.length
+      if (draft.value.components.mcp.enabled) {
+        const perm = draft.value.components.mcp.allow_write ? '读写' : '只读'
+        const extras: string[] = [`${draft.value.components.mcp.transport} · ${perm}`]
+        if (toolsCnt > 0) extras.push(`${toolsCnt} 个工具`)
+        if (clientsCnt > 0) extras.push(`${clientsCnt} 个客户端`)
+        return extras.join(' · ')
+      }
+      return st?.detail || '未启用 MCP 网关'
+    }
+    case 'orbit_layout': {
+      const nodeCount = props.orbitSnapshot?.nodes?.length || 0
+      return nodeCount > 0 ? `当前星轨节点 ${nodeCount} 个 · 按星区配置层数与容量` : '按星区配置星轨层数与节点分布'
+    }
+    case 'system': {
+      const modeLabel = draft.value.server.mode === 'server' ? '服务端常驻' : '单机自用'
+      const statusCount = draft.value.workflow?.task_statuses?.length || 0
+      return `${modeLabel} · 端口 ${draft.value.server.port} · ${statusCount} 个任务状态`
+    }
+    case 'storage_retention': {
+      return 'SQLite 与磁盘占用监测 · 过程数据保留策略'
+    }
+    default:
+      return st?.detail || ''
+  }
+}
+
 const setupProgress = computed(() => {
   const trackable = sections.filter(
     (s) =>
@@ -1863,66 +1919,74 @@ async function copySnippet(text: string, label: string) {
           </div>
         </div>
 
-        <div class="sys-tab-body">
-          <div
+        <div class="sys-tab-body guide-body">
+          <section
             v-for="grp in navGroups.filter((g) => g.key !== 'start')"
             :key="grp.key"
-            class="sys-group"
+            class="guide-section"
           >
-            <div class="sys-group-head">
-              <strong>{{ grp.label }}</strong>
-            </div>
-            <div
-              v-for="sec in sectionsInGroup(grp.key).filter((s) => s.key !== 'cli_reference')"
-              :key="sec.key"
-              class="sys-action-row"
-            >
-              <div class="row" style="gap: 8px; flex-wrap: wrap; min-width: 0; flex: 1">
-                <span
-                  class="dot"
-                  :style="{
-                    background: isSectionReady(sec.key)
-                      ? 'var(--accent-emerald)'
-                      : statusByKind.get(sec.key)?.state === 'degraded'
-                        ? 'var(--accent-rose)'
-                        : 'var(--text-muted)',
-                  }"
-                ></span>
-                <strong style="font-size: 14px">{{ sec.title }}</strong>
-                <span class="help-tip" :title="sec.description">?</span>
-                <span
-                  class="badge"
-                  :style="{
-                    color: isSectionReady(sec.key)
-                      ? 'var(--accent-emerald)'
-                      : statusByKind.get(sec.key)?.state === 'degraded'
-                        ? 'var(--accent-rose)'
-                        : undefined,
-                  }"
-                >
-                  {{
-                    isSectionReady(sec.key)
-                      ? '已就绪'
-                      : statusByKind.get(sec.key)?.state === 'degraded'
-                        ? '异常'
-                        : '未配置'
-                  }}
-                </span>
-                <span
-                  v-if="sec.prerequisite && !isSectionReady('llm_provider')"
-                  style="font-size: 12px; color: var(--accent-amber)"
-                >
-                  前置：{{ sec.prerequisite }}
-                </span>
-              </div>
-              <button
-                :class="{ primary: !isSectionReady(sec.key) && sec.key !== 'system', ghost: isSectionReady(sec.key) || sec.key === 'system' }"
+            <div class="guide-section-title">{{ grp.label }}</div>
+            <div class="guide-grid">
+              <div
+                v-for="sec in sectionsInGroup(grp.key).filter((s) => s.key !== 'cli_reference')"
+                :key="sec.key"
+                class="guide-card"
+                role="button"
+                tabindex="0"
                 @click="selectSection(sec.key)"
+                @keydown.enter="selectSection(sec.key)"
               >
-                {{ isSectionReady(sec.key) ? '管理' : '配置' }}
-              </button>
+                <div class="guide-card-head">
+                  <div class="row" style="gap: 8px; min-width: 0; flex: 1">
+                    <span
+                      class="dot"
+                      :style="{
+                        background: isSectionReady(sec.key)
+                          ? 'var(--accent-emerald)'
+                          : statusByKind.get(sec.key)?.state === 'degraded'
+                            ? 'var(--accent-rose)'
+                            : 'var(--text-muted)',
+                      }"
+                    ></span>
+                    <strong class="guide-card-title">{{ sec.title }}</strong>
+                    <span class="help-tip" :title="sec.description" @click.stop>?</span>
+                  </div>
+                  <span
+                    class="badge"
+                    :style="{
+                      color: isSectionReady(sec.key)
+                        ? 'var(--accent-emerald)'
+                        : statusByKind.get(sec.key)?.state === 'degraded'
+                          ? 'var(--accent-rose)'
+                          : undefined,
+                    }"
+                  >
+                    {{
+                      isSectionReady(sec.key)
+                        ? '已就绪'
+                        : statusByKind.get(sec.key)?.state === 'degraded'
+                          ? '异常'
+                          : '未配置'
+                    }}
+                  </span>
+                </div>
+
+                <div class="guide-card-summary">
+                  {{ guideSectionSummary(sec.key) }}
+                </div>
+
+                <div v-if="sec.prerequisite && !isSectionReady('llm_provider')" class="guide-card-prereq">
+                  前置：{{ sec.prerequisite }}
+                </div>
+
+                <div class="guide-card-foot">
+                  <span class="guide-card-action" :class="{ 'is-primary': !isSectionReady(sec.key) && sec.key !== 'system' }">
+                    {{ isSectionReady(sec.key) ? '管理 →' : '去配置 →' }}
+                  </span>
+                </div>
+              </div>
             </div>
-          </div>
+          </section>
         </div>
       </div>
 
@@ -3704,6 +3768,98 @@ async function copySnippet(text: string, label: string) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* Guided Overview Multi-Column Card Grid */
+.guide-body {
+  gap: 20px;
+}
+.guide-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.guide-section-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.guide-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.guide-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: none;
+  cursor: pointer;
+  transition: background 0.15s ease, transform 0.15s ease;
+  min-width: 0;
+}
+.guide-card:hover {
+  background: var(--bg-elevated);
+}
+.guide-card:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.guide-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.guide-card-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.guide-card-summary {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  min-height: 20px;
+}
+.guide-card-prereq {
+  font-size: 12px;
+  color: var(--accent-amber);
+}
+.guide-card-foot {
+  margin-top: auto;
+  padding-top: 4px;
+  display: flex;
+  justify-content: flex-end;
+}
+.guide-card-action {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  transition: color 0.15s ease;
+}
+.guide-card:hover .guide-card-action,
+.guide-card-action.is-primary {
+  color: var(--accent-primary);
+}
+@media (max-width: 1120px) {
+  .guide-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 720px) {
+  .guide-grid {
+    grid-template-columns: 1fr;
+  }
 }
 .sub-card {
   background: var(--bg-surface);
