@@ -3210,7 +3210,7 @@ async function unlinkAgentThread(threadId: string) {
 <style scoped>
 .tasks-layout {
   display: grid;
-  grid-template-columns: 350px minmax(0, 1fr);
+  grid-template-columns: 400px minmax(0, 1fr);
   gap: 18px;
   height: calc(100vh - 98px);
   align-items: stretch;
