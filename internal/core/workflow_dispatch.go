@@ -8,6 +8,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -419,17 +420,15 @@ func (s *Service) CreateAutoRunFromTemplate(
 		}
 		createdSchedules := make([]domain.AutoRunSchedule, 0, len(renderedList))
 		for idx, rendered := range renderedList {
+			itemInputs := itemInputsList[idx]
+			resolvedRepos, resolvedIssues := s.resolveTemplateItemTargets(ctx, store, itemInputs, req.RepoPath, req.BaseBranch)
 			contract := domain.RunContract{
 				Goal:           rendered.Title,
 				Description:    rendered.RenderedBody,
 				PromptTemplate: rendered.RenderedBody,
 				TargetEnv:      rendered.ConcurrencyLock,
-			}
-			if rp := strings.TrimSpace(req.RepoPath); rp != "" {
-				contract.Repos = []domain.RunRepoTarget{{
-					RepoPath:   rp,
-					BaseBranch: strings.TrimSpace(req.BaseBranch),
-				}}
+				Repos:          resolvedRepos,
+				IssueRefs:      resolvedIssues,
 			}
 			if len(rendered.RenderedSteps) > 0 {
 				contract.Steps = append([]domain.WorkflowStep(nil), rendered.RenderedSteps...)
@@ -478,8 +477,11 @@ func (s *Service) CreateAutoRunFromTemplate(
 		batchMode = normalizeTemplateBatchMode(req.BatchMode)
 	}
 
+	store, _, _ := s.requireStore()
 	items := make([]CreateAutoRunFromTemplateItem, 0, len(renderedList))
 	for idx, rendered := range renderedList {
+		itemInputs := itemInputsList[idx]
+		resolvedRepos, resolvedIssues := s.resolveTemplateItemTargets(ctx, store, itemInputs, req.RepoPath, req.BaseBranch)
 		contract := domain.RunContract{
 			Goal:           rendered.Title,
 			Description:    rendered.RenderedBody,
@@ -487,6 +489,8 @@ func (s *Service) CreateAutoRunFromTemplate(
 			TargetEnv:      rendered.ConcurrencyLock,
 			BatchID:        batchID,
 			BatchMode:      batchMode,
+			Repos:          resolvedRepos,
+			IssueRefs:      resolvedIssues,
 		}
 		if len(rendered.RenderedSteps) > 0 {
 			contract.Steps = append([]domain.WorkflowStep(nil), rendered.RenderedSteps...)
@@ -495,13 +499,20 @@ func (s *Service) CreateAutoRunFromTemplate(
 			}
 		}
 
+		repoPath := strings.TrimSpace(req.RepoPath)
+		baseBranch := strings.TrimSpace(req.BaseBranch)
+		if len(resolvedRepos) > 0 {
+			repoPath = resolvedRepos[0].RepoPath
+			baseBranch = resolvedRepos[0].BaseBranch
+		}
+
 		runIn := EnqueueAutoRunInput{
 			TaskID:         strings.TrimSpace(req.TaskID),
 			TemplateID:     rendered.TemplateID,
 			RunnerID:       strings.TrimSpace(req.RunnerID),
 			WorkstationID:  strings.TrimSpace(req.WorkstationID),
-			RepoPath:       strings.TrimSpace(req.RepoPath),
-			BaseBranch:     strings.TrimSpace(req.BaseBranch),
+			RepoPath:       repoPath,
+			BaseBranch:     baseBranch,
 			ScheduleMode:   schedMode,
 			ScheduleWindow: strings.TrimSpace(req.ScheduleWindow),
 			ScheduledAt:    strings.TrimSpace(req.ScheduledAt),
@@ -552,6 +563,268 @@ func normalizeTemplateBatchMode(raw string) string {
 	default:
 		return "parallel"
 	}
+}
+
+func templateInputString(inputs map[string]any, keys ...string) string {
+	if len(inputs) == 0 {
+		return ""
+	}
+	for _, k := range keys {
+		raw, ok := inputs[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case string:
+			if s := strings.TrimSpace(v); s != "" {
+				return s
+			}
+		case []string:
+			var parts []string
+			for _, item := range v {
+				if s := strings.TrimSpace(item); s != "" {
+					parts = append(parts, s)
+				}
+			}
+			if len(parts) > 0 {
+				return strings.Join(parts, ",")
+			}
+		case []any:
+			var parts []string
+			for _, item := range v {
+				if s := strings.TrimSpace(fmt.Sprintf("%v", item)); s != "" {
+					parts = append(parts, s)
+				}
+			}
+			if len(parts) > 0 {
+				return strings.Join(parts, ",")
+			}
+		}
+	}
+	return ""
+}
+
+func splitTemplateCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '，' || r == ';' || r == '\n'
+	})
+	var out []string
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func normalizeTemplateGitRef(ref string) string {
+	s := strings.TrimSpace(ref)
+	s = strings.TrimPrefix(s, "refs/remotes/origin/")
+	s = strings.TrimPrefix(s, "refs/heads/")
+	s = strings.TrimPrefix(s, "origin/")
+	return strings.TrimSpace(s)
+}
+
+func parseRepoBranchMap(raw string) (perRepo map[string]string, defaultBranch string) {
+	perRepo = map[string]string{}
+	tokens := splitTemplateCSV(raw)
+	if len(tokens) == 0 {
+		return perRepo, ""
+	}
+	if len(tokens) == 1 && !strings.Contains(tokens[0], ":") {
+		return perRepo, normalizeTemplateGitRef(tokens[0])
+	}
+	for _, tok := range tokens {
+		if idx := strings.Index(tok, ":"); idx > 0 && !looksLikeGitURL(tok) {
+			repoKey := strings.ToLower(strings.TrimSpace(tok[:idx]))
+			br := normalizeTemplateGitRef(tok[idx+1:])
+			if repoKey != "" && br != "" {
+				perRepo[repoKey] = br
+				if base := strings.ToLower(filepath.Base(strings.TrimRight(repoKey, "/"))); base != "" {
+					perRepo[base] = br
+				}
+			}
+		} else if defaultBranch == "" {
+			defaultBranch = normalizeTemplateGitRef(tok)
+		}
+	}
+	return perRepo, defaultBranch
+}
+
+// resolveTemplateItemTargets 从单条模板契约输入中提取目标仓库、逐仓基线/待审分支及真实工单引用，
+// 确保批量并行多仓任务（如多项目代码审核或多工单缺陷修复）按各自声明的仓库独立隔离工作区，
+// 避免空仓库回退到父任务首仓引发跨仓分配错误，也避免 Contract.Repos 为空导致无法回填提交与分支。
+func (s *Service) resolveTemplateItemTargets(
+	ctx context.Context,
+	store *storage.Store,
+	inputs map[string]any,
+	fallbackRepoPath string,
+	fallbackBaseBranch string,
+) ([]domain.RunRepoTarget, []domain.RunIssueRef) {
+	// 1. Extract real issue refs from issue_key / issue_keys (skipping placeholder *-000 keys)
+	var issueRefs []domain.RunIssueRef
+	seenIssue := map[string]bool{}
+	for _, rawTok := range splitTemplateCSV(templateInputString(inputs, "issue_key", "issue_keys")) {
+		key := strings.ToUpper(strings.TrimSpace(rawTok))
+		if key == "" || seenIssue[key] || isPlaceholderIssueKey(key) {
+			continue
+		}
+		seenIssue[key] = true
+		issueRefs = append(issueRefs, domain.RunIssueRef{Key: key})
+	}
+
+	// 2. Parse explicit branch hints from per-item inputs
+	// Priority for checkout branch: explicit target_ref / existing_branch / branch > per-repo base_branch map > single base_branch / base_ref > req.BaseBranch.
+	perRepoBranches, mapDefaultBranch := parseRepoBranchMap(templateInputString(inputs, "base_branch", "base_branches"))
+	explicitCheckoutBranch := normalizeTemplateGitRef(templateInputString(inputs, "target_ref", "existing_branch", "branch"))
+	fallbackBranch := explicitCheckoutBranch
+	if fallbackBranch == "" {
+		fallbackBranch = mapDefaultBranch
+	}
+	if fallbackBranch == "" {
+		fallbackBranch = normalizeTemplateGitRef(templateInputString(inputs, "base_ref"))
+	}
+	if fallbackBranch == "" {
+		fallbackBranch = normalizeTemplateGitRef(fallbackBaseBranch)
+	}
+
+	// 3. Parse explicit repo tokens from per-item inputs
+	rawRepoStr := templateInputString(inputs, "repo_path", "repo_name", "target_repo", "target_repos", "repo", "repos")
+	type rawRepoSpec struct {
+		token  string
+		branch string
+	}
+	var specs []rawRepoSpec
+	for _, tok := range splitTemplateCSV(rawRepoStr) {
+		spec := rawRepoSpec{token: tok}
+		if idx := strings.Index(tok, ":"); idx > 0 && !looksLikeGitURL(tok) {
+			spec.token = strings.TrimSpace(tok[:idx])
+			spec.branch = normalizeTemplateGitRef(tok[idx+1:])
+		}
+		if spec.token != "" {
+			specs = append(specs, spec)
+		}
+	}
+	// If base_branch itself carries repo:branch pairs while target_repos is empty, use those repos too.
+	if len(specs) == 0 && len(perRepoBranches) > 0 {
+		for _, tok := range splitTemplateCSV(templateInputString(inputs, "base_branch", "base_branches")) {
+			if idx := strings.Index(tok, ":"); idx > 0 && !looksLikeGitURL(tok) {
+				rTok := strings.TrimSpace(tok[:idx])
+				br := normalizeTemplateGitRef(tok[idx+1:])
+				if rTok != "" {
+					specs = append(specs, rawRepoSpec{token: rTok, branch: br})
+				}
+			}
+		}
+	}
+	if len(specs) == 0 {
+		if rp := strings.TrimSpace(fallbackRepoPath); rp != "" {
+			specs = append(specs, rawRepoSpec{token: rp, branch: fallbackBranch})
+		}
+	}
+	if len(specs) == 0 {
+		return nil, issueRefs
+	}
+
+	var wsRepos []domain.WorkspaceRepo
+	if store != nil {
+		wsRepos, _ = store.ListWorkspaceRepos(ctx, storage.WorkspaceRepoFilter{})
+	}
+	matchWorkspaceRepo := func(token string) (domain.WorkspaceRepo, bool) {
+		low := strings.ToLower(strings.TrimRight(strings.TrimSpace(token), "/"))
+		base := strings.ToLower(filepath.Base(low))
+		var best domain.WorkspaceRepo
+		bestScore := 0
+		for _, wr := range wsRepos {
+			wrPath := strings.ToLower(strings.TrimRight(strings.TrimSpace(wr.RepoPath), "/"))
+			wrSlug := strings.ToLower(strings.TrimRight(strings.TrimSpace(remoteRepoProjectSlug(wr)), "/"))
+			wrName := strings.ToLower(strings.TrimSpace(wr.Name))
+			wrURL := strings.ToLower(strings.TrimRight(strings.TrimSuffix(strings.TrimSpace(wr.RemoteURL), ".git"), "/"))
+			score := 0
+			switch {
+			case wrPath != "" && wrPath == low:
+				score = 100
+			case wrSlug != "" && wrSlug == low:
+				score = 95
+			case wrURL != "" && wrURL == strings.TrimSuffix(low, ".git"):
+				score = 90
+			case wrName != "" && wrName == low:
+				score = 80
+			case wrSlug != "" && strings.HasSuffix(wrSlug, "/"+low):
+				score = 75
+			case wrPath != "" && strings.HasSuffix(wrPath, "/"+low):
+				score = 70
+			case base != "" && base != low && wrName == base:
+				score = 60
+			}
+			if score == 0 {
+				continue
+			}
+			// Prefer server-accessible local git repo or remote_host (mirrorable by local_runner)
+			if wr.SourceMode != "remote_host" && isLocalGitRepo(expandHomePath(wr.RepoPath)) {
+				score += 10
+			} else if wr.SourceMode == "remote_host" && strings.TrimSpace(wr.RemoteURL) != "" {
+				score += 5
+			}
+			if score > bestScore {
+				bestScore = score
+				best = wr
+			}
+		}
+		return best, bestScore > 0
+	}
+
+	var repos []domain.RunRepoTarget
+	seen := map[string]bool{}
+	for _, spec := range specs {
+		br := spec.branch
+		if br == "" && explicitCheckoutBranch != "" {
+			br = explicitCheckoutBranch
+		}
+		tokLow := strings.ToLower(strings.TrimRight(spec.token, "/"))
+		tokBase := strings.ToLower(filepath.Base(tokLow))
+		if br == "" {
+			if mapped, ok := perRepoBranches[tokLow]; ok {
+				br = mapped
+			} else if mapped, ok := perRepoBranches[tokBase]; ok {
+				br = mapped
+			}
+		}
+		if br == "" {
+			br = fallbackBranch
+		}
+
+		repoName := filepath.Base(strings.TrimRight(spec.token, "/"))
+		repoPath := spec.token
+		if wr, ok := matchWorkspaceRepo(spec.token); ok {
+			if strings.TrimSpace(wr.Name) != "" {
+				repoName = strings.TrimSpace(wr.Name)
+			}
+			if wr.SourceMode == "remote_host" {
+				if slug := strings.TrimSpace(remoteRepoProjectSlug(wr)); slug != "" {
+					repoPath = slug
+				} else if strings.TrimSpace(wr.RepoPath) != "" {
+					repoPath = strings.TrimSpace(wr.RepoPath)
+				}
+			} else if strings.TrimSpace(wr.RepoPath) != "" {
+				repoPath = strings.TrimSpace(wr.RepoPath)
+			}
+		}
+		dedupeKey := strings.ToLower(strings.TrimRight(repoPath, "/"))
+		if dedupeKey == "" || seen[dedupeKey] {
+			continue
+		}
+		seen[dedupeKey] = true
+		repos = append(repos, domain.RunRepoTarget{
+			RepoName:   repoName,
+			RepoPath:   repoPath,
+			BaseBranch: br,
+		})
+	}
+	return repos, issueRefs
 }
 
 func (s *Service) resolveOrchestratorConnection(ctx context.Context, store *storage.Store, connID string) (domain.IntegrationConnection, error) {

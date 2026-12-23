@@ -246,6 +246,24 @@ func filterBotConversationHistory(history []domain.BotChatMessage, maxMessages i
 	return out
 }
 
+func truncateHeadTailRunes(s string, headRunes, tailRunes int) string {
+	r := []rune(strings.TrimSpace(s))
+	if headRunes <= 0 && tailRunes <= 0 {
+		return ""
+	}
+	if len(r) <= headRunes+tailRunes {
+		return string(r)
+	}
+	if headRunes <= 0 {
+		return "…" + string(r[len(r)-tailRunes:])
+	}
+	if tailRunes <= 0 {
+		return string(r[:headRunes]) + "…"
+	}
+	omitted := len(r) - headRunes - tailRunes
+	return fmt.Sprintf("%s\n\n...[中间省略 %d 字符]...\n\n%s", string(r[:headRunes]), omitted, string(r[len(r)-tailRunes:]))
+}
+
 func capBotToolOutput(out string, maxRunes int) string {
 	if maxRunes <= 0 {
 		return out
@@ -489,7 +507,7 @@ func (s *Service) runBotConversation(ctx context.Context, b domain.BotInstance, 
 
 	const (
 		maxToolRounds         = 8
-		maxBotToolOutputRunes = 6000
+		maxBotToolOutputRunes = 18000
 	)
 	usedTools := false
 	for round := 0; round < maxToolRounds; round++ {
@@ -916,12 +934,12 @@ func buildDynamicBotTools(b domain.BotInstance, hasIssueTracker, hasCodeHost, ha
 	if hasOrchestrator {
 		tools = append(tools, components.ToolDefinition{
 			Name:        "list_external_runs_needing_feedback",
-			Description: "查询外部编排平台（如 Multica）当前处于受阻（blocked）、失败（failed/timeout）或待验收（in_review）的任务列表；若传入 issue_ref 则同时读取该工单的最新评论线程。",
+			Description: "查询外部编排平台（如 Multica）当前处于受阻（blocked）、失败（failed/timeout）或待验收（in_review）的任务列表；若传入 issue_ref 则直接拉取该工单的最新实时评论线程（按最新在前排序，保留完整结论与失败明细）。",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"issue_ref": map[string]any{"type": "string", "description": "可选，外部工单号（如 TASK-123）或记录 ID，填写后额外返回该工单评论"},
-					"limit":     map[string]any{"type": "integer", "description": "返回条数上限，默认 10"},
+					"issue_ref": map[string]any{"type": "string", "description": "可选，外部工单号（如 TASK-123）或记录 ID，填写后按最新在前返回该工单评论"},
+					"limit":     map[string]any{"type": "integer", "description": "返回条数上限，默认 10，最多 30"},
 				},
 			},
 		})
@@ -1033,7 +1051,7 @@ func (s *Service) executeBotTool(ctx context.Context, b domain.BotInstance, send
 				"id":    p.ID,
 				"date":  p.OccurredOn,
 				"title": p.Title,
-				"body":  truncateRunes(p.Body, 300),
+				"body":  truncateHeadTailRunes(p.Body, 800, 400),
 			})
 		}
 		commits := make([]map[string]any, 0, 10)
@@ -1422,13 +1440,55 @@ func (s *Service) executeBotTool(ctx context.Context, b domain.BotInstance, send
 			if err != nil {
 				return toolErrJSON(err)
 			}
-			// Cap to most recent 10 comments for concise LLM context
-			if len(comments) > 10 {
-				comments = comments[len(comments)-10:]
+			totalComments := len(comments)
+			commentLimit := 10
+			if v, ok := args["limit"].(float64); ok && int(v) > 0 && int(v) <= 30 {
+				commentLimit = int(v)
+			}
+			// Return comments newest-first with generous head+tail budget for the latest entries
+			// so long historical initial reports never crowd out recent resume commands or re-run verdicts.
+			startIdx := 0
+			if len(comments) > commentLimit {
+				startIdx = len(comments) - commentLimit
+			}
+			ordered := make([]map[string]any, 0, len(comments)-startIdx)
+			for i := len(comments) - 1; i >= startIdx; i-- {
+				c := comments[i]
+				rankFromNewest := len(comments) - 1 - i
+				content := c.Content
+				if rankFromNewest < 2 {
+					content = truncateHeadTailRunes(content, 3600, 2400)
+				} else {
+					content = truncateHeadTailRunes(content, 700, 500)
+				}
+				ordered = append(ordered, map[string]any{
+					"id":          c.ID,
+					"author_name": c.AuthorName,
+					"author_type": c.AuthorType,
+					"created_at":  c.CreatedAt,
+					"content":     content,
+				})
 			}
 			return mustToolJSON(map[string]any{
-				"external_run": run,
-				"comments":     comments,
+				"external_run": map[string]any{
+					"id":             run.ID,
+					"provider":       run.Provider,
+					"external_key":   run.ExternalKey,
+					"title":          run.Title,
+					"issue_status":   run.IssueStatus,
+					"run_status":     run.RunStatus,
+					"agent_name":     run.AgentName,
+					"task_id":        run.TaskID,
+					"task_title":     run.TaskTitle,
+					"web_url":        run.WebURL,
+					"synced_at":      run.SyncedAt,
+					"result_summary": truncateHeadTailRunes(run.ResultSummary, 800, 400),
+					"error_message":  truncateRunes(run.ErrorMessage, 600),
+				},
+				"total_comments":    totalComments,
+				"returned_comments": len(ordered),
+				"newest_first":      true,
+				"comments":          ordered,
 			})
 		}
 		limit := 10
@@ -1452,7 +1512,7 @@ func (s *Service) executeBotTool(ctx context.Context, b domain.BotInstance, send
 				"feedback_label": reason,
 				"agent_name":     r.AgentName,
 				"task_title":     r.TaskTitle,
-				"summary":        truncateRunes(nonEmpty(r.ResultSummary, r.ErrorMessage), 500),
+				"summary":        truncateHeadTailRunes(nonEmpty(r.ResultSummary, r.ErrorMessage), 600, 400),
 				"web_url":        r.WebURL,
 			})
 		}

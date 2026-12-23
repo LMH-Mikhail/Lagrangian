@@ -194,15 +194,17 @@ func (s *Service) executeBotTaskAndIssueTool(
 		if err != nil {
 			return toolErrJSON(err), true
 		}
-		comments := make([]map[string]any, 0, len(detail.Comments))
-		for i, c := range detail.Comments {
-			if i >= 10 {
-				break
-			}
+		comments := make([]map[string]any, 0, min(len(detail.Comments), 12))
+		startIdx := 0
+		if len(detail.Comments) > 12 {
+			startIdx = len(detail.Comments) - 12
+		}
+		for i := len(detail.Comments) - 1; i >= startIdx; i-- {
+			c := detail.Comments[i]
 			comments = append(comments, map[string]any{
 				"author":     c.Author,
 				"created_at": c.CreatedAt,
-				"body":       truncateRunes(c.Body, 400),
+				"body":       truncateHeadTailRunes(c.Body, 800, 400),
 			})
 		}
 		atts := make([]map[string]any, 0, len(detail.Attachments))

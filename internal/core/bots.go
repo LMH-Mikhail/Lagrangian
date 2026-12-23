@@ -1388,8 +1388,13 @@ func (s *Service) buildInspectionMarkdownDetailed(ctx context.Context, filter ma
 		}
 		if includeTasks {
 			tasks = append(tasks, t)
-			if t.Status == "blocked" || t.Blocker != "" {
-				blocked = append(blocked, fmt.Sprintf("- **%s**：%s", t.Title, t.Blocker))
+			cat := appCfg.StatusCategory(t.Status)
+			if cat == "blocked" || (cat == "" && t.Status == "blocked") {
+				reason := strings.TrimSpace(t.Blocker)
+				if reason == "" {
+					reason = "待补充阻塞说明"
+				}
+				blocked = append(blocked, fmt.Sprintf("- **%s**：%s", t.Title, reason))
 			} else {
 				activeCount++
 			}
@@ -1625,14 +1630,27 @@ func (s *Service) buildBlockedTaskAlertMarkdown(ctx context.Context) (string, st
 }
 
 func (s *Service) buildBlockedTaskAlertMarkdownDetailed(ctx context.Context, filter map[string]string) (string, string, bool) {
-	store, _, err := s.requireStore()
+	store, appCfg, err := s.requireStore()
 	if err != nil {
 		return "阻塞告警", "系统未初始化", false
 	}
-	tasks, _ := store.ListTasks(ctx, storage.TaskFilter{Status: "blocked", IncludeArchived: false})
+	allOpen, _ := store.ListTasks(ctx, storage.TaskFilter{IncludeArchived: false})
+	var tasks []domain.Task
 	var itemLines []string
-	for _, t := range tasks {
-		itemLines = append(itemLines, fmt.Sprintf("- **%s**：%s（恢复条件：%s）", t.Title, t.Blocker, t.ResumeCondition))
+	for _, t := range allOpen {
+		if appCfg.IsPausedStatus(t.Status) {
+			continue
+		}
+		cat := appCfg.StatusCategory(t.Status)
+		if cat != "blocked" && !(cat == "" && t.Status == "blocked") {
+			continue
+		}
+		tasks = append(tasks, t)
+		reason := strings.TrimSpace(t.Blocker)
+		if reason == "" {
+			reason = "待补充阻塞说明"
+		}
+		itemLines = append(itemLines, fmt.Sprintf("- **%s**：%s（恢复条件：%s）", t.Title, reason, t.ResumeCondition))
 	}
 	hasBlocked := len(tasks) > 0
 	if customTpl := strings.TrimSpace(filter["template"]); customTpl != "" {

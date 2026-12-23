@@ -277,10 +277,10 @@ func (s *Service) executeBotRunnerTool(
 				"seq":     st.Seq,
 				"stage":   st.Stage,
 				"status":  st.Status,
-				"summary": truncateRunes(st.Summary, 400),
+				"summary": truncateHeadTailRunes(st.Summary, 700, 500),
 			}
 			if includeLogs && st.OutputLog != "" {
-				item["output_log_tail"] = tailRunes(st.OutputLog, 800)
+				item["output_log_tail"] = tailRunes(st.OutputLog, 1600)
 			}
 			stages = append(stages, item)
 		}
@@ -315,9 +315,9 @@ func (s *Service) executeBotRunnerTool(
 			"worktree_cleaned": detail.Run.WorktreeCleaned,
 			"repos":            repos,
 			"stages":           stages,
-			"output_md":        truncateRunes(detail.Run.OutputMD, 2400),
-			"review_md":        truncateRunes(detail.Run.ReviewMD, 800),
-			"error_msg":        truncateRunes(detail.Run.ErrorMsg, 500),
+			"output_md":        truncateHeadTailRunes(detail.Run.OutputMD, 4500, 3500),
+			"review_md":        truncateHeadTailRunes(detail.Run.ReviewMD, 1200, 800),
+			"error_msg":        truncateRunes(detail.Run.ErrorMsg, 1000),
 			"decisions":        detail.Decisions,
 		}), true
 

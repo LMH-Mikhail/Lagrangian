@@ -13,6 +13,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -1452,6 +1453,15 @@ func (s *Service) finalizeAutoRun(ctx context.Context, runID string, out runner.
 
 	fin := time.Now().UTC()
 	_ = s.ReleaseEnvLocksByRun(context.Background(), runID)
+
+	// Fallback backfill: if the agent pushed commits/branches directly (e.g. outside pre-created worktrees)
+	// and outcome.CommitSHA or outcome.WorkBranch is still empty, extract concrete commit/branch artifacts from OutputMD.
+	if (out.Status == "succeeded" || out.Status == "needs_review") && (strings.TrimSpace(out.CommitSHA) == "" || strings.TrimSpace(out.WorkBranch) == "") {
+		if existingDetail, gerr := store.GetAutoRunDetail(ctx, runID); gerr == nil {
+			s.backfillOutcomeGitRefsFromOutput(ctx, store, existingDetail.Run, &out)
+		}
+	}
+
 	updated, err := store.UpdateAutoRun(ctx, runID, func(r *domain.AutoRun) error {
 		r.Status = out.Status
 		r.CurrentStage = out.CurrentStage
@@ -1531,27 +1541,28 @@ func (s *Service) finalizeAutoRun(ctx context.Context, runID string, out runner.
 		Source: "auto_runner",
 	})
 
-	// Link newly created commit(s) to task if present
+	// Link newly created commit(s) to task if present (including multi-branch results per repo)
 	linkedAny := false
-	for _, rt := range updated.Contract.Repos {
-		if rt.CommitSHA == "" {
-			continue
+	seenCommitLink := map[string]bool{}
+	addCommitLink := func(repoName, branch, sha string) {
+		sha = strings.TrimSpace(sha)
+		if sha == "" {
+			return
 		}
+		rn := strings.TrimSpace(repoName)
+		br := strings.TrimSpace(branch)
+		key := strings.ToLower(rn) + "|" + strings.ToLower(sha)
+		if seenCommitLink[key] {
+			return
+		}
+		seenCommitLink[key] = true
 		linkedAny = true
-		repoName := strings.TrimSpace(rt.RepoName)
-		if repoName == "" && rt.RepoPath != "" {
-			repoName = filepath.Base(strings.TrimRight(rt.RepoPath, "/"))
-		}
-		branch := strings.TrimSpace(rt.WorkBranch)
-		if branch == "" {
-			branch = updated.WorkBranch
-		}
 		_, _ = store.CreateCommitLink(ctx, domain.CommitLink{
 			ID:          uuid.NewString(),
 			TaskID:      updated.TaskID,
-			RepoName:    repoName,
-			BranchName:  branch,
-			SHA:         rt.CommitSHA,
+			RepoName:    rn,
+			BranchName:  br,
+			SHA:         sha,
 			Title:       fmt.Sprintf("ai(%s): %s", updated.TemplateID, truncateRunes(updated.Contract.Goal, 72)),
 			Author:      "lagrangian-runner",
 			CommittedAt: fin.Format(time.RFC3339),
@@ -1559,19 +1570,32 @@ func (s *Service) finalizeAutoRun(ctx context.Context, runID string, out runner.
 			CreatedAt:   fin,
 		})
 	}
-	if !linkedAny && updated.CommitSHA != "" && updated.RepoPath != "" {
-		_, _ = store.CreateCommitLink(ctx, domain.CommitLink{
-			ID:          uuid.NewString(),
-			TaskID:      updated.TaskID,
-			RepoName:    filepath.Base(updated.RepoPath),
-			BranchName:  updated.WorkBranch,
-			SHA:         updated.CommitSHA,
-			Title:       fmt.Sprintf("ai(%s): %s", updated.TemplateID, truncateRunes(updated.Contract.Goal, 72)),
-			Author:      "lagrangian-runner",
-			CommittedAt: fin.Format(time.RFC3339),
-			Source:      "auto_runner",
-			CreatedAt:   fin,
-		})
+	for _, rt := range updated.Contract.Repos {
+		repoName := strings.TrimSpace(rt.RepoName)
+		if repoName == "" && rt.RepoPath != "" {
+			repoName = filepath.Base(strings.TrimRight(rt.RepoPath, "/"))
+		}
+		if len(rt.BranchResults) > 0 {
+			for _, br := range rt.BranchResults {
+				if strings.TrimSpace(br.CommitSHA) != "" {
+					addCommitLink(repoName, br.Branch, br.CommitSHA)
+				}
+			}
+		}
+		if strings.TrimSpace(rt.CommitSHA) != "" {
+			branch := strings.TrimSpace(rt.WorkBranch)
+			if branch == "" {
+				branch = updated.WorkBranch
+			}
+			addCommitLink(repoName, branch, rt.CommitSHA)
+		}
+	}
+	if !linkedAny && updated.CommitSHA != "" {
+		repoName := ""
+		if updated.RepoPath != "" {
+			repoName = filepath.Base(strings.TrimRight(updated.RepoPath, "/"))
+		}
+		addCommitLink(repoName, updated.WorkBranch, updated.CommitSHA)
 	}
 
 	// Loop 1 + 5: Auto-backlink real issues & newly created branches onto parent task,
@@ -1603,6 +1627,128 @@ func (s *Service) finalizeAutoRun(ctx context.Context, runID string, out runner.
 	}
 
 	return store.GetAutoRunDetail(ctx, updated.ID)
+}
+
+var (
+	reOutputCommitURL = regexp.MustCompile(`https?://[^\s\)\]` + "`" + `]+?/([^\s/]+/[^\s/]+?)/(?:-/)?commit/([0-9a-fA-F]{7,40})\b`)
+	reOutputBranchRef = regexp.MustCompile("(?i)(?:分支|branch|pushed\\s+to|origin/|HEAD\\s*->\\s*)[:：\\s`'\"]*((?:fix|feat|feature|hotfix|bugfix|refactor|chore|perf|docs)/[A-Za-z0-9._/-]{3,120})")
+	reOutputCommitSHA = regexp.MustCompile("(?i)(?:commit(?:\\s+sha|\\s+hash)?|提交(?:\\s*sha|\\s*哈希)?)[:：\\s`'\"]*([0-9a-f]{7,40})\\b")
+)
+
+// backfillOutcomeGitRefsFromOutput 在执行器未能通过预建 Worktree 采集到 WorkBranch/CommitSHA 时，
+// 从执行终稿 OutputMD 中提取明确上报的远端提交链接、特性分支名与 Commit SHA，回填至 outcome 与 RepoResults，
+// 保障运行详情展示、任务台账提交关联以及自动分支绑定链路不断裂。
+func (s *Service) backfillOutcomeGitRefsFromOutput(
+	ctx context.Context,
+	store *storage.Store,
+	run domain.AutoRun,
+	out *runner.ExecuteOutcome,
+) {
+	if out == nil || strings.TrimSpace(out.OutputMD) == "" {
+		return
+	}
+	text := out.OutputMD
+	basePatterns := s.Config().Git.BaseBranchPatterns
+
+	// 1. Extract explicit feature branch candidates
+	var detectedBranch string
+	for _, m := range reOutputBranchRef.FindAllStringSubmatch(text, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		cand := strings.TrimRight(strings.TrimSpace(m[1]), ".,;:)`'\"。，；：")
+		if cand == "" || isPublicOrBaseBranch(cand, "", basePatterns...) {
+			continue
+		}
+		detectedBranch = cand
+		break
+	}
+
+	// 2. Extract explicit commit URL (gives both repo slug and SHA) or labeled commit SHA
+	var detectedRepoSlug string
+	var detectedSHA string
+	if m := reOutputCommitURL.FindStringSubmatch(text); len(m) >= 3 {
+		detectedRepoSlug = strings.TrimSpace(m[1])
+		detectedSHA = strings.ToLower(strings.TrimSpace(m[2]))
+	}
+	if detectedSHA == "" {
+		if m := reOutputCommitSHA.FindStringSubmatch(text); len(m) >= 2 {
+			detectedSHA = strings.ToLower(strings.TrimSpace(m[1]))
+		}
+	}
+	if detectedBranch == "" && detectedSHA == "" {
+		return
+	}
+	if strings.TrimSpace(out.WorkBranch) == "" && detectedBranch != "" {
+		out.WorkBranch = detectedBranch
+	}
+	if strings.TrimSpace(out.CommitSHA) == "" && detectedSHA != "" {
+		out.CommitSHA = detectedSHA
+	}
+
+	// 3. Ensure RepoResults carries the repo + branch + commit so finalizeAutoRun & syncAutoRunBacklinksToTask bind them accurately.
+	repos := out.RepoResults
+	if len(repos) == 0 && len(run.Contract.Repos) > 0 {
+		repos = append([]domain.RunRepoTarget(nil), run.Contract.Repos...)
+	}
+	matchedIdx := -1
+	if detectedRepoSlug != "" {
+		slugLow := strings.ToLower(detectedRepoSlug)
+		baseLow := strings.ToLower(filepath.Base(detectedRepoSlug))
+		for i, rt := range repos {
+			if strings.EqualFold(rt.RepoName, baseLow) || strings.HasSuffix(strings.ToLower(rt.RepoPath), "/"+baseLow) || strings.EqualFold(rt.RepoPath, slugLow) {
+				matchedIdx = i
+				break
+			}
+		}
+		if matchedIdx < 0 {
+			repoName := filepath.Base(detectedRepoSlug)
+			repoPath := detectedRepoSlug
+			if store != nil {
+				if wrs, err := store.ListWorkspaceRepos(ctx, storage.WorkspaceRepoFilter{}); err == nil {
+					for _, w := range wrs {
+						if strings.EqualFold(remoteRepoProjectSlug(w), detectedRepoSlug) || strings.EqualFold(w.Name, repoName) {
+							if strings.TrimSpace(w.Name) != "" {
+								repoName = w.Name
+							}
+							if slug := strings.TrimSpace(remoteRepoProjectSlug(w)); slug != "" {
+								repoPath = slug
+							}
+							break
+						}
+					}
+				}
+			}
+			repos = append(repos, domain.RunRepoTarget{
+				RepoName: repoName,
+				RepoPath: repoPath,
+			})
+			matchedIdx = len(repos) - 1
+		}
+	} else if len(repos) == 1 {
+		matchedIdx = 0
+	}
+	if matchedIdx >= 0 {
+		if strings.TrimSpace(repos[matchedIdx].WorkBranch) == "" && detectedBranch != "" {
+			repos[matchedIdx].WorkBranch = detectedBranch
+		}
+		if strings.TrimSpace(repos[matchedIdx].CommitSHA) == "" && detectedSHA != "" {
+			repos[matchedIdx].CommitSHA = detectedSHA
+		}
+		if detectedBranch != "" {
+			hasBranch := false
+			for _, b := range repos[matchedIdx].WorkBranches {
+				if b == detectedBranch {
+					hasBranch = true
+					break
+				}
+			}
+			if !hasBranch {
+				repos[matchedIdx].WorkBranches = append(repos[matchedIdx].WorkBranches, detectedBranch)
+			}
+		}
+		out.RepoResults = repos
+	}
 }
 
 func (s *Service) detectPendingDecisionWithLLM(ctx context.Context, stageName, tail string) (*domain.PendingDecisionPrompt, bool) {
