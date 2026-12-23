@@ -452,8 +452,8 @@ func (s *Service) CreateAutoRunSchedule(ctx context.Context, in AutoRunScheduleI
 	if name == "" || cronExpr == "" {
 		return domain.AutoRunSchedule{}, fmt.Errorf("%w: 定时编排名称与 Cron 表达式不能为空", ErrValidation)
 	}
-	if len(strings.Fields(cronExpr)) != 5 {
-		return domain.AutoRunSchedule{}, fmt.Errorf("%w: Cron 表达式需为标准 5 位格式（分 时 日 月 周），例如 0 2 * * *", ErrValidation)
+	if err := ValidateCronExpr(cronExpr); err != nil {
+		return domain.AutoRunSchedule{}, fmt.Errorf("%w: %v", ErrValidation, err)
 	}
 	if strings.TrimSpace(in.TaskID) == "" {
 		return domain.AutoRunSchedule{}, fmt.Errorf("%w: 必须关联一个任务", ErrValidation)
@@ -492,8 +492,8 @@ func (s *Service) UpdateAutoRunSchedule(ctx context.Context, id string, in AutoR
 			sc.Name = n
 		}
 		if expr := strings.TrimSpace(in.CronExpr); expr != "" {
-			if len(strings.Fields(expr)) != 5 {
-				return fmt.Errorf("%w: Cron 表达式需为标准 5 位格式", ErrValidation)
+			if err := ValidateCronExpr(expr); err != nil {
+				return fmt.Errorf("%w: %v", ErrValidation, err)
 			}
 			sc.CronExpr = expr
 		}

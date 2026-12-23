@@ -395,11 +395,11 @@ func (s *Service) CreateAutoRunFromTemplate(
 	}
 	if schedMode == "cron" {
 		cronExpr := strings.TrimSpace(req.CronExpr)
-		if cronExpr == "" || len(strings.Fields(cronExpr)) != 5 {
+		if cronExpr == "" || ValidateCronExpr(cronExpr) != nil {
 			issue := WorkflowValidationIssue{
 				Field:   "cron_expr",
 				Code:    "invalid",
-				Message: "周期定时编排需填写标准 5 位 Cron 表达式（分 时 日 月 周），例如 0 2 * * *",
+				Message: "周期定时编排需填写合法的 5 位 Cron 表达式（支持分号分隔多条），例如 0 2 * * *",
 			}
 			return CreateAutoRunFromTemplateResult{}, []WorkflowValidationIssue{issue}, fmt.Errorf("%w: %s", ErrValidation, issue.Message)
 		}

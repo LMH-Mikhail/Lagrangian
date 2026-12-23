@@ -403,6 +403,22 @@ func TestPhase4_LLMRouter_ReportEngine_MultiBotOutbox(t *testing.T) {
 	if !core.MatchCronExpr("*/15 9-18 * * 1-5", mon1030) {
 		t.Fatalf("expected cron match for Monday 10:30")
 	}
+	multiCron := "30 3 * * *; 43 14 * * *"
+	if err := core.ValidateCronExpr(multiCron); err != nil {
+		t.Fatalf("expected valid multi cron expr: %v", err)
+	}
+	if err := core.ValidateCronExpr("30 3 * * *;"); err == nil {
+		t.Fatalf("expected trailing semicolon multi cron expr error")
+	}
+	if !core.MatchCronExpr(multiCron, time.Date(2026, 11, 30, 3, 30, 0, 0, time.Local)) {
+		t.Fatalf("expected multi cron match at 03:30")
+	}
+	if !core.MatchCronExpr(multiCron, time.Date(2026, 11, 30, 14, 43, 0, 0, time.Local)) {
+		t.Fatalf("expected multi cron match at 14:43")
+	}
+	if core.MatchCronExpr(multiCron, time.Date(2026, 11, 30, 3, 43, 0, 0, time.Local)) {
+		t.Fatalf("did not expect cross-minute match at 03:43")
+	}
 
 	// --- 6. Live remote Jira + GitLab inspection inside inspection route & routed fallback status ---
 	var capturedInspectJQL string

@@ -73,10 +73,18 @@ function emitFromState() {
 
 function selectMode(mode: ScheduleMode) {
   state.mode = mode
-  if (mode === 'daily' && state.hours.length === 0) state.hours = [10]
+  if (mode === 'daily' && state.times.length === 0) {
+    state.times = [{ hour: 10, minute: 0 }]
+    state.hours = [10]
+    state.minute = 0
+  }
   if (mode === 'weekly') {
     if (state.weekdays.length === 0) state.weekdays = [5]
-    if (state.hours.length === 0) state.hours = [18]
+    if (state.times.length === 0) {
+      state.times = [{ hour: 18, minute: 0 }]
+      state.hours = [18]
+      state.minute = 0
+    }
   }
   emitFromState()
 }
@@ -105,15 +113,33 @@ function formatTimeValue(h: number, m: number): string {
   return `${pad2(h)}:${pad2(m)}`
 }
 
+function syncTimes(nextList: Array<{ hour: number; minute: number }>) {
+  const seen = new Set<string>()
+  const deduped: Array<{ hour: number; minute: number }> = []
+  for (const tp of nextList) {
+    const h = Math.min(23, Math.max(0, Math.floor(tp.hour)))
+    const m = Math.min(59, Math.max(0, Math.floor(tp.minute)))
+    const key = `${h}:${m}`
+    if (!seen.has(key)) {
+      seen.add(key)
+      deduped.push({ hour: h, minute: m })
+    }
+  }
+  deduped.sort((a, b) => a.hour * 60 + a.minute - (b.hour * 60 + b.minute))
+  state.times = deduped
+  state.hours = Array.from(new Set(deduped.map((t) => t.hour))).sort((a, b) => a - b)
+  if (deduped.length > 0) {
+    state.minute = deduped[0].minute
+  }
+}
+
 function updateTimePoint(idx: number, raw: string) {
   const m = raw.trim().match(/^(\d{1,2}):(\d{2})$/)
   if (!m) return
   const nextHour = Math.min(23, Math.max(0, Number.parseInt(m[1], 10)))
   const nextMinute = Math.min(59, Math.max(0, Number.parseInt(m[2], 10)))
-  const nextHours = [...state.hours]
-  nextHours[idx] = nextHour
-  state.hours = Array.from(new Set(nextHours)).sort((a, b) => a - b)
-  state.minute = nextMinute
+  const nextTimes = state.times.map((tp, i) => (i === idx ? { hour: nextHour, minute: nextMinute } : tp))
+  syncTimes(nextTimes)
   emitFromState()
 }
 
@@ -135,19 +161,16 @@ function confirmAddTimePoint() {
   if (!m) return
   const nextHour = Math.min(23, Math.max(0, Number.parseInt(m[1], 10)))
   const nextMinute = Math.min(59, Math.max(0, Number.parseInt(m[2], 10)))
-  if (!state.hours.includes(nextHour)) {
-    state.hours = [...state.hours, nextHour].sort((a, b) => a - b)
-  }
-  state.minute = nextMinute
+  syncTimes([...state.times, { hour: nextHour, minute: nextMinute }])
   addingTime.value = false
   pendingTime.value = ''
   emitFromState()
 }
 
-function removeTimePoint(h: number) {
-  // 至少保留 1 个触发时间点，防止小时字段为空
-  if (state.hours.length <= 1) return
-  state.hours = state.hours.filter((x) => x !== h)
+function removeTimePoint(idx: number) {
+  // 至少保留 1 个触发时间点
+  if (state.times.length <= 1) return
+  syncTimes(state.times.filter((_, i) => i !== idx))
   emitFromState()
 }
 
@@ -351,19 +374,19 @@ function pad2(n: number): string {
       <div class="stack" style="gap: 6px">
         <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
           <span class="muted" style="font-size: 13px">触发时间：</span>
-          <span v-for="(h, idx) in state.hours" :key="`${idx}-${h}`" class="time-chip">
+          <span v-for="(tp, idx) in state.times" :key="`${idx}-${tp.hour}-${tp.minute}`" class="time-chip">
             <input
               type="time"
               class="time-chip-input"
-              :value="formatTimeValue(h, state.minute)"
+              :value="formatTimeValue(tp.hour, tp.minute)"
               @change="updateTimePoint(idx, ($event.target as HTMLInputElement).value)"
             />
             <button
-              v-if="state.hours.length > 1"
+              v-if="state.times.length > 1"
               type="button"
               class="time-chip-del"
               title="移除该时间点"
-              @click="removeTimePoint(h)"
+              @click="removeTimePoint(idx)"
             >
               ×
             </button>
@@ -399,7 +422,7 @@ function pad2(n: number): string {
             </button>
           </template>
           <button
-            v-else-if="state.hours.length < 24"
+            v-else-if="state.times.length < 24"
             type="button"
             class="ghost"
             style="padding: 4px 10px; font-size: 13px"
@@ -407,11 +430,6 @@ function pad2(n: number): string {
           >
             + 添加时间点
           </button>
-          <span
-            v-if="state.hours.length > 1"
-            class="help-tip"
-            title="单条 5 段 Cron 规则下多个时间点共用同一分钟位，修改任一时间点的分钟会同步生效。"
-          >?</span>
         </div>
       </div>
     </div>
@@ -437,10 +455,10 @@ function pad2(n: number): string {
       <summary>高级：查看或手写 5 段 Cron 表达式</summary>
       <div class="lg-disclosure-body">
         <label class="field">
-          <span>Cron 表达式（分 时 日 月 周，留空表示仅手动触发）</span>
+          <span>Cron 表达式（分 时 日 月 周，支持分号 `;` 分隔多条，留空表示仅手动触发）</span>
           <input
             :value="rawInput"
-            placeholder="例如：0 10-18/2 * * 1-5"
+            placeholder="例如：30 3 * * *; 45 14 * * *"
             @input="onRawCronInput(($event.target as HTMLInputElement).value)"
           />
         </label>

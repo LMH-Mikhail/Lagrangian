@@ -8,6 +8,11 @@
 export type ScheduleMode = 'manual' | 'hours' | 'minutes' | 'daily' | 'weekly' | 'custom'
 export type DayScope = 'every_day' | 'workdays'
 
+export interface ScheduleTimePoint {
+  hour: number // 0..23
+  minute: number // 0..59
+}
+
 export interface ScheduleState {
   mode: ScheduleMode
   dayScope: DayScope
@@ -17,8 +22,9 @@ export interface ScheduleState {
   useHourWindow: boolean
   startHour: number // 0..23
   endHour: number // 0..23
-  hours: number[] // sorted unique 0..23
-  minute: number // 0..59
+  hours: number[] // legacy sorted unique 0..23
+  minute: number // 0..59 (used by hours mode & legacy fallback)
+  times: ScheduleTimePoint[] // sorted unique (hour, minute) pairs for daily/weekly mode
   rawCron: string
 }
 
@@ -51,6 +57,7 @@ export function defaultScheduleState(): ScheduleState {
     endHour: 18,
     hours: [10],
     minute: 0,
+    times: [{ hour: 10, minute: 0 }],
     rawCron: '0 10-18/2 * * 1-5',
   }
 }
@@ -94,11 +101,24 @@ function validateCronField(field: string, minVal: number, maxVal: number): boole
   return true
 }
 
-/** 校验 5 段式 Cron 表达式合法性；空字符串视为“仅手动触发”返回 `null`，格式非法时返回面向用户的中文错误说明。 */
-export function validateCronExpr(expr: string): string | null {
-  const trimmed = expr.trim()
-  if (!trimmed) return null
-  const fields = trimmed.split(/\s+/)
+function normalizeTimePoints(points: ScheduleTimePoint[]): ScheduleTimePoint[] {
+  const seen = new Set<string>()
+  const out: ScheduleTimePoint[] = []
+  for (const p of points) {
+    const h = Math.max(0, Math.min(23, Math.floor(p.hour)))
+    const m = Math.max(0, Math.min(59, Math.floor(p.minute)))
+    const key = `${h}:${m}`
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push({ hour: h, minute: m })
+    }
+  }
+  out.sort((a, b) => a.hour * 60 + a.minute - (b.hour * 60 + b.minute))
+  return out
+}
+
+function validateSingleCronExpr(expr: string): string | null {
+  const fields = expr.trim().split(/\s+/)
   if (fields.length !== 5) {
     return 'Cron 表达式必须包含 5 段（分 时 日 月 周）'
   }
@@ -113,6 +133,22 @@ export function validateCronExpr(expr: string): string | null {
     if (!validateCronField(fields[i], bounds[i][0], bounds[i][1])) {
       return `第 ${i + 1} 段 "${fields[i]}" 格式无效`
     }
+  }
+  return null
+}
+
+/** 校验 5 段式 Cron 表达式合法性（支持使用分号 `;` 分隔多条 5 段表达式）；空字符串视为“仅手动触发”返回 `null`，格式非法时返回中文错误说明。 */
+export function validateCronExpr(expr: string): string | null {
+  const trimmed = expr.trim()
+  if (!trimmed) return null
+  const parts = trimmed.split(';')
+  for (const part of parts) {
+    const sub = part.trim()
+    if (!sub) {
+      return 'Cron 表达式包含空分段，请移除多余分号'
+    }
+    const err = validateSingleCronExpr(sub)
+    if (err) return err
   }
   return null
 }
@@ -153,8 +189,7 @@ function matchCronField(field: string, val: number, minVal: number, maxVal: numb
   return false
 }
 
-/** 判断给定本地时间 `d`（精确到分钟）是否命中 5 段式 Cron 表达式。 */
-export function matchCronExpr(expr: string, d: Date): boolean {
+function matchSingleCronExpr(expr: string, d: Date): boolean {
   const fields = expr.trim().split(/\s+/)
   if (fields.length !== 5) return false
   const vals = [d.getMinutes(), d.getHours(), d.getDate(), d.getMonth() + 1, d.getDay()]
@@ -171,6 +206,19 @@ export function matchCronExpr(expr: string, d: Date): boolean {
     }
   }
   return true
+}
+
+/** 判断给定本地时间 `d`（精确到分钟）是否命中 Cron 表达式（支持分号 `;` 分隔多条 5 段表达式）。 */
+export function matchCronExpr(expr: string, d: Date): boolean {
+  const trimmed = expr.trim()
+  if (!trimmed) return false
+  for (const part of trimmed.split(';')) {
+    const sub = part.trim()
+    if (sub && matchSingleCronExpr(sub, d)) {
+      return true
+    }
+  }
+  return false
 }
 
 function parseWeekdayField(dowField: string): { scope: DayScope | 'custom'; days: number[] } | null {
@@ -242,16 +290,54 @@ export function buildCronFromSchedule(s: ScheduleState): string {
     return `${min} ${hourField} * * ${dow}`
   }
 
-  // daily or weekly
-  const hours = Array.from(new Set(s.hours.map((h) => Math.max(0, Math.min(23, Math.floor(h)))))).sort(
-    (a, b) => a - b,
-  )
-  const hourField = hours.length > 0 ? hours.join(',') : '10'
-  return `${min} ${hourField} * * ${dow}`
+  // daily or weekly: group by minute so same-minute points stay a compact single cron,
+  // while distinct minutes compile to '; '-separated 5-field cron expressions.
+  const sourcePoints: ScheduleTimePoint[] =
+    Array.isArray(s.times) && s.times.length > 0
+      ? s.times
+      : (s.hours.length > 0 ? s.hours : [10]).map((h) => ({ hour: h, minute: min }))
+  const normalized = normalizeTimePoints(sourcePoints)
+  const fallback = normalized.length > 0 ? normalized : [{ hour: 10, minute: 0 }]
+
+  const grouped = new Map<number, number[]>()
+  const groupOrder: number[] = []
+  for (const tp of fallback) {
+    let bucket = grouped.get(tp.minute)
+    if (!bucket) {
+      bucket = []
+      grouped.set(tp.minute, bucket)
+      groupOrder.push(tp.minute)
+    }
+    bucket.push(tp.hour)
+  }
+  return groupOrder
+    .map((m) => `${m} ${grouped.get(m)!.join(',')} * * ${dow}`)
+    .join('; ')
+}
+
+function parsePlainTimeSegment(
+  expr: string,
+): { dowParsed: { scope: DayScope | 'custom'; days: number[] }; times: ScheduleTimePoint[] } | null {
+  const fields = expr.trim().split(/\s+/)
+  if (fields.length !== 5) return null
+  const [minF, hourF, domF, monF, dowF] = fields
+  if (domF !== '*' || monF !== '*') return null
+  const dowParsed = parseWeekdayField(dowF)
+  if (!dowParsed) return null
+  const fixedMin = parseIntStrict(minF)
+  if (fixedMin === null || fixedMin < 0 || fixedMin > 59) return null
+  const times: ScheduleTimePoint[] = []
+  for (const hp of hourF.split(',')) {
+    const h = parseIntStrict(hp)
+    if (h === null || h < 0 || h > 23) return null
+    times.push({ hour: h, minute: fixedMin })
+  }
+  if (times.length === 0) return null
+  return { dowParsed, times }
 }
 
 /**
- * 将 5 段式 Cron 表达式逆向解析为可视化表单状态（`ScheduleState`）。
+ * 将 5 段式 Cron 表达式（含分号 `;` 分隔的多条表达式）逆向解析为可视化表单状态（`ScheduleState`）。
  * 依次尝试识别分钟间隔 -> 小时间隔 -> 固定时间点（每日/每周）；包含日/月限定或非常规组合时安全降级为 `custom` 模式。
  */
 export function parseCronToSchedule(expr: string): ScheduleState {
@@ -260,8 +346,58 @@ export function parseCronToSchedule(expr: string): ScheduleState {
   if (!trimmed) {
     return { ...base, mode: 'manual', rawCron: '' }
   }
+  if (validateCronExpr(trimmed) !== null) {
+    return { ...base, mode: 'custom', rawCron: trimmed }
+  }
+
+  // Handle ';'-separated multi-expression fixed time points sharing the same weekday scope
+  const rawParts = trimmed.split(';').map((p) => p.trim()).filter(Boolean)
+  if (rawParts.length > 1) {
+    const first = parsePlainTimeSegment(rawParts[0])
+    if (!first) {
+      return { ...base, mode: 'custom', rawCron: trimmed }
+    }
+    const baseDowKey = `${first.dowParsed.scope}:${first.dowParsed.days.join(',')}`
+    const allTimes: ScheduleTimePoint[] = [...first.times]
+    for (let i = 1; i < rawParts.length; i++) {
+      const seg = parsePlainTimeSegment(rawParts[i])
+      if (!seg) {
+        return { ...base, mode: 'custom', rawCron: trimmed }
+      }
+      const segDowKey = `${seg.dowParsed.scope}:${seg.dowParsed.days.join(',')}`
+      if (segDowKey !== baseDowKey) {
+        return { ...base, mode: 'custom', rawCron: trimmed }
+      }
+      allTimes.push(...seg.times)
+    }
+    const normTimes = normalizeTimePoints(allTimes)
+    const uniqHours = Array.from(new Set(normTimes.map((t) => t.hour))).sort((a, b) => a - b)
+    const firstMin = normTimes[0]?.minute ?? 0
+    if (first.dowParsed.scope === 'custom') {
+      return {
+        ...base,
+        mode: 'weekly',
+        weekdays: first.dowParsed.days,
+        hours: uniqHours,
+        minute: firstMin,
+        times: normTimes,
+        rawCron: trimmed,
+      }
+    }
+    return {
+      ...base,
+      mode: 'daily',
+      dayScope: first.dowParsed.scope,
+      weekdays: first.dowParsed.days,
+      hours: uniqHours,
+      minute: firstMin,
+      times: normTimes,
+      rawCron: trimmed,
+    }
+  }
+
   const fields = trimmed.split(/\s+/)
-  if (fields.length !== 5 || validateCronExpr(trimmed) !== null) {
+  if (fields.length !== 5) {
     return { ...base, mode: 'custom', rawCron: trimmed }
   }
   const [minF, hourF, domF, monF, dowF] = fields
@@ -368,6 +504,7 @@ export function parseCronToSchedule(expr: string): ScheduleState {
   }
   if (allPlainHours && parsedHours.length > 0) {
     const uniq = Array.from(new Set(parsedHours)).sort((a, b) => a - b)
+    const normTimes = uniq.map((h) => ({ hour: h, minute: fixedMin }))
     if (dowParsed.scope === 'custom') {
       return {
         ...base,
@@ -375,6 +512,7 @@ export function parseCronToSchedule(expr: string): ScheduleState {
         weekdays: dowParsed.days,
         hours: uniq,
         minute: fixedMin,
+        times: normTimes,
         rawCron: trimmed,
       }
     }
@@ -385,6 +523,7 @@ export function parseCronToSchedule(expr: string): ScheduleState {
       weekdays: dowParsed.days,
       hours: uniq,
       minute: fixedMin,
+      times: normTimes,
       rawCron: trimmed,
     }
   }
@@ -428,7 +567,11 @@ export function describeCronExpr(expr: string): string {
   }
 
   if (s.mode === 'daily' || s.mode === 'weekly') {
-    const times = s.hours.map((h) => `${pad2(h)}:${pad2(s.minute)}`).join('、')
+    const points =
+      Array.isArray(s.times) && s.times.length > 0
+        ? s.times
+        : s.hours.map((h) => ({ hour: h, minute: s.minute }))
+    const times = points.map((tp) => `${pad2(tp.hour)}:${pad2(tp.minute)}`).join('、')
     return `${dayText} · ${times}`
   }
 

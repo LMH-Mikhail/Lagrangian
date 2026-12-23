@@ -1780,10 +1780,9 @@ func (s *Service) dispatchReportToRoutes(ctx context.Context, routes []domain.Bo
 	return queued, nil
 }
 
-// --- 5-Field Standard Cron Validation & Matching (min hour dom mon dow) ---
+// --- 5-Field Standard Cron Validation & Matching (min hour dom mon dow; supports ';' separated multi-expressions) ---
 
-// ValidateCronExpr 校验标准 5 段 Cron 表达式（分 时 日 月 周）的语法与各字段数值边界。
-func ValidateCronExpr(expr string) error {
+func validateSingleCronExpr(expr string) error {
 	fields := strings.Fields(strings.TrimSpace(expr))
 	if len(fields) != 5 {
 		return fmt.Errorf("Cron 表达式必须包含 5 段（分 时 日 月 周），当前为 %q", expr)
@@ -1797,8 +1796,7 @@ func ValidateCronExpr(expr string) error {
 	return nil
 }
 
-// MatchCronExpr 判断给定时间 t 是否命中标准 5 段 Cron 表达式（支持逗号列表、区间、步进及周日 0/7 等价）。
-func MatchCronExpr(expr string, t time.Time) bool {
+func matchSingleCronExpr(expr string, t time.Time) bool {
 	fields := strings.Fields(strings.TrimSpace(expr))
 	if len(fields) != 5 {
 		return false
@@ -1811,6 +1809,43 @@ func MatchCronExpr(expr string, t time.Time) bool {
 		}
 	}
 	return true
+}
+
+// ValidateCronExpr 校验标准 5 段 Cron 表达式（支持使用分号 `;` 分隔多条 5 段表达式）的语法与各字段数值边界。
+func ValidateCronExpr(expr string) error {
+	raw := strings.TrimSpace(expr)
+	if raw == "" {
+		return fmt.Errorf("Cron 表达式不能为空")
+	}
+	parts := strings.Split(raw, ";")
+	for _, p := range parts {
+		sub := strings.TrimSpace(p)
+		if sub == "" {
+			return fmt.Errorf("Cron 表达式包含空分段，请移除多余分号: %q", expr)
+		}
+		if err := validateSingleCronExpr(sub); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// MatchCronExpr 判断给定时间 t 是否命中标准 5 段 Cron 表达式（支持分号 `;` 分隔多条表达式，任一命中即返回 true；支持逗号列表、区间、步进及周日 0/7 等价）。
+func MatchCronExpr(expr string, t time.Time) bool {
+	raw := strings.TrimSpace(expr)
+	if raw == "" {
+		return false
+	}
+	for _, p := range strings.Split(raw, ";") {
+		sub := strings.TrimSpace(p)
+		if sub == "" {
+			continue
+		}
+		if matchSingleCronExpr(sub, t) {
+			return true
+		}
+	}
+	return false
 }
 
 func validateCronField(field string, minVal, maxVal int) bool {
