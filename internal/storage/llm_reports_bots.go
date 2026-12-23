@@ -977,11 +977,11 @@ func (s *Store) EnqueueOutboxMessage(ctx context.Context, m domain.OutboxMessage
 	nextRetry := now.Format(time.RFC3339Nano)
 	res, err := s.db.ExecContext(ctx, `
 		INSERT OR IGNORE INTO outbox_messages (
-			id, bot_id, role, target, title, content_md, dedupe_key,
+			id, bot_id, role, target, title, content_md, card_json, dedupe_key,
 			status, attempts, max_attempts, next_retry_at, last_error, sent_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, '', '', ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, '', '', ?, ?)
 	`,
-		m.ID, m.BotID, m.Role, m.Target, m.Title, m.ContentMD, m.DedupeKey,
+		m.ID, m.BotID, m.Role, m.Target, m.Title, m.ContentMD, m.CardJSON, m.DedupeKey,
 		m.Status, m.MaxAttempts, nextRetry,
 		m.CreatedAt.UTC().Format(time.RFC3339Nano),
 		m.UpdatedAt.UTC().Format(time.RFC3339Nano),
@@ -1010,7 +1010,7 @@ func (s *Store) ListOutboxMessages(ctx context.Context, status string, limit int
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT om.id, om.bot_id, COALESCE(b.name, om.bot_id), om.role, om.target, om.title, om.content_md,
-		       om.dedupe_key, om.status, om.attempts, om.max_attempts, om.next_retry_at, om.last_error,
+		       COALESCE(om.card_json, ''), om.dedupe_key, om.status, om.attempts, om.max_attempts, om.next_retry_at, om.last_error,
 		       om.sent_at, om.created_at, om.updated_at
 		FROM outbox_messages om
 		LEFT JOIN bot_instances b ON b.id = om.bot_id
@@ -1038,7 +1038,7 @@ func (s *Store) ListDueOutboxMessages(ctx context.Context, now time.Time, limit 
 	nowStr := now.UTC().Format(time.RFC3339Nano)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT om.id, om.bot_id, COALESCE(b.name, om.bot_id), om.role, om.target, om.title, om.content_md,
-		       om.dedupe_key, om.status, om.attempts, om.max_attempts, om.next_retry_at, om.last_error,
+		       COALESCE(om.card_json, ''), om.dedupe_key, om.status, om.attempts, om.max_attempts, om.next_retry_at, om.last_error,
 		       om.sent_at, om.created_at, om.updated_at
 		FROM outbox_messages om
 		LEFT JOIN bot_instances b ON b.id = om.bot_id
@@ -1172,7 +1172,7 @@ func scanOutboxMessage(row mcpRowScanner) (domain.OutboxMessage, error) {
 	var retryRaw, sentRaw, createdRaw, updatedRaw string
 	if err := row.Scan(
 		&m.ID, &m.BotID, &m.BotName, &m.Role, &m.Target, &m.Title, &m.ContentMD,
-		&m.DedupeKey, &m.Status, &m.Attempts, &m.MaxAttempts, &retryRaw, &m.LastError,
+		&m.CardJSON, &m.DedupeKey, &m.Status, &m.Attempts, &m.MaxAttempts, &retryRaw, &m.LastError,
 		&sentRaw, &createdRaw, &updatedRaw,
 	); err != nil {
 		return domain.OutboxMessage{}, err

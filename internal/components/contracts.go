@@ -12,6 +12,8 @@ package components
 import (
 	"context"
 	"time"
+
+	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
 // Kind 标识可插拔组件的功能域分类，用于运行时注册表归类、配置槽位映射与健康视图分组。
@@ -212,6 +214,12 @@ type BotChannel interface {
 	Component
 	Roles() []string
 	SendMarkdown(ctx context.Context, target, markdown string) error
+}
+
+// BotInteractiveChannel 是 BotChannel 的可选扩展接口，供支持原生按钮卡片（如企微智能机器人 template_card）
+// 的渠道渲染交互式按钮卡片；发送卡片失败或不支持时应自动回退至 fallbackMarkdown。
+type BotInteractiveChannel interface {
+	SendInteractiveCard(ctx context.Context, target string, card domain.BotInteractiveCard, fallbackMarkdown string) error
 }
 
 // AgentSource 抽象本机或跨工作节点编码 Agent 的对话会话读取器（如 Codex、Antigravity）。

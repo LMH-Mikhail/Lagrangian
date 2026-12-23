@@ -190,7 +190,35 @@ type BotRoute struct {
 	UpdatedAt time.Time         `json:"updated_at"`
 }
 
-// OutboxMessage 表示持久化防丢的机器人出站消息，支持幂等去重键（DedupeKey）与指数退避重试直至死信。
+// BotCardButton 定义交互式卡片上的单个可点击按钮（平台中性模型）。
+type BotCardButton struct {
+	Key   string `json:"key"`             // 回调唯一键，如 "decide:D38:opt:0" / "action:C3:confirm"
+	Label string `json:"label"`           // 按钮短文案（建议 <= 10 字）
+	Style string `json:"style,omitempty"` // "primary" | "default" | "danger"
+}
+
+// BotCardField 定义交互式卡片中的键值摘要行。
+type BotCardField struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+// BotInteractiveCard 定义平台中性的按钮交互式卡片，由支持该能力的渠道（如 wecom_aibot）渲染为原生按钮卡片，
+// 其余渠道自动回退展示 OutboxMessage.ContentMD。
+type BotInteractiveCard struct {
+	TaskID     string          `json:"task_id"`               // 卡片唯一追踪 ID（用于点击后原地更新防重）
+	Source     string          `json:"source,omitempty"`      // 来源标签（如 "Lagrangian"）
+	Title      string          `json:"title"`                 // 卡片主标题
+	Desc       string          `json:"desc,omitempty"`        // 主标题副说明
+	SubTitle   string          `json:"sub_title,omitempty"`   // 核心问题的一句话白话说明
+	QuoteTitle string          `json:"quote_title,omitempty"` // 引用区标题（如选项说明）
+	QuoteText  string          `json:"quote_text,omitempty"`  // 引用区正文（逐项白话说明与影响）
+	Fields     []BotCardField  `json:"fields,omitempty"`      // 键值摘要列表
+	Buttons    []BotCardButton `json:"buttons,omitempty"`     // 可点击按钮列表（1..6）
+	FooterHint string          `json:"footer_hint,omitempty"` // 底部自由回复引导提示
+}
+
+// OutboxMessage 表示持久化防丢的机器人出站消息，支持幂等去重键（DedupeKey）、可选交互式卡片载荷与指数退避重试直至死信。
 type OutboxMessage struct {
 	ID          string     `json:"id"`
 	BotID       string     `json:"bot_id"`
@@ -199,6 +227,7 @@ type OutboxMessage struct {
 	Target      string     `json:"target"`
 	Title       string     `json:"title"`
 	ContentMD   string     `json:"content_md"`
+	CardJSON    string     `json:"card_json,omitempty"`
 	DedupeKey   string     `json:"dedupe_key,omitempty"`
 	Status      string     `json:"status"` // "pending" | "sent" | "failed" | "dead"
 	Attempts    int        `json:"attempts"`
@@ -210,13 +239,14 @@ type OutboxMessage struct {
 	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
-// BotInboundResult 封装单次机器人入站消息的意图识别结果与 Markdown 回复。
+// BotInboundResult 封装单次机器人入站消息的意图识别结果、Markdown 回复与可选附带交互式卡片。
 type BotInboundResult struct {
-	BotID   string `json:"bot_id"`
-	BotName string `json:"bot_name"`
-	Intent  string `json:"intent"`
-	ReplyMD string `json:"reply_md"`
-	Handled bool   `json:"handled"`
+	BotID   string              `json:"bot_id"`
+	BotName string              `json:"bot_name"`
+	Intent  string              `json:"intent"`
+	ReplyMD string              `json:"reply_md"`
+	Card    *BotInteractiveCard `json:"card,omitempty"`
+	Handled bool                `json:"handled"`
 }
 
 // BotChatMessage 记录单个机器人与特定发送者的多轮会话历史消息。

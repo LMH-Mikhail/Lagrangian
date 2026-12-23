@@ -92,6 +92,7 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 // 避免频繁建连触发网关限制。
 type SenderHub interface {
 	SendViaSession(ctx context.Context, botID, target, markdown string) (bool, error)
+	SendCardViaSession(ctx context.Context, botID, target string, card domain.BotInteractiveCard) (bool, error)
 }
 
 // SupportedDrivers returns the list of registered BotChannel driver identifiers.
@@ -434,6 +435,252 @@ func (c *wecomAIBotChannel) SendMarkdown(ctx context.Context, target, markdown s
 	return SendOneShotAIBotMarkdown(ctx, wsURL, botID, c.secret, chatID, markdown)
 }
 
+// errAIBotNotConnected 标识常驻会话尚未就绪（应留在 Outbox 等待重连补发，不降级成 Markdown）。
+var errAIBotNotConnected = errors.New("企微 AI Bot 长连接尚未就绪，消息留在 Outbox 等待重连补发")
+
+// SendInteractiveCard 通过企微 AI Bot 下发按钮交互模板卡片（button_interaction）；
+// 若企微网关拒绝卡片结构（非断连故障），自动记录日志并无损降级为 fallbackMarkdown，确保消息必达。
+func (c *wecomAIBotChannel) SendInteractiveCard(ctx context.Context, target string, card domain.BotInteractiveCard, fallbackMarkdown string) error {
+	chatID := strings.TrimSpace(target)
+	if chatID == "" {
+		chatID = strings.TrimSpace(c.inst.Options["owner_userid"])
+	}
+	if chatID == "" {
+		return errors.New("wecom_aibot 缺少接收会话 chatid / owner_userid")
+	}
+	if len(card.Buttons) == 0 {
+		return c.SendMarkdown(ctx, chatID, fallbackMarkdown)
+	}
+	var cardErr error
+	if c.hub != nil {
+		if ok, err := c.hub.SendCardViaSession(ctx, c.inst.ID, chatID, card); ok {
+			if err == nil {
+				return nil
+			}
+			if errors.Is(err, errAIBotNotConnected) {
+				return err
+			}
+			cardErr = err
+		}
+	}
+	if cardErr == nil {
+		botID := strings.TrimSpace(c.inst.Options["bot_id"])
+		if botID == "" || c.secret == "" {
+			return errors.New("wecom_aibot 缺少 bot_id 或 secret")
+		}
+		wsURL := strings.TrimSpace(c.inst.Options["ws_url"])
+		if wsURL == "" {
+			wsURL = DefaultWeComAIBotWSURL
+		}
+		cardErr = SendOneShotAIBotCard(ctx, wsURL, botID, c.secret, chatID, card)
+		if cardErr == nil {
+			return nil
+		}
+	}
+	log.Printf("[wecom_aibot] bot=%s send template_card failed (%v), falling back to markdown", c.inst.ID, cardErr)
+	if strings.TrimSpace(fallbackMarkdown) == "" {
+		return cardErr
+	}
+	return c.SendMarkdown(ctx, chatID, fallbackMarkdown)
+}
+
+func truncateCardRunes(s string, max int) string {
+	s = strings.TrimSpace(s)
+	if max <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	if max == 1 {
+		return string(r[:1])
+	}
+	return string(r[:max-1]) + "…"
+}
+
+func wecomButtonStyle(style string) int {
+	switch strings.ToLower(strings.TrimSpace(style)) {
+	case "primary":
+		return 1
+	case "danger":
+		return 3
+	default:
+		return 2
+	}
+}
+
+func sanitizeWeComTaskID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		s = "card_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '@' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+		if b.Len() >= 120 {
+			break
+		}
+	}
+	out := b.String()
+	if out == "" {
+		return "card_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+	}
+	return out
+}
+
+// BuildWeComTemplateCard 将平台中性的 BotInteractiveCard 转换为企微智能机器人 template_card JSON 结构：
+// - task_id 严格清洗为企微允许的 [A-Za-z0-9_-@] 字符集（最长 120 字节）；
+// - 带按钮时构建 button_interaction 卡片（最多 6 个按钮，严格遵守企微字段字数限制）；
+// - 无按钮时（如点击后原地刷新已处理态）保持 button_interaction 并写入 replace_text 置灰禁用，避免 text_notice 强制要求 card_action 跳转链接。
+func BuildWeComTemplateCard(card domain.BotInteractiveCard) map[string]any {
+	taskID := sanitizeWeComTaskID(card.TaskID)
+
+	sourceDesc := strings.TrimSpace(card.Source)
+	if sourceDesc == "" {
+		sourceDesc = "Lagrangian"
+	}
+
+	mainTitle := map[string]any{
+		"title": truncateCardRunes(card.Title, 26),
+	}
+	if desc := strings.TrimSpace(card.Desc); desc != "" {
+		mainTitle["desc"] = truncateCardRunes(desc, 30)
+	}
+
+	tpl := map[string]any{
+		"card_type":  "button_interaction",
+		"task_id":    taskID,
+		"source":     map[string]any{"desc": truncateCardRunes(sourceDesc, 13), "desc_color": 0},
+		"main_title": mainTitle,
+	}
+
+	if sub := strings.TrimSpace(card.SubTitle); sub != "" {
+		tpl["sub_title_text"] = truncateCardRunes(sub, 112)
+	}
+
+	if qt := strings.TrimSpace(card.QuoteText); qt != "" {
+		qa := map[string]any{
+			"type":       0,
+			"quote_text": truncateCardRunes(qt, 500),
+		}
+		if qtitle := strings.TrimSpace(card.QuoteTitle); qtitle != "" {
+			qa["title"] = truncateCardRunes(qtitle, 26)
+		}
+		tpl["quote_area"] = qa
+	}
+
+	if len(card.Fields) > 0 {
+		hList := make([]map[string]any, 0, min(len(card.Fields), 6))
+		for i, f := range card.Fields {
+			if i >= 6 {
+				break
+			}
+			k := truncateCardRunes(f.Key, 5)
+			v := truncateCardRunes(f.Value, 26)
+			if k == "" || v == "" {
+				continue
+			}
+			hList = append(hList, map[string]any{
+				"keyname": k,
+				"value":   v,
+			})
+		}
+		if len(hList) > 0 {
+			tpl["horizontal_content_list"] = hList
+		}
+	}
+
+	if len(card.Buttons) > 0 {
+		btns := make([]map[string]any, 0, min(len(card.Buttons), 6))
+		for i, b := range card.Buttons {
+			if i >= 6 {
+				break
+			}
+			key := truncateCardRunes(b.Key, 128)
+			label := truncateCardRunes(b.Label, 12)
+			if key == "" || label == "" {
+				continue
+			}
+			btns = append(btns, map[string]any{
+				"text":  label,
+				"style": wecomButtonStyle(b.Style),
+				"key":   key,
+			})
+		}
+		if len(btns) > 0 {
+			tpl["button_list"] = btns
+		} else {
+			tpl["replace_text"] = truncateCardRunes(strings.TrimSpace(card.Title), 16)
+			if tpl["replace_text"] == "" {
+				tpl["replace_text"] = "已处理"
+			}
+		}
+	} else {
+		rep := truncateCardRunes(strings.TrimSpace(card.Title), 16)
+		if rep == "" {
+			rep = "已处理"
+		}
+		tpl["replace_text"] = rep
+	}
+	return tpl
+}
+
+// SendOneShotAIBotCard 通过一次性短连接鉴权并推送单张企微模板卡片（供未接入常驻 Hub 时兜底）。
+func SendOneShotAIBotCard(ctx context.Context, wsURL, botID, secret, chatID string, card domain.BotInteractiveCard) error {
+	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	conn, _, err := dialer.DialContext(ctx, wsURL, nil)
+	if err != nil {
+		return fmt.Errorf("连接企微 AI Bot 网关失败: %w", err)
+	}
+	defer conn.Close()
+
+	deadline := time.Now().Add(20 * time.Second)
+	_ = conn.SetReadDeadline(deadline)
+	_ = conn.SetWriteDeadline(deadline)
+	subBody, _ := json.Marshal(map[string]string{"bot_id": botID, "secret": secret})
+	if err := conn.WriteJSON(aibotFrame{
+		Cmd:     "aibot_subscribe",
+		Headers: map[string]string{"req_id": uuid.NewString()},
+		Body:    subBody,
+	}); err != nil {
+		return fmt.Errorf("发送 aibot_subscribe 失败: %w", err)
+	}
+	var ack aibotFrame
+	if err := conn.ReadJSON(&ack); err != nil {
+		return fmt.Errorf("读取 aibot_subscribe 响应失败: %w", err)
+	}
+	if ack.ErrCode != 0 {
+		return fmt.Errorf("企微 AI Bot 鉴权失败 (%d): %s", ack.ErrCode, ack.ErrMsg)
+	}
+	msgBody, _ := json.Marshal(map[string]any{
+		"chatid":        chatID,
+		"chat_type":     1,
+		"msgtype":       "template_card",
+		"template_card": BuildWeComTemplateCard(card),
+	})
+	if err := conn.WriteJSON(aibotFrame{
+		Cmd:     "aibot_send_msg",
+		Headers: map[string]string{"req_id": uuid.NewString()},
+		Body:    msgBody,
+	}); err != nil {
+		return fmt.Errorf("发送模板卡片失败: %w", err)
+	}
+	var sendAck aibotFrame
+	if err := conn.ReadJSON(&sendAck); err != nil {
+		return fmt.Errorf("读取模板卡片回执失败: %w", err)
+	}
+	if sendAck.ErrCode != 0 {
+		return fmt.Errorf("企微模板卡片推送失败 (%d): %s", sendAck.ErrCode, sendAck.ErrMsg)
+	}
+	return nil
+}
+
 type aibotFrame struct {
 	Cmd     string            `json:"cmd,omitempty"`
 	Headers map[string]string `json:"headers,omitempty"`
@@ -501,16 +748,43 @@ func SendOneShotAIBotMarkdown(ctx context.Context, wsURL, botID, secret, chatID,
 // WebSocket session and returns the Markdown reply.
 type InboundHandler func(ctx context.Context, botID, senderUserID, text string) (string, error)
 
+// RichInboundHandler processes an inbound text message and optionally returns an
+// interactive button card (e.g. C# confirmation card staged by tool calls) to send alongside the reply.
+type RichInboundHandler func(ctx context.Context, botID, senderUserID, text string) (string, *domain.BotInteractiveCard, error)
+
+// CardEvent encapsulates a template_card button click callback pushed by wecom_aibot.
+type CardEvent struct {
+	BotID        string
+	SenderUserID string
+	ChatID       string
+	EventType    string
+	EventKey     string
+	TaskID       string
+	CardType     string
+	ResponseCode string
+}
+
+// CardEventResult defines the in-place updated card and optional follow-up receipt message.
+type CardEventResult struct {
+	UpdatedCard *domain.BotInteractiveCard
+	ReplyMD     string
+}
+
+// CardEventHandler handles interactive card button click callbacks.
+type CardEventHandler func(ctx context.Context, ev CardEvent) (CardEventResult, error)
+
 // StatusReporter persists live online/degraded state for a wecom_aibot instance.
 type StatusReporter func(ctx context.Context, botID, status, lastErr string)
 
 // AIBotHub 统一管理全部已启用 wecom_aibot 实例的常驻 WebSocket 长连接生命周期，
-// 负责配置热同步、断线指数退避重连、30 秒心跳保活、入站回调分发以及主动推送的 req_id 回执关联。
+// 负责配置热同步、断线指数退避重连、30 秒心跳保活、入站消息/按钮事件回调分发以及主动推送的 req_id 回执关联。
 type AIBotHub struct {
-	mu       sync.RWMutex
-	sessions map[string]*aiBotSession
-	handler  InboundHandler
-	reporter StatusReporter
+	mu          sync.RWMutex
+	sessions    map[string]*aiBotSession
+	handler     InboundHandler
+	richHandler RichInboundHandler
+	cardHandler CardEventHandler
+	reporter    StatusReporter
 }
 
 func NewAIBotHub(handler InboundHandler, reporter StatusReporter) *AIBotHub {
@@ -519,6 +793,20 @@ func NewAIBotHub(handler InboundHandler, reporter StatusReporter) *AIBotHub {
 		handler:  handler,
 		reporter: reporter,
 	}
+}
+
+// SetRichInboundHandler 注册支持附带交互式卡片的入站消息处理器（若已注册则优先于普通 InboundHandler）。
+func (h *AIBotHub) SetRichInboundHandler(fn RichInboundHandler) {
+	h.mu.Lock()
+	h.richHandler = fn
+	h.mu.Unlock()
+}
+
+// SetCardEventHandler 注册模板卡片按钮点击事件（aibot_event_callback / template_card_event）处理器。
+func (h *AIBotHub) SetCardEventHandler(fn CardEventHandler) {
+	h.mu.Lock()
+	h.cardHandler = fn
+	h.mu.Unlock()
 }
 
 type aiBotSession struct {
@@ -609,7 +897,7 @@ func (h *AIBotHub) SendViaSession(ctx context.Context, botID, target, markdown s
 	conn := sess.conn
 	sess.connMu.RUnlock()
 	if conn == nil {
-		return true, errors.New("企微 AI Bot 长连接尚未就绪，消息留在 Outbox 等待重连补发")
+		return true, errAIBotNotConnected
 	}
 
 	for _, chunk := range SplitMarkdownChunks(markdown, maxWeComChunkBytes) {
@@ -646,6 +934,57 @@ func (h *AIBotHub) SendViaSession(ctx context.Context, botID, target, markdown s
 			sess.removeAck(reqID)
 			return true, ctx.Err()
 		}
+	}
+	return true, nil
+}
+
+// SendCardViaSession 通过指定机器人的活跃长连接推送交互式模板卡片，并同步等待网关回执。
+func (h *AIBotHub) SendCardViaSession(ctx context.Context, botID, target string, card domain.BotInteractiveCard) (bool, error) {
+	h.mu.RLock()
+	sess, ok := h.sessions[botID]
+	h.mu.RUnlock()
+	if !ok {
+		return false, nil
+	}
+	sess.connMu.RLock()
+	conn := sess.conn
+	sess.connMu.RUnlock()
+	if conn == nil {
+		return true, errAIBotNotConnected
+	}
+
+	reqID := uuid.NewString()
+	ch := make(chan aibotFrame, 1)
+	sess.acksMu.Lock()
+	sess.acks[reqID] = ch
+	sess.acksMu.Unlock()
+
+	msgBody, _ := json.Marshal(map[string]any{
+		"chatid":        target,
+		"chat_type":     1,
+		"msgtype":       "template_card",
+		"template_card": BuildWeComTemplateCard(card),
+	})
+	err := sess.writeFrame(aibotFrame{
+		Cmd:     "aibot_send_msg",
+		Headers: map[string]string{"req_id": reqID},
+		Body:    msgBody,
+	})
+	if err != nil {
+		sess.removeAck(reqID)
+		return true, err
+	}
+	select {
+	case ack := <-ch:
+		if ack.ErrCode != 0 {
+			return true, fmt.Errorf("企微模板卡片推送失败 (%d): %s", ack.ErrCode, ack.ErrMsg)
+		}
+	case <-time.After(12 * time.Second):
+		sess.removeAck(reqID)
+		return true, errors.New("企微模板卡片发送等待回执超时")
+	case <-ctx.Done():
+		sess.removeAck(reqID)
+		return true, ctx.Err()
 	}
 	return true, nil
 }
@@ -771,6 +1110,11 @@ func (h *AIBotHub) connectAndServe(ctx context.Context, sess *aiBotSession) erro
 			go h.handleCallback(ctx, sess, frame)
 			continue
 		}
+		if frame.Cmd == "aibot_event_callback" {
+			log.Printf("[wecom_aibot] bot=%s recv cmd=%s req_id=%s body=%s", sess.botID, frame.Cmd, reqID, string(frame.Body))
+			go h.handleEventCallback(ctx, sess, frame)
+			continue
+		}
 		if frame.Cmd != "" && frame.Cmd != "pong" {
 			log.Printf("[wecom_aibot] bot=%s recv cmd=%s req_id=%s errcode=%d errmsg=%s body=%s", sess.botID, frame.Cmd, reqID, frame.ErrCode, frame.ErrMsg, string(frame.Body))
 		} else if frame.ErrCode != 0 {
@@ -791,11 +1135,16 @@ func (h *AIBotHub) connectAndServe(ctx context.Context, sess *aiBotSession) erro
 }
 
 func (h *AIBotHub) handleCallback(ctx context.Context, sess *aiBotSession, frame aibotFrame) {
-	if h.handler == nil {
+	h.mu.RLock()
+	richHandler := h.richHandler
+	plainHandler := h.handler
+	h.mu.RUnlock()
+	if richHandler == nil && plainHandler == nil {
 		return
 	}
 	var body struct {
-		From struct {
+		ChatID string `json:"chatid"`
+		From   struct {
 			UserID string `json:"userid"`
 		} `json:"from"`
 		MsgType string `json:"msgtype"`
@@ -885,7 +1234,16 @@ func (h *AIBotHub) handleCallback(ctx context.Context, sess *aiBotSession, frame
 	}
 
 	cbCtx := WithStreamProgress(ctx, emitProgress)
-	reply, err := h.handler(cbCtx, sess.botID, body.From.UserID, content)
+	var (
+		reply string
+		card  *domain.BotInteractiveCard
+		err   error
+	)
+	if richHandler != nil {
+		reply, card, err = richHandler(cbCtx, sess.botID, body.From.UserID, content)
+	} else {
+		reply, err = plainHandler(cbCtx, sess.botID, body.From.UserID, content)
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			reply = "服务正在重启或连接中断，本次处理未完成，请稍后重试。"
@@ -900,7 +1258,7 @@ func (h *AIBotHub) handleCallback(ctx context.Context, sess *aiBotSession, frame
 	streamMu.Unlock()
 
 	if strings.TrimSpace(reply) == "" {
-		if !hadProgress {
+		if !hadProgress && card == nil {
 			return
 		}
 		reply = "处理已完成。"
@@ -909,5 +1267,166 @@ func (h *AIBotHub) handleCallback(ctx context.Context, sess *aiBotSession, frame
 		log.Printf("[wecom_aibot] bot=%s send aibot_respond_msg failed req_id=%s err=%v", sess.botID, reqID, err)
 	} else {
 		log.Printf("[wecom_aibot] bot=%s sent aibot_respond_msg req_id=%s stream_id=%s from=%s len=%d", sess.botID, reqID, streamID, body.From.UserID, len(reply))
+	}
+
+	// 若本轮回复产生了待确认交互卡片（如 C# 高风险二次确认），紧随文本流发送可点击按钮卡片。
+	if card != nil && len(card.Buttons) > 0 {
+		chatTarget := strings.TrimSpace(body.ChatID)
+		if chatTarget == "" {
+			chatTarget = strings.TrimSpace(body.From.UserID)
+		}
+		if chatTarget != "" {
+			cardCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if _, cerr := h.SendCardViaSession(cardCtx, sess.botID, chatTarget, *card); cerr != nil {
+				log.Printf("[wecom_aibot] bot=%s send follow-up interactive card failed target=%s err=%v", sess.botID, chatTarget, cerr)
+			}
+		}
+	}
+}
+
+// ParseWeComCardEvent 兼容解析企微 AI Bot 长连接 aibot_event_callback 报文中的模板卡片按钮点击事件。
+func ParseWeComCardEvent(botID string, rawBody []byte) (CardEvent, bool) {
+	var body struct {
+		ChatID string `json:"chatid"`
+		From   struct {
+			UserID string `json:"userid"`
+		} `json:"from"`
+		Event struct {
+			EventType         string `json:"eventtype"`
+			EventKey          string `json:"event_key"`
+			TaskID            string `json:"task_id"`
+			CardType          string `json:"card_type"`
+			ResponseCode      string `json:"response_code"`
+			TemplateCardEvent *struct {
+				EventKey     string `json:"event_key"`
+				TaskID       string `json:"task_id"`
+				CardType     string `json:"card_type"`
+				ResponseCode string `json:"response_code"`
+			} `json:"template_card_event"`
+		} `json:"event"`
+		TemplateCardEvent *struct {
+			EventKey     string `json:"event_key"`
+			TaskID       string `json:"task_id"`
+			CardType     string `json:"card_type"`
+			ResponseCode string `json:"response_code"`
+		} `json:"template_card_event"`
+	}
+	if err := json.Unmarshal(rawBody, &body); err != nil {
+		return CardEvent{}, false
+	}
+	evType := strings.ToLower(strings.TrimSpace(body.Event.EventType))
+	if evType == "" && body.TemplateCardEvent != nil {
+		evType = "template_card_event"
+	}
+	if evType != "template_card_event" {
+		return CardEvent{}, false
+	}
+	evKey := strings.TrimSpace(body.Event.EventKey)
+	taskID := strings.TrimSpace(body.Event.TaskID)
+	cardType := strings.TrimSpace(body.Event.CardType)
+	respCode := strings.TrimSpace(body.Event.ResponseCode)
+	for _, nested := range []*struct {
+		EventKey     string `json:"event_key"`
+		TaskID       string `json:"task_id"`
+		CardType     string `json:"card_type"`
+		ResponseCode string `json:"response_code"`
+	}{body.Event.TemplateCardEvent, body.TemplateCardEvent} {
+		if nested == nil {
+			continue
+		}
+		if evKey == "" {
+			evKey = strings.TrimSpace(nested.EventKey)
+		}
+		if taskID == "" {
+			taskID = strings.TrimSpace(nested.TaskID)
+		}
+		if cardType == "" {
+			cardType = strings.TrimSpace(nested.CardType)
+		}
+		if respCode == "" {
+			respCode = strings.TrimSpace(nested.ResponseCode)
+		}
+	}
+	if evKey == "" {
+		return CardEvent{}, false
+	}
+	return CardEvent{
+		BotID:        botID,
+		SenderUserID: strings.TrimSpace(body.From.UserID),
+		ChatID:       strings.TrimSpace(body.ChatID),
+		EventType:    evType,
+		EventKey:     evKey,
+		TaskID:       taskID,
+		CardType:     cardType,
+		ResponseCode: respCode,
+	}, true
+}
+
+func (h *AIBotHub) handleEventCallback(ctx context.Context, sess *aiBotSession, frame aibotFrame) {
+	h.mu.RLock()
+	cardHandler := h.cardHandler
+	h.mu.RUnlock()
+	if cardHandler == nil {
+		return
+	}
+	ev, ok := ParseWeComCardEvent(sess.botID, frame.Body)
+	if !ok {
+		return
+	}
+	reqID := frame.Headers["req_id"]
+	evCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	res, err := cardHandler(evCtx, ev)
+	if err != nil {
+		log.Printf("[wecom_aibot] bot=%s card event handler error key=%s err=%v", sess.botID, ev.EventKey, err)
+		if res.UpdatedCard == nil {
+			res.UpdatedCard = &domain.BotInteractiveCard{
+				TaskID:   ev.TaskID,
+				Title:    "操作处理失败",
+				SubTitle: truncateCardRunes(err.Error(), 112),
+			}
+		}
+		if res.ReplyMD == "" {
+			res.ReplyMD = "按钮操作处理失败：" + err.Error()
+		}
+	}
+
+	// 优先通过 aibot_respond_update_msg 原地更新原卡片（移除按钮防止重复点击）。
+	updatedOK := false
+	if res.UpdatedCard != nil && reqID != "" {
+		if res.UpdatedCard.TaskID == "" {
+			res.UpdatedCard.TaskID = ev.TaskID
+		}
+		updBody, _ := json.Marshal(map[string]any{
+			"response_type": "update_template_card",
+			"template_card": BuildWeComTemplateCard(*res.UpdatedCard),
+		})
+		if werr := sess.writeFrame(aibotFrame{
+			Cmd:     "aibot_respond_update_msg",
+			Headers: map[string]string{"req_id": reqID},
+			Body:    updBody,
+		}); werr != nil {
+			log.Printf("[wecom_aibot] bot=%s send aibot_respond_update_msg failed req_id=%s err=%v", sess.botID, reqID, werr)
+		} else {
+			updatedOK = true
+			log.Printf("[wecom_aibot] bot=%s sent aibot_respond_update_msg req_id=%s key=%s", sess.botID, reqID, ev.EventKey)
+		}
+	}
+
+	// 同步发送简短回执消息，确保即使卡片已被上滑也能在最新聊天流看到结果；若原地更新失败则作为主反馈。
+	if strings.TrimSpace(res.ReplyMD) != "" {
+		target := strings.TrimSpace(ev.ChatID)
+		if target == "" {
+			target = strings.TrimSpace(ev.SenderUserID)
+		}
+		if target != "" {
+			sendCtx, sCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer sCancel()
+			if _, serr := h.SendViaSession(sendCtx, sess.botID, target, res.ReplyMD); serr != nil && !updatedOK {
+				log.Printf("[wecom_aibot] bot=%s send card receipt failed target=%s err=%v", sess.botID, target, serr)
+			}
+		}
 	}
 }

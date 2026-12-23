@@ -1193,14 +1193,39 @@ func (s *Service) stageAutoTriageCreateTaskConfirmation(
 		act.ShortCode, act.ShortCode,
 	))
 
+	cardFields := []domain.BotCardField{
+		{Key: "来源", Value: sourceLabel},
+	}
+	if payload.ProductLine != "" {
+		cardFields = append(cardFields, domain.BotCardField{Key: "产品线", Value: payload.ProductLine})
+	}
+	cardQuote := sourceDetail
+	if payload.Reason != "" {
+		cardQuote = fmt.Sprintf("线索：%s\n理由：%s\n也可直接发消息改名或挂载到指定已有任务。", sourceDetail, truncateRunes(payload.Reason, 180))
+	} else {
+		cardQuote = fmt.Sprintf("线索：%s\n也可直接发消息改名或挂载到指定已有任务。", sourceDetail)
+	}
+	card := buildPendingActionInteractiveCard(
+		act,
+		fmt.Sprintf("建议新建任务 · %s", act.ShortCode),
+		payload.Title,
+		"检测到尚未归属的工作线索，是否新建主任务并自动挂载？",
+		"线索与判定理由（点按钮或直接发消息）",
+		cardQuote,
+		cardFields,
+		"确认新建",
+		"忽略不再提醒",
+	)
+
 	dedupeKey := fmt.Sprintf("auto-triage:create-task:%s:%s", targetBot.ID, cid)
-	if _, qerr := s.EnqueueOutboxForBot(
+	if _, qerr := s.EnqueueOutboxCardForBot(
 		ctx,
 		targetBot.ID,
 		"task_entry",
 		"",
 		fmt.Sprintf("疑似新任务待确认 · %s [%s]", truncateRunes(payload.Title, 32), act.ShortCode),
 		b.String(),
+		&card,
 		dedupeKey,
 	); qerr != nil {
 		return false, qerr

@@ -6,6 +6,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -453,6 +454,11 @@ func (s *Service) DeleteOutboxMessage(ctx context.Context, id string) error {
 
 // EnqueueOutboxForBot 向指定机器人实例写入一条待投递发件箱消息；提供 DedupeKey 时由存储层保证幂等去重。
 func (s *Service) EnqueueOutboxForBot(ctx context.Context, botID, role, target, title, contentMD, dedupeKey string) (domain.OutboxMessage, error) {
+	return s.EnqueueOutboxCardForBot(ctx, botID, role, target, title, contentMD, nil, dedupeKey)
+}
+
+// EnqueueOutboxCardForBot 向指定机器人实例写入一条带可选交互式卡片载荷的发件箱消息。
+func (s *Service) EnqueueOutboxCardForBot(ctx context.Context, botID, role, target, title, contentMD string, card *domain.BotInteractiveCard, dedupeKey string) (domain.OutboxMessage, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
 		return domain.OutboxMessage{}, err
@@ -468,6 +474,7 @@ func (s *Service) EnqueueOutboxForBot(ctx context.Context, botID, role, target, 
 		Target:      strings.TrimSpace(target),
 		Title:       strings.TrimSpace(title),
 		ContentMD:   contentMD,
+		CardJSON:    marshalInteractiveCard(card),
 		DedupeKey:   strings.TrimSpace(dedupeKey),
 		Status:      "pending",
 		MaxAttempts: 5,
@@ -478,6 +485,11 @@ func (s *Service) EnqueueOutboxForBot(ctx context.Context, botID, role, target, 
 // EnqueueOutboxByRole 将消息按职责标签（role）精确扇出至已启用且具备该职责的机器人，
 // 通过 "<dedupeBase>:<botID>" 组合去重键确保每台独立机器人各自幂等且不越权串发。
 func (s *Service) EnqueueOutboxByRole(ctx context.Context, role, target, title, contentMD, dedupeBase string) ([]domain.OutboxMessage, error) {
+	return s.EnqueueOutboxCardByRole(ctx, role, target, title, contentMD, nil, dedupeBase)
+}
+
+// EnqueueOutboxCardByRole 将带可选交互式按钮卡片的消息按职责标签扇出至匹配的已启用机器人。
+func (s *Service) EnqueueOutboxCardByRole(ctx context.Context, role, target, title, contentMD string, card *domain.BotInteractiveCard, dedupeBase string) ([]domain.OutboxMessage, error) {
 	store, _, err := s.requireStore()
 	if err != nil {
 		return nil, err
@@ -487,6 +499,7 @@ func (s *Service) EnqueueOutboxByRole(ctx context.Context, role, target, title, 
 	if err != nil {
 		return nil, err
 	}
+	cardJSON := marshalInteractiveCard(card)
 	out := make([]domain.OutboxMessage, 0)
 	for _, b := range bots {
 		if !b.Enabled || !botHasRole(b, role) {
@@ -503,6 +516,7 @@ func (s *Service) EnqueueOutboxByRole(ctx context.Context, role, target, title, 
 			Target:      strings.TrimSpace(target),
 			Title:       strings.TrimSpace(title),
 			ContentMD:   contentMD,
+			CardJSON:    cardJSON,
 			DedupeKey:   dk,
 			Status:      "pending",
 			MaxAttempts: 5,
@@ -553,7 +567,22 @@ func (s *Service) FlushOutbox(ctx context.Context) (domain.OutboxFlushResult, er
 			continue
 		}
 		payloadMD := ensureBotMessageHeader(m.Title, m.ContentMD)
-		if sendErr := ch.SendMarkdown(ctx, m.Target, payloadMD); sendErr != nil {
+		var sendErr error
+		if strings.TrimSpace(m.CardJSON) != "" {
+			if ic, ok := ch.(components.BotInteractiveChannel); ok {
+				var card domain.BotInteractiveCard
+				if uerr := json.Unmarshal([]byte(m.CardJSON), &card); uerr == nil && len(card.Buttons) > 0 {
+					sendErr = ic.SendInteractiveCard(ctx, m.Target, card, payloadMD)
+				} else {
+					sendErr = ch.SendMarkdown(ctx, m.Target, payloadMD)
+				}
+			} else {
+				sendErr = ch.SendMarkdown(ctx, m.Target, payloadMD)
+			}
+		} else {
+			sendErr = ch.SendMarkdown(ctx, m.Target, payloadMD)
+		}
+		if sendErr != nil {
 			attempts := m.Attempts + 1
 			_ = store.MarkOutboxFailed(ctx, m.ID, attempts, m.MaxAttempts, sendErr.Error(), retryBackoff(attempts))
 			_ = store.UpdateBotHeartbeat(ctx, b.ID, "degraded", sendErr.Error())
@@ -1087,6 +1116,7 @@ func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText s
 	}
 
 	// 6. General conversational agent (multi-turn memory + dynamic generic Tool Calling / optional external Runner bridge)
+	turnStart := time.Now().UTC().Add(-1 * time.Second)
 	replyMD, intent, convErr := s.runBotConversation(ctx, b, sender, text)
 	if convErr != nil {
 		if ctx.Err() != nil && parentCtx.Err() == nil {
@@ -1102,6 +1132,14 @@ func (s *Service) HandleBotInbound(ctx context.Context, botID, sender, rawText s
 	res.Intent = intent
 	res.ReplyMD = replyMD
 	res.Handled = true
+	// 若本轮对话中的工具调用刚刚挂起了 C# 高风险二次确认操作，附带可点击按钮卡片供一键确认或取消。
+	if pendingActs, perr := store.ListBotPendingActions(ctx, b.ID, normalizeBotSenderKey(sender), "pending", 3); perr == nil && len(pendingActs) > 0 {
+		latest := pendingActs[0]
+		if !latest.CreatedAt.Before(turnStart) {
+			card := buildGenericPendingActionCard(latest)
+			res.Card = &card
+		}
+	}
 	return res, nil
 }
 
@@ -1124,6 +1162,11 @@ func (s *Service) StartBackgroundWorkers(ctx context.Context) {
 				}
 			},
 		)
+		s.botHub.SetRichInboundHandler(func(hctx context.Context, botID, sender, text string) (string, *domain.BotInteractiveCard, error) {
+			r, err := s.HandleBotInbound(hctx, botID, sender, text)
+			return r.ReplyMD, r.Card, err
+		})
+		s.botHub.SetCardEventHandler(s.HandleBotCardEvent)
 	}
 	s.schedulerCtx = ctx
 	s.mu.Unlock()

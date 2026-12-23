@@ -1419,6 +1419,10 @@ func (s *Service) finalizeAutoRun(ctx context.Context, runID string, out runner.
 			notifiedAt = &utcNow
 		}
 
+		// 将底层执行器吐出的技术性提问精炼为通俗易懂的中文问题与短按钮选项（LLM 不可用时自动降级为确定性提取）。
+		refinedView := s.refineDecisionPromptWithLLM(ctx, updated, out.PendingDecision)
+		applyRefinedDecisionToPrompt(out.PendingDecision, refinedView)
+
 		dec, derr := store.CreateAutoRunDecision(ctx, domain.AutoRunDecision{
 			RunID:           updated.ID,
 			TaskID:          updated.TaskID,
@@ -2757,15 +2761,20 @@ func runDisplayTitle(run domain.AutoRun) string {
 
 func (s *Service) notifySingleDecision(ctx context.Context, cfg config.Config, run domain.AutoRun, dec domain.AutoRunDecision) {
 	notifyTitle, notifyMD := formatSingleDecisionMD(run, dec)
-	s.enqueueRunnerBotMessage(ctx, cfg, notifyTitle, notifyMD, "decision:"+dec.ID)
+	card := buildDecisionInteractiveCard(run, dec)
+	s.enqueueRunnerBotCardMessage(ctx, cfg, notifyTitle, notifyMD, &card, "decision:"+dec.ID)
 }
 
 func (s *Service) enqueueRunnerBotMessage(ctx context.Context, cfg config.Config, title, body, dedupeKey string) {
+	s.enqueueRunnerBotCardMessage(ctx, cfg, title, body, nil, dedupeKey)
+}
+
+func (s *Service) enqueueRunnerBotCardMessage(ctx context.Context, cfg config.Config, title, body string, card *domain.BotInteractiveCard, dedupeKey string) {
 	notifyRole := strings.TrimSpace(cfg.Components.Runner.NotifyBotRole)
 	if notifyRole == "" {
 		notifyRole = "report"
 	}
-	msgs, err := s.EnqueueOutboxByRole(ctx, notifyRole, "", title, body, dedupeKey)
+	msgs, err := s.EnqueueOutboxCardByRole(ctx, notifyRole, "", title, body, card, dedupeKey)
 	enqueued := err == nil && len(msgs) > 0
 	if !enqueued {
 		// Fallback to any enabled bot if no bot matches notifyRole
@@ -2780,7 +2789,7 @@ func (s *Service) enqueueRunnerBotMessage(ctx context.Context, cfg config.Config
 					if dedupeKey != "" {
 						dk = dedupeKey + ":" + b.ID
 					}
-					if _, ferr := s.EnqueueOutboxForBot(ctx, b.ID, notifyRole, "", title, body, dk); ferr == nil {
+					if _, ferr := s.EnqueueOutboxCardForBot(ctx, b.ID, notifyRole, "", title, body, card, dk); ferr == nil {
 						enqueued = true
 					}
 				}
