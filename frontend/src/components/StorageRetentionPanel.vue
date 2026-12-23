@@ -380,12 +380,18 @@ onMounted(() => {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 12px 16px;
+  align-items: stretch;
 }
 .field {
   display: flex;
   flex-direction: column;
+  justify-content: space-between;
   gap: 6px;
   font-size: 13.5px;
+  min-width: 0;
+}
+.field > span {
+  line-height: 1.4;
 }
 .report-list {
   display: flex;
