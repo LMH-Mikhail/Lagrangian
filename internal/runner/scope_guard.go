@@ -83,11 +83,79 @@ func IsProtectedBranch(branch string) bool {
 	return strings.HasPrefix(b, "release/") || strings.HasPrefix(b, "hotfix/")
 }
 
+// collectWorkDirDiffStats 统计单个工作区相对 baselineHEAD 的全部变更（已提交 + 工作区未提交 + 未追踪新文件）；
+// 当 baselineHEAD 为空时回退为仅统计当前工作区未提交变更。
+func collectWorkDirDiffStats(ctx context.Context, workDir, baselineHEAD, curStatus string) (changedFiles []string, diffLines int, statOut, fullDiff string) {
+	baseRef := strings.TrimSpace(baselineHEAD)
+	seen := map[string]bool{}
+	addFile := func(f string) {
+		f = strings.TrimSpace(f)
+		if f == "" || seen[f] {
+			return
+		}
+		seen[f] = true
+		changedFiles = append(changedFiles, f)
+	}
+
+	if baseRef != "" {
+		if names, err := runGit(ctx, workDir, "diff", "--name-only", baseRef); err == nil {
+			for _, line := range strings.Split(names, "\n") {
+				addFile(line)
+			}
+		}
+		if numstat, err := runGit(ctx, workDir, "diff", "--numstat", baseRef); err == nil {
+			diffLines += parseNumstatLines(numstat)
+		}
+		statOut, _ = runGit(ctx, workDir, "diff", "--stat", baseRef)
+		fullDiff, _ = runGit(ctx, workDir, "diff", baseRef)
+	} else {
+		for _, f := range parseChangedFiles(curStatus) {
+			addFile(f)
+		}
+		if numstat, err := runGit(ctx, workDir, "diff", "--numstat"); err == nil {
+			diffLines += parseNumstatLines(numstat)
+		}
+		statOut, _ = runGit(ctx, workDir, "diff", "--stat")
+		fullDiff, _ = runGit(ctx, workDir, "diff")
+	}
+
+	// Include untracked new files (git diff <baseRef> does not include untracked files).
+	for _, line := range strings.Split(curStatus, "\n") {
+		if strings.HasPrefix(line, "?? ") {
+			rel := strings.TrimSpace(strings.TrimPrefix(line, "?? "))
+			if rel == "" {
+				continue
+			}
+			addFile(rel)
+			if raw, err := os.ReadFile(filepath.Join(workDir, rel)); err == nil {
+				diffLines += bytes.Count(raw, []byte("\n")) + 1
+			}
+		}
+	}
+	return changedFiles, diffLines, statOut, fullDiff
+}
+
+func parseNumstatLines(numstat string) int {
+	total := 0
+	for _, line := range strings.Split(numstat, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 {
+			if a, err := strconv.Atoi(fields[0]); err == nil {
+				total += a
+			}
+			if d, err := strconv.Atoi(fields[1]); err == nil {
+				total += d
+			}
+		}
+	}
+	return total
+}
+
 // evaluateScopeGuard 对单个工作目录执行范围守卫检查：
 // - readonly 模式：严格要求 `git status --porcelain` 与执行前基线完全一致（零文件改动）；
-// - worktree 模式：统计已追踪 Diff 行数及未追踪新文件行数，依次校验禁止路径黑名单、
+// - worktree 模式：统计相对 baselineHEAD 的已提交/未提交变更与未追踪新文件行数，依次校验禁止路径黑名单、
 //   允许路径白名单（非空时生效）以及最大改动文件数/行数阈值，任一越界即阻断交付。
-func evaluateScopeGuard(ctx context.Context, workDir string, c domain.RunContract, baselineStatus string) (ok bool, summary string, diffFiles, diffLines int, diffBody string) {
+func evaluateScopeGuard(ctx context.Context, workDir string, c domain.RunContract, baselineStatus, baselineHEAD string) (ok bool, summary string, diffFiles, diffLines int, diffBody string) {
 	if strings.TrimSpace(workDir) == "" {
 		if c.WorkspaceMode == "readonly" {
 			return true, "无绑定本地仓库（只读模式通过）", 0, 0, ""
@@ -105,33 +173,11 @@ func evaluateScopeGuard(ctx context.Context, workDir string, c domain.RunContrac
 		return true, "只读校验通过（仓库零文件改动）", 0, 0, ""
 	}
 
-	changedFiles := parseChangedFiles(curStatus)
+	changedFiles, diffLines, statOut, fullDiff := collectWorkDirDiffStats(ctx, workDir, baselineHEAD, curStatus)
 	diffFiles = len(changedFiles)
 
-	numstat, _ := runGit(ctx, workDir, "diff", "--numstat")
-	for _, line := range strings.Split(numstat, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 2 {
-			if a, err := strconv.Atoi(fields[0]); err == nil {
-				diffLines += a
-			}
-			if d, err := strconv.Atoi(fields[1]); err == nil {
-				diffLines += d
-			}
-		}
-	}
-	// Include line count of untracked new files
-	for _, line := range strings.Split(curStatus, "\n") {
-		if strings.HasPrefix(line, "?? ") {
-			rel := strings.TrimSpace(strings.TrimPrefix(line, "?? "))
-			if raw, err := os.ReadFile(filepath.Join(workDir, rel)); err == nil {
-				diffLines += bytes.Count(raw, []byte("\n")) + 1
-			}
-		}
-	}
-
-	diffBody, _ = runGit(ctx, workDir, "diff", "--stat")
-	if fullDiff, err := runGit(ctx, workDir, "diff"); err == nil && fullDiff != "" {
+	diffBody = statOut
+	if fullDiff != "" {
 		diffBody = diffBody + "\n\n" + truncateText(fullDiff, 8000)
 	}
 

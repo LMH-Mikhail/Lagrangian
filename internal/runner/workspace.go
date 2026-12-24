@@ -7,12 +7,10 @@
 package runner
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
@@ -574,7 +572,7 @@ func (ws *workspaceSet) evaluateScopeGuard(ctx context.Context, c domain.RunCont
 		return false, "缺少工作目录", 0, 0, ""
 	}
 	if !ws.IsMulti {
-		return evaluateScopeGuard(ctx, ws.Repos[0].WorkDir, c, ws.Repos[0].BaselineStatus)
+		return evaluateScopeGuard(ctx, ws.Repos[0].WorkDir, c, ws.Repos[0].BaselineStatus, ws.Repos[0].BaselineHEAD)
 	}
 
 	var totalFiles, totalLines int
@@ -594,37 +592,14 @@ func (ws *workspaceSet) evaluateScopeGuard(ctx context.Context, c domain.RunCont
 			continue
 		}
 
-		changed := parseChangedFiles(curStatus)
+		changed, rLines, statOut, fullDiff := collectWorkDirDiffStats(ctx, r.WorkDir, r.BaselineHEAD, curStatus)
 		rFiles := len(changed)
-		rLines := 0
-		numstat, _ := runGit(ctx, r.WorkDir, "diff", "--numstat")
-		for _, line := range strings.Split(numstat, "\n") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 {
-				if a, err := strconv.Atoi(fields[0]); err == nil {
-					rLines += a
-				}
-				if d, err := strconv.Atoi(fields[1]); err == nil {
-					rLines += d
-				}
-			}
-		}
-		for _, line := range strings.Split(curStatus, "\n") {
-			if strings.HasPrefix(line, "?? ") {
-				rel := strings.TrimSpace(strings.TrimPrefix(line, "?? "))
-				if raw, err := os.ReadFile(filepath.Join(r.WorkDir, rel)); err == nil {
-					rLines += bytes.Count(raw, []byte("\n")) + 1
-				}
-			}
-		}
 
 		totalFiles += rFiles
 		totalLines += rLines
 		if rFiles > 0 {
 			r.DiffSummary = fmt.Sprintf("%d 文件 / %d 行", rFiles, rLines)
 			repoSummaries = append(repoSummaries, fmt.Sprintf("%s(%d文件/%d行)", r.RepoName, rFiles, rLines))
-			statOut, _ := runGit(ctx, r.WorkDir, "diff", "--stat")
-			fullDiff, _ := runGit(ctx, r.WorkDir, "diff")
 			part := fmt.Sprintf("=== 仓库：%s ===\n%s", r.RepoName, statOut)
 			if fullDiff != "" {
 				part += "\n\n" + truncateText(fullDiff, 5000)

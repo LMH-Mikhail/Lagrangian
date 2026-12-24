@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
@@ -121,5 +122,77 @@ func TestSyncRepoStatesMultiBranchAndDetachedHEADFallback(t *testing.T) {
 	br2, _, _ := ws2.syncRepoStates(ctx)
 	if br2 != "fix/issue-1" {
 		t.Fatalf("expected detached HEAD fallback on reused worktree to detect fix/issue-1, got %q (all=%v)", br2, ws2.Repos[0].WorkBranches)
+	}
+}
+
+func TestScopeGuardCountsCommittedAndUncommittedBaselineDiff(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "demo-repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustGit := func(dir string, args ...string) string {
+		t.Helper()
+		out, err := runGit(ctx, dir, args...)
+		if err != nil {
+			t.Fatalf("git %v in %s failed: %v (%s)", args, dir, err, out)
+		}
+		return out
+	}
+
+	mustGit(repoDir, "init", "-b", "main")
+	mustGit(repoDir, "config", "user.email", "test@example.com")
+	mustGit(repoDir, "config", "user.name", "Tester")
+	_ = os.WriteFile(filepath.Join(repoDir, "app.go"), []byte("package app\n"), 0o644)
+	mustGit(repoDir, "add", "app.go")
+	mustGit(repoDir, "commit", "-m", "initial")
+
+	opts := ExecuteOptions{
+		Run: domain.AutoRun{
+			ID:         "run-scope-committed",
+			RepoPath:   repoDir,
+			BaseBranch: "main",
+		},
+		WorktreeBaseDir: filepath.Join(tmp, "worktrees"),
+	}
+	contract := domain.RunContract{
+		WorkspaceMode: "worktree",
+		MaxDiffFiles:  2,
+		MaxDiffLines:  5,
+		Repos: []domain.RunRepoTarget{
+			{RepoName: "demo-repo", RepoPath: repoDir, BaseBranch: "main"},
+		},
+	}
+
+	ws := initWorkspaceSet(ctx, opts, contract)
+	_, wtPath, _, err := ws.prepareWorktrees(ctx, opts, "")
+	if err != nil {
+		t.Fatalf("prepareWorktrees failed: %v", err)
+	}
+
+	// Simulate AI committing a 6-line change directly on a fix branch (working tree is clean afterward).
+	mustGit(wtPath, "checkout", "-b", "fix/demo-1")
+	_ = os.WriteFile(filepath.Join(wtPath, "app.go"), []byte("package app\n// 1\n// 2\n// 3\n// 4\n// 5\n// 6\n"), 0o644)
+	mustGit(wtPath, "add", "app.go")
+	mustGit(wtPath, "commit", "-m", "fix demo 1")
+
+	// Even with a clean working tree, scope_guard MUST count the committed diff against BaselineHEAD and intercept > MaxDiffLines (5).
+	ok, summary, diffFiles, diffLines, diffBody := ws.evaluateScopeGuard(ctx, contract)
+	if ok {
+		t.Fatalf("expected scope guard to intercept committed diff exceeding MaxDiffLines=5, got ok=true summary=%q files=%d lines=%d", summary, diffFiles, diffLines)
+	}
+	if diffFiles != 1 || diffLines != 6 {
+		t.Fatalf("expected 1 file / 6 lines relative to BaselineHEAD, got files=%d lines=%d summary=%q", diffFiles, diffLines, summary)
+	}
+	if !strings.Contains(diffBody, "app.go") {
+		t.Fatalf("expected diffBody to include committed diff for app.go, got %q", diffBody)
+	}
+
+	// Raising MaxDiffLines above 6 should allow it to pass while preserving accurate counts.
+	contract.MaxDiffLines = 20
+	ok2, summary2, diffFiles2, diffLines2, _ := ws.evaluateScopeGuard(ctx, contract)
+	if !ok2 || diffFiles2 != 1 || diffLines2 != 6 {
+		t.Fatalf("expected pass under raised threshold, got ok=%v files=%d lines=%d summary=%q", ok2, diffFiles2, diffLines2, summary2)
 	}
 }

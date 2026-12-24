@@ -1812,8 +1812,10 @@ func (s *Service) runIndependentReview(ctx context.Context, explicitProfileID st
 		material = outputMD
 	}
 	prompt := fmt.Sprintf(
-		"你是独立的工程代码/方案审校专家。请严格对照原始任务契约检查实际产出是否存在目标偏离、遗漏验收项或越界改动。\n"+
-			"第一行必须以 `PASS` 或 `NEEDS_REVIEW` 开头，随后给出简洁中文核验结论。\n\n"+
+		"你是独立的工程代码/方案审校专家。请严格对照原始任务契约检查实际产出，重点核查以下维度：\n"+
+			"1. 是否存在目标偏离、遗漏验收项或越界修改无关模块；\n"+
+			"2. 是否遵循最小改动原则：排查是否存在偏离仓库既有风格的过度抽象/自造协议、为单一小问题非必要新建独立文件，或单测体量明显超出业务改动复杂度；\n"+
+			"若存在上述显著问题，第一行必须以 `NEEDS_REVIEW` 开头并逐条给出具体精简或修正建议；否则以 `PASS` 开头并给出简洁中文核验结论。\n\n"+
 			"--- 原始任务契约 ---\n目标：%s\n验收标准：%s\n\n--- 实际产出摘要 ---\n%s\n\n--- 详细内容 ---\n%s",
 		c.Goal, c.AcceptanceCriteria, diffSummary, truncateRunes(material, 5000))
 	out, _, err := s.GenerateWithLLM(ctx, "bot", explicitProfileID, prompt, components.GenerateOptions{
