@@ -1256,18 +1256,22 @@ func (s *Service) ClaimNextRemoteRun(ctx context.Context, workstationID, runnerI
 	if wsLimit < 2 {
 		wsLimit = 2
 	}
+	heldLocks := heldEnvLockRunIDs(ctx, store)
 	active, _ := store.CountActiveAutoRuns(ctx, "remote_worker", wsID)
-	if active >= wsLimit {
+	if active >= wsLimit && len(heldLocks) == 0 {
 		return nil, nil
 	}
 	queued, err := store.ListAutoRuns(ctx, "", "queued", 50)
 	if err != nil {
 		return nil, err
 	}
+	candidates := prioritizeLockHoldingQueuedRuns(ctx, store, queued, heldLocks, "remote_worker")
 	now := time.Now()
-	// FIFO order (ListAutoRuns returns DESC, scan from tail)
-	for i := len(queued) - 1; i >= 0; i-- {
-		r := queued[i]
+	for _, r := range candidates {
+		holdsLock := heldLocks[r.ID]
+		if !holdsLock && active >= wsLimit {
+			break
+		}
 		if r.ExecutionMode != "remote_worker" || r.WorkstationID != wsID {
 			continue
 		}
@@ -1282,9 +1286,11 @@ func (s *Service) ClaimNextRemoteRun(ctx context.Context, workstationID, runnerI
 				if !agRunner.Enabled {
 					continue
 				}
-				rMax := effectiveRunnerMaxConcurrent(agRunner.MaxConcurrent, cfg.Components.Runner.MaxConcurrent)
-				if rActive, cerr := store.CountActiveAutoRunsByRunner(ctx, r.RunnerID); cerr == nil && rActive >= rMax {
-					continue
+				if !holdsLock {
+					rMax := effectiveRunnerMaxConcurrent(agRunner.MaxConcurrent, cfg.Components.Runner.MaxConcurrent)
+					if rActive, cerr := store.CountActiveAutoRunsByRunner(ctx, r.RunnerID); cerr == nil && rActive >= rMax {
+						continue
+					}
 				}
 			}
 		}
@@ -2051,8 +2057,48 @@ func (s *Service) runAutoRunnerTick(ctx context.Context, now time.Time) {
 	s.dispatchLocalAutoRuns(ctx, now)
 }
 
+// prioritizeLockHoldingQueuedRuns 按“持锁排队任务优先 + 其余任务 FIFO”重排候选列表，
+// 并补齐不在最新分页窗口内的持锁 queued 任务，确保已持有环境锁的恢复任务永不因队列长度或并发槽满而死锁。
+func prioritizeLockHoldingQueuedRuns(
+	ctx context.Context,
+	store *storage.Store,
+	queuedDesc []domain.AutoRun,
+	heldLocks map[string]bool,
+	execMode string,
+) []domain.AutoRun {
+	seen := make(map[string]bool, len(queuedDesc)+len(heldLocks))
+	lockHolders := make([]domain.AutoRun, 0, len(heldLocks))
+	normal := make([]domain.AutoRun, 0, len(queuedDesc))
+
+	// ListAutoRuns returns DESC; scan from tail to preserve FIFO order.
+	for i := len(queuedDesc) - 1; i >= 0; i-- {
+		r := queuedDesc[i]
+		if r.ExecutionMode != execMode {
+			continue
+		}
+		seen[r.ID] = true
+		if heldLocks[r.ID] {
+			lockHolders = append(lockHolders, r)
+		} else {
+			normal = append(normal, r)
+		}
+	}
+	for runID := range heldLocks {
+		if seen[runID] {
+			continue
+		}
+		detail, err := store.GetAutoRunDetail(ctx, runID)
+		if err != nil || detail.Run.Status != "queued" || detail.Run.ExecutionMode != execMode {
+			continue
+		}
+		lockHolders = append(lockHolders, detail.Run)
+	}
+	return append(lockHolders, normal...)
+}
+
 // dispatchLocalAutoRuns 在 runnerDispatchMu 互斥锁下按 FIFO 扫描并拉起满足条件的 local_runner 排队任务，
-// 严格执行全局 max_concurrent、单 Runner max_concurrent、前置依赖以及串行批次内单活约束。
+// 严格执行全局 max_concurrent、单 Runner max_concurrent、前置依赖以及串行批次内单活约束；
+// 对已持有环境锁的恢复任务开放破死锁恢复配额，避免“持锁者等并发槽、占槽者等环境锁”循环卡死。
 func (s *Service) dispatchLocalAutoRuns(ctx context.Context, now time.Time) {
 	store, cfg, err := s.requireStore()
 	if err != nil || !cfg.Components.Runner.Enabled {
@@ -2065,21 +2111,26 @@ func (s *Service) dispatchLocalAutoRuns(ctx context.Context, now time.Time) {
 	if maxConc <= 0 {
 		maxConc = 1
 	}
+	heldLocks := heldEnvLockRunIDs(ctx, store)
 	active, err := store.CountActiveAutoRuns(ctx, "local_runner", "")
-	if err != nil || active >= maxConc {
+	if err != nil || (active >= maxConc && len(heldLocks) == 0) {
 		return
 	}
 	queued, err := store.ListAutoRuns(ctx, "", "queued", 30)
 	if err != nil {
 		return
 	}
+	candidates := prioritizeLockHoldingQueuedRuns(ctx, store, queued, heldLocks, "local_runner")
 	runnerLimitCache := map[string]int{}
 	runnerActiveCache := map[string]int{}
 	claimedSerialBatches := map[string]bool{}
 
-	for i := len(queued) - 1; i >= 0 && active < maxConc; i-- {
-		r := queued[i]
-		if r.ExecutionMode != "local_runner" || !isRunEligibleForExecution(ctx, store, r, now) {
+	for _, r := range candidates {
+		holdsLock := heldLocks[r.ID]
+		if !holdsLock && active >= maxConc {
+			break
+		}
+		if !isRunEligibleForExecution(ctx, store, r, now) {
 			continue
 		}
 		if isSerialBatchRun(r) && claimedSerialBatches[strings.TrimSpace(r.Contract.BatchID)] {
@@ -2106,7 +2157,7 @@ func (s *Service) dispatchLocalAutoRuns(ctx context.Context, now time.Time) {
 				rActive, _ = store.CountActiveAutoRunsByRunner(ctx, r.RunnerID)
 				runnerActiveCache[r.RunnerID] = rActive
 			}
-			if rActive >= rLimit {
+			if !holdsLock && rActive >= rLimit {
 				continue
 			}
 		}
@@ -2122,6 +2173,9 @@ func (s *Service) dispatchLocalAutoRuns(ctx context.Context, now time.Time) {
 		})
 		if claimErr != nil {
 			continue
+		}
+		if holdsLock && active >= maxConc {
+			log.Printf("[auto_runner] deadlock-break: dispatching lock-holding queued run %s (active=%d, max=%d)", r.ID, active, maxConc)
 		}
 		active++
 		if r.RunnerID != "" {
@@ -2140,7 +2194,7 @@ func (s *Service) dispatchLocalAutoRuns(ctx context.Context, now time.Time) {
 }
 
 // tryDispatchResumedLocalRun 尝试立即拉起单条刚恢复的本机运行（如人工决策答复或断点续跑），
-// 仅在全局/Runner 并发及串行批次约束均允许时直接启动，否则保留在 queued 队列等待下个调度槽。
+// 常规任务受全局/Runner 并发约束；若该任务当前持有持久化环境锁，则允许临时突破并发上限优先恢复以破除锁死锁。
 func (s *Service) tryDispatchResumedLocalRun(ctx context.Context, now time.Time, runID string) {
 	store, cfg, err := s.requireStore()
 	if err != nil {
@@ -2158,7 +2212,9 @@ func (s *Service) tryDispatchResumedLocalRun(ctx context.Context, now time.Time,
 	if maxConc <= 0 {
 		maxConc = 1
 	}
-	if active, err := store.CountActiveAutoRuns(ctx, "local_runner", ""); err != nil || active >= maxConc {
+	holdsLock := runHoldsEnvLock(ctx, store, r.ID)
+	active, err := store.CountActiveAutoRuns(ctx, "local_runner", "")
+	if err != nil || (!holdsLock && active >= maxConc) {
 		return
 	}
 	if r.RunnerID != "" {
@@ -2169,8 +2225,10 @@ func (s *Service) tryDispatchResumedLocalRun(ctx context.Context, now time.Time,
 			}
 			rLimit = effectiveRunnerMaxConcurrent(agRunner.MaxConcurrent, maxConc)
 		}
-		if rActive, err := store.CountActiveAutoRunsByRunner(ctx, r.RunnerID); err != nil || rActive >= rLimit {
-			return
+		if !holdsLock {
+			if rActive, err := store.CountActiveAutoRunsByRunner(ctx, r.RunnerID); err != nil || rActive >= rLimit {
+				return
+			}
 		}
 	}
 	if !isRunEligibleForExecution(ctx, store, r, now) {
@@ -2187,6 +2245,9 @@ func (s *Service) tryDispatchResumedLocalRun(ctx context.Context, now time.Time,
 		return nil
 	}); claimErr != nil {
 		return
+	}
+	if holdsLock && active >= maxConc {
+		log.Printf("[auto_runner] deadlock-break: resuming lock-holding run %s immediately (active=%d, max=%d)", r.ID, active, maxConc)
 	}
 	go func() {
 		if _, runErr := s.ExecuteAutoRunNow(context.Background(), r.ID); runErr != nil {

@@ -291,3 +291,29 @@ func (s *Service) CleanupStaleEnvLocks(ctx context.Context) int {
 	coord.mu.Unlock()
 	return n
 }
+
+// heldEnvLockRunIDs 返回当前持有任意持久化环境锁的 runID 集合，用于调度器破除“持锁恢复任务拿不到并发槽”的死锁。
+func heldEnvLockRunIDs(ctx context.Context, store *storage.Store) map[string]bool {
+	if store == nil {
+		return nil
+	}
+	locks, err := store.ListEnvLocks(ctx)
+	if err != nil || len(locks) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(locks))
+	for _, l := range locks {
+		if id := strings.TrimSpace(l.HolderRunID); id != "" {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+func runHoldsEnvLock(ctx context.Context, store *storage.Store, runID string) bool {
+	id := strings.TrimSpace(runID)
+	if id == "" {
+		return false
+	}
+	return heldEnvLockRunIDs(ctx, store)[id]
+}
