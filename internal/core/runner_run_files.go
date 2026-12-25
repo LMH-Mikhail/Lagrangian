@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -353,4 +354,94 @@ func (s *Service) archiveRunArtifacts(dataDir string, run domain.AutoRun) {
 			copyOne(absFile, rel)
 		}
 	}
+}
+
+// detectSyntheticArtifactScreenshots 扫描运行工作区产物目录（artifacts/ 与顶层目录），
+// 识别与本地自生成 .html/.htm/.svg 文件同目录同主名的截图图片（如 xxx_verify.html + xxx_verify.png），
+// 用于在 L1 收尾阶段拦截以自绘 HTML 冒充真实页面截图的伪造验收证据。
+func detectSyntheticArtifactScreenshots(worktreePath string) []string {
+	if strings.TrimSpace(worktreePath) == "" {
+		return nil
+	}
+	rootAbs, err := filepath.Abs(worktreePath)
+	if err != nil {
+		return nil
+	}
+	scanDirs := []struct {
+		dir       string
+		recursive bool
+	}{
+		{dir: filepath.Join(rootAbs, "artifacts"), recursive: true},
+		{dir: rootAbs, recursive: false},
+	}
+
+	// dir -> stem -> {hasSyntheticSrc, imgRelPaths}
+	type stemFiles struct {
+		srcRel  string
+		imgRels []string
+	}
+	byKey := map[string]*stemFiles{}
+	record := func(p string) {
+		rel, rerr := filepath.Rel(rootAbs, p)
+		if rerr != nil {
+			return
+		}
+		ext := strings.ToLower(filepath.Ext(p))
+		stem := strings.TrimSuffix(filepath.Base(p), filepath.Ext(p))
+		if stem == "" {
+			return
+		}
+		key := filepath.Dir(rel) + "|" + strings.ToLower(stem)
+		entry := byKey[key]
+		if entry == nil {
+			entry = &stemFiles{}
+			byKey[key] = entry
+		}
+		switch ext {
+		case ".html", ".htm", ".svg":
+			if entry.srcRel == "" {
+				entry.srcRel = filepath.ToSlash(rel)
+			}
+		case ".png", ".jpg", ".jpeg", ".webp":
+			entry.imgRels = append(entry.imgRels, filepath.ToSlash(rel))
+		}
+	}
+
+	for _, sd := range scanDirs {
+		info, serr := os.Stat(sd.dir)
+		if serr != nil || !info.IsDir() {
+			continue
+		}
+		if sd.recursive {
+			_ = filepath.WalkDir(sd.dir, func(p string, d os.DirEntry, walkErr error) error {
+				if walkErr != nil || d.IsDir() {
+					return nil
+				}
+				record(p)
+				return nil
+			})
+		} else {
+			entries, rerr := os.ReadDir(sd.dir)
+			if rerr != nil {
+				continue
+			}
+			for _, e := range entries {
+				if e.IsDir() {
+					continue
+				}
+				record(filepath.Join(sd.dir, e.Name()))
+			}
+		}
+	}
+
+	var suspects []string
+	for _, entry := range byKey {
+		if entry.srcRel != "" && len(entry.imgRels) > 0 {
+			for _, img := range entry.imgRels {
+				suspects = append(suspects, fmt.Sprintf("%s（存在同源本地文件 %s）", img, entry.srcRel))
+			}
+		}
+	}
+	sort.Strings(suspects)
+	return suspects
 }

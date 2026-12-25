@@ -128,3 +128,25 @@ func TestResolveAutoRunFileAndArchiveOnCleanup(t *testing.T) {
 		t.Fatalf("unexpected html resolution: %+v", resHTML)
 	}
 }
+
+func TestDetectSyntheticArtifactScreenshots(t *testing.T) {
+	wtDir := filepath.Join(t.TempDir(), "run-synth-workspace")
+	artDir := filepath.Join(wtDir, "artifacts")
+	if err := os.MkdirAll(artDir, 0o755); err != nil {
+		t.Fatalf("mkdir artDir: %v", err)
+	}
+	// Legitimate real screenshot + unrelated report.html should NOT trigger
+	_ = os.WriteFile(filepath.Join(artDir, "01_real_ui.png"), []byte("png"), 0o644)
+	_ = os.WriteFile(filepath.Join(artDir, "report.html"), []byte("<html>report</html>"), 0o644)
+	if got := detectSyntheticArtifactScreenshots(wtDir); len(got) != 0 {
+		t.Fatalf("expected no suspects for unrelated report.html, got %v", got)
+	}
+
+	// Same-stem local HTML + PNG must be flagged as synthetic screenshot
+	_ = os.WriteFile(filepath.Join(artDir, "verify_fake.html"), []byte("<html>fake</html>"), 0o644)
+	_ = os.WriteFile(filepath.Join(artDir, "verify_fake.png"), []byte("png"), 0o644)
+	got := detectSyntheticArtifactScreenshots(wtDir)
+	if len(got) != 1 || !strings.Contains(got[0], "artifacts/verify_fake.png") || !strings.Contains(got[0], "artifacts/verify_fake.html") {
+		t.Fatalf("expected synthetic pair flagged, got %v", got)
+	}
+}

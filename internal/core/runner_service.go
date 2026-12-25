@@ -1466,9 +1466,32 @@ func (s *Service) finalizeAutoRun(ctx context.Context, runID string, out runner.
 
 	// Fallback backfill: if the agent pushed commits/branches directly (e.g. outside pre-created worktrees)
 	// and outcome.CommitSHA or outcome.WorkBranch is still empty, extract concrete commit/branch artifacts from OutputMD.
-	if (out.Status == "succeeded" || out.Status == "needs_review") && (strings.TrimSpace(out.CommitSHA) == "" || strings.TrimSpace(out.WorkBranch) == "") {
-		if existingDetail, gerr := store.GetAutoRunDetail(ctx, runID); gerr == nil {
+	var existingRunWorktree string
+	if existingDetail, gerr := store.GetAutoRunDetail(ctx, runID); gerr == nil {
+		existingRunWorktree = existingDetail.Run.WorktreePath
+		if (out.Status == "succeeded" || out.Status == "needs_review") && (strings.TrimSpace(out.CommitSHA) == "" || strings.TrimSpace(out.WorkBranch) == "") {
 			s.backfillOutcomeGitRefsFromOutput(ctx, store, existingDetail.Run, &out)
+		}
+	}
+
+	// Deterministic L1 evidence authenticity guard: flag runs that generated local same-stem HTML/SVG alongside
+	// screenshot images so synthetic self-drawn screenshots cannot silently pass as real UI verification.
+	checkWorktree := strings.TrimSpace(out.WorktreePath)
+	if checkWorktree == "" {
+		checkWorktree = strings.TrimSpace(existingRunWorktree)
+	}
+	if (out.Status == "succeeded" || out.Status == "needs_review") && checkWorktree != "" {
+		if suspects := detectSyntheticArtifactScreenshots(checkWorktree); len(suspects) > 0 {
+			warn := fmt.Sprintf("NEEDS_REVIEW：检测到疑似以本地自绘页面渲染的伪造验收截图：%s。请核实验收截图是否真实截取自目标运行页面。", strings.Join(suspects, "、"))
+			out.ReviewPassed = false
+			if out.Status == "succeeded" {
+				out.Status = "needs_review"
+			}
+			if strings.TrimSpace(out.ReviewMD) == "" {
+				out.ReviewMD = warn
+			} else if !strings.Contains(out.ReviewMD, "疑似以本地自绘页面渲染的伪造验收截图") {
+				out.ReviewMD = warn + "\n\n" + out.ReviewMD
+			}
 		}
 	}
 
@@ -1815,6 +1838,7 @@ func (s *Service) runIndependentReview(ctx context.Context, explicitProfileID st
 		"你是独立的工程代码/方案审校专家。请严格对照原始任务契约检查实际产出，重点核查以下维度：\n"+
 			"1. 是否存在目标偏离、遗漏验收项或越界修改无关模块；\n"+
 			"2. 是否遵循最小改动原则：排查是否存在偏离仓库既有风格的过度抽象/自造协议、为单一小问题非必要新建独立文件，或单测体量明显超出业务改动复杂度；\n"+
+			"3. 核查验收证据真实性：若契约要求真实页面/白屏验收截图，但产出说明使用自绘 HTML/SVG/文本拼图冒充真实页面截图，必须判为不通过；\n"+
 			"若存在上述显著问题，第一行必须以 `NEEDS_REVIEW` 开头并逐条给出具体精简或修正建议；否则以 `PASS` 开头并给出简洁中文核验结论。\n\n"+
 			"--- 原始任务契约 ---\n目标：%s\n验收标准：%s\n\n--- 实际产出摘要 ---\n%s\n\n--- 详细内容 ---\n%s",
 		c.Goal, c.AcceptanceCriteria, diffSummary, truncateRunes(material, 5000))
