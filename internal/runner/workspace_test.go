@@ -196,3 +196,97 @@ func TestScopeGuardCountsCommittedAndUncommittedBaselineDiff(t *testing.T) {
 		t.Fatalf("expected pass under raised threshold, got ok=%v files=%d lines=%d summary=%q", ok2, diffFiles2, diffLines2, summary2)
 	}
 }
+
+func TestScopeGuard_StaleLocalBaselineAndUpstreamAdvance(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	originBare := filepath.Join(tmp, "origin.git")
+	upstreamWork := filepath.Join(tmp, "upstream-work")
+	mirrorRepo := filepath.Join(tmp, "mirror-repo")
+
+	mustGit := func(dir string, args ...string) string {
+		t.Helper()
+		out, err := runGit(ctx, dir, args...)
+		if err != nil {
+			t.Fatalf("git %v in %s failed: %v (%s)", args, dir, err, out)
+		}
+		return out
+	}
+
+	if err := os.MkdirAll(originBare, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(originBare, "init", "--bare", "-b", "master")
+	mustGit(tmp, "clone", originBare, upstreamWork)
+	mustGit(upstreamWork, "config", "user.email", "test@example.com")
+	mustGit(upstreamWork, "config", "user.name", "Tester")
+	_ = os.WriteFile(filepath.Join(upstreamWork, "base.go"), []byte("package demo\n"), 0o644)
+	mustGit(upstreamWork, "add", ".")
+	mustGit(upstreamWork, "commit", "-m", "v1")
+	mustGit(upstreamWork, "push", "-u", "origin", "master")
+
+	// Clone mirrorRepo while origin/master is at v1 (so local refs/heads/master stays at v1).
+	mustGit(tmp, "clone", originBare, mirrorRepo)
+	mustGit(mirrorRepo, "config", "user.email", "test@example.com")
+	mustGit(mirrorRepo, "config", "user.name", "Tester")
+	staleLocalSHA := mustGit(mirrorRepo, "rev-parse", "refs/heads/master")
+
+	// Upstream advances with 3 unrelated files (v2), and mirror fetches origin without fast-forwarding local master.
+	for i := 1; i <= 3; i++ {
+		_ = os.WriteFile(filepath.Join(upstreamWork, "upstream_"+string(rune('0'+i))+".go"), []byte("package demo\n// upstream\n"), 0o644)
+	}
+	mustGit(upstreamWork, "add", ".")
+	mustGit(upstreamWork, "commit", "-m", "v2 upstream unrelated")
+	mustGit(upstreamWork, "push", "origin", "master")
+	mustGit(mirrorRepo, "fetch", "origin")
+
+	// 1. resolveGitStartRef must prefer fresher origin/master over stale local master.
+	startRef, err := resolveGitStartRef(ctx, mirrorRepo, "master")
+	if err != nil || startRef != "origin/master" {
+		t.Fatalf("expected origin/master when local master is stale, got ref=%q err=%v", startRef, err)
+	}
+
+	opts := ExecuteOptions{
+		Run: domain.AutoRun{
+			ID:         "run-stale-base",
+			RepoPath:   mirrorRepo,
+			BaseBranch: "master",
+		},
+		WorktreeBaseDir: filepath.Join(tmp, "worktrees"),
+	}
+	contract := domain.RunContract{
+		WorkspaceMode: "worktree",
+		MaxDiffFiles:  2,
+		MaxDiffLines:  20,
+		Repos: []domain.RunRepoTarget{
+			{RepoName: "demo", RepoPath: mirrorRepo, BaseBranch: "master"},
+		},
+	}
+	ws := initWorkspaceSet(ctx, opts, contract)
+	_, wtPath, _, err := ws.prepareWorktrees(ctx, opts, "")
+	if err != nil {
+		t.Fatalf("prepareWorktrees: %v", err)
+	}
+
+	// Simulate an even older BaselineHEAD (as if worktree started at v1 and AI fetched + branched from v2).
+	ws.Repos[0].BaselineHEAD = staleLocalSHA
+
+	// AI creates fix branch from v2 (origin/master) and modifies only 1 file / 2 lines.
+	mustGit(wtPath, "checkout", "-b", "fix/demo-99", "origin/master")
+	_ = os.WriteFile(filepath.Join(wtPath, "base.go"), []byte("package demo\n// fix line 1\n// fix line 2\n"), 0o644)
+	mustGit(wtPath, "add", "base.go")
+	mustGit(wtPath, "commit", "-m", "fix demo 99")
+
+	// Meanwhile upstream advances AGAIN to v3 (unrelated commit after fix branch forked), and mirror fetches.
+	_ = os.WriteFile(filepath.Join(upstreamWork, "v3_other.go"), []byte("package demo\n// v3\n"), 0o644)
+	mustGit(upstreamWork, "add", ".")
+	mustGit(upstreamWork, "commit", "-m", "v3 upstream")
+	mustGit(upstreamWork, "push", "origin", "master")
+	mustGit(wtPath, "fetch", "origin")
+
+	// Scope guard MUST diff against merge-base(HEAD, origin/master) = v2 -> exactly 1 file / 2 lines!
+	ok, summary, diffFiles, diffLines, _ := ws.evaluateScopeGuard(ctx, contract)
+	if !ok || diffFiles != 1 || diffLines != 2 {
+		t.Fatalf("expected 1 file / 2 lines against fork merge-base, got ok=%v files=%d lines=%d summary=%q", ok, diffFiles, diffLines, summary)
+	}
+}

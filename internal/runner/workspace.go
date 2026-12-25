@@ -143,8 +143,9 @@ func (ws *workspaceSet) cleanupTemp() {
 	}
 }
 
-// resolveGitStartRef 按「本地分支 → origin 远端跟踪分支 → 提交/标签引用 → 按需 fetch」顺序
-// 解析 Worktree 检出基线，兼容托管镜像仓与普通本地工作副本。
+// resolveGitStartRef 解析 Worktree 检出基线：
+// 当本地分支与 origin/<branch> 同时存在且本地分支落后于 origin/<branch> 时，优先使用最新的 origin/<branch>，
+// 避免托管镜像仓长期未快进本地 refs/heads/<branch> 导致检出陈旧基线；若本地分支领先于 origin（含本地未推送提交）则保留本地分支。
 func resolveGitStartRef(ctx context.Context, repoPath, baseBranch string) (string, error) {
 	b := strings.TrimSpace(baseBranch)
 	if b == "" {
@@ -154,27 +155,86 @@ func resolveGitStartRef(ctx context.Context, repoPath, baseBranch string) (strin
 		}
 		return cur, nil
 	}
-	// 1. Local branch
-	if _, err := runGit(ctx, repoPath, "rev-parse", "--verify", "--quiet", "refs/heads/"+b); err == nil {
-		return b, nil
+	clean := strings.TrimPrefix(b, "origin/")
+	hasLocal := false
+	if !strings.HasPrefix(b, "origin/") {
+		if _, err := runGit(ctx, repoPath, "rev-parse", "--verify", "--quiet", "refs/heads/"+clean); err == nil {
+			hasLocal = true
+		}
 	}
-	// 2. Remote tracking branch origin/<branch> (common for managed mirrors)
-	if _, err := runGit(ctx, repoPath, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+b); err == nil {
-		return "origin/" + b, nil
+	hasRemote := false
+	if _, err := runGit(ctx, repoPath, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+clean); err == nil {
+		hasRemote = true
 	}
-	// 3. Direct commit / tag / full ref (e.g. origin/main or SHA)
+	if hasRemote && hasLocal {
+		if _, err := runGit(ctx, repoPath, "merge-base", "--is-ancestor", "refs/remotes/origin/"+clean, "refs/heads/"+clean); err == nil {
+			return clean, nil
+		}
+		return "origin/" + clean, nil
+	}
+	if hasRemote {
+		return "origin/" + clean, nil
+	}
+	if hasLocal {
+		return clean, nil
+	}
+	// 3. Direct commit / tag / full ref (e.g. SHA or tag)
 	if _, err := runGit(ctx, repoPath, "rev-parse", "--verify", "--quiet", b+"^{commit}"); err == nil {
 		return b, nil
 	}
 	// 4. Best-effort fetch then re-check
-	_, _ = runGit(ctx, repoPath, "fetch", "origin", b)
-	if _, err := runGit(ctx, repoPath, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+b); err == nil {
-		return "origin/" + b, nil
+	_, _ = runGit(ctx, repoPath, "fetch", "origin", clean)
+	if _, err := runGit(ctx, repoPath, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+clean); err == nil {
+		return "origin/" + clean, nil
 	}
 	if _, err := runGit(ctx, repoPath, "rev-parse", "--verify", "--quiet", "FETCH_HEAD"); err == nil {
 		return "FETCH_HEAD", nil
 	}
 	return "", fmt.Errorf("仓库 %s 中不存在基线分支 %q（本地与 origin 均未找到）", filepath.Base(repoPath), b)
+}
+
+// resolveEffectiveDiffBase 计算工作区或指定分支相对其真实上游基线的分叉点（merge-base）：
+// 当运行期间 AI 执行 git fetch 并基于更新后的 origin/<base> 切出修复分支、或远端基线继续推进时，
+// 避免直接对陈旧 BaselineHEAD 做 diff 将大量上游历史提交误计入本次任务改动。
+func resolveEffectiveDiffBase(ctx context.Context, workDir, baseBranch, baselineHEAD, targetRef string) string {
+	base := strings.TrimSpace(baselineHEAD)
+	target := strings.TrimSpace(targetRef)
+	if target == "" {
+		target = "HEAD"
+	}
+	cleanBase := strings.TrimPrefix(strings.TrimSpace(baseBranch), "origin/")
+	if cleanBase == "" || strings.TrimSpace(workDir) == "" {
+		return base
+	}
+
+	var candidates []string
+	if _, err := runGit(ctx, workDir, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+cleanBase); err == nil {
+		candidates = append(candidates, "refs/remotes/origin/"+cleanBase)
+	}
+	curBr, _ := runGit(ctx, workDir, "rev-parse", "--abbrev-ref", "HEAD")
+	if curBr != cleanBase {
+		if _, err := runGit(ctx, workDir, "rev-parse", "--verify", "--quiet", "refs/heads/"+cleanBase); err == nil {
+			candidates = append(candidates, "refs/heads/"+cleanBase)
+		}
+	}
+
+	for _, upstream := range candidates {
+		mb, err := runGit(ctx, workDir, "merge-base", target, upstream)
+		mb = strings.TrimSpace(mb)
+		if err != nil || mb == "" {
+			continue
+		}
+		if base == "" || mb == base {
+			return mb
+		}
+		if _, ancErr := runGit(ctx, workDir, "merge-base", "--is-ancestor", base, mb); ancErr == nil {
+			return mb
+		}
+		if _, ancErr := runGit(ctx, workDir, "merge-base", "--is-ancestor", base, target); ancErr != nil {
+			return mb
+		}
+	}
+	return base
 }
 
 func resolveReusedWorktreeBaseline(ctx context.Context, repoPath, workDir, baseBranch string) string {
@@ -500,12 +560,11 @@ func (ws *workspaceSet) syncRepoStates(ctx context.Context) (primaryBranch, prim
 				brSHA := strings.TrimSpace(afterMap[br])
 				brDiff := ""
 				if brSHA != "" && r.BaselineHEAD != "" && brSHA != r.BaselineHEAD {
-					baseForDiff := r.BaselineHEAD
-					if mb, merr := runGit(ctx, r.WorkDir, "merge-base", r.BaselineHEAD, brSHA); merr == nil && strings.TrimSpace(mb) != "" {
-						baseForDiff = strings.TrimSpace(mb)
-					}
-					if stat, serr := runGit(ctx, r.WorkDir, "diff", "--shortstat", baseForDiff+".."+brSHA); serr == nil && strings.TrimSpace(stat) != "" {
-						brDiff = strings.TrimSpace(stat)
+					baseForDiff := resolveEffectiveDiffBase(ctx, r.WorkDir, r.BaseBranch, r.BaselineHEAD, brSHA)
+					if baseForDiff != "" && baseForDiff != brSHA {
+						if stat, serr := runGit(ctx, r.WorkDir, "diff", "--shortstat", baseForDiff+".."+brSHA); serr == nil && strings.TrimSpace(stat) != "" {
+							brDiff = strings.TrimSpace(stat)
+						}
 					}
 				}
 				r.BranchResults = append(r.BranchResults, domain.RunBranchResult{
@@ -546,8 +605,11 @@ func (ws *workspaceSet) syncRepoStates(ctx context.Context) (primaryBranch, prim
 				primarySHA = targetSHA
 			}
 			if r.DiffSummary == "" {
-				if stat, serr := runGit(ctx, r.WorkDir, "diff", "--shortstat", r.BaselineHEAD+".."+targetSHA); serr == nil && strings.TrimSpace(stat) != "" {
-					r.DiffSummary = strings.TrimSpace(stat)
+				baseForDiff := resolveEffectiveDiffBase(ctx, r.WorkDir, r.BaseBranch, r.BaselineHEAD, targetSHA)
+				if baseForDiff != "" && baseForDiff != targetSHA {
+					if stat, serr := runGit(ctx, r.WorkDir, "diff", "--shortstat", baseForDiff+".."+targetSHA); serr == nil && strings.TrimSpace(stat) != "" {
+						r.DiffSummary = strings.TrimSpace(stat)
+					}
 				}
 			}
 		}
@@ -572,7 +634,9 @@ func (ws *workspaceSet) evaluateScopeGuard(ctx context.Context, c domain.RunCont
 		return false, "缺少工作目录", 0, 0, ""
 	}
 	if !ws.IsMulti {
-		return evaluateScopeGuard(ctx, ws.Repos[0].WorkDir, c, ws.Repos[0].BaselineStatus, ws.Repos[0].BaselineHEAD)
+		r := &ws.Repos[0]
+		effBase := resolveEffectiveDiffBase(ctx, r.WorkDir, r.BaseBranch, r.BaselineHEAD, "HEAD")
+		return evaluateScopeGuard(ctx, r.WorkDir, c, r.BaselineStatus, effBase)
 	}
 
 	var totalFiles, totalLines int
@@ -592,7 +656,8 @@ func (ws *workspaceSet) evaluateScopeGuard(ctx context.Context, c domain.RunCont
 			continue
 		}
 
-		changed, rLines, statOut, fullDiff := collectWorkDirDiffStats(ctx, r.WorkDir, r.BaselineHEAD, curStatus)
+		effBase := resolveEffectiveDiffBase(ctx, r.WorkDir, r.BaseBranch, r.BaselineHEAD, "HEAD")
+		changed, rLines, statOut, fullDiff := collectWorkDirDiffStats(ctx, r.WorkDir, effBase, curStatus)
 		rFiles := len(changed)
 
 		totalFiles += rFiles
