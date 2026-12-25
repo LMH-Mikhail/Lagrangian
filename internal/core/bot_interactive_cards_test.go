@@ -118,6 +118,7 @@ func TestHandleBotCardEvent_DecisionAndPendingActionIdempotent(t *testing.T) {
 			"bot_id":       "ww-bot-1",
 			"owner_userid": "user-1",
 			"tool_policy":  "read_write",
+			"ws_url":       "ws://127.0.0.1:1",
 		},
 		Secret: "sec-1",
 	})
@@ -246,5 +247,70 @@ func TestHandleBotCardEvent_DecisionAndPendingActionIdempotent(t *testing.T) {
 	}
 	if cRepeat.UpdatedCard == nil || !strings.Contains(cRepeat.UpdatedCard.Title, "已确认") {
 		t.Fatalf("unexpected C# repeat card: %+v", cRepeat.UpdatedCard)
+	}
+
+	// 3. Placeholder noop key from resolved card must be silently ignored
+	noopRes, err := svc.HandleBotCardEvent(ctx, bot.CardEvent{
+		BotID:        botInst.ID,
+		SenderUserID: "user-1",
+		EventType:    "template_card_event",
+		EventKey:     "noop:resolved",
+		TaskID:       "decision:" + dec.ID,
+	})
+	if err != nil || noopRes.UpdatedCard != nil || noopRes.ReplyMD != "" {
+		t.Fatalf("expected silent noop result, got res=%+v err=%v", noopRes, err)
+	}
+
+	// 4. Web UI answer on a notified decision enqueues a bot receipt; deferred (unnotified) does not
+	decWeb, err := store.CreateAutoRunDecision(ctx, domain.AutoRunDecision{
+		RunID:      run.Run.ID,
+		TaskID:     task.ID,
+		StageSeq:   6,
+		StageName:  "推送前审视",
+		Question:   "是否保留当前改动？",
+		Options:    []string{"保留并继续"},
+		Status:     "notified",
+		NotifiedAt: &now,
+	})
+	if err != nil {
+		t.Fatalf("CreateAutoRunDecision web: %v", err)
+	}
+	if _, _, err := svc.AnswerAutoRunDecision(ctx, decWeb.ShortCode, "保留并继续", "web", false); err != nil {
+		t.Fatalf("AnswerAutoRunDecision web: %v", err)
+	}
+	outbox, err := store.ListOutboxMessages(ctx, "", 50)
+	if err != nil {
+		t.Fatalf("ListOutboxMessages: %v", err)
+	}
+	foundReceipt := false
+	for _, m := range outbox {
+		if strings.HasPrefix(m.DedupeKey, "decision-receipt:"+decWeb.ID) && strings.Contains(m.ContentMD, decWeb.ShortCode) && strings.Contains(m.ContentMD, "Web 端") {
+			foundReceipt = true
+			break
+		}
+	}
+	if !foundReceipt {
+		t.Fatalf("expected bot outbox receipt for web-answered notified decision %s, got %+v", decWeb.ShortCode, outbox)
+	}
+
+	decDeferred, err := store.CreateAutoRunDecision(ctx, domain.AutoRunDecision{
+		RunID:     run.Run.ID,
+		TaskID:    task.ID,
+		StageSeq:  7,
+		StageName: "静默期确认",
+		Question:  "静默期挂起问题",
+		Status:    "deferred",
+	})
+	if err != nil {
+		t.Fatalf("CreateAutoRunDecision deferred: %v", err)
+	}
+	if _, _, err := svc.AnswerAutoRunDecision(ctx, decDeferred.ShortCode, "忽略", "web", true); err != nil {
+		t.Fatalf("AnswerAutoRunDecision deferred: %v", err)
+	}
+	outbox2, _ := store.ListOutboxMessages(ctx, "", 50)
+	for _, m := range outbox2 {
+		if strings.HasPrefix(m.DedupeKey, "decision-receipt:"+decDeferred.ID) {
+			t.Fatalf("did not expect receipt for unnotified deferred decision: %+v", m)
+		}
 	}
 }

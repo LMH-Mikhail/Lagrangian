@@ -66,8 +66,15 @@ func TestBuildWeComTemplateCard_TaskIDSanitizationAndResolvedReplaceText(t *test
 	if rep, _ := resolved["replace_text"].(string); !strings.Contains(rep, "已选择") {
 		t.Fatalf("expected replace_text on resolved card, got %#v", resolved)
 	}
-	if _, hasBtns := resolved["button_list"]; hasBtns {
-		t.Fatalf("resolved card must not contain clickable button_list")
+	resBtns, ok := resolved["button_list"].([]map[string]any)
+	if !ok || len(resBtns) != 1 || resBtns[0]["key"] != "noop:resolved" {
+		t.Fatalf("resolved card must include 1 placeholder button alongside replace_text to satisfy WeCom 40016 check, got %#v", resolved["button_list"])
+	}
+
+	u1 := ensureUniqueWeComTaskID("decision_abc_123")
+	u2 := ensureUniqueWeComTaskID("decision_abc_123")
+	if u1 == u2 || !strings.HasPrefix(u1, "decision_abc_123_") || len(u1) > 120 {
+		t.Fatalf("expected distinct sanitized task_ids <= 120 bytes, got u1=%q u2=%q", u1, u2)
 	}
 }
 

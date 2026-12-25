@@ -370,7 +370,11 @@ func (s *Service) HandleBotCardEvent(ctx context.Context, ev bot.CardEvent) (bot
 	if err != nil {
 		return bot.CardEventResult{}, err
 	}
-	parts := strings.Split(strings.TrimSpace(ev.EventKey), ":")
+	rawKey := strings.TrimSpace(ev.EventKey)
+	if strings.HasPrefix(strings.ToLower(rawKey), "noop:") {
+		return bot.CardEventResult{}, nil
+	}
+	parts := strings.Split(rawKey, ":")
 	if len(parts) < 3 {
 		return bot.CardEventResult{}, fmt.Errorf("无法识别的按钮回调键: %s", ev.EventKey)
 	}

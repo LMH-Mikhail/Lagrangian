@@ -534,10 +534,38 @@ func sanitizeWeComTaskID(raw string) string {
 	return out
 }
 
+// ensureUniqueWeComTaskID 为每次外发卡片追加短随机后缀，防止重试或重复推送同一业务单据时触发企微 42014 (taskid has existed)。
+func ensureUniqueWeComTaskID(raw string) string {
+	base := sanitizeWeComTaskID(raw)
+	suffix := "_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8]
+	maxBase := 120 - len(suffix)
+	if len(base) > maxBase {
+		base = base[:maxBase]
+	}
+	return base + suffix
+}
+
+func applyWeComResolvedButtonState(tpl map[string]any, title string) {
+	rep := truncateCardRunes(strings.TrimSpace(title), 16)
+	if rep == "" {
+		rep = "已处理"
+	}
+	// 企微 button_interaction 严格要求 button_list 长度为 1~6（缺省会返回 40016 invalid button size）；
+	// 保留 1 个合法占位按钮并同时设置顶层 replace_text，企微客户端方可将按钮区置灰替换为不可点击文案。
+	tpl["button_list"] = []map[string]any{
+		{
+			"text":  truncateCardRunes(rep, 12),
+			"style": 2,
+			"key":   "noop:resolved",
+		},
+	}
+	tpl["replace_text"] = rep
+}
+
 // BuildWeComTemplateCard 将平台中性的 BotInteractiveCard 转换为企微智能机器人 template_card JSON 结构：
 // - task_id 严格清洗为企微允许的 [A-Za-z0-9_-@] 字符集（最长 120 字节）；
 // - 带按钮时构建 button_interaction 卡片（最多 6 个按钮，严格遵守企微字段字数限制）；
-// - 无按钮时（如点击后原地刷新已处理态）保持 button_interaction 并写入 replace_text 置灰禁用，避免 text_notice 强制要求 card_action 跳转链接。
+// - 无按钮时（如点击后原地刷新已处理态）保持 button_interaction，携带合法占位 button_list 与 replace_text 将按钮区置灰禁用。
 func BuildWeComTemplateCard(card domain.BotInteractiveCard) map[string]any {
 	taskID := sanitizeWeComTaskID(card.TaskID)
 
@@ -616,17 +644,10 @@ func BuildWeComTemplateCard(card domain.BotInteractiveCard) map[string]any {
 		if len(btns) > 0 {
 			tpl["button_list"] = btns
 		} else {
-			tpl["replace_text"] = truncateCardRunes(strings.TrimSpace(card.Title), 16)
-			if tpl["replace_text"] == "" {
-				tpl["replace_text"] = "已处理"
-			}
+			applyWeComResolvedButtonState(tpl, card.Title)
 		}
 	} else {
-		rep := truncateCardRunes(strings.TrimSpace(card.Title), 16)
-		if rep == "" {
-			rep = "已处理"
-		}
-		tpl["replace_text"] = rep
+		applyWeComResolvedButtonState(tpl, card.Title)
 	}
 	return tpl
 }
@@ -658,6 +679,7 @@ func SendOneShotAIBotCard(ctx context.Context, wsURL, botID, secret, chatID stri
 	if ack.ErrCode != 0 {
 		return fmt.Errorf("企微 AI Bot 鉴权失败 (%d): %s", ack.ErrCode, ack.ErrMsg)
 	}
+	card.TaskID = ensureUniqueWeComTaskID(card.TaskID)
 	msgBody, _ := json.Marshal(map[string]any{
 		"chatid":        chatID,
 		"chat_type":     1,
@@ -887,6 +909,9 @@ func (h *AIBotHub) StopAll() {
 // 返回值 handled=true 表示该 botID 已由 Hub 纳管：即使当前处于重连窗口（conn==nil），也直接返回错误
 // 让消息滞留在 Outbox 等待重连补发，而非降级开新短连接踢掉正在恢复的长连接。
 func (h *AIBotHub) SendViaSession(ctx context.Context, botID, target, markdown string) (bool, error) {
+	if h == nil {
+		return false, nil
+	}
 	h.mu.RLock()
 	sess, ok := h.sessions[botID]
 	h.mu.RUnlock()
@@ -940,6 +965,9 @@ func (h *AIBotHub) SendViaSession(ctx context.Context, botID, target, markdown s
 
 // SendCardViaSession 通过指定机器人的活跃长连接推送交互式模板卡片，并同步等待网关回执。
 func (h *AIBotHub) SendCardViaSession(ctx context.Context, botID, target string, card domain.BotInteractiveCard) (bool, error) {
+	if h == nil {
+		return false, nil
+	}
 	h.mu.RLock()
 	sess, ok := h.sessions[botID]
 	h.mu.RUnlock()
@@ -959,6 +987,7 @@ func (h *AIBotHub) SendCardViaSession(ctx context.Context, botID, target string,
 	sess.acks[reqID] = ch
 	sess.acksMu.Unlock()
 
+	card.TaskID = ensureUniqueWeComTaskID(card.TaskID)
 	msgBody, _ := json.Marshal(map[string]any{
 		"chatid":        target,
 		"chat_type":     1,
@@ -1393,7 +1422,7 @@ func (h *AIBotHub) handleEventCallback(ctx context.Context, sess *aiBotSession, 
 		}
 	}
 
-	// 优先通过 aibot_respond_update_msg 原地更新原卡片（移除按钮防止重复点击）。
+	// 优先通过 aibot_respond_update_msg 原地更新原卡片（将按钮区置灰替换防止重复点击），并等待网关 ACK。
 	updatedOK := false
 	if res.UpdatedCard != nil && reqID != "" {
 		if res.UpdatedCard.TaskID == "" {
@@ -1403,15 +1432,33 @@ func (h *AIBotHub) handleEventCallback(ctx context.Context, sess *aiBotSession, 
 			"response_type": "update_template_card",
 			"template_card": BuildWeComTemplateCard(*res.UpdatedCard),
 		})
+		ackCh := make(chan aibotFrame, 1)
+		sess.acksMu.Lock()
+		sess.acks[reqID] = ackCh
+		sess.acksMu.Unlock()
 		if werr := sess.writeFrame(aibotFrame{
 			Cmd:     "aibot_respond_update_msg",
 			Headers: map[string]string{"req_id": reqID},
 			Body:    updBody,
 		}); werr != nil {
+			sess.removeAck(reqID)
 			log.Printf("[wecom_aibot] bot=%s send aibot_respond_update_msg failed req_id=%s err=%v", sess.botID, reqID, werr)
 		} else {
-			updatedOK = true
-			log.Printf("[wecom_aibot] bot=%s sent aibot_respond_update_msg req_id=%s key=%s", sess.botID, reqID, ev.EventKey)
+			select {
+			case ack := <-ackCh:
+				if ack.ErrCode == 0 {
+					updatedOK = true
+					log.Printf("[wecom_aibot] bot=%s updated card ok req_id=%s key=%s", sess.botID, reqID, ev.EventKey)
+				} else {
+					log.Printf("[wecom_aibot] bot=%s aibot_respond_update_msg rejected req_id=%s key=%s errcode=%d errmsg=%s", sess.botID, reqID, ev.EventKey, ack.ErrCode, ack.ErrMsg)
+				}
+			case <-time.After(5 * time.Second):
+				sess.removeAck(reqID)
+				log.Printf("[wecom_aibot] bot=%s wait aibot_respond_update_msg ack timeout req_id=%s key=%s", sess.botID, reqID, ev.EventKey)
+			case <-evCtx.Done():
+				sess.removeAck(reqID)
+				log.Printf("[wecom_aibot] bot=%s wait aibot_respond_update_msg canceled req_id=%s key=%s", sess.botID, reqID, ev.EventKey)
+			}
 		}
 	}
 

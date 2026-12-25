@@ -2703,7 +2703,7 @@ func (s *Service) ListAutoRunDecisions(ctx context.Context, statusFilter, runID 
 // 拒绝重复提交已处理的决策；确认答复后将挂起的 AutoRun 重新入队并在本机模式下尝试按并发门控立即断点续跑，
 // 取消时直接终止运行并释放可能持有的环境锁。
 func (s *Service) AnswerAutoRunDecision(ctx context.Context, codeOrID, answer, answeredBy string, cancelRun bool) (domain.AutoRunDecision, domain.AutoRunDetail, error) {
-	store, _, err := s.requireStore()
+	store, cfg, err := s.requireStore()
 	if err != nil {
 		return domain.AutoRunDecision{}, domain.AutoRunDetail{}, err
 	}
@@ -2711,6 +2711,7 @@ func (s *Service) AnswerAutoRunDecision(ctx context.Context, codeOrID, answer, a
 	if err != nil {
 		return domain.AutoRunDecision{}, domain.AutoRunDetail{}, err
 	}
+	wasNotified := dec.Status == "notified" || dec.NotifiedAt != nil
 	if dec.Status != "deferred" && dec.Status != "notified" {
 		return domain.AutoRunDecision{}, domain.AutoRunDetail{}, fmt.Errorf("%w: 决策 %s 当前状态为 %s，无法重复提交", ErrValidation, dec.ShortCode, dec.Status)
 	}
@@ -2748,6 +2749,9 @@ func (s *Service) AnswerAutoRunDecision(ctx context.Context, codeOrID, answer, a
 		})
 		_ = s.ReleaseEnvLocksByRun(context.Background(), dec.RunID)
 		detail, _ := store.GetAutoRunDetail(ctx, dec.RunID)
+		if wasNotified && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(answeredBy)), "bot:") {
+			s.notifyExternalDecisionReceipt(ctx, cfg, detail.Run, updatedDec, true)
+		}
 		return updatedDec, detail, nil
 	}
 
@@ -2774,7 +2778,29 @@ func (s *Service) AnswerAutoRunDecision(ctx context.Context, codeOrID, answer, a
 	}
 
 	detail, _ := store.GetAutoRunDetail(ctx, dec.RunID)
+	if wasNotified && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(answeredBy)), "bot:") {
+		s.notifyExternalDecisionReceipt(ctx, cfg, detail.Run, updatedDec, false)
+	}
 	return updatedDec, detail, nil
+}
+
+// notifyExternalDecisionReceipt 当已推送至机器人的待决策项在 Web 端完成处理时，向机器人补发简短回执，
+// 弥补部分聊天渠道（如企微长连接）不支持非回调场景下主动修改历史卡片的协议限制。
+func (s *Service) notifyExternalDecisionReceipt(ctx context.Context, cfg config.Config, run domain.AutoRun, dec domain.AutoRunDecision, canceled bool) {
+	runTitle := runDisplayTitle(run)
+	if runTitle == "" {
+		runTitle = dec.TaskTitle
+	}
+	var title, body string
+	if canceled {
+		title = fmt.Sprintf("已取消决策 · %s", dec.ShortCode)
+		body = fmt.Sprintf("决策 **`%s`**（%s）已在 Web 端取消，原卡片无需再点击。", dec.ShortCode, runTitle)
+	} else {
+		ans := truncateRunes(strings.TrimSpace(dec.Answer), 80)
+		title = fmt.Sprintf("已处理决策 · %s", dec.ShortCode)
+		body = fmt.Sprintf("决策 **`%s`**（%s）已在 Web 端完成处理（%s），工作流已续跑，原卡片无需再点击。", dec.ShortCode, runTitle, ans)
+	}
+	s.enqueueRunnerBotMessage(ctx, cfg, title, body, "decision-receipt:"+dec.ID)
 }
 
 // FlushDeferredDecisions 在退出静默时段且到达每日汇总时刻（ask_digest_time）后，
