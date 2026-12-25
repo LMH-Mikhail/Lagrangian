@@ -19,6 +19,7 @@ import (
 // notify 使用容量为 1 的缓冲通道，保证锁释放时的非阻塞唤醒信号不会丢失。
 type envLockWaiterEntry struct {
 	runID     string
+	mode      string // "shared" | "exclusive"
 	stage     string
 	waitingAt time.Time
 	notify    chan struct{}
@@ -41,14 +42,24 @@ func (s *Service) envLocks() *envLockCoordinator {
 	return s.envLockCoord
 }
 
+// signalHeadLocked 唤醒等待队列队首；若队首为共享读锁，则一并唤醒连续的读锁等待者，
+// 遇到第一个独占写锁时停止，兼顾并发读吞吐与写锁防饥饿。
 func (c *envLockCoordinator) signalHeadLocked(key string) {
 	q := c.waiters[key]
 	if len(q) == 0 {
 		return
 	}
-	select {
-	case q[0].notify <- struct{}{}:
-	default:
+	notifyOne := func(w *envLockWaiterEntry) {
+		select {
+		case w.notify <- struct{}{}:
+		default:
+		}
+	}
+	notifyOne(q[0])
+	if q[0].mode == "shared" {
+		for i := 1; i < len(q) && q[i].mode == "shared"; i++ {
+			notifyOne(q[i])
+		}
 	}
 }
 
@@ -76,14 +87,14 @@ func (c *envLockCoordinator) removeWaiterLocked(key string, entry *envLockWaiter
 	}
 }
 
-// AcquireEnvLock 按 FIFO 顺序为指定 envKey 获取步骤级独占环境锁。
-// 契约要点：
-//   - 同一 runID 重复申请时允许重入并立即成功（适配 waiting_input 恢复或同运行多步复用）；
-//   - 等待过程响应 ctx 取消，并通过 2s 兜底轮询感知外部强制释放或陈旧锁清理；
-//   - 返回累计等待耗时，供调用方从步骤执行超时预算中扣除排队时间。
+// AcquireEnvLock 按读写锁公平队列顺序为指定 envKey 获取步骤级环境锁：
+//   - mode="shared"（共享读锁）：无独占写锁持有者且队首无独占写锁等待者时可多任务并发持有；
+//   - mode="exclusive"（默认独占写锁）：与所有读锁及写锁严格互斥；
+//   - 同一 runID 重复申请时允许重入并立即成功（适配断点续跑或同运行多步复用）；
+//   - 等待过程响应 ctx 取消，并通过 2s 兜底轮询感知外部强制释放或陈旧锁清理。
 func (s *Service) AcquireEnvLock(
 	ctx context.Context,
-	envKey, runID, stage string,
+	envKey, runID, stage, mode string,
 	onWaiting func(holder domain.EnvLockRecord),
 ) (string, time.Duration, error) {
 	store, _, err := s.requireStore()
@@ -91,6 +102,7 @@ func (s *Service) AcquireEnvLock(
 		return "", 0, err
 	}
 	key := storage.NormalizeEnvLockKey(envKey)
+	reqMode := storage.NormalizeEnvLockMode(mode)
 	runID = strings.TrimSpace(runID)
 	stage = strings.TrimSpace(stage)
 	if key == "" {
@@ -112,11 +124,39 @@ func (s *Service) AcquireEnvLock(
 		coord.mu.Lock()
 		q := coord.waiters[key]
 
-		// First check if this runID already holds the lock (re-entrant) or is allowed to try acquiring (queue empty or at head).
-		canAttempt := len(q) == 0 || (waiter != nil && q[0] == waiter)
+		// Determine if this request is eligible to attempt acquisition without starving queued writers.
+		canAttempt := len(q) == 0
+		if !canAttempt {
+			if waiter != nil {
+				if q[0] == waiter {
+					canAttempt = true
+				} else if reqMode == "shared" {
+					allLeadingShared := true
+					for _, w := range q {
+						if w == waiter {
+							break
+						}
+						if w.mode != "shared" {
+							allLeadingShared = false
+							break
+						}
+					}
+					canAttempt = allLeadingShared
+				}
+			} else if reqMode == "shared" {
+				hasQueuedExclusive := false
+				for _, w := range q {
+					if w.mode != "shared" {
+						hasQueuedExclusive = true
+						break
+					}
+				}
+				canAttempt = !hasQueuedExclusive
+			}
+		}
 		if !canAttempt {
 			// Still allow re-entrant acquisition if we already hold the lock in DB
-			if cur, gerr := store.GetEnvLock(ctx, key); gerr == nil && cur.HolderRunID == runID {
+			if cur, gerr := store.GetEnvLock(ctx, key); gerr == nil && envLockRecordHasHolder(cur, runID) {
 				canAttempt = true
 			}
 		}
@@ -127,7 +167,7 @@ func (s *Service) AcquireEnvLock(
 			aerr     error
 		)
 		if canAttempt {
-			acquired, holder, aerr = store.TryAcquireEnvLock(ctx, key, runID, stage)
+			acquired, holder, aerr = store.TryAcquireEnvLock(ctx, key, runID, stage, reqMode)
 		} else {
 			holder, _ = store.GetEnvLock(ctx, key)
 		}
@@ -142,6 +182,10 @@ func (s *Service) AcquireEnvLock(
 			if waiter != nil {
 				coord.removeWaiterLocked(key, waiter)
 			}
+			// If a shared lock succeeded and more leading shared waiters remain, wake them too.
+			if reqMode == "shared" {
+				coord.signalHeadLocked(key)
+			}
 			coord.mu.Unlock()
 			return key, time.Since(waitStart), nil
 		}
@@ -150,6 +194,7 @@ func (s *Service) AcquireEnvLock(
 		if waiter == nil {
 			waiter = &envLockWaiterEntry{
 				runID:     runID,
+				mode:      reqMode,
 				stage:     stage,
 				waitingAt: time.Now().UTC(),
 				notify:    make(chan struct{}, 1),
@@ -158,12 +203,12 @@ func (s *Service) AcquireEnvLock(
 		}
 		coord.mu.Unlock()
 
-		if onWaiting != nil && (lastNotifiedHolder == "" || holder.HolderRunID != lastNotifiedHolder) {
-			lastNotifiedHolder = holder.HolderRunID
-			if lastNotifiedHolder == "" {
-				lastNotifiedHolder = "__waiting__"
+		if onWaiting != nil {
+			sig := holder.HolderRunID + "|" + holder.LockMode + fmt.Sprintf("|%d", len(holder.Holders))
+			if lastNotifiedHolder == "" || sig != lastNotifiedHolder {
+				lastNotifiedHolder = sig
+				onWaiting(holder)
 			}
-			onWaiting(holder)
 		}
 
 		select {
@@ -262,6 +307,7 @@ func (s *Service) ListEnvLocks(ctx context.Context) ([]domain.EnvLockRecord, err
 			for _, w := range q {
 				ws = append(ws, domain.EnvLockWaiter{
 					RunID:     w.runID,
+					Mode:      w.mode,
 					Stage:     w.stage,
 					WaitingAt: w.waitingAt,
 				})
@@ -292,7 +338,20 @@ func (s *Service) CleanupStaleEnvLocks(ctx context.Context) int {
 	return n
 }
 
-// heldEnvLockRunIDs 返回当前持有任意持久化环境锁的 runID 集合，用于调度器破除“持锁恢复任务拿不到并发槽”的死锁。
+func envLockRecordHasHolder(rec domain.EnvLockRecord, runID string) bool {
+	if strings.TrimSpace(rec.HolderRunID) == runID {
+		return true
+	}
+	for _, h := range rec.Holders {
+		if strings.TrimSpace(h.RunID) == runID {
+			return true
+		}
+	}
+	return false
+}
+
+// heldEnvLockRunIDs 返回当前持有任意持久化环境锁（含共享读锁与独占写锁）的 runID 集合，
+// 用于调度器破除“持锁恢复任务拿不到并发槽”的死锁。
 func heldEnvLockRunIDs(ctx context.Context, store *storage.Store) map[string]bool {
 	if store == nil {
 		return nil
@@ -305,6 +364,11 @@ func heldEnvLockRunIDs(ctx context.Context, store *storage.Store) map[string]boo
 	for _, l := range locks {
 		if id := strings.TrimSpace(l.HolderRunID); id != "" {
 			out[id] = true
+		}
+		for _, h := range l.Holders {
+			if id := strings.TrimSpace(h.RunID); id != "" {
+				out[id] = true
+			}
 		}
 	}
 	return out

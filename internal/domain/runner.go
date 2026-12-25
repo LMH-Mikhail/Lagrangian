@@ -22,6 +22,7 @@ type WorkflowStep struct {
 	DeliveryPolicy       string   `json:"delivery_policy,omitempty" yaml:"delivery_policy,omitempty"`
 	RequireEnvLock       bool     `json:"require_env_lock,omitempty" yaml:"require_env_lock,omitempty"`
 	EnvLockKey           string   `json:"env_lock_key,omitempty" yaml:"env_lock_key,omitempty"`
+	EnvLockMode          string   `json:"env_lock_mode,omitempty" yaml:"env_lock_mode,omitempty"` // "" | "exclusive" (default) | "shared"
 	Enabled              bool     `json:"enabled" yaml:"enabled"`
 }
 
@@ -537,20 +538,34 @@ func BuiltinWorkflowTemplates() []WorkflowTemplate {
 	}
 }
 
-// EnvLockWaiter 记录正在排队等待特定共享环境互斥锁的运行任务。
+// EnvLockWaiter 记录正在排队等待特定共享环境锁的运行任务及其申请模式（shared 读锁 / exclusive 写锁）。
 type EnvLockWaiter struct {
 	RunID     string    `json:"run_id"`
+	Mode      string    `json:"mode,omitempty"` // "shared" | "exclusive"
 	Stage     string    `json:"stage,omitempty"`
 	WaitingAt time.Time `json:"waiting_at"`
 }
 
-// EnvLockRecord 描述单个共享环境键（如测试环境）的当前持锁者与排队等待列表。
+// EnvLockHolder 记录单个持有某环境锁的运行实例信息（共享读锁下可有多个并发持有者）。
+type EnvLockHolder struct {
+	RunID      string    `json:"run_id"`
+	LockMode   string    `json:"lock_mode,omitempty"` // "shared" | "exclusive"
+	Stage      string    `json:"stage,omitempty"`
+	Status     string    `json:"status,omitempty"`
+	TaskTitle  string    `json:"task_title,omitempty"`
+	AcquiredAt time.Time `json:"acquired_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+// EnvLockRecord 描述单个共享环境键（如测试环境）的当前持锁聚合状态与排队等待列表。
 type EnvLockRecord struct {
 	EnvKey          string          `json:"env_key"`
+	LockMode        string          `json:"lock_mode,omitempty"` // "shared" | "exclusive"
 	HolderRunID     string          `json:"holder_run_id"`
 	HolderStage     string          `json:"holder_stage,omitempty"`
 	HolderStatus    string          `json:"holder_status,omitempty"`
 	HolderTaskTitle string          `json:"holder_task_title,omitempty"`
+	Holders         []EnvLockHolder `json:"holders,omitempty"`
 	AcquiredAt      time.Time       `json:"acquired_at"`
 	UpdatedAt       time.Time       `json:"updated_at"`
 	Waiters         []EnvLockWaiter `json:"waiters,omitempty"`

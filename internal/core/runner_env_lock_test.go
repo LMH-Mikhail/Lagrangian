@@ -50,12 +50,12 @@ func TestEnvLockCoordinatorFIFOForceReleaseAndValidation(t *testing.T) {
 	}
 
 	// 2. Acquire + re-entrant acquire + FIFO waiter + ForceRelease wakes waiter
-	key, _, err := svc.AcquireEnvLock(ctx, "staging-a", "run-1", "6. 镜像验收", nil)
+	key, _, err := svc.AcquireEnvLock(ctx, "staging-a", "run-1", "6. 镜像验收", "exclusive", nil)
 	if err != nil || key != "staging-a" {
 		t.Fatalf("AcquireEnvLock run-1: key=%q err=%v", key, err)
 	}
 	// Same run_id can re-enter immediately
-	if _, _, err := svc.AcquireEnvLock(ctx, "staging-a", "run-1", "6. 镜像验收 (恢复)", nil); err != nil {
+	if _, _, err := svc.AcquireEnvLock(ctx, "staging-a", "run-1", "6. 镜像验收 (恢复)", "exclusive", nil); err != nil {
 		t.Fatalf("expected re-entrant acquire for run-1 to succeed: %v", err)
 	}
 
@@ -63,7 +63,7 @@ func TestEnvLockCoordinatorFIFOForceReleaseAndValidation(t *testing.T) {
 	waitingNotified := make(chan string, 1)
 	run2Acquired := make(chan error, 1)
 	go func() {
-		_, _, aerr := svc.AcquireEnvLock(ctx, "staging-a", "run-2", "6. 镜像验收", func(holder domain.EnvLockRecord) {
+		_, _, aerr := svc.AcquireEnvLock(ctx, "staging-a", "run-2", "6. 镜像验收", "exclusive", func(holder domain.EnvLockRecord) {
 			select {
 			case waitingNotified <- holder.HolderRunID:
 			default:
@@ -115,7 +115,7 @@ func TestEnvLockCoordinatorFIFOForceReleaseAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateAutoRun: %v", err)
 	}
-	if _, _, err := svc.AcquireEnvLock(ctx, "env-keep", keepRun.Run.ID, "6. 验收", nil); err != nil {
+	if _, _, err := svc.AcquireEnvLock(ctx, "env-keep", keepRun.Run.ID, "6. 验收", "exclusive", nil); err != nil {
 		t.Fatalf("AcquireEnvLock env-keep: %v", err)
 	}
 	cleaned := svc.CleanupStaleEnvLocks(ctx)
@@ -184,7 +184,7 @@ func TestEnvLockDeadlockBreakWhenConcurrencySlotsFull(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateAutoRun A: %v", err)
 	}
-	if _, _, err := svc.AcquireEnvLock(ctx, "staging-deadlock", runA.Run.ID, "复现", nil); err != nil {
+	if _, _, err := svc.AcquireEnvLock(ctx, "staging-deadlock", runA.Run.ID, "复现", "exclusive", nil); err != nil {
 		t.Fatalf("AcquireEnvLock A: %v", err)
 	}
 	dec, err := store.CreateAutoRunDecision(ctx, domain.AutoRunDecision{
@@ -219,7 +219,7 @@ func TestEnvLockDeadlockBreakWhenConcurrencySlotsFull(t *testing.T) {
 	}
 	runBGotLock := make(chan error, 1)
 	go func() {
-		_, _, aerr := svc.AcquireEnvLock(ctx, "staging-deadlock", runB.Run.ID, "复现", nil)
+		_, _, aerr := svc.AcquireEnvLock(ctx, "staging-deadlock", runB.Run.ID, "复现", "exclusive", nil)
 		runBGotLock <- aerr
 	}()
 
@@ -297,7 +297,7 @@ func TestEnvLockDeadlockBreakWhenConcurrencySlotsFull(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateAutoRun D: %v", err)
 	}
-	if _, _, err := svc.AcquireEnvLock(ctx, "staging-deadlock-2", runD.Run.ID, "收口", nil); err != nil {
+	if _, _, err := svc.AcquireEnvLock(ctx, "staging-deadlock-2", runD.Run.ID, "收口", "exclusive", nil); err != nil {
 		t.Fatalf("AcquireEnvLock D: %v", err)
 	}
 	svc.dispatchLocalAutoRuns(ctx, time.Now())
@@ -314,4 +314,103 @@ func TestEnvLockDeadlockBreakWhenConcurrencySlotsFull(t *testing.T) {
 	if detD.Run.Status != "succeeded" {
 		t.Fatalf("expected dispatchLocalAutoRuns to break deadlock for lock-holding run D, got status=%q err=%q", detD.Run.Status, detD.Run.ErrorMsg)
 	}
+}
+
+func TestEnvLockSharedReadConcurrentAndExclusiveWriteMutualExclusion(t *testing.T) {
+	ctx := context.Background()
+	svc := setupAutoLinkTestService(t)
+
+	// 1. Two shared readers acquire the same env key concurrently without blocking each other.
+	if _, _, err := svc.AcquireEnvLock(ctx, "staging-rw", "reader-1", "2. 复现", "shared", nil); err != nil {
+		t.Fatalf("reader-1 shared acquire failed: %v", err)
+	}
+	if _, _, err := svc.AcquireEnvLock(ctx, "staging-rw", "reader-2", "2. 复现", "shared", nil); err != nil {
+		t.Fatalf("reader-2 shared acquire failed: %v", err)
+	}
+	locks, err := svc.ListEnvLocks(ctx)
+	if err != nil || len(locks) != 1 || locks[0].LockMode != "shared" || len(locks[0].Holders) != 2 {
+		t.Fatalf("expected 1 shared env lock with 2 concurrent holders, got %+v err=%v", locks, err)
+	}
+
+	// 2. Exclusive writer must wait until BOTH readers release.
+	writerWaiting := make(chan struct{}, 1)
+	writerDone := make(chan error, 1)
+	go func() {
+		_, _, werr := svc.AcquireEnvLock(ctx, "staging-rw", "writer-1", "7. 换镜像重测", "exclusive", func(_ domain.EnvLockRecord) {
+			select {
+			case writerWaiting <- struct{}{}:
+			default:
+			}
+		})
+		writerDone <- werr
+	}()
+	select {
+	case <-writerWaiting:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for writer-1 to enter wait queue")
+	}
+
+	// 3. A late shared reader arriving behind the queued writer must wait (writer starvation prevention).
+	lateReaderWaiting := make(chan struct{}, 1)
+	lateReaderDone := make(chan error, 1)
+	go func() {
+		_, _, rerr := svc.AcquireEnvLock(ctx, "staging-rw", "reader-3", "2. 复现", "shared", func(_ domain.EnvLockRecord) {
+			select {
+			case lateReaderWaiting <- struct{}{}:
+			default:
+			}
+		})
+		lateReaderDone <- rerr
+	}()
+	select {
+	case <-lateReaderWaiting:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected late reader-3 to queue behind waiting writer-1")
+	}
+
+	// Release reader-1 only -> writer-1 must STILL be waiting because reader-2 holds shared lock.
+	if err := svc.ReleaseEnvLock(ctx, "staging-rw", "reader-1"); err != nil {
+		t.Fatalf("release reader-1: %v", err)
+	}
+	select {
+	case werr := <-writerDone:
+		t.Fatalf("writer-1 should not acquire while reader-2 still holds shared lock (err=%v)", werr)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// Release reader-2 -> writer-1 immediately acquires exclusive lock; reader-3 stays blocked.
+	if err := svc.ReleaseEnvLock(ctx, "staging-rw", "reader-2"); err != nil {
+		t.Fatalf("release reader-2: %v", err)
+	}
+	select {
+	case werr := <-writerDone:
+		if werr != nil {
+			t.Fatalf("writer-1 failed to acquire after readers released: %v", werr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for writer-1 to acquire exclusive lock")
+	}
+	locks, err = svc.ListEnvLocks(ctx)
+	if err != nil || len(locks) != 1 || locks[0].LockMode != "exclusive" || locks[0].HolderRunID != "writer-1" {
+		t.Fatalf("expected exclusive lock held by writer-1, got %+v err=%v", locks, err)
+	}
+	select {
+	case rerr := <-lateReaderDone:
+		t.Fatalf("reader-3 should not acquire while writer-1 holds exclusive lock (err=%v)", rerr)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Release writer-1 -> reader-3 immediately acquires shared lock.
+	if err := svc.ReleaseEnvLock(ctx, "staging-rw", "writer-1"); err != nil {
+		t.Fatalf("release writer-1: %v", err)
+	}
+	select {
+	case rerr := <-lateReaderDone:
+		if rerr != nil {
+			t.Fatalf("reader-3 failed after writer-1 released: %v", rerr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for reader-3 to acquire shared lock after writer release")
+	}
+	_ = svc.ReleaseEnvLock(ctx, "staging-rw", "reader-3")
 }

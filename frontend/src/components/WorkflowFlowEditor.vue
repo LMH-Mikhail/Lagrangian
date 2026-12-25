@@ -1341,8 +1341,8 @@ function presetBadgeSummary(key: string): string {
                 <div class="row" style="gap: 4px; align-items: center; min-width: 0">
                   <span class="node-step" :class="{ off: !ln.step.enabled }">{{ ln.index + 1 }}</span>
                   <span v-if="stepExtraTag(ln.step)" class="kind-badge">{{ stepExtraTag(ln.step) }}</span>
-                  <span v-if="ln.step.require_env_lock" class="kind-badge env-lock-mini" :title="ln.step.env_lock_key ? `环境锁：${ln.step.env_lock_key}` : '环境锁：复用任务目标环境'">
-                    {{ ln.step.env_lock_key ? `锁:${ln.step.env_lock_key}` : '环境锁' }}
+                  <span v-if="ln.step.require_env_lock" class="kind-badge env-lock-mini" :title="`${ln.step.env_lock_mode === 'shared' ? '共享读锁' : '独占写锁'}：${ln.step.env_lock_key || '复用任务目标环境'}`">
+                    {{ ln.step.env_lock_mode === 'shared' ? (ln.step.env_lock_key ? `读锁:${ln.step.env_lock_key}` : '读锁') : (ln.step.env_lock_key ? `写锁:${ln.step.env_lock_key}` : '写锁') }}
                   </span>
                   <span v-if="stepOutSummary(ln.step)" class="kind-badge branch-mini">{{ stepOutSummary(ln.step) }}</span>
                 </div>
@@ -1483,13 +1483,22 @@ function presetBadgeSummary(key: string): string {
               前置无锁步骤可与同环境其他任务并发；单次会话模式会自动在本步边界分段加锁。
             </span>
           </div>
-          <label v-if="selectedStep.require_env_lock" class="field" style="margin-top: 8px">
-            <span>环境锁标识（可选，留空自动复用任务级「目标环境」，支持 <code>{env}</code> 占位符）</span>
-            <input
-              v-model="selectedStep.env_lock_key"
-              placeholder="留空复用任务目标环境，或填写固定标识如 staging-a"
-            />
-          </label>
+          <div v-if="selectedStep.require_env_lock" class="row" style="margin-top: 8px; gap: 10px; flex-wrap: wrap; align-items: flex-end">
+            <label class="field" style="min-width: 180px">
+              <span>锁模式</span>
+              <select v-model="selectedStep.env_lock_mode">
+                <option value="exclusive">独占写锁（默认，换镜/改环境互斥）</option>
+                <option value="shared">共享读锁（允许多个只读复现并发，与写锁互斥）</option>
+              </select>
+            </label>
+            <label class="field" style="flex: 1; min-width: 220px">
+              <span>环境锁标识（可选，留空自动复用任务级「目标环境」，支持 <code>{env}</code> 占位符）</span>
+              <input
+                v-model="selectedStep.env_lock_key"
+                placeholder="留空复用任务目标环境，或填写固定标识如 staging-a"
+              />
+            </label>
+          </div>
         </div>
 
         <!-- Directed Routing: Parallel Fan-out / Conditional Branching / Multi-Step Loop -->

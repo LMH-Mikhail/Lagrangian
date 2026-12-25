@@ -28,7 +28,7 @@ func newMemEnvLock() *memEnvLock {
 
 func (m *memEnvLock) callbacks() *EnvLockCallbacks {
 	return &EnvLockCallbacks{
-		Acquire: func(ctx context.Context, envKey, runID, stage string, onWaiting func(holder domain.EnvLockRecord)) (string, time.Duration, error) {
+		Acquire: func(ctx context.Context, envKey, runID, stage, mode string, onWaiting func(holder domain.EnvLockRecord)) (string, time.Duration, error) {
 			start := time.Now()
 			for {
 				m.mu.Lock()
@@ -129,7 +129,7 @@ esac
 			Runner:   domain.AgentRunner{Driver: "generic_cli", CommandTemplate: scriptPath + ` "{prompt}"`},
 			EnvLocks: lockMgr.callbacks(),
 			OnStage: func(st domain.AutoRunStage) {
-				if strings.Contains(st.Summary, "等待环境锁：staging-a") {
+				if strings.Contains(st.Summary, "staging-a") && strings.Contains(st.Summary, "等待环境") {
 					sawWaitMsg.Store(true)
 				}
 				if st.Seq == 1 {

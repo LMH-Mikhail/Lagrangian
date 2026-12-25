@@ -16,10 +16,20 @@ import (
 	"github.com/lagrangian-dev/lagrangian/internal/domain"
 )
 
-// EnvLockCallbacks 将 L1 环境锁协调器（排队获取与释放）桥接至 runner 执行引擎。
+// EnvLockCallbacks 将 L1 环境锁协调器（读写锁排队获取与释放）桥接至 runner 执行引擎。
 type EnvLockCallbacks struct {
-	Acquire func(ctx context.Context, envKey, runID, stage string, onWaiting func(holder domain.EnvLockRecord)) (acquiredKey string, waited time.Duration, err error)
+	Acquire func(ctx context.Context, envKey, runID, stage, mode string, onWaiting func(holder domain.EnvLockRecord)) (acquiredKey string, waited time.Duration, err error)
 	Release func(ctx context.Context, envKey, runID string)
+}
+
+// ResolveStepEnvLockMode 规范化步骤的环境锁模式：shared（共享读锁）或 exclusive（默认独占写锁）。
+func ResolveStepEnvLockMode(step domain.WorkflowStep) string {
+	switch strings.ToLower(strings.TrimSpace(step.EnvLockMode)) {
+	case "shared", "read":
+		return "shared"
+	default:
+		return "exclusive"
+	}
 }
 
 // ResolveStepEnvLockKey 计算单个步骤规范化后的小写环境锁键；
@@ -120,33 +130,44 @@ func (b *execBudget) Exhausted(ctxErr error) bool {
 }
 
 // acquireStepEnvLock 在 parentCtx 上阻塞等待获取步骤所需的环境锁（不扣减活跃超时预算）。
-// 返回的 release 函数默认释放锁；若传入 keepForHuman=true（如进入 waiting_input 人工挂起），
-// 则有意保留环境锁以保护待确认现场，直至任务恢复或终止。
+// 返回的 release 函数默认释放锁；若传入 keepForHuman=true（如进入 waiting_input 人工挂起）：
+//   - 仅 exclusive 独占写锁在人工挂起期间保留，以保护可能已被修改的测试环境现场；
+//   - shared 共享读锁在挂起时一律释放，避免只读复现挂起阻塞后续换镜像写锁任务。
 func acquireStepEnvLock(
 	parentCtx context.Context,
 	opts ExecuteOptions,
-	envKey, stageTitle string,
+	envKey, lockMode, stageTitle string,
 	onWaiting func(msg string),
 ) (release func(keepForHuman bool), err error) {
 	noop := func(bool) {}
 	if envKey == "" || opts.EnvLocks == nil || opts.EnvLocks.Acquire == nil {
 		return noop, nil
 	}
-	acquiredKey, _, aerr := opts.EnvLocks.Acquire(parentCtx, envKey, opts.Run.ID, stageTitle, func(holder domain.EnvLockRecord) {
+	mode := "exclusive"
+	if strings.EqualFold(strings.TrimSpace(lockMode), "shared") || strings.EqualFold(strings.TrimSpace(lockMode), "read") {
+		mode = "shared"
+	}
+	acquiredKey, _, aerr := opts.EnvLocks.Acquire(parentCtx, envKey, opts.Run.ID, stageTitle, mode, func(holder domain.EnvLockRecord) {
 		if onWaiting == nil {
 			return
 		}
+		modeLabel := "独占写锁"
+		if mode == "shared" {
+			modeLabel = "共享读锁"
+		}
 		holderDesc := holder.HolderRunID
-		if holder.HolderTaskTitle != "" {
+		if len(holder.Holders) > 1 {
+			holderDesc = fmt.Sprintf("%d 个并发读任务（如 %s）", len(holder.Holders), holder.HolderRunID)
+		} else if holder.HolderTaskTitle != "" {
 			holderDesc = fmt.Sprintf("%s（%s）", holder.HolderRunID, truncateLine(holder.HolderTaskTitle, 36))
 		}
 		if holderDesc == "" {
 			holderDesc = "其他任务"
 		}
 		if holder.HolderStatus == "waiting_input" {
-			onWaiting(fmt.Sprintf("等待环境锁：%s（当前由 %s 挂起持有）", envKey, holderDesc))
+			onWaiting(fmt.Sprintf("等待环境%s：%s（当前由 %s 挂起持有）", modeLabel, envKey, holderDesc))
 		} else {
-			onWaiting(fmt.Sprintf("等待环境锁：%s（当前由 %s 持有）", envKey, holderDesc))
+			onWaiting(fmt.Sprintf("等待环境%s：%s（当前由 %s 持有）", modeLabel, envKey, holderDesc))
 		}
 	})
 	if aerr != nil {
@@ -154,7 +175,7 @@ func acquireStepEnvLock(
 	}
 	var once sync.Once
 	return func(keepForHuman bool) {
-		if keepForHuman || acquiredKey == "" || opts.EnvLocks == nil || opts.EnvLocks.Release == nil {
+		if (keepForHuman && mode == "exclusive") || acquiredKey == "" || opts.EnvLocks == nil || opts.EnvLocks.Release == nil {
 			return
 		}
 		once.Do(func() {
@@ -164,13 +185,14 @@ func acquireStepEnvLock(
 }
 
 type singleSessionSegment struct {
-	EnvKey   string
-	StartIdx int // 0-based index into execSteps / outcome.Stages
-	Steps    []domain.WorkflowStep
+	EnvKey      string
+	EnvLockMode string
+	StartIdx    int // 0-based index into execSteps / outcome.Stages
+	Steps       []domain.WorkflowStep
 }
 
-// partitionSingleSessionSegments 按相邻步骤的环境锁键将执行步骤切分为若干连续分段，
-// 避免在无需锁的前后置步骤期间长时间占用共享测试环境。
+// partitionSingleSessionSegments 按相邻步骤的环境锁键及锁模式（shared/exclusive）将执行步骤切分为若干连续分段，
+// 避免在无需锁的前后置步骤期间占用环境，也确保共享读段与独占写段按需独立加解锁。
 func partitionSingleSessionSegments(execSteps []domain.WorkflowStep, targetEnv string) ([]singleSessionSegment, bool) {
 	if len(execSteps) == 0 {
 		return nil, false
@@ -179,16 +201,19 @@ func partitionSingleSessionSegments(execSteps []domain.WorkflowStep, targetEnv s
 	var segs []singleSessionSegment
 	for i, st := range execSteps {
 		key := ResolveStepEnvLockKey(st, targetEnv)
+		mode := ""
 		if key != "" {
 			hasAnyLock = true
+			mode = ResolveStepEnvLockMode(st)
 		}
-		if len(segs) > 0 && segs[len(segs)-1].EnvKey == key {
+		if len(segs) > 0 && segs[len(segs)-1].EnvKey == key && segs[len(segs)-1].EnvLockMode == mode {
 			segs[len(segs)-1].Steps = append(segs[len(segs)-1].Steps, st)
 		} else {
 			segs = append(segs, singleSessionSegment{
-				EnvKey:   key,
-				StartIdx: i,
-				Steps:    []domain.WorkflowStep{st},
+				EnvKey:      key,
+				EnvLockMode: mode,
+				StartIdx:    i,
+				Steps:       []domain.WorkflowStep{st},
 			})
 		}
 	}

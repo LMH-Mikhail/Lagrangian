@@ -648,7 +648,8 @@ func executeCustomGraph(parentCtx context.Context, budget *execBudget, timeoutSe
 		}
 
 		envKey := ResolveStepEnvLockKey(step, c.TargetEnv)
-		releaseLock, lerr := acquireStepEnvLock(parentCtx, opts, envKey, stageTitle, func(waitMsg string) {
+		envMode := ResolveStepEnvLockMode(step)
+		releaseLock, lerr := acquireStepEnvLock(parentCtx, opts, envKey, envMode, stageTitle, func(waitMsg string) {
 			emitAt(stageIdx, "running", waitMsg, "", &stStart, nil)
 		})
 		if lerr != nil {

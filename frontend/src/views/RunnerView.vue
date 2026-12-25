@@ -942,6 +942,7 @@ function populateEnqueueFromRun(detail: AutoRunDetail) {
     delivery_policy: st.delivery_policy || '',
     require_env_lock: Boolean(st.require_env_lock),
     env_lock_key: st.env_lock_key || '',
+    env_lock_mode: st.env_lock_mode === 'shared' ? 'shared' : st.require_env_lock ? 'exclusive' : '',
     enabled: st.enabled !== false,
   }))
   enqFlow.value = {
@@ -1005,6 +1006,7 @@ function applyPublicTemplateToEnqueue(tplId: string) {
     delivery_policy: st.delivery_policy || '',
     require_env_lock: Boolean(st.require_env_lock),
     env_lock_key: st.env_lock_key || '',
+    env_lock_mode: st.env_lock_mode === 'shared' ? 'shared' : st.require_env_lock ? 'exclusive' : '',
     enabled: st.enabled !== false,
   }))
   enqFlow.value = {
@@ -1043,6 +1045,7 @@ function buildNormalizedSteps(steps: WorkflowStep[]): WorkflowStep[] {
     delivery_policy: st.delivery_policy || '',
     require_env_lock: Boolean(st.require_env_lock),
     env_lock_key: (st.env_lock_key || '').trim(),
+    env_lock_mode: st.require_env_lock ? (st.env_lock_mode === 'shared' ? 'shared' : 'exclusive') : '',
     enabled: st.enabled !== false,
   }))
 }
@@ -3697,16 +3700,26 @@ async function jumpToRunById(runId: string) {
         <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
           <div class="row" style="gap: 4px; align-items: center">
             <strong style="font-size: 13.5px">活跃环境锁（{{ envLocks.length }}）</strong>
-            <span class="help-tip" title="同一目标环境的带锁步骤按先后顺序互斥执行；前置无锁步骤可并发。">?</span>
+            <span class="help-tip" title="支持共享读锁（多个复现任务可并发）与独占写锁（换镜像重测与所有读写严格互斥）。">?</span>
           </div>
         </div>
         <div v-for="lk in envLocks" :key="lk.env_key" class="env-lock-row">
           <div class="row" style="gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; flex: 1">
             <span class="badge env-lock-badge">{{ lk.env_key }}</span>
+            <span class="badge">
+              {{ lk.lock_mode === 'shared' ? `共享读锁 · ${(lk.holders?.length || 1)} 并发` : '独占写锁' }}
+            </span>
             <strong style="font-size: 13px">{{ lk.holder_task_title || lk.holder_run_id }}</strong>
             <span class="muted" style="font-size: 12px">
-              持有者 <code>{{ lk.holder_run_id }}</code>
-              <template v-if="lk.holder_stage"> · {{ lk.holder_stage }}</template>
+              <template v-if="lk.holders && lk.holders.length > 1">
+                持有者
+                <code v-for="(h, hi) in lk.holders" :key="h.run_id" style="margin-right: 4px">{{ h.run_id }}{{ hi < lk.holders.length - 1 ? ',' : '' }}</code>
+                <template v-if="lk.holder_stage"> · {{ lk.holder_stage }}</template>
+              </template>
+              <template v-else>
+                持有者 <code>{{ lk.holder_run_id }}</code>
+                <template v-if="lk.holder_stage"> · {{ lk.holder_stage }}</template>
+              </template>
             </span>
             <span class="pill" :class="lk.holder_status === 'waiting_input' ? 'st-warn' : 'st-run'">
               {{ lk.holder_status === 'waiting_input' ? '挂起持有' : '执行持有中' }}

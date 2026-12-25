@@ -251,9 +251,10 @@ func executeCustomSteps(parentCtx context.Context, budget *execBudget, timeoutSe
 		earlyOut := func() *ExecuteOutcome {
 			stStart := time.Now().UTC()
 			envKey := ResolveStepEnvLockKey(step, c.TargetEnv)
+			envMode := ResolveStepEnvLockMode(step)
 			emit(i, "running", "执行中…", "", &stStart, nil)
 
-			releaseLock, lerr := acquireStepEnvLock(parentCtx, opts, envKey, stageTitle, func(waitMsg string) {
+			releaseLock, lerr := acquireStepEnvLock(parentCtx, opts, envKey, envMode, stageTitle, func(waitMsg string) {
 				emit(i, "running", waitMsg, "", &stStart, nil)
 			})
 			if lerr != nil {
@@ -877,7 +878,7 @@ func executeCustomSingleSession(parentCtx context.Context, budget *execBudget, t
 				stepStartTimes[segFirstIdx] = &segStart
 				emit(segFirstIdx, "running", "正在执行中…", "", &segStart, nil)
 
-				releaseLock, lerr := acquireStepEnvLock(parentCtx, opts, seg.EnvKey, stageKeys[segFirstIdx], func(waitMsg string) {
+				releaseLock, lerr := acquireStepEnvLock(parentCtx, opts, seg.EnvKey, seg.EnvLockMode, stageKeys[segFirstIdx], func(waitMsg string) {
 					emit(segFirstIdx, "running", waitMsg, "", &segStart, nil)
 				})
 				if lerr != nil {

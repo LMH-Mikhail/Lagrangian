@@ -1182,98 +1182,165 @@ func NormalizeEnvLockKey(raw string) string {
 	return strings.ToLower(strings.TrimSpace(raw))
 }
 
-// TryAcquireEnvLock 以原子方式尝试获取共享环境互斥锁（INSERT OR IGNORE 抢占主键）。
-// 支持同一 runID 重入刷新阶段（如 waiting_input 恢复后继续执行）；
-// 锁被其他 Run 占用时返回 (false, 当前持锁记录, nil)。
-func (s *Store) TryAcquireEnvLock(ctx context.Context, envKey, runID, stage string) (bool, domain.EnvLockRecord, error) {
+// NormalizeEnvLockMode 将环境锁模式规范化为 "shared"（共享读锁）或 "exclusive"（默认独占写锁）。
+func NormalizeEnvLockMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "shared", "read":
+		return "shared"
+	default:
+		return "exclusive"
+	}
+}
+
+// TryAcquireEnvLock 在单事务内以读写锁语义原子尝试获取环境锁：
+//   - shared（读锁）：只要不存在其他 runID 持有的 exclusive 写锁即可并发获取；同 runID 重入保持其既有最高模式；
+//   - exclusive（写锁）：仅在无其他 runID 持锁（读锁或写锁）时可获取；同 runID 单独持读锁时允许平滑升级为写锁。
+func (s *Store) TryAcquireEnvLock(ctx context.Context, envKey, runID, stage, mode string) (bool, domain.EnvLockRecord, error) {
 	key := NormalizeEnvLockKey(envKey)
 	runID = strings.TrimSpace(runID)
 	stage = strings.TrimSpace(stage)
+	reqMode := NormalizeEnvLockMode(mode)
 	if key == "" || runID == "" {
 		return false, domain.EnvLockRecord{}, fmt.Errorf("env_key and run_id are required")
 	}
 	now := time.Now().UTC()
 	nowStr := now.Format(time.RFC3339Nano)
 
-	res, err := s.db.ExecContext(ctx, `
-		INSERT OR IGNORE INTO runner_env_locks (env_key, holder_run_id, holder_stage, acquired_at, updated_at)
-		VALUES (?, ?, ?, ?, ?)
-	`, key, runID, stage, nowStr, nowStr)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, domain.EnvLockRecord{}, err
 	}
-	if n, _ := res.RowsAffected(); n > 0 {
-		rec, gerr := s.GetEnvLock(ctx, key)
-		if gerr != nil {
-			return true, domain.EnvLockRecord{
-				EnvKey:      key,
-				HolderRunID: runID,
-				HolderStage: stage,
-				AcquiredAt:  now,
-				UpdatedAt:   now,
-			}, nil
-		}
-		return true, rec, nil
-	}
+	defer func() { _ = tx.Rollback() }()
 
-	// Re-entrant acquisition by the same run_id (e.g. resuming after waiting_human)
-	res, err = s.db.ExecContext(ctx, `
-		UPDATE runner_env_locks
-		SET holder_stage = ?, updated_at = ?
-		WHERE env_key = ? AND holder_run_id = ?
-	`, stage, nowStr, key, runID)
+	rows, err := tx.QueryContext(ctx, `
+		SELECT holder_run_id, lock_mode
+		FROM runner_env_locks
+		WHERE env_key = ?
+	`, key)
 	if err != nil {
 		return false, domain.EnvLockRecord{}, err
 	}
-	if n, _ := res.RowsAffected(); n > 0 {
-		rec, gerr := s.GetEnvLock(ctx, key)
-		if gerr != nil {
-			return true, domain.EnvLockRecord{
-				EnvKey:      key,
-				HolderRunID: runID,
-				HolderStage: stage,
-				AcquiredAt:  now,
-				UpdatedAt:   now,
-			}, nil
+	var (
+		selfMode       string
+		otherHolders   int
+		otherExclusive bool
+	)
+	for rows.Next() {
+		var hID, hMode string
+		if serr := rows.Scan(&hID, &hMode); serr != nil {
+			_ = rows.Close()
+			return false, domain.EnvLockRecord{}, serr
 		}
-		return true, rec, nil
+		hMode = NormalizeEnvLockMode(hMode)
+		if hID == runID {
+			selfMode = hMode
+		} else {
+			otherHolders++
+			if hMode == "exclusive" {
+				otherExclusive = true
+			}
+		}
+	}
+	if rerr := rows.Err(); rerr != nil {
+		_ = rows.Close()
+		return false, domain.EnvLockRecord{}, rerr
+	}
+	_ = rows.Close()
+
+	conflict := (reqMode == "exclusive" && otherHolders > 0) || (reqMode == "shared" && otherExclusive)
+	if conflict {
+		_ = tx.Rollback()
+		cur, gerr := s.GetEnvLock(ctx, key)
+		if gerr != nil {
+			if errors.Is(gerr, ErrNotFound) {
+				return false, domain.EnvLockRecord{}, nil
+			}
+			return false, domain.EnvLockRecord{}, gerr
+		}
+		return false, cur, nil
 	}
 
-	cur, gerr := s.GetEnvLock(ctx, key)
+	targetMode := reqMode
+	if selfMode == "exclusive" && reqMode == "shared" {
+		// Re-entering a lock already held exclusively by the same run preserves exclusive mode.
+		targetMode = "exclusive"
+	}
+
+	if selfMode != "" {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE runner_env_locks
+			SET lock_mode = ?, holder_stage = ?, updated_at = ?
+			WHERE env_key = ? AND holder_run_id = ?
+		`, targetMode, stage, nowStr, key, runID); err != nil {
+			return false, domain.EnvLockRecord{}, err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO runner_env_locks (env_key, holder_run_id, lock_mode, holder_stage, acquired_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?)
+		`, key, runID, targetMode, stage, nowStr, nowStr); err != nil {
+			return false, domain.EnvLockRecord{}, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, domain.EnvLockRecord{}, err
+	}
+
+	rec, gerr := s.GetEnvLock(ctx, key)
 	if gerr != nil {
-		if errors.Is(gerr, ErrNotFound) {
-			return false, domain.EnvLockRecord{}, nil
-		}
-		return false, domain.EnvLockRecord{}, gerr
+		return true, domain.EnvLockRecord{
+			EnvKey:      key,
+			LockMode:    targetMode,
+			HolderRunID: runID,
+			HolderStage: stage,
+			Holders: []domain.EnvLockHolder{{
+				RunID:      runID,
+				LockMode:   targetMode,
+				Stage:      stage,
+				AcquiredAt: now,
+				UpdatedAt:  now,
+			}},
+			AcquiredAt: now,
+			UpdatedAt:  now,
+		}, nil
 	}
-	return false, cur, nil
+	return true, rec, nil
 }
 
-// GetEnvLock 查询指定环境锁的当前持锁者及其关联任务信息；未加锁返回 ErrNotFound。
+// GetEnvLock 查询指定环境锁的当前持锁聚合信息（共享读锁可能包含多名并发持有者）；未加锁返回 ErrNotFound。
 func (s *Store) GetEnvLock(ctx context.Context, envKey string) (domain.EnvLockRecord, error) {
 	key := NormalizeEnvLockKey(envKey)
 	if key == "" {
 		return domain.EnvLockRecord{}, ErrNotFound
 	}
-	row := s.db.QueryRowContext(ctx, `
-		SELECT l.env_key, l.holder_run_id, l.holder_stage, l.acquired_at, l.updated_at,
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT l.env_key, l.holder_run_id, l.lock_mode, l.holder_stage, l.acquired_at, l.updated_at,
 		       COALESCE(r.status, ''), COALESCE(t.title, ''), COALESCE(r.contract_json, '{}')
 		FROM runner_env_locks l
 		LEFT JOIN auto_runs r ON r.id = l.holder_run_id
 		LEFT JOIN tasks t ON t.id = r.task_id
 		WHERE l.env_key = ?
+		ORDER BY l.acquired_at ASC
 	`, key)
-	rec, err := scanEnvLockRecord(row)
-	if errors.Is(err, sql.ErrNoRows) {
+	if err != nil {
+		return domain.EnvLockRecord{}, err
+	}
+	defer rows.Close()
+	recs, err := scanAggregatedEnvLockRecords(rows)
+	if err != nil {
+		return domain.EnvLockRecord{}, err
+	}
+	if len(recs) == 0 {
 		return domain.EnvLockRecord{}, ErrNotFound
 	}
-	return rec, err
+	return recs[0], nil
 }
 
-// ListEnvLocks 按加锁时间升序列出所有活跃的共享环境互斥锁。
+// ListEnvLocks 按加锁时间升序列出所有活跃环境锁（按 env_key 聚合多名共享读锁持有者）。
 func (s *Store) ListEnvLocks(ctx context.Context) ([]domain.EnvLockRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT l.env_key, l.holder_run_id, l.holder_stage, l.acquired_at, l.updated_at,
+		SELECT l.env_key, l.holder_run_id, l.lock_mode, l.holder_stage, l.acquired_at, l.updated_at,
 		       COALESCE(r.status, ''), COALESCE(t.title, ''), COALESCE(r.contract_json, '{}')
 		FROM runner_env_locks l
 		LEFT JOIN auto_runs r ON r.id = l.holder_run_id
@@ -1284,18 +1351,10 @@ func (s *Store) ListEnvLocks(ctx context.Context) ([]domain.EnvLockRecord, error
 		return nil, err
 	}
 	defer rows.Close()
-	out := make([]domain.EnvLockRecord, 0)
-	for rows.Next() {
-		rec, err := scanEnvLockRecord(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, rec)
-	}
-	return out, rows.Err()
+	return scanAggregatedEnvLockRecords(rows)
 }
 
-// ReleaseEnvLock 释放指定环境锁；runID 非空时仅校验持锁者一致才释放，runID 为空时强制管理员解锁。
+// ReleaseEnvLock 释放指定环境锁；runID 非空时仅释放该 runID 的持锁记录，runID 为空时强制释放该 envKey 下全部持锁记录。
 func (s *Store) ReleaseEnvLock(ctx context.Context, envKey, runID string) (bool, error) {
 	key := NormalizeEnvLockKey(envKey)
 	if key == "" {
@@ -1323,7 +1382,7 @@ func (s *Store) ReleaseEnvLocksByRun(ctx context.Context, runID string) ([]strin
 	if runID == "" {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT env_key FROM runner_env_locks WHERE holder_run_id = ?`, runID)
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT env_key FROM runner_env_locks WHERE holder_run_id = ?`, runID)
 	if err != nil {
 		return nil, err
 	}
@@ -1344,11 +1403,12 @@ func (s *Store) ReleaseEnvLocksByRun(ctx context.Context, runID string) ([]strin
 	return keys, nil
 }
 
-// CleanupStaleEnvLocks 清理非 waiting_input 状态 Run 残留的陈旧环境锁（用于服务异常重启后的锁回收）。
+// CleanupStaleEnvLocks 清理非 waiting_input 状态 Run 残留的陈旧环境锁（以及 waiting_input 残留的共享读锁）。
 func (s *Store) CleanupStaleEnvLocks(ctx context.Context) (int, error) {
 	res, err := s.db.ExecContext(ctx, `
 		DELETE FROM runner_env_locks
-		WHERE holder_run_id NOT IN (
+		WHERE lock_mode != 'exclusive'
+		   OR holder_run_id NOT IN (
 			SELECT id FROM auto_runs WHERE status = 'waiting_input'
 		)
 	`)
@@ -1359,22 +1419,60 @@ func (s *Store) CleanupStaleEnvLocks(ctx context.Context) (int, error) {
 	return int(n), nil
 }
 
-func scanEnvLockRecord(row mcpRowScanner) (domain.EnvLockRecord, error) {
-	var rec domain.EnvLockRecord
-	var acquiredRaw, updatedRaw, contractRaw string
-	if err := row.Scan(
-		&rec.EnvKey, &rec.HolderRunID, &rec.HolderStage, &acquiredRaw, &updatedRaw,
-		&rec.HolderStatus, &rec.HolderTaskTitle, &contractRaw,
-	); err != nil {
-		return domain.EnvLockRecord{}, err
-	}
-	rec.AcquiredAt = parseTime(acquiredRaw)
-	rec.UpdatedAt = parseTime(updatedRaw)
-	if rec.HolderTaskTitle == "" && strings.TrimSpace(contractRaw) != "" {
-		var c domain.RunContract
-		if json.Unmarshal([]byte(contractRaw), &c) == nil {
-			rec.HolderTaskTitle = strings.TrimSpace(c.Goal)
+func scanAggregatedEnvLockRecords(rows *sql.Rows) ([]domain.EnvLockRecord, error) {
+	byKey := map[string]int{}
+	out := make([]domain.EnvLockRecord, 0)
+	for rows.Next() {
+		var (
+			envKey, holderRunID, lockMode, holderStage, acquiredRaw, updatedRaw string
+			holderStatus, holderTaskTitle, contractRaw                          string
+		)
+		if err := rows.Scan(
+			&envKey, &holderRunID, &lockMode, &holderStage, &acquiredRaw, &updatedRaw,
+			&holderStatus, &holderTaskTitle, &contractRaw,
+		); err != nil {
+			return nil, err
+		}
+		mode := NormalizeEnvLockMode(lockMode)
+		acquiredAt := parseTime(acquiredRaw)
+		updatedAt := parseTime(updatedRaw)
+		if holderTaskTitle == "" && strings.TrimSpace(contractRaw) != "" {
+			var c domain.RunContract
+			if json.Unmarshal([]byte(contractRaw), &c) == nil {
+				holderTaskTitle = strings.TrimSpace(c.Goal)
+			}
+		}
+		holder := domain.EnvLockHolder{
+			RunID:      holderRunID,
+			LockMode:   mode,
+			Stage:      holderStage,
+			Status:     holderStatus,
+			TaskTitle:  holderTaskTitle,
+			AcquiredAt: acquiredAt,
+			UpdatedAt:  updatedAt,
+		}
+		if idx, exists := byKey[envKey]; exists {
+			out[idx].Holders = append(out[idx].Holders, holder)
+			if mode == "exclusive" {
+				out[idx].LockMode = "exclusive"
+			}
+			if updatedAt.After(out[idx].UpdatedAt) {
+				out[idx].UpdatedAt = updatedAt
+			}
+		} else {
+			byKey[envKey] = len(out)
+			out = append(out, domain.EnvLockRecord{
+				EnvKey:          envKey,
+				LockMode:        mode,
+				HolderRunID:     holderRunID,
+				HolderStage:     holderStage,
+				HolderStatus:    holderStatus,
+				HolderTaskTitle: holderTaskTitle,
+				Holders:         []domain.EnvLockHolder{holder},
+				AcquiredAt:      acquiredAt,
+				UpdatedAt:       updatedAt,
+			})
 		}
 	}
-	return rec, nil
+	return out, rows.Err()
 }

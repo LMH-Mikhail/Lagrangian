@@ -2582,6 +2582,10 @@ func normalizeWorkflowSteps(in []domain.WorkflowStep) ([]domain.WorkflowStep, er
 		if strings.TrimSpace(st.DeliveryPolicy) != "" {
 			policy = normalizeDeliveryPolicy(st.DeliveryPolicy)
 		}
+		envLockMode := ""
+		if st.RequireEnvLock {
+			envLockMode = storage.NormalizeEnvLockMode(st.EnvLockMode)
+		}
 		out = append(out, domain.WorkflowStep{
 			ID:             id,
 			Name:           name,
@@ -2594,6 +2598,7 @@ func normalizeWorkflowSteps(in []domain.WorkflowStep) ([]domain.WorkflowStep, er
 			DeliveryPolicy: policy,
 			RequireEnvLock: st.RequireEnvLock,
 			EnvLockKey:     strings.TrimSpace(st.EnvLockKey),
+			EnvLockMode:    envLockMode,
 			Enabled:        st.Enabled,
 		})
 	}

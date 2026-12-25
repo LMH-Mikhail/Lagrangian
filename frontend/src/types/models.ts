@@ -1061,6 +1061,7 @@ export interface WorkflowStep {
   delivery_policy?: string
   require_env_lock?: boolean
   env_lock_key?: string
+  env_lock_mode?: 'shared' | 'exclusive' | '' | string
   enabled: boolean
 }
 
@@ -1306,16 +1307,29 @@ export interface RunPreflightResult {
 
 export interface EnvLockWaiter {
   run_id: string
+  mode?: 'shared' | 'exclusive' | string
   stage?: string
   waiting_at: string
 }
 
+export interface EnvLockHolder {
+  run_id: string
+  lock_mode?: 'shared' | 'exclusive' | string
+  stage?: string
+  status?: string
+  task_title?: string
+  acquired_at: string
+  updated_at: string
+}
+
 export interface EnvLockRecord {
   env_key: string
+  lock_mode?: 'shared' | 'exclusive' | string
   holder_run_id: string
   holder_stage?: string
   holder_status?: string
   holder_task_title?: string
+  holders?: EnvLockHolder[]
   acquired_at: string
   updated_at: string
   waiters?: EnvLockWaiter[]
