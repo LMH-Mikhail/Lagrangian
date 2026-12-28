@@ -284,3 +284,136 @@ func TestRetentionCleanup_PreviewAndSafeDefaults(t *testing.T) {
 		t.Fatalf("expected populated storage stats & last_cleanup, got %+v", stats)
 	}
 }
+
+func TestRetentionHostToolchainAndTempCacheCleanup(t *testing.T) {
+	ctx := context.Background()
+	svc := setupPhase1BotTestService(t)
+	st, _, err := svc.requireStore()
+	if err != nil {
+		t.Fatalf("requireStore: %v", err)
+	}
+
+	tmp := t.TempDir()
+	goCacheDir := filepath.Join(tmp, "go-build")
+	tempDir := filepath.Join(tmp, "T")
+	cloneDir := filepath.Join(tmp, "X", "com.google.Chrome.code_sign_clone")
+	for _, d := range []string{goCacheDir, tempDir, cloneDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Populate 2 KiB in mock go-build cache (with unitBytes = 1024, threshold 1 => 1 KiB)
+	_ = os.WriteFile(filepath.Join(goCacheDir, "obj1.a"), make([]byte, 2048), 0o644)
+
+	oldTime := time.Now().AddDate(0, 0, -5)
+	oldGoTmp := filepath.Join(tempDir, "go-build12345")
+	oldPW := filepath.Join(tempDir, "playwright_chromiumdev_profile-abc")
+	oldUnrelated := filepath.Join(tempDir, "user-important-dir")
+	freshGoTmp := filepath.Join(tempDir, "go-build-fresh")
+	oldClone := filepath.Join(cloneDir, "code_sign_clone.old1")
+	for _, d := range []string{oldGoTmp, oldPW, oldUnrelated, freshGoTmp, oldClone} {
+		_ = os.MkdirAll(d, 0o755)
+		_ = os.WriteFile(filepath.Join(d, "f.dat"), make([]byte, 512), 0o644)
+	}
+	for _, d := range []string{oldGoTmp, oldPW, oldUnrelated, oldClone} {
+		_ = os.Chtimes(d, oldTime, oldTime)
+	}
+
+	origCacheFn := resolveHostToolchainCacheDirs
+	origTempFn := resolveHostTempRuntimeTargets
+	origUnit := hostToolchainCacheUnitBytes
+	resolveHostToolchainCacheDirs = func() []hostCacheDirSpec {
+		return []hostCacheDirSpec{{name: "go-build", path: goCacheDir}}
+	}
+	resolveHostTempRuntimeTargets = func() (string, string) {
+		return tempDir, cloneDir
+	}
+	hostToolchainCacheUnitBytes = 1024
+	defer func() {
+		resolveHostToolchainCacheDirs = origCacheFn
+		resolveHostTempRuntimeTargets = origTempFn
+		hostToolchainCacheUnitBytes = origUnit
+	}()
+
+	rc := config.DefaultRetentionConfig()
+	rc.ToolchainCacheMaxGB = 1
+	rc.TempRuntimeCacheDays = 3
+	if _, err := svc.UpdateSystemConfig(SystemConfigPatch{Retention: &rc}); err != nil {
+		t.Fatalf("UpdateSystemConfig: %v", err)
+	}
+
+	// 1. Active running auto-run MUST cause both host cache cleanups to skip safely.
+	task, err := svc.CreateTask(ctx, CreateTaskInput{Title: "活跃任务缓存保护测试", Status: "in_progress"})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	now := time.Now().UTC()
+	if _, err := st.CreateAutoRun(ctx, domain.AutoRun{
+		ID: "run-active-guard", TaskID: task.ID, Status: "running", TemplateID: "bugfix", CreatedAt: now, UpdatedAt: now,
+	}, nil); err != nil {
+		t.Fatalf("CreateAutoRun: %v", err)
+	}
+	repBlocked, err := svc.RunRetentionCleanup(ctx, "manual")
+	if err != nil {
+		t.Fatalf("RunRetentionCleanup while active: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(goCacheDir, "obj1.a")); err != nil {
+		t.Fatalf("go-build cache must not be deleted while auto_run is running")
+	}
+	if _, err := os.Stat(oldGoTmp); err != nil {
+		t.Fatalf("temp dir must not be deleted while auto_run is running")
+	}
+	_ = repBlocked
+
+	// Mark active run finished so cleanup proceeds.
+	_, _ = st.UpdateAutoRun(ctx, "run-active-guard", func(r *domain.AutoRun) error {
+		r.Status = "succeeded"
+		return nil
+	})
+
+	// 2. Preview (dry-run) must count without deleting.
+	prev, err := svc.PreviewRetentionCleanup(ctx)
+	if err != nil {
+		t.Fatalf("PreviewRetentionCleanup: %v", err)
+	}
+	pMap := map[string]domain.RetentionCleanupItem{}
+	for _, it := range prev.Items {
+		pMap[it.Key] = it
+	}
+	if pMap["host_toolchain_caches"].Count != 1 || pMap["host_toolchain_caches"].FreedBytes < 2048 {
+		t.Fatalf("unexpected toolchain preview: %+v", pMap["host_toolchain_caches"])
+	}
+	if pMap["host_temp_runtime_caches"].Count != 3 {
+		t.Fatalf("expected 3 expired temp entries in preview (oldGoTmp+oldPW+oldClone), got %+v", pMap["host_temp_runtime_caches"])
+	}
+
+	// 3. Real cleanup removes expired managed temp dirs & toolchain cache contents, preserving unrelated & fresh dirs.
+	rep, err := svc.RunRetentionCleanup(ctx, "manual")
+	if err != nil {
+		t.Fatalf("RunRetentionCleanup: %v", err)
+	}
+	rMap := map[string]domain.RetentionCleanupItem{}
+	for _, it := range rep.Items {
+		rMap[it.Key] = it
+	}
+	if rMap["host_toolchain_caches"].Count != 1 || rMap["host_temp_runtime_caches"].Count != 3 {
+		t.Fatalf("unexpected real cleanup counts: toolchain=%+v temp=%+v", rMap["host_toolchain_caches"], rMap["host_temp_runtime_caches"])
+	}
+	if _, err := os.Stat(goCacheDir); err != nil {
+		t.Fatalf("goCacheDir parent must remain intact")
+	}
+	if entries, _ := os.ReadDir(goCacheDir); len(entries) != 0 {
+		t.Fatalf("expected goCacheDir emptied, got %d entries", len(entries))
+	}
+	for _, gone := range []string{oldGoTmp, oldPW, oldClone} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("expected %s removed", gone)
+		}
+	}
+	for _, kept := range []string{oldUnrelated, freshGoTmp} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s preserved: %v", kept, err)
+		}
+	}
+}

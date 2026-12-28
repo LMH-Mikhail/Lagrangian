@@ -50,6 +50,8 @@ type RetentionConfig struct {
 	ExternalRunsDays         int    `yaml:"external_runs_days" json:"external_runs_days"`
 	ReportSnapshotsDays      int    `yaml:"report_snapshots_days" json:"report_snapshots_days"`
 	UnlinkedAgentThreadsDays int    `yaml:"unlinked_agent_threads_days" json:"unlinked_agent_threads_days"`
+	ToolchainCacheMaxGB      int    `yaml:"toolchain_cache_max_gb" json:"toolchain_cache_max_gb"`
+	TempRuntimeCacheDays     int    `yaml:"temp_runtime_cache_days" json:"temp_runtime_cache_days"`
 }
 
 // DefaultRetentionConfig 返回安全优先的默认保留配置：默认清理过程数据与终态临时现场，历史资产全部永久保留（0）。
@@ -68,6 +70,8 @@ func DefaultRetentionConfig() RetentionConfig {
 		ExternalRunsDays:         0,
 		ReportSnapshotsDays:      0,
 		UnlinkedAgentThreadsDays: 0,
+		ToolchainCacheMaxGB:      0,
+		TempRuntimeCacheDays:     0,
 	}
 }
 
@@ -96,6 +100,13 @@ func (r *RetentionConfig) normalize() {
 	clampNonNegativeDays(&r.ExternalRunsDays)
 	clampNonNegativeDays(&r.ReportSnapshotsDays)
 	clampNonNegativeDays(&r.UnlinkedAgentThreadsDays)
+	if r.ToolchainCacheMaxGB < 0 {
+		r.ToolchainCacheMaxGB = 0
+	}
+	if r.ToolchainCacheMaxGB > 500 {
+		r.ToolchainCacheMaxGB = 500
+	}
+	clampNonNegativeDays(&r.TempRuntimeCacheDays)
 }
 
 // WorkflowTemplateSyncConfig 控制从指定知识库目录单向同步已核验工作流模板的 L3 策略。

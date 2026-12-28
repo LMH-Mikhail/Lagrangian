@@ -110,6 +110,8 @@ export interface RetentionConfig {
   external_runs_days: number
   report_snapshots_days: number
   unlinked_agent_threads_days: number
+  toolchain_cache_max_gb?: number
+  temp_runtime_cache_days?: number
 }
 
 export interface StorageDirectoryStat {

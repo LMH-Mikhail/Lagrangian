@@ -42,6 +42,8 @@ function defaultRetention(): RetentionConfig {
     external_runs_days: 0,
     report_snapshots_days: 0,
     unlinked_agent_threads_days: 0,
+    toolchain_cache_max_gb: 0,
+    temp_runtime_cache_days: 0,
   }
 }
 
@@ -290,6 +292,26 @@ onMounted(() => {
         </div>
       </div>
 
+      <div class="stack" style="gap: 8px">
+        <strong style="font-size: 13px">三、宿主机工具链与临时运行缓存（可选，0 = 不清理，有活跃任务时自动跳过）</strong>
+        <div class="days-grid">
+          <label class="field">
+            <span class="field-label-inline" title="当 Go / pip / Homebrew 等标准编译缓存总占用超过该 GB 上限且无运行中任务时自动清空">
+              编译缓存上限 (GB)
+              <span class="help-tip" title="超限时自动清空 Go / pip / Homebrew 标准缓存，0 = 不清理">?</span>
+            </span>
+            <input v-model.number="draft.toolchain_cache_max_gb" type="number" min="0" max="500" />
+          </label>
+          <label class="field">
+            <span class="field-label-inline" title="清理系统临时目录中超期的编译临时目录、Playwright/Chrome 配置目录与签名克隆">
+              浏览器与临时目录 (天)
+              <span class="help-tip" title="仅清理超期且无运行中任务占用的通用临时目录，0 = 不清理">?</span>
+            </span>
+            <input v-model.number="draft.temp_runtime_cache_days" type="number" min="0" max="3650" />
+          </label>
+        </div>
+      </div>
+
       <div class="row" style="justify-content: flex-end; gap: 8px; flex-wrap: wrap">
         <button class="ghost" :disabled="previewing || running" @click="runPreview">
           {{ previewing ? '评估中…' : '预览可清理空间（Dry-Run）' }}
@@ -323,6 +345,9 @@ onMounted(() => {
           </div>
           <div class="row" style="gap: 10px; align-items: center; font-size: 12.5px">
             <span v-if="!it.enabled" class="muted">{{ it.note || '永久保留' }}</span>
+            <template v-else-if="it.count === 0 && it.note">
+              <span class="muted">{{ it.note }}</span>
+            </template>
             <template v-else>
               <strong>{{ it.count }} 项</strong>
               <span v-if="it.freed_bytes" class="muted">{{ formatBytes(it.freed_bytes) }}</span>

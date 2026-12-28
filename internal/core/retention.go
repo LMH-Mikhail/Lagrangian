@@ -362,6 +362,11 @@ func (s *Service) executeRetentionCleanup(ctx context.Context, trigger string, d
 	runDBPrune("report_snapshots", "历史工作报告快照（每模板至少保留最新 1 条）", rc.ReportSnapshotsDays, store.PruneReportSnapshots)
 	runDBPrune("unlinked_agent_threads", "未关联任何任务的旧 AI 对话与屏蔽墓碑", rc.UnlinkedAgentThreadsDays, store.PruneUnlinkedAgentThreads)
 
+	// 5.5 宿主机工具链编译缓存与过期临时运行目录（可选，默认 0 关闭；存在运行中自动任务时自动跳过）
+	hasRunningAutoRun := s.hasRunningLocalAutoRun(ctx, store)
+	addItem(s.cleanupHostToolchainCaches(rc.ToolchainCacheMaxGB, hasRunningAutoRun, dryRun, &report.Warnings))
+	addItem(s.cleanupHostTempRuntimeCaches(now, rc.TempRuntimeCacheDays, hasRunningAutoRun, dryRun, &report.Warnings))
+
 	// 6. 实际清理删除数据库行后，执行 WAL 截断检查点回收磁盘文件体积
 	if !dryRun && dbDeletedTotal > 0 {
 		if cerr := store.CheckpointWAL(ctx); cerr != nil {
@@ -590,4 +595,216 @@ func dirBytesAndFiles(root string) (int64, int) {
 		return nil
 	})
 	return totalBytes, files
+}
+
+type hostCacheDirSpec struct {
+	name string
+	path string
+}
+
+var (
+	resolveHostToolchainCacheDirs = defaultHostToolchainCacheDirs
+	resolveHostTempRuntimeTargets = defaultHostTempRuntimeTargets
+	hostToolchainCacheUnitBytes   = int64(1 << 30)
+)
+
+func defaultHostToolchainCacheDirs() []hostCacheDirSpec {
+	seen := map[string]bool{}
+	var out []hostCacheDirSpec
+	add := func(name, p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil || seen[abs] {
+			return
+		}
+		if info, serr := os.Stat(abs); serr != nil || !info.IsDir() {
+			return
+		}
+		seen[abs] = true
+		out = append(out, hostCacheDirSpec{name: name, path: abs})
+	}
+	if gocache := strings.TrimSpace(os.Getenv("GOCACHE")); gocache != "" && strings.ToLower(gocache) != "off" {
+		add("go-build", gocache)
+	}
+	if cacheDir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(cacheDir) != "" {
+		add("go-build", filepath.Join(cacheDir, "go-build"))
+		add("pip", filepath.Join(cacheDir, "pip"))
+		add("homebrew-downloads", filepath.Join(cacheDir, "Homebrew", "downloads"))
+	}
+	return out
+}
+
+func defaultHostTempRuntimeTargets() (tempDir string, chromeCloneDir string) {
+	td := strings.TrimSpace(os.TempDir())
+	if td == "" {
+		return "", ""
+	}
+	td = filepath.Clean(td)
+	// macOS per-user temp root is /var/folders/<x>/<y>/T; sibling X/com.google.Chrome.code_sign_clone holds Chrome clones.
+	if filepath.Base(td) == "T" {
+		cand := filepath.Join(filepath.Dir(td), "X", "com.google.Chrome.code_sign_clone")
+		if info, err := os.Stat(cand); err == nil && info.IsDir() {
+			chromeCloneDir = cand
+		}
+	}
+	return td, chromeCloneDir
+}
+
+func (s *Service) hasRunningLocalAutoRun(ctx context.Context, store *storage.Store) bool {
+	metas, err := store.ListAutoRunRetentionMeta(ctx)
+	if err != nil {
+		return true
+	}
+	for _, m := range metas {
+		if m.Status == "running" || m.Status == "claimed" {
+			return true
+		}
+	}
+	return false
+}
+
+// cleanupHostToolchainCaches 按上限阈值（GB）清理宿主机标准工具链编译缓存（Go/pip/Homebrew 下载缓存）。
+// 仅在无活跃运行中任务且总占用超过上限时执行，保留目录本身避免影响后续构建。
+func (s *Service) cleanupHostToolchainCaches(maxGB int, hasRunning bool, dryRun bool, warnings *[]string) domain.RetentionCleanupItem {
+	it := domain.RetentionCleanupItem{
+		Key:           "host_toolchain_caches",
+		Label:         "宿主机工具链编译缓存（Go / pip / Homebrew，超上限触发）",
+		Category:      "disk",
+		RetentionDays: maxGB,
+		Enabled:       maxGB > 0,
+	}
+	if maxGB <= 0 {
+		it.Note = "未启用（0 = 不清理）"
+		return it
+	}
+	dirs := resolveHostToolchainCacheDirs()
+	var totalBytes int64
+	sizes := make([]int64, len(dirs))
+	for i, d := range dirs {
+		sz, _ := dirBytesAndFiles(d.path)
+		sizes[i] = sz
+		totalBytes += sz
+	}
+	threshold := int64(maxGB) * hostToolchainCacheUnitBytes
+	if totalBytes < threshold {
+		it.Note = fmt.Sprintf("当前 %.2f GB，未超过上限 %d GB", float64(totalBytes)/float64(1<<30), maxGB)
+		return it
+	}
+	if hasRunning {
+		it.Note = fmt.Sprintf("当前 %.2f GB，存在运行中自动任务已跳过", float64(totalBytes)/float64(1<<30))
+		return it
+	}
+	for i, d := range dirs {
+		if sizes[i] <= 0 {
+			continue
+		}
+		if dryRun {
+			it.Count++
+			it.FreedBytes += sizes[i]
+			continue
+		}
+		entries, rerr := os.ReadDir(d.path)
+		if rerr != nil {
+			*warnings = append(*warnings, fmt.Sprintf("读取工具链缓存目录 %s 失败: %v", d.name, rerr))
+			continue
+		}
+		var removedAny bool
+		for _, e := range entries {
+			if rmErr := os.RemoveAll(filepath.Join(d.path, e.Name())); rmErr != nil {
+				*warnings = append(*warnings, fmt.Sprintf("清理工具链缓存 %s/%s 失败: %v", d.name, e.Name(), rmErr))
+				continue
+			}
+			removedAny = true
+		}
+		if removedAny {
+			it.Count++
+			it.FreedBytes += sizes[i]
+		}
+	}
+	return it
+}
+
+func isManagedHostTempEntry(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	for _, prefix := range []string{
+		"go-build",
+		"playwright_chromiumdev_profile-",
+		"playwright-artifacts-",
+		"puppeteer_dev_chrome_profile-",
+		"chrome-css-",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// cleanupHostTempRuntimeCaches 清理系统临时目录中超期的通用编译/无头浏览器临时目录及 Chrome 签名克隆。
+// 强制保留最近至少 1 小时内变动的条目，且存在运行中自动任务时跳过以防影响正在执行的浏览器验证。
+func (s *Service) cleanupHostTempRuntimeCaches(now time.Time, days int, hasRunning bool, dryRun bool, warnings *[]string) domain.RetentionCleanupItem {
+	it := domain.RetentionCleanupItem{
+		Key:           "host_temp_runtime_caches",
+		Label:         "宿主机过期浏览器与编译临时目录",
+		Category:      "disk",
+		RetentionDays: days,
+		Enabled:       days > 0,
+	}
+	if days <= 0 {
+		it.Note = "未启用（0 = 不清理）"
+		return it
+	}
+	if hasRunning {
+		it.Note = "存在运行中自动任务，已跳过"
+		return it
+	}
+	cutoff := now.AddDate(0, 0, -days)
+	if minCutoff := now.Add(-1 * time.Hour); cutoff.After(minCutoff) {
+		cutoff = minCutoff
+	}
+	tempDir, chromeCloneDir := resolveHostTempRuntimeTargets()
+
+	cleanDir := func(parent string, filter func(name string) bool) {
+		if strings.TrimSpace(parent) == "" {
+			return
+		}
+		entries, err := os.ReadDir(parent)
+		if err != nil {
+			return
+		}
+		for _, e := range entries {
+			if filter != nil && !filter(e.Name()) {
+				continue
+			}
+			info, ierr := e.Info()
+			if ierr != nil || !info.ModTime().Before(cutoff) {
+				continue
+			}
+			full := filepath.Join(parent, e.Name())
+			var sz int64
+			if e.IsDir() {
+				sz, _ = dirBytesAndFiles(full)
+			} else {
+				sz = info.Size()
+			}
+			if dryRun {
+				it.Count++
+				it.FreedBytes += sz
+				continue
+			}
+			if rmErr := os.RemoveAll(full); rmErr != nil {
+				*warnings = append(*warnings, fmt.Sprintf("清理临时目录 %s 失败: %v", e.Name(), rmErr))
+				continue
+			}
+			it.Count++
+			it.FreedBytes += sz
+		}
+	}
+
+	cleanDir(tempDir, isManagedHostTempEntry)
+	cleanDir(chromeCloneDir, nil)
+	return it
 }
