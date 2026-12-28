@@ -716,16 +716,30 @@ func (p *cliProvider) Generate(ctx context.Context, prompt string, opts componen
 		if err != nil {
 			return "", err
 		}
-		defer w.Close()
 		start := time.Now()
 		out, err := w.Turn(ctx, fullPrompt, p.timeout)
+		retriedCold := false
+		if err != nil && warm && ctx.Err() == nil && isRetryableWarmWorkerError(err) {
+			prevPID := w.pid()
+			w.Close()
+			log.Printf("[llm/cli_stream] retrying with fresh cold worker after warm worker error profile=%s bin=%s prev_pid=%d err=%v",
+				p.profile.Name, bin, prevPID, err)
+			poolKey := defaultCLIStreamPool.poolKey(p.profile.ID, sig)
+			if fresh, serr := spawnStreamWorker(p.profile.ID, poolKey, bin, args); serr == nil {
+				w = fresh
+				warm = false
+				retriedCold = true
+				out, err = w.Turn(ctx, fullPrompt, p.timeout)
+			}
+		}
+		w.Close()
 		elapsedMS := time.Since(start).Milliseconds()
 		if err != nil {
 			return "", err
 		}
 		log.Printf(
-			"[llm/cli_command/stream_json] profile=%s model=%s warm=%v prompt_bytes=%d elapsed_ms=%d out_bytes=%d",
-			p.profile.Name, model, warm, len(fullPrompt), elapsedMS, len(out),
+			"[llm/cli_command/stream_json] profile=%s model=%s warm=%v retried_cold=%v prompt_bytes=%d elapsed_ms=%d out_bytes=%d",
+			p.profile.Name, model, warm, retriedCold, len(fullPrompt), elapsedMS, len(out),
 		)
 		return out, nil
 	}
@@ -866,13 +880,40 @@ func (p *cliProvider) chatWithToolsStreamJSON(
 			sess.poolKey = poolKey
 			sess.sentMsgs = 0
 			sess.mu.Unlock()
-		} else {
-			defer w.Close()
 		}
 	}
 
 	start := time.Now()
 	raw, err := w.Turn(ctx, prompt, p.timeout)
+	retriedCold := false
+	if err != nil && warm && !isDelta && ctx.Err() == nil && isRetryableWarmWorkerError(err) {
+		prevPID := w.pid()
+		if sess != nil {
+			sess.mu.Lock()
+			if sess.worker == w {
+				sess.worker = nil
+				sess.poolKey = ""
+				sess.sentMsgs = 0
+			}
+			sess.mu.Unlock()
+		}
+		w.Close()
+		log.Printf("[llm/cli_stream] retrying tool chat with fresh cold worker after warm worker error profile=%s bin=%s prev_pid=%d err=%v",
+			p.profile.Name, bin, prevPID, err)
+		if fresh, serr := spawnStreamWorker(p.profile.ID, poolKey, bin, args); serr == nil {
+			w = fresh
+			warm = false
+			retriedCold = true
+			if sess != nil {
+				sess.mu.Lock()
+				sess.worker = fresh
+				sess.poolKey = poolKey
+				sess.sentMsgs = 0
+				sess.mu.Unlock()
+			}
+			raw, err = w.Turn(ctx, prompt, p.timeout)
+		}
+	}
 	elapsedMS := time.Since(start).Milliseconds()
 	if err != nil {
 		if sess != nil {
@@ -887,7 +928,9 @@ func (p *cliProvider) chatWithToolsStreamJSON(
 		w.Close()
 		return components.ChatResponse{}, err
 	}
-	if sess != nil {
+	if sess == nil {
+		w.Close()
+	} else {
 		sess.mu.Lock()
 		if sess.worker == w {
 			sess.sentMsgs = len(messages)
@@ -897,10 +940,11 @@ func (p *cliProvider) chatWithToolsStreamJSON(
 
 	resp := parseCLIToolChatResponse(raw, tools)
 	log.Printf(
-		"[llm/cli_command/stream_json] profile=%s model=%s warm=%v delta=%v prompt_bytes=%d elapsed_ms=%d finish_reason=%q tool_calls=%d content_bytes=%d",
+		"[llm/cli_command/stream_json] profile=%s model=%s warm=%v retried_cold=%v delta=%v prompt_bytes=%d elapsed_ms=%d finish_reason=%q tool_calls=%d content_bytes=%d",
 		p.profile.Name,
 		model,
 		warm,
+		retriedCold,
 		isDelta,
 		len(prompt),
 		elapsedMS,

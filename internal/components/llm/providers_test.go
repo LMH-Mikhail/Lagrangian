@@ -3,9 +3,12 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -303,6 +306,81 @@ for line in sys.stdin:
 	_, cerr := prov.Generate(cancelCtx, "SLEEP_FOREVER", components.GenerateOptions{})
 	if cerr == nil {
 		t.Fatalf("expected cancellation error for SLEEP_FOREVER")
+	}
+}
+
+func TestCLIStreamWarmWorkerRetryOnStartupError(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 unavailable")
+	}
+	tmp := t.TempDir()
+	counterFile := filepath.Join(tmp, "spawn_count.txt")
+	scriptPath := filepath.Join(tmp, "flaky_warm_cli.py")
+	// First spawned worker (pre-warmed) fails first turn with transient invalid model selection + stderr;
+	// second spawned worker (fresh cold retry) succeeds cleanly.
+	script := `import json, os, sys
+counter_path = sys.argv[1]
+count = 0
+if os.path.exists(counter_path):
+    with open(counter_path, "r") as f:
+        count = int(f.read().strip() or "0")
+count += 1
+with open(counter_path, "w") as f:
+    f.write(str(count))
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    if count == 1:
+        sys.stderr.write("transient startup catalog fetch timeout\n")
+        sys.stderr.flush()
+        print(json.dumps({
+            "event": "result",
+            "result": {
+                "status": "ERROR",
+                "error": 'invalid model selection (--model "mock-neon" --effort ""): model mock-neon is not recognized as a known model or custom model in settings'
+            }
+        }), flush=True)
+        break
+    print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": f"COLD_OK_SPAWN_{count}"}}), flush=True)
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("write flaky script: %v", err)
+	}
+	defer CloseCLIStreamPools()
+
+	prof := domain.LLMProfile{
+		ID:              "llm-flaky-warm-test",
+		Name:            "Mock-Flaky-Warm",
+		Driver:          "cli_command",
+		Model:           "mock-neon",
+		CommandTemplate: "python3 " + scriptPath + " " + counterFile + " --input-format stream-json --output-format stream-json --model {{model}}",
+		TimeoutSec:      15,
+		Enabled:         true,
+	}
+
+	WarmCLIProfile(prof)
+	time.Sleep(250 * time.Millisecond)
+
+	prov, err := NewProvider(prof, "")
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	out, err := prov.Generate(context.Background(), "hello", components.GenerateOptions{})
+	if err != nil {
+		t.Fatalf("expected transparent cold-start retry to succeed, got error: %v", err)
+	}
+	if !bytesContains(out, "COLD_OK_SPAWN_") {
+		t.Fatalf("unexpected retry output: %q", out)
+	}
+
+	// Non-retryable auth/quota error must not be marked retryable.
+	if isRetryableWarmWorkerError(errors.New("CLI 模型执行失败 (agy): Please sign in")) {
+		t.Fatalf("auth error must not be retryable")
+	}
+	if isRetryableWarmWorkerError(errors.New("CLI 模型执行失败 (agy): User location is not supported for the API use")) {
+		t.Fatalf("geo restriction error must not be retryable")
 	}
 }
 

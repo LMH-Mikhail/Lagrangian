@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lagrangian-dev/lagrangian/internal/components"
@@ -123,7 +124,57 @@ type streamWorker struct {
 
 	turnMu    sync.Mutex
 	closeOnce sync.Once
-	closed    bool
+	closed    atomic.Bool
+}
+
+func (w *streamWorker) pid() int {
+	if w != nil && w.cmd != nil && w.cmd.Process != nil {
+		return w.cmd.Process.Pid
+	}
+	return 0
+}
+
+func (w *streamWorker) stderrExcerpt(maxBytes int) string {
+	if w == nil || w.stderr == nil {
+		return ""
+	}
+	s := strings.Join(strings.Fields(w.stderr.String()), " ")
+	if maxBytes > 0 && len(s) > maxBytes {
+		return s[:maxBytes] + "..."
+	}
+	return s
+}
+
+// isRetryableWarmWorkerError 判断预热池借出的常驻 worker 在首轮调用失败时，
+// 是否属于可丢弃残次预热进程并即时冷启动重试一次的瞬态/启动期校验异常
+// （如进程提前退出、管道断开或 CLI 启动期未拉到完整模型目录导致偶发 invalid model selection）。
+// 明确排除鉴权失效、额度耗尽与地区限制等确定性错误，避免无意义重试。
+func isRetryableWarmWorkerError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, nonRetryable := range []string{
+		"please sign in", "not logged in", "unauthorized", "token_expired",
+		"usage limit", "quota", "user location is not supported",
+	} {
+		if strings.Contains(msg, nonRetryable) {
+			return false
+		}
+	}
+	for _, retryable := range []string{
+		"常驻 cli 进程已退出",
+		"写入常驻 cli 失败",
+		"cli 流式输出异常终止",
+		"invalid model selection",
+		"not recognized as a known model",
+		"failed to refresh available models",
+	} {
+		if strings.Contains(msg, retryable) {
+			return true
+		}
+	}
+	return false
 }
 
 func spawnStreamWorker(profileID, poolKey, bin string, args []string) (*streamWorker, error) {
@@ -156,8 +207,14 @@ func spawnStreamWorker(profileID, poolKey, bin string, args []string) (*streamWo
 		doneCh:    make(chan struct{}),
 	}
 	go func() {
-		_ = cmd.Wait()
+		waitErr := cmd.Wait()
 		close(w.doneCh)
+		if !w.closed.Load() {
+			if excerpt := w.stderrExcerpt(600); excerpt != "" || waitErr != nil {
+				log.Printf("[llm/cli_stream] standby worker exited unexpectedly profile=%s bin=%s pid=%d age_ms=%d err=%v stderr=%q",
+					w.profileID, w.bin, w.pid(), time.Since(w.startedAt).Milliseconds(), waitErr, excerpt)
+			}
+		}
 	}()
 	return w, nil
 }
@@ -175,7 +232,7 @@ func (w *streamWorker) dead() bool {
 // 并使用 sync.Once 保证并发调用幂等。
 func (w *streamWorker) Close() {
 	w.closeOnce.Do(func() {
-		w.closed = true
+		w.closed.Store(true)
 		_ = w.stdin.Close()
 		select {
 		case <-w.doneCh:
@@ -309,10 +366,18 @@ func (w *streamWorker) Turn(ctx context.Context, prompt string, timeout time.Dur
 	select {
 	case res := <-resCh:
 		if res.err != nil {
+			if excerpt := w.stderrExcerpt(600); excerpt != "" {
+				log.Printf("[llm/cli_stream] turn failed profile=%s bin=%s pid=%d age_ms=%d err=%v stderr=%q",
+					w.profileID, w.bin, w.pid(), time.Since(w.startedAt).Milliseconds(), res.err, excerpt)
+			}
 			w.Close()
 		}
 		return res.text, res.err
 	case <-runCtx.Done():
+		if excerpt := w.stderrExcerpt(600); excerpt != "" {
+			log.Printf("[llm/cli_stream] turn timeout/canceled profile=%s bin=%s pid=%d age_ms=%d stderr=%q",
+				w.profileID, w.bin, w.pid(), time.Since(w.startedAt).Milliseconds(), excerpt)
+		}
 		w.Close()
 		if ctx.Err() != nil {
 			return "", ctx.Err()
