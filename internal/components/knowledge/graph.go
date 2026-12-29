@@ -119,6 +119,10 @@ func BuildGraph(kb domain.KnowledgeBase, docs []storage.IndexedDoc) domain.Knowl
 
 	for _, item := range docs {
 		src := item.Doc.RelPath
+		// 独立 HTML 文档仅作为目标节点接受入链，不扫描其内部文本/脚本作为出边，避免误报。
+		if IsHTMLPath(src) {
+			continue
+		}
 		cleaned := stripCodeBlocks(item.Body)
 		rawTargets := extractLinks(cleaned)
 		for _, rawT := range rawTargets {
@@ -217,7 +221,7 @@ func stripCodeBlocks(s string) string {
 
 func stripDocExt(p string) string {
 	low := strings.ToLower(p)
-	for _, ext := range []string{".markdown", ".md", ".txt"} {
+	for _, ext := range []string{".markdown", ".md", ".txt", ".html", ".htm"} {
 		if strings.HasSuffix(low, ext) {
 			return p[:len(p)-len(ext)]
 		}

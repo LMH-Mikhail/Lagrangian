@@ -29,7 +29,7 @@ export interface RenderedMarkdown {
 }
 
 function stripExt(p: string): string {
-  return p.replace(/\.(markdown|md|txt)$/i, '')
+  return p.replace(/\.(markdown|md|txt|html|htm)$/i, '')
 }
 
 function baseName(p: string): string {

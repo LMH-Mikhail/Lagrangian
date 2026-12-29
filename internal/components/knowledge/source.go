@@ -4,7 +4,7 @@
 // 安全与并发约束：
 //   - 凭据保护：所有远端 Git 操作通过 GIT_TERMINAL_PROMPT=0 与临时 0700 权限 GIT_ASKPASS 脚本注入令牌，
 //     命令结束后立即删除临时脚本，严禁将密码或 Token 写入 .git/config 或命令行参数；
-//   - 路径沙箱：所有读写/删除均通过 safeJoin 阻止相对路径穿越（..）与根目录越界，且仅放行 .md/.markdown/.txt；
+//   - 路径沙箱：所有读写/删除均通过 safeJoin 阻止相对路径穿越（..）与根目录越界，且仅放行 .md/.markdown/.txt/.html/.htm；
 //   - 并发串行化：按 kbID 维护进程内互斥锁（lockKB），防止同一镜像仓库并发写文件或执行 Git 变基造成工作区损坏；
 //   - 安全写回：可写 remote_git 采用 fetch -> commit -> rebase（有远端领先时）-> push（绝不 force-push），
 //     任何冲突或推送失败都会自动 abort rebase 并 reset --hard 回滚至操作前 preSHA，保持镜像洁净。
@@ -17,10 +17,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	stdhtml "html"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -51,6 +53,30 @@ var allowedExts = map[string]bool{
 	".md":       true,
 	".markdown": true,
 	".txt":      true,
+	".html":     true,
+	".htm":      true,
+}
+
+var (
+	htmlCommentRe     = regexp.MustCompile(`(?s)<!--.*?-->`)
+	htmlStripBlockRes = []*regexp.Regexp{
+		regexp.MustCompile(`(?is)<script\b[^>]*>.*?</script>`),
+		regexp.MustCompile(`(?is)<style\b[^>]*>.*?</style>`),
+		regexp.MustCompile(`(?is)<noscript\b[^>]*>.*?</noscript>`),
+		regexp.MustCompile(`(?is)<template\b[^>]*>.*?</template>`),
+	}
+	htmlTitleTagRe    = regexp.MustCompile(`(?is)<title\b[^>]*>(.*?)</title>`)
+	htmlH1TagRe       = regexp.MustCompile(`(?is)<h1\b[^>]*>(.*?)</h1>`)
+	htmlBlockSepRe    = regexp.MustCompile(`(?i)</?(?:p|div|section|article|header|footer|main|aside|nav|tr|td|th|li|ul|ol|dt|dd|h[1-6]|br|hr|blockquote|pre|table|thead|tbody|tfoot)\b[^>]*>`)
+	htmlAnyTagRe      = regexp.MustCompile(`<[^>]+>`)
+	htmlMultiSpaceRe  = regexp.MustCompile(`[ \t\f\v]+`)
+	htmlMultiNewlines = regexp.MustCompile(`\n{3,}`)
+)
+
+// IsHTMLPath 判断知识库文档路径是否为独立 HTML 文档（.html / .htm）。
+func IsHTMLPath(relPath string) bool {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(relPath)))
+	return ext == ".html" || ext == ".htm"
 }
 
 var skipDirs = map[string]bool{
@@ -499,7 +525,7 @@ func WriteDoc(kb domain.KnowledgeBase, relPath, content string) (storage.Indexed
 	}
 	ext := strings.ToLower(filepath.Ext(cleanRel))
 	if !allowedExts[ext] {
-		return storage.IndexedDoc{}, errors.New("仅允许写入 .md / .markdown / .txt 文档")
+		return storage.IndexedDoc{}, errors.New("仅允许写入 .md / .markdown / .txt / .html / .htm 文档")
 	}
 	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 		return storage.IndexedDoc{}, err
@@ -521,7 +547,7 @@ func DeleteDoc(kb domain.KnowledgeBase, relPath string) (string, error) {
 	}
 	ext := strings.ToLower(filepath.Ext(cleanRel))
 	if !allowedExts[ext] {
-		return "", errors.New("仅允许删除 .md / .markdown / .txt 文档")
+		return "", errors.New("仅允许删除 .md / .markdown / .txt / .html / .htm 文档")
 	}
 	info, err := os.Stat(full)
 	if err != nil {
@@ -538,18 +564,66 @@ func DeleteDoc(kb domain.KnowledgeBase, relPath string) (string, error) {
 
 func BuildIndexedDoc(kbID, relPath, content string) storage.IndexedDoc {
 	sum := sha256.Sum256([]byte(content))
+	title := extractTitle(relPath, content)
+	body := content
+	if IsHTMLPath(relPath) {
+		title = extractHTMLTitle(relPath, content)
+		body = extractHTMLPlainText(content)
+	}
 	return storage.IndexedDoc{
 		Doc: domain.KnowledgeDoc{
 			ID:            uuid.NewString(),
 			KBID:          kbID,
 			RelPath:       relPath,
-			Title:         extractTitle(relPath, content),
+			Title:         title,
 			ContentSHA256: hex.EncodeToString(sum[:]),
 			SizeBytes:     int64(len(content)),
 			UpdatedAt:     time.Now().UTC(),
 		},
-		Body: content,
+		Body: body,
 	}
+}
+
+func stripHTMLHiddenBlocks(s string) string {
+	for _, re := range htmlStripBlockRes {
+		s = re.ReplaceAllString(s, " ")
+	}
+	return s
+}
+
+func extractHTMLTitle(relPath, content string) string {
+	cleaned := stripHTMLHiddenBlocks(htmlCommentRe.ReplaceAllString(content, ""))
+	for _, re := range []*regexp.Regexp{htmlTitleTagRe, htmlH1TagRe} {
+		if m := re.FindStringSubmatch(cleaned); len(m) >= 2 {
+			t := htmlAnyTagRe.ReplaceAllString(m[1], " ")
+			t = strings.TrimSpace(htmlMultiSpaceRe.ReplaceAllString(stdhtml.UnescapeString(t), " "))
+			if t != "" {
+				return t
+			}
+		}
+	}
+	base := filepath.Base(relPath)
+	return strings.TrimSuffix(base, filepath.Ext(base))
+}
+
+// extractHTMLPlainText 剥离脚本、样式、注释与标签，仅提取可见纯文本用于 FTS5 全文检索，
+// 避免 HTML/CSS/JS 源码污染搜索结果或干扰图谱解析。
+func extractHTMLPlainText(content string) string {
+	s := stripHTMLHiddenBlocks(htmlCommentRe.ReplaceAllString(content, " "))
+	s = htmlBlockSepRe.ReplaceAllString(s, "\n")
+	s = htmlAnyTagRe.ReplaceAllString(s, " ")
+	s = stdhtml.UnescapeString(s)
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	lines := strings.Split(s, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		line = strings.TrimSpace(htmlMultiSpaceRe.ReplaceAllString(line, " "))
+		if line != "" {
+			out = append(out, line)
+		}
+	}
+	return htmlMultiNewlines.ReplaceAllString(strings.Join(out, "\n"), "\n\n")
 }
 
 func extractTitle(relPath, content string) string {

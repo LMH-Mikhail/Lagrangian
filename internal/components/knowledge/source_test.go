@@ -140,3 +140,116 @@ func TestDeleteAndPushRemoteGit(t *testing.T) {
 		t.Fatalf("expected Common/keep.md preserved on remote, got:\n%s", lsTree)
 	}
 }
+
+func TestHTMLDocScanReadWriteIndexAndGraph(t *testing.T) {
+	dir := t.TempDir()
+	kb := domain.KnowledgeBase{
+		ID:         "kb-html",
+		Name:       "HTML KB",
+		SourceType: "local_dir",
+		Location:   dir,
+	}
+
+	rawHTML := `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>跨产品巡检项对比矩阵</title>
+  <style>
+    #app { color: #1d4ed8; }
+    table { border-collapse: collapse; }
+  </style>
+</head>
+<body>
+  <h1>忽略H1因已有Title</h1>
+  <table>
+    <tr><th>检查项</th><th>ProductA</th><th>ProductB</th></tr>
+    <tr><td>磁盘容量</td><td>支持</td><td>不支持</td></tr>
+  </table>
+  <script>
+    const fakeWiki = [[index]];
+    const fakeMd = "[link](index.md)";
+    const trick = "<style>ignored</style>";
+    console.log(fakeWiki, fakeMd, trick);
+  </script>
+</body>
+</html>`
+
+	written, err := WriteDoc(kb, "reports/compare.html", rawHTML)
+	if err != nil {
+		t.Fatalf("WriteDoc .html failed: %v", err)
+	}
+	if written.Doc.Title != "跨产品巡检项对比矩阵" {
+		t.Fatalf("unexpected HTML title: %q", written.Doc.Title)
+	}
+	if strings.Contains(written.Body, "fakeWiki") || strings.Contains(written.Body, "#1d4ed8") || strings.Contains(written.Body, "border-collapse") {
+		t.Fatalf("expected script/style stripped from indexed body, got:\n%s", written.Body)
+	}
+	if !strings.Contains(written.Body, "磁盘容量") || !strings.Contains(written.Body, "ProductA") || !strings.Contains(written.Body, "ProductB") {
+		t.Fatalf("expected visible table text preserved in indexed body, got:\n%s", written.Body)
+	}
+
+	// Fallback to <h1> when <title> is absent, and never capture CSS "#app"
+	noTitleHTML := `<style>#panel { color: #ff0; }</style><body><h1><span>KDM</span> 巡检项清单</h1><p>正文内容</p></body>`
+	if _, err := WriteDoc(kb, "reports/fallback.htm", noTitleHTML); err != nil {
+		t.Fatalf("WriteDoc .htm failed: %v", err)
+	}
+
+	// Markdown doc linking to HTML docs via both WikiLink (no ext) and relative link
+	mdContent := "# 索引\n\n参考 [[compare]] 与 [KDM清单](./reports/fallback.htm)。\n"
+	if _, err := WriteDoc(kb, "index.md", mdContent); err != nil {
+		t.Fatalf("WriteDoc index.md failed: %v", err)
+	}
+
+	// ReadDoc must return unmodified raw HTML (including <script>/<style>)
+	readBack, err := ReadDoc(kb, "reports/compare.html")
+	if err != nil {
+		t.Fatalf("ReadDoc .html failed: %v", err)
+	}
+	if readBack.Content != rawHTML {
+		t.Fatalf("ReadDoc should return raw HTML verbatim")
+	}
+
+	// ScanDocs should index .md, .html, and .htm cleanly
+	scanned, err := ScanDocs(kb.ID, dir)
+	if err != nil {
+		t.Fatalf("ScanDocs failed: %v", err)
+	}
+	if len(scanned) != 3 {
+		t.Fatalf("expected 3 scanned docs, got %d", len(scanned))
+	}
+	titles := map[string]string{}
+	for _, d := range scanned {
+		titles[d.Doc.RelPath] = d.Doc.Title
+	}
+	if titles["reports/fallback.htm"] != "KDM 巡检项清单" {
+		t.Fatalf("expected <h1> fallback title, got %q", titles["reports/fallback.htm"])
+	}
+
+	// BuildGraph: index.md -> reports/compare.html & reports/fallback.htm; HTML docs emit 0 outgoing edges
+	graph := BuildGraph(kb, scanned)
+	if len(graph.Nodes) != 3 {
+		t.Fatalf("expected 3 graph nodes, got %d", len(graph.Nodes))
+	}
+	if len(graph.Edges) != 2 {
+		t.Fatalf("expected exactly 2 edges (md -> html/htm, zero false edges from html), got %+v", graph.Edges)
+	}
+	for _, e := range graph.Edges {
+		if e.Source != "index.md" {
+			t.Fatalf("unexpected outgoing edge from non-md doc: %+v", e)
+		}
+	}
+	for _, n := range graph.Nodes {
+		if n.ID == "reports/compare.html" && (n.InLinks != 1 || n.OutLinks != 0) {
+			t.Fatalf("unexpected compare.html degree: %+v", n)
+		}
+		if n.ID == "reports/fallback.htm" && (n.InLinks != 1 || n.OutLinks != 0) {
+			t.Fatalf("unexpected fallback.htm degree: %+v", n)
+		}
+	}
+
+	// DeleteDoc works for .html
+	if _, err := DeleteDoc(kb, "reports/compare.html"); err != nil {
+		t.Fatalf("DeleteDoc .html failed: %v", err)
+	}
+}

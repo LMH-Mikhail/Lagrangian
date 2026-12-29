@@ -69,6 +69,9 @@ const workspaceMode = ref<WorkspaceMode>('doc')
 const docViewMode = ref<DocViewMode>('read')
 const showToc = ref(true)
 const showFrontmatter = ref(true)
+const htmlFullscreen = ref(false)
+const htmlPreviewDoc = ref('')
+let htmlPreviewTimer: ReturnType<typeof setTimeout> | null = null
 const previewPaneRef = ref<HTMLElement | null>(null)
 const tocRailRef = ref<HTMLElement | null>(null)
 const activeTocId = ref('')
@@ -199,8 +202,9 @@ function onMermaidPointerUp(ev: PointerEvent) {
 }
 
 function onWindowKeyDown(ev: KeyboardEvent) {
-  if (ev.key === 'Escape' && mermaidLightboxOpen.value) {
-    closeMermaidLightbox()
+  if (ev.key === 'Escape') {
+    if (mermaidLightboxOpen.value) closeMermaidLightbox()
+    if (htmlFullscreen.value) htmlFullscreen.value = false
   }
 }
 
@@ -210,7 +214,50 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onWindowKeyDown)
+  if (htmlPreviewTimer) {
+    clearTimeout(htmlPreviewTimer)
+    htmlPreviewTimer = null
+  }
 })
+
+function isHtmlDocPath(relPath: string): boolean {
+  return /\.html?$/i.test(relPath.trim())
+}
+
+const isActiveHtmlDoc = computed(
+  () => !!activeDoc.value && isHtmlDocPath(activeDoc.value.doc.rel_path),
+)
+
+const activeRawSource = computed(() => {
+  if (!activeDoc.value) return ''
+  return canEditActiveKB.value ? editorContent.value : activeDoc.value.content
+})
+
+watch(
+  [activeRawSource, isActiveHtmlDoc, docViewMode, () => activeDoc.value?.doc.rel_path],
+  ([src, isHtml, mode], [_oldSrc, _oldHtml, oldMode, oldPath]) => {
+    if (htmlPreviewTimer) {
+      clearTimeout(htmlPreviewTimer)
+      htmlPreviewTimer = null
+    }
+    if (!isHtml) {
+      htmlPreviewDoc.value = ''
+      htmlFullscreen.value = false
+      return
+    }
+    // 切文档或切回阅读模式时立即刷新，分栏实时敲字时做 280ms 防抖避免频繁重建 iframe
+    const switchedDocOrMode = oldPath !== activeDoc.value?.doc.rel_path || oldMode !== mode
+    if (mode !== 'split' || switchedDocOrMode) {
+      htmlPreviewDoc.value = src
+      return
+    }
+    htmlPreviewTimer = setTimeout(() => {
+      htmlPreviewDoc.value = src
+      htmlPreviewTimer = null
+    }, 280)
+  },
+  { immediate: true },
+)
 
 const activeKB = computed(() =>
   bases.value.find((kb) => kb.id === selectedKBId.value) || null,
@@ -240,7 +287,7 @@ const activeWikiMeta = computed(() => {
 })
 
 const renderedDoc = computed(() => {
-  if (!activeDoc.value) {
+  if (!activeDoc.value || isActiveHtmlDoc.value) {
     return { frontmatter: [], html: '', toc: [] }
   }
   const sourceText = canEditActiveKB.value ? editorContent.value : activeDoc.value.content
@@ -909,7 +956,7 @@ async function createNewDoc() {
     errMsg.value = '请输入完整的文档相对路径与文件名，例如 notes/guide.md'
     return
   }
-  if (!relPath.endsWith('.md') && !relPath.endsWith('.markdown') && !relPath.endsWith('.txt')) {
+  if (!/\.(md|markdown|txt|html|htm)$/i.test(relPath)) {
     relPath += '.md'
   }
   saving.value = true
@@ -1216,11 +1263,12 @@ function clearSearch() {
             >
               <span class="file-dot"></span>
               <span class="tree-name">{{ row.name }}</span>
+              <span v-if="isHtmlDocPath(row.path)" class="file-kind-pill">HTML</span>
             </div>
           </template>
 
           <p v-if="visibleTreeRows.length === 0" class="muted" style="text-align: center; padding: 16px 0">
-            {{ docs.length === 0 ? '该知识库暂无 Markdown / 文本文档。' : '未匹配到符合过滤条件的目录或文档。' }}
+            {{ docs.length === 0 ? '该知识库暂无可索引文档（支持 Markdown / HTML / 文本）。' : '未匹配到符合过滤条件的目录或文档。' }}
           </p>
         </div>
       </aside>
@@ -1256,13 +1304,13 @@ function clearSearch() {
           </div>
           <input
             v-model="newDocForm.path"
-            placeholder="相对路径（支持自动创建多级目录），例如 architecture/adr-001.md"
+            placeholder="相对路径（支持自动创建多级目录），例如 architecture/adr-001.md 或 reports/matrix.html"
           />
           <textarea
             v-model="newDocForm.content"
             rows="20"
             class="md-editor"
-            placeholder="输入 Markdown 正文…"
+            placeholder="输入 Markdown 或独立 HTML 文档内容…"
           ></textarea>
         </template>
 
@@ -1309,6 +1357,15 @@ function clearSearch() {
                   {{ canEditActiveKB ? '编辑' : '源码' }}
                 </button>
               </div>
+
+              <button
+                v-if="docViewMode === 'read' && isActiveHtmlDoc"
+                class="ghost"
+                style="font-size: 12px"
+                @click="htmlFullscreen = true"
+              >
+                全屏预览
+              </button>
 
               <button
                 v-if="docViewMode === 'read' && renderedDoc.toc.length"
@@ -1360,9 +1417,34 @@ function clearSearch() {
             </div>
           </div>
 
-          <!-- 1. Reading Mode (Markdown Render + Frontmatter Card + Right TOC + Backlinks) -->
+          <!-- 1A. Standalone HTML Sandboxed Reading Mode -->
+          <div v-if="docViewMode === 'read' && isActiveHtmlDoc" class="html-reader-wrap">
+            <iframe
+              class="html-sandbox-frame"
+              sandbox="allow-scripts allow-downloads"
+              referrerpolicy="no-referrer"
+              :srcdoc="htmlPreviewDoc"
+              :title="activeDoc.doc.title"
+            ></iframe>
+            <div v-if="activeBacklinks.length" class="backlinks-card html-backlinks stack">
+              <strong style="font-size: 13px">反向链接 ({{ activeBacklinks.length }})</strong>
+              <div class="row" style="flex-wrap: wrap; gap: 6px">
+                <button
+                  v-for="bl in activeBacklinks"
+                  :key="bl.relPath"
+                  class="backlink-chip"
+                  :title="bl.relPath"
+                  @click="activeKB && openDoc(activeKB.id, bl.relPath)"
+                >
+                  ↖ {{ bl.title }}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 1B. Markdown Reading Mode (Markdown Render + Frontmatter Card + Right TOC + Backlinks) -->
           <div
-            v-if="docViewMode === 'read'"
+            v-else-if="docViewMode === 'read'"
             class="reader-grid"
             :class="{ 'with-toc': showToc && tocItems.length > 0 }"
           >
@@ -1445,7 +1527,15 @@ function clearSearch() {
               class="md-editor split-editor"
               @input="dirty = true"
             ></textarea>
-            <div ref="previewPaneRef" class="split-preview stack">
+            <iframe
+              v-if="isActiveHtmlDoc"
+              class="html-sandbox-frame split-html-frame"
+              sandbox="allow-scripts allow-downloads"
+              referrerpolicy="no-referrer"
+              :srcdoc="htmlPreviewDoc"
+              :title="activeDoc.doc.title"
+            ></iframe>
+            <div v-else ref="previewPaneRef" class="split-preview stack">
               <div v-if="renderedDoc.frontmatter.length" class="fm-card">
                 <div class="fm-grid">
                   <template v-for="field in renderedDoc.frontmatter" :key="field.key">
@@ -1489,6 +1579,29 @@ function clearSearch() {
           从左侧目录树选择文档浏览，或在上方执行全文检索。
         </div>
       </section>
+    </div>
+
+    <!-- Fullscreen Sandboxed HTML Preview Lightbox -->
+    <div
+      v-if="htmlFullscreen && activeDoc && isActiveHtmlDoc"
+      class="mermaid-lightbox"
+      @click.stop
+    >
+      <div class="mermaid-lightbox-bar">
+        <span class="mermaid-lightbox-title">{{ activeDoc.doc.title }} · {{ activeDoc.doc.rel_path }}（隔离沙箱预览）</span>
+        <div class="row" style="gap: 6px">
+          <button type="button" class="primary" @click="htmlFullscreen = false">退出全屏 (Esc)</button>
+        </div>
+      </div>
+      <div class="html-fullscreen-stage">
+        <iframe
+          class="html-sandbox-frame html-fullscreen-frame"
+          sandbox="allow-scripts allow-downloads"
+          referrerpolicy="no-referrer"
+          :srcdoc="htmlPreviewDoc"
+          :title="activeDoc.doc.title"
+        ></iframe>
+      </div>
     </div>
 
     <!-- Fullscreen Mermaid Zoom & Pan Lightbox -->
@@ -1848,6 +1961,50 @@ function clearSearch() {
   white-space: nowrap;
   flex: 1;
   min-width: 0;
+}
+.file-kind-pill {
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.3;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  color: var(--accent-cyan);
+  flex-shrink: 0;
+}
+.html-reader-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.html-sandbox-frame {
+  flex: 1;
+  min-height: 460px;
+  width: 100%;
+  height: 100%;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: #ffffff;
+}
+.split-html-frame {
+  min-height: 0;
+}
+.html-backlinks {
+  margin-top: 0;
+  padding-top: 10px;
+  flex-shrink: 0;
+}
+.html-fullscreen-stage {
+  flex: 1;
+  min-height: 0;
+  padding: 12px;
+  display: flex;
+}
+.html-fullscreen-frame {
+  min-height: 0;
+  border-radius: 6px;
 }
 .breadcrumb-row {
   flex-wrap: wrap;

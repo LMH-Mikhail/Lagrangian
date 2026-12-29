@@ -268,21 +268,21 @@ func (g *Gateway) ToolCatalog(allowWrite bool) []ToolSpec {
 		},
 		{
 			Name:        "lagrangian_save_knowledge_doc",
-			Description: "向可写知识库创建或更新一篇 Markdown 文档（远端 Git 知识库将自动安全提交推送；需启用 allow_write）",
+			Description: "向可写知识库创建或更新一篇文档（支持 .md / .markdown / .txt / .html / .htm；远端 Git 知识库将自动安全提交推送；需启用 allow_write）",
 			Write:       true,
 			InputSchema: objSchema(map[string]any{
 				"base_id": propStr("知识库 ID 或名称"),
-				"path":    propStr("文档相对路径（必须以 .md 结尾）"),
-				"content": propStr("Markdown 全文内容"),
+				"path":    propStr("文档相对路径（支持 .md / .markdown / .txt / .html / .htm 结尾）"),
+				"content": propStr("文档全文内容（Markdown、纯文本或独立 HTML）"),
 			}, []string{"base_id", "path", "content"}),
 		},
 		{
 			Name:        "lagrangian_delete_knowledge_doc",
-			Description: "从可写知识库中删除一篇已存在的 Markdown/文本文档（远端 Git 知识库将自动提交删除并安全推送，同时更新检索索引；需启用 allow_write）",
+			Description: "从可写知识库中删除一篇已存在的文档（远端 Git 知识库将自动提交删除并安全推送，同时更新检索索引；需启用 allow_write）",
 			Write:       true,
 			InputSchema: objSchema(map[string]any{
 				"base_id": propStr("知识库 ID 或名称"),
-				"path":    propStr("要删除的文档相对路径（必须以 .md / .markdown / .txt 结尾）"),
+				"path":    propStr("要删除的文档相对路径（必须以 .md / .markdown / .txt / .html / .htm 结尾）"),
 			}, []string{"base_id", "path"}),
 		},
 		{

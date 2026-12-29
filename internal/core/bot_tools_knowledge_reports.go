@@ -52,7 +52,7 @@ func buildBotKnowledgeReportsOrbitAgentTools(allowWrite bool) []components.ToolD
 				"properties": map[string]any{
 					"action":      map[string]any{"type": "string", "enum": kbActions, "description": "操作类型"},
 					"kb_id":       map[string]any{"type": "string", "description": "知识库 ID 或名称（留空在仅有 1 个知识库时自动选中）"},
-					"rel_path":    map[string]any{"type": "string", "description": "文档相对路径（如 notes/arch.md）"},
+					"rel_path":    map[string]any{"type": "string", "description": "文档相对路径（如 notes/arch.md 或 reports/matrix.html）"},
 					"search":      map[string]any{"type": "string", "description": "list_docs 时的可选路径或标题筛选词"},
 					"content":     map[string]any{"type": "string", "description": "save_doc 时的完整 Markdown 正文"},
 					"name":        map[string]any{"type": "string", "description": "create_base 时的知识库名称"},
