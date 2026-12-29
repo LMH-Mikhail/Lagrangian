@@ -81,6 +81,60 @@ func formatExternalRunFeedbackNotificationMD(er domain.ExternalRun, reason strin
 	return title, strings.Join(lines, "\n")
 }
 
+// isPredominantlyEnglish 判断反馈文本是否以英文为主（ASCII 字母数 >= 40 且中文字符占比低于 20%），
+// 仅对以英文为主的外部 Agent 输出触发中文摘要精炼，已为中文的反馈零额外模型开销。
+func isPredominantlyEnglish(s string) bool {
+	var asciiLetters, cjk int
+	for _, r := range s {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			asciiLetters++
+		case unicode.Is(unicode.Han, r):
+			cjk++
+		}
+	}
+	if asciiLetters < 40 {
+		return false
+	}
+	total := asciiLetters + cjk
+	return total > 0 && float64(cjk)/float64(total) < 0.2
+}
+
+// localizeExternalRunFeedbackWithLLM 在外部编排平台反馈正文以英文为主时，通过已配置的 bot 路由模型
+// 将其提炼为简洁中文摘要（带 12s 超时保护，未配置模型或调用失败时自动回退原文，绝不阻塞通知下发）。
+func (s *Service) localizeExternalRunFeedbackWithLLM(ctx context.Context, er domain.ExternalRun, reason, rawSummary string) string {
+	trimmed := strings.TrimSpace(rawSummary)
+	if trimmed == "" || !isPredominantlyEnglish(trimmed) {
+		return trimmed
+	}
+	prompt := fmt.Sprintf(
+		"请将下面来自外部自动化平台的英文反馈/运行日志，提炼并翻译为面向研发负责人的简洁中文反馈摘要。\n"+
+			"硬性要求：\n"+
+			"1. 全程使用简体中文，仅保留工单号、用例编号、版本号、分支名或关键接口路径等专有标识；\n"+
+			"2. 只基于给定原文事实提炼，严禁编造未出现的结论或数字；\n"+
+			"3. 重点写清：当前做到哪一步 / 实测通过或失败结果 / 阻塞点或需要人工确认的事项；\n"+
+			"4. 控制在 260 字以内，直接输出正文，不要加多余寒暄或标题。\n\n"+
+			"外部工单：%s %s\n当前状态：%s（工单：%s / 运行：%s）\n原始英文内容：\n%s",
+		nonEmpty(er.ExternalKey, er.ExternalRunID),
+		strings.TrimSpace(er.Title),
+		reason,
+		nonEmpty(er.IssueStatus, "unknown"),
+		nonEmpty(er.RunStatus, "unknown"),
+		truncateRunes(trimmed, 1800),
+	)
+	llmCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	out, _, err := s.GenerateWithLLM(llmCtx, "bot", "", prompt, components.GenerateOptions{
+		System:      "你是精准、客观的工程摘要助手，负责将英文自动化执行反馈翻译提炼为简明中文。",
+		Temperature: 0.1,
+		MaxTokens:   512,
+	})
+	if err != nil || strings.TrimSpace(out) == "" {
+		return trimmed
+	}
+	return strings.TrimSpace(out)
+}
+
 func (s *Service) buildOrchestrator(conn domain.IntegrationConnection) (components.AgentOrchestrator, error) {
 	spec, ok := components.GetOrchestratorDriver(conn.Driver)
 	if !ok {
@@ -487,13 +541,22 @@ func (s *Service) SyncExternalRuns(ctx context.Context, connectionID string) (do
 								}
 							}
 						}
-						notifyTitle, notifyMD := formatExternalRunFeedbackNotificationMD(saved, reason)
 						dedupeKey := fmt.Sprintf("extrun_feedback:%s:%s:%s:%s",
 							nonEmpty(saved.ExternalRunID, saved.ID),
 							strings.ToLower(strings.TrimSpace(saved.IssueStatus)),
 							strings.ToLower(strings.TrimSpace(saved.RunStatus)),
 							externalRunFeedbackDigest(saved),
 						)
+						notifyRun := saved
+						if rawSummary := nonEmpty(notifyRun.ResultSummary, notifyRun.ErrorMessage); rawSummary != "" {
+							localized := s.localizeExternalRunFeedbackWithLLM(ctx, notifyRun, reason, rawSummary)
+							if notifyRun.ResultSummary != "" {
+								notifyRun.ResultSummary = localized
+							} else {
+								notifyRun.ErrorMessage = localized
+							}
+						}
+						notifyTitle, notifyMD := formatExternalRunFeedbackNotificationMD(notifyRun, reason)
 						s.enqueueRunnerBotMessage(ctx, cfg, notifyTitle, notifyMD, dedupeKey)
 					}
 				}

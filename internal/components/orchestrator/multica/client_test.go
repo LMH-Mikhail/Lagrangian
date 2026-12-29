@@ -155,3 +155,71 @@ func TestClientTestConnectionAndSyncRuns(t *testing.T) {
 		t.Fatalf("unexpected fallback run: %+v", runs[1])
 	}
 }
+
+func TestSyncRuns_PrefersLatestAgentCommentOverProgressStreamAndTakesOutputTail(t *testing.T) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	longPrefix := strings.Repeat("Step progress log line waiting for completion.\n", 80)
+	finalTail := "FINAL_SUMMARY: 全部 2 条用例复测通过。"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/me":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "u1", "name": "Tester"})
+		case "/api/workspaces":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": "ws1", "name": "Core", "slug": "core"}})
+		case "/api/agents":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": "ag1", "name": "auto-test"}})
+		case "/api/projects":
+			_ = json.NewEncoder(w).Encode([]map[string]any{})
+		case "/api/issues":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issues": []map[string]any{
+					{"id": "iss-stream", "identifier": "CORE-201", "title": "Progress stream issue", "status": "in_review", "creator_id": "u1", "updated_at": now},
+					{"id": "iss-tail", "identifier": "CORE-202", "title": "Long output without comment", "status": "in_review", "creator_id": "u1", "updated_at": now},
+				},
+			})
+		case "/api/issues/iss-stream/task-runs":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"id": "r-stream", "issue_id": "iss-stream", "agent_id": "ag1", "status": "completed",
+				"started_at": now, "completed_at": now,
+				"result": map[string]any{
+					"output": "I have initialized the test run. Waiting for completion.\nProbing routes. Waiting for completion.",
+				},
+			}})
+		case "/api/issues/iss-stream/comments":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"id": "cm-final", "author_type": "agent", "created_at": now,
+				"content": "专项复测完成：2 项全部通过，待人工验收。",
+			}})
+		case "/api/issues/iss-tail/task-runs":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"id": "r-tail", "issue_id": "iss-tail", "agent_id": "ag1", "status": "completed",
+				"started_at": now, "completed_at": now,
+				"result": map[string]any{"output": longPrefix + "\n" + finalTail},
+			}})
+		case "/api/issues/iss-tail/comments":
+			_ = json.NewEncoder(w).Encode([]map[string]any{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := New(Config{ID: "c1", Name: "MC", BaseURL: srv.URL, Secret: "tok"})
+	runs, err := client.SyncRuns(context.Background(), components.ExternalRunSyncOptions{
+		Workspaces: []string{"Core"}, SyncCreatedByMe: true, WindowDays: 7,
+	})
+	if err != nil {
+		t.Fatalf("SyncRuns failed: %v", err)
+	}
+	byKey := map[string]components.ExternalRunRecord{}
+	for _, r := range runs {
+		byKey[r.ExternalKey] = r
+	}
+	if !strings.Contains(byKey["CORE-201"].ResultSummary, "专项复测完成") {
+		t.Fatalf("expected latest agent comment preferred over progress stream, got %q", byKey["CORE-201"].ResultSummary)
+	}
+	if !strings.Contains(byKey["CORE-202"].ResultSummary, "FINAL_SUMMARY") {
+		t.Fatalf("expected tail preserved for long raw output without comment, got %q", byKey["CORE-202"].ResultSummary)
+	}
+}

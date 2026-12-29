@@ -469,3 +469,59 @@ func TestExternalRunFeedbackNotifyAndBotReply(t *testing.T) {
 		t.Fatalf("expected 2 total comments posted, got %d", commentCount)
 	}
 }
+
+func TestIsPredominantlyEnglishAndLocalizeFeedback(t *testing.T) {
+	if !isPredominantlyEnglish("I have initialized the test run and captured the read-only cluster baseline. Waiting for completion.") {
+		t.Fatalf("expected English text detected")
+	}
+	if isPredominantlyEnglish("CLOUD-4113 复测完成，TC-005875 通过，等待人工验收确认。") {
+		t.Fatalf("expected Chinese text with IDs NOT detected as predominantly English")
+	}
+
+	svc := setupPhase1BotTestService(t)
+	ctx := context.Background()
+	llmCalls := 0
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": "TC-005875 复测已完成，只读用户权限校验与日志包下载均正常，待人工验收。",
+				},
+			}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	enabled := true
+	prof, err := svc.CreateLLMProfile(ctx, LLMProfileInput{
+		Name: "MockBotLLM", Driver: "openai_compat", BaseURL: llmSrv.URL + "/v1",
+		Model: "mock-m", Secret: "sk-test", Enabled: &enabled,
+	})
+	if err != nil {
+		t.Fatalf("CreateLLMProfile: %v", err)
+	}
+	if _, err := svc.UpdateLLMRoutes(ctx, []domain.LLMRoute{{Scenario: "bot", ProfileID: prof.ID}}); err != nil {
+		t.Fatalf("UpdateLLMRoutes: %v", err)
+	}
+
+	er := domain.ExternalRun{
+		ExternalKey: "CLOUD-4113",
+		Title:       "TC-005875 专项复测",
+		IssueStatus: "in_review",
+		RunStatus:   "succeeded",
+	}
+	// Chinese input skips LLM completely
+	zhIn := "TC-005875 专项复测已完成，全部检查项通过。"
+	if got := svc.localizeExternalRunFeedbackWithLLM(ctx, er, "待验收", zhIn); got != zhIn || llmCalls != 0 {
+		t.Fatalf("expected Chinese summary untouched without LLM call, got=%q calls=%d", got, llmCalls)
+	}
+	// English input is localized via bot LLM
+	enIn := "I have initialized the test run and finished verifying TC-005875 read-only user permissions and log archive download."
+	got := svc.localizeExternalRunFeedbackWithLLM(ctx, er, "待验收", enIn)
+	if llmCalls != 1 || !strings.Contains(got, "TC-005875") || isPredominantlyEnglish(got) {
+		t.Fatalf("expected localized Chinese summary, got=%q calls=%d", got, llmCalls)
+	}
+}

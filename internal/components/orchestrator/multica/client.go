@@ -390,15 +390,22 @@ func (c *Client) syncWorkspace(
 				continue
 			}
 
-			summary := extractRunResultSummary(run.Result)
-			if summary == "" {
+			summary, fromRawOutput := extractRunResultSummary(run.Result)
+			if summary == "" || (fromRawOutput && (looksLikeProgressStream(summary) || len([]rune(summary)) > 1500)) {
 				if !fetchedComments {
 					cachedAgentComment = c.fetchLatestAgentComment(ctx, ws.ID, iss.ID)
 					fetchedComments = true
 				}
-				summary = cachedAgentComment
+				if strings.TrimSpace(cachedAgentComment) != "" {
+					summary = cachedAgentComment
+					fromRawOutput = false
+				}
 			}
-			summary = textutil.TruncateRunes(strings.TrimSpace(summary), 2000)
+			if fromRawOutput {
+				summary = truncateTailRunes(strings.TrimSpace(summary), 2000)
+			} else {
+				summary = textutil.TruncateRunes(strings.TrimSpace(summary), 2000)
+			}
 
 			startedAt := strings.TrimSpace(run.StartedAt)
 			if startedAt == "" {
@@ -1080,24 +1087,61 @@ func isActiveRunStatus(status string) bool {
 	return status == "running" || status == "queued"
 }
 
-func extractRunResultSummary(raw json.RawMessage) string {
+func extractRunResultSummary(raw json.RawMessage) (string, bool) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
-		return ""
+		return "", false
 	}
 	var str string
 	if err := json.Unmarshal(raw, &str); err == nil {
-		return strings.TrimSpace(str)
+		return strings.TrimSpace(str), true
 	}
 	var obj map[string]any
 	if err := json.Unmarshal(raw, &obj); err == nil {
-		for _, key := range []string{"output", "summary", "message", "text"} {
+		for _, key := range []string{"summary", "message", "text", "output"} {
 			if v, ok := obj[key].(string); ok && strings.TrimSpace(v) != "" {
-				return strings.TrimSpace(v)
+				return strings.TrimSpace(v), key == "output"
 			}
 		}
 	}
-	return ""
+	return "", false
+}
+
+// looksLikeProgressStream 识别多轮 Agent 中间进度流水（如反复出现 "Waiting for completion"、"Probing ..."），
+// 这类拼接输出开头不包含最终结论，应优先改取工单评论区最新 Agent 正式汇报或保留末尾结论。
+func looksLikeProgressStream(s string) bool {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	if lower == "" {
+		return false
+	}
+	if strings.Count(lower, "waiting for completion") >= 2 || strings.Count(lower, "waiting for ") >= 2 {
+		return true
+	}
+	for _, prefix := range []string{
+		"i have initialized",
+		"wait for the ",
+		"waiting for ",
+		"probing ",
+		"inspecting ",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// truncateTailRunes 针对多轮拼接的原始 output 保留末尾最新内容（优先对齐换行边界），避免从头部截断丢失最终结论。
+func truncateTailRunes(s string, maxRunes int) string {
+	runes := []rune(strings.TrimSpace(s))
+	if maxRunes <= 0 || len(runes) <= maxRunes {
+		return string(runes)
+	}
+	tail := string(runes[len(runes)-maxRunes:])
+	if nl := strings.IndexByte(tail, '\n'); nl >= 0 && nl < len(tail)/4 {
+		tail = strings.TrimSpace(tail[nl+1:])
+	}
+	return "…\n" + tail
 }
 
 func issueWithinWindow(iss apiIssue, cutoff time.Time) bool {
